@@ -5,12 +5,24 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../../packages/config" },
-    { "path": "../../packages/application" },
-    { "path": "../../packages/protocol" },
-    { "path": "../../packages/storage" },
-    { "path": "../../packages/runtime" }
+    {
+      "path": "../../packages/config"
+    },
+    {
+      "path": "../../packages/application"
+    },
+    {
+      "path": "../../packages/protocol"
+    },
+    {
+      "path": "../../packages/storage"
+    },
+    {
+      "path": "../../packages/backends"
+    }
   ]
 }

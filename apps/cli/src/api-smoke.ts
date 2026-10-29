@@ -1,18 +1,18 @@
-import OpenAI from "openai";
+import { createBackendRegistry } from "@mas-chat/backends";
 
 import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
 import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
-import { OpenAIResponsesTransport, RunController } from "@mas-chat/runtime";
+import { inspectOpenAIModels } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 import {
   loadConfig,
   requireApiKey,
-  runPolicyFromConfig,
+  conversationPolicy,
+  sessionBinding,
 } from "@mas-chat/config";
-
 
 const DEFAULT_PROMPT =
   "Search the official OpenAI documentation and answer in one sentence: which parameter resumes a background Responses stream after a known sequence number? Include the official source citation.";
@@ -71,31 +71,25 @@ function countEvent(
   }
 }
 
-async function probeModels(client: OpenAI, configuredModel: string): Promise<void> {
-  try {
-    const page = await client.models.list();
-    writeStage("models", {
-      status: "ok",
-      count: page.data.length,
-      configuredModelListed: page.data.some(
-        (model) => model.id === configuredModel,
-      ),
-      sampleIds: page.data.slice(0, 5).map((model) => model.id),
-    });
-  } catch (error) {
-    writeStage("models", {
-      status: "warning",
-      error: safeError(error),
-    });
-  }
-}
-
 async function main(): Promise<void> {
-  const config = loadConfig();
+  if (process.env.OPENAI_LIVE_TEST !== "1") {
+    process.stdout.write(
+      "OpenAI live smoke skipped: set OPENAI_LIVE_TEST=1 to opt in.\n",
+    );
+    return;
+  }
+  const app = loadConfig();
+  const config = app.providers.openai;
+  if (!config.apiKey) {
+    process.stdout.write(
+      "OpenAI live smoke skipped: OPENAI_API_KEY is not configured.\n",
+    );
+    return;
+  }
   const apiKey = requireApiKey(config);
   const prompt = process.argv.slice(2).join(" ").trim() || DEFAULT_PROMPT;
   writeStage("config", {
-    envFileLoaded: config.envFileLoaded,
+    envFileLoaded: app.envFileLoaded,
     apiKeyConfigured: true,
     apiKeySource: config.apiKeySource,
     backgroundFallback: config.backgroundFallback,
@@ -106,30 +100,34 @@ async function main(): Promise<void> {
     codeInterpreter: config.codeInterpreter,
   });
 
-  const client = new OpenAI({
-    apiKey,
-    baseURL: config.baseURL,
-    maxRetries: 0,
-  });
-  await probeModels(client, config.model);
-
-  const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
-  const store = new SessionStore(config.dataDirectory);
   try {
-    const controller = new RunController(
-      store,
-      new OpenAIResponsesTransport(client),
-    );
+    writeStage("models", {
+      status: "ok",
+      ...(await inspectOpenAIModels({ ...config, apiKey })),
+    });
+  } catch (error) {
+    writeStage("models", { status: "warning", error: safeError(error) });
+  }
+
+  const releaseLease = await acquireDataDirectoryLease(app.dataDirectory);
+  const store = new SessionStore(app.dataDirectory);
+  try {
+    const registry = createBackendRegistry(store, app);
     const service = new SessionService(
       store,
-      () => controller,
-      runPolicyFromConfig(config),
+      (binding) => registry.get(binding),
+      conversationPolicy(app),
     );
-    const sessionId = await service.createSession();
+    const sessionId = await service.createSession(
+      sessionBinding(app, "openai"),
+    );
     writeStage("session", { sessionId });
     const counts: Record<string, number> = {};
 
-    for await (const event of await service.continueSession(sessionId, prompt)) {
+    for await (const event of await service.continueSession(
+      sessionId,
+      prompt,
+    )) {
       countEvent(counts, event);
     }
     process.stdout.write("\n");
@@ -183,7 +181,9 @@ async function main(): Promise<void> {
           !Array.isArray(item.action)
             ? item.action
             : undefined;
-        return sum + (Array.isArray(action?.sources) ? action.sources.length : 0);
+        return (
+          sum + (Array.isArray(action?.sources) ? action.sources.length : 0)
+        );
       }, 0),
       assistantPhases: messageItems.map((item) =>
         typeof item.phase === "string" ? item.phase : "unknown",

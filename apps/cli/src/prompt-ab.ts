@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import OpenAI from "openai";
+import { createBackendRegistry } from "@mas-chat/backends";
 
 import {
   acquireDataDirectoryLease,
@@ -14,15 +14,13 @@ import type {
 import {
   loadConfig,
   requireApiKey,
-  runPolicyFromConfig,
+  conversationPolicy,
+  sessionBinding,
 } from "@mas-chat/config";
-import { OpenAIResponsesTransport, RunController } from "@mas-chat/runtime";
+
 import { SessionStore } from "@mas-chat/storage";
 
-import {
-  GENERAL_ASSISTANT_V1,
-  WEB_RELAXED_V3,
-} from "./prompts.js";
+import { GENERAL_ASSISTANT_V1, WEB_RELAXED_V3 } from "./prompts.js";
 
 const WA2_PROMPT =
   "纯粹闲聊。在2011/13那个时间点，《白色相簿2》的横空出世就像是lambda calculus至于函数式编程一般，可以说是重新定义了gal历史中的所谓关系性";
@@ -84,30 +82,25 @@ function safeError(error: unknown): JsonObject {
   return {
     name: error.name,
     message: error.message,
-    ...(typeof extended.status === "number"
-      ? { status: extended.status }
-      : {}),
+    ...(typeof extended.status === "number" ? { status: extended.status } : {}),
     ...(typeof extended.code === "string" ? { code: extended.code } : {}),
   };
 }
 
 async function main(): Promise<void> {
-  const config = loadConfig();
-  const apiKey = requireApiKey(config);
-  const client = new OpenAI({
-    apiKey,
-    baseURL: config.baseURL,
-    maxRetries: 0,
-  });
-  const store = new SessionStore(config.dataDirectory);
-  const controller = new RunController(
-    store,
-    new OpenAIResponsesTransport(client),
-  );
-  const {
-    developerPrompt: _configuredPrompt,
-    ...sharedOptions
-  } = runPolicyFromConfig(config);
+  if (process.env.OPENAI_LIVE_TEST !== "1") {
+    process.stdout.write(
+      "OpenAI prompt evaluation skipped: set OPENAI_LIVE_TEST=1\n",
+    );
+    return;
+  }
+  const app = loadConfig();
+  const config = app.providers.openai;
+  requireApiKey(config);
+  const store = new SessionStore(app.dataDirectory);
+  const registry = createBackendRegistry(store, app);
+  const { developerPrompt: _configuredPrompt, ...sharedOptions } =
+    conversationPolicy(app);
   let failed = false;
 
   process.stdout.write(
@@ -123,14 +116,20 @@ async function main(): Promise<void> {
     })}\n`,
   );
 
-  const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
+  const releaseLease = await acquireDataDirectoryLease(app.dataDirectory);
   try {
     for (const variant of selectedVariants()) {
-      const service = new SessionService(store, () => controller, {
-        ...sharedOptions,
-        developerPrompt: variant.instructions,
-      });
-      const sessionId = await service.createSession();
+      const service = new SessionService(
+        store,
+        (binding) => registry.get(binding),
+        {
+          ...sharedOptions,
+          developerPrompt: variant.instructions,
+        },
+      );
+      const sessionId = await service.createSession(
+        sessionBinding(app, "openai"),
+      );
       process.stdout.write(
         `${JSON.stringify({
           stage: "variant.start",

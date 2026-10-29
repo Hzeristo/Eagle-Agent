@@ -35,12 +35,7 @@ export class ResponseIdentityError extends Error {
   }
 }
 
-export class ReplayHistoryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ReplayHistoryError";
-  }
-}
+export { TurnHistoryError as ReplayHistoryError } from "@mas-chat/protocol";
 
 export class StreamEndedWithoutTerminalError extends Error {
   readonly lastSequenceNumber: number;

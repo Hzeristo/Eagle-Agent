@@ -5,10 +5,7 @@ import type {
   Tool,
 } from "openai/resources/responses/responses";
 
-import type {
-  JsonObject,
-  RunConfigurationSnapshot,
-} from "@mas-chat/protocol";
+import type { JsonObject, RunConfigurationSnapshot } from "@mas-chat/protocol";
 
 export interface StatelessRequestOptions {
   /** `null` deliberately omits both request-level prompt layers. */
@@ -34,12 +31,14 @@ export type RuntimeReasoningEffort =
 export type RuntimeReasoningSummary = "auto" | "concise" | "detailed";
 export type RuntimeTextVerbosity = "low" | "medium" | "high";
 
-export const DEFAULT_DEVELOPER_PROMPT =
-  "Help the user complete the requested task. Keep progress updates concise and provide a clear final answer.";
-
-export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1 =
-  "Continue the established conversation naturally: carry forward its tone, concepts, and unfinished threads; treat each turn as a continuation, adding substantive thought when warranted without forcing length or closure.";
-
+import {
+  DEFAULT_DEVELOPER_PROMPT,
+  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
+} from "@mas-chat/protocol";
+export {
+  DEFAULT_DEVELOPER_PROMPT,
+  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
+} from "@mas-chat/protocol";
 export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION =
   DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1;
 
@@ -68,8 +67,7 @@ export function buildSessionInstructions(
   return [options.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT, following]
     .map((section) => section?.trim())
     .filter(
-      (section): section is string =>
-        section !== undefined && section !== "",
+      (section): section is string => section !== undefined && section !== "",
     )
     .join("\n\n");
 }
@@ -94,10 +92,6 @@ export function buildStatelessResponseRequest(
   options: StatelessRequestOptions = {},
   background = true,
 ): ResponseCreateParamsStreaming {
-  if (newItems.length === 0) {
-    throw new Error("A response request requires at least one new input item");
-  }
-
   const instructions = buildSessionInstructions(history, options);
 
   const tools =
@@ -143,13 +137,6 @@ export function buildStatelessResponseRequest(
 export function snapshotRunConfiguration(
   request: ResponseCreateParamsStreaming,
 ): RunConfigurationSnapshot {
-  if (request.store !== false) {
-    throw new Error("Only store:false requests may be journaled by MAS Chat");
-  }
-  if (request.stream !== true) {
-    throw new Error("MAS Chat requires stream:true");
-  }
-
   return {
     model: String(request.model),
     background: request.background === true,
@@ -158,9 +145,9 @@ export function snapshotRunConfiguration(
     ...(typeof request.instructions === "string"
       ? { instructions: request.instructions }
       : {}),
-    reasoning: structuredClone((request.reasoning ?? {}) as JsonObject),
-    text: structuredClone((request.text ?? {}) as JsonObject),
-    tools: structuredClone((request.tools ?? []) as unknown as JsonObject[]),
-    include: structuredClone(request.include ?? []),
+    reasoning: (request.reasoning ?? {}) as JsonObject,
+    text: (request.text ?? {}) as JsonObject,
+    tools: (request.tools ?? []) as unknown as JsonObject[],
+    include: request.include ?? [],
   };
 }

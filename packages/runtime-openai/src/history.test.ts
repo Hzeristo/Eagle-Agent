@@ -34,7 +34,7 @@ describe("stateless history replay", () => {
         tools: [],
         include: [],
       };
-      const records: JournalRecord[] = [{ ...base, kind: "session.created" }];
+      const records: JournalRecord[] = [{ ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" }];
       for (const turnId of ["root", "old-followup", "replacement"]) {
         records.push(
           {
@@ -71,7 +71,7 @@ describe("stateless history replay", () => {
     },
   );
 
-  it("keeps linear parenting for legacy turns without lineage", () => {
+  it("defaults an omitted parent to the latest completed turn", () => {
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: true,
@@ -82,7 +82,7 @@ describe("stateless history replay", () => {
       tools: [],
       include: [],
     };
-    const records: JournalRecord[] = [{ ...base, kind: "session.created" }];
+    const records: JournalRecord[] = [{ ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" }];
     for (const turnId of ["first", "second"]) {
       records.push(
         {
@@ -133,7 +133,7 @@ describe("stateless history replay", () => {
       content: [{ type: "output_text", text: "Answer", annotations: [] }],
     };
     const records: JournalRecord[] = [
-      { ...base, kind: "session.created" },
+      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
       {
         ...base,
         kind: "turn.input",
@@ -174,7 +174,7 @@ describe("stateless history replay", () => {
 
   it("refuses to build the next turn while the current turn is incomplete", () => {
     const records: JournalRecord[] = [
-      { ...base, kind: "session.created" },
+      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
       {
         ...base,
         kind: "turn.input",
@@ -199,7 +199,7 @@ describe("stateless history replay", () => {
 
   it("does not treat a terminal event as replayable before output is committed", () => {
     const records: JournalRecord[] = [
-      { ...base, kind: "session.created" },
+      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
       {
         ...base,
         kind: "turn.input",
@@ -220,6 +220,7 @@ describe("stateless history replay", () => {
       {
         ...base,
         kind: "response.event",
+      eventIndex: 0, status: "in_progress",
         turnId: "turn-terminal-event",
         responseId: "resp-terminal-event",
         sequenceNumber: 0,
@@ -240,7 +241,7 @@ describe("stateless history replay", () => {
 
   it("does not replay input from a turn aborted before response creation", () => {
     const records: JournalRecord[] = [
-      { ...base, kind: "session.created" },
+      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
       {
         ...base,
         kind: "turn.input",
@@ -282,7 +283,7 @@ describe("stateless history replay", () => {
       include: [],
     };
     const records: JournalRecord[] = [
-      { ...base, kind: "session.created" },
+      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
       {
         ...base,
         kind: "turn.input",

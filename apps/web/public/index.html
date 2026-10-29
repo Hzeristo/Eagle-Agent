@@ -12,6 +12,8 @@
     <div class="shell"><div class="app-frame">
       <aside class="sidebar">
         <div class="sidebar-header"><div class="sidebar-brand">MAS Chat</div><button id="new-session" class="button primary sidebar-new-session" type="button">新会话</button></div>
+        <label class="backend-label" for="backend-select">新会话后端</label>
+        <select id="backend-select" class="backend-select" aria-label="新会话后端"><option value="">请选择后端</option><option value="openai">OpenAI</option><option value="gemini">Gemini</option></select>
         <div class="session-history"><div class="sidebar-section-label">历史会话</div><div id="session-list" class="session-list" role="listbox" aria-label="历史会话"></div></div>
         <details class="activity" open><summary><span>运行状态</span><span id="status">idle</span></summary><div id="activity-log" class="activity-log"></div></details>
       </aside>

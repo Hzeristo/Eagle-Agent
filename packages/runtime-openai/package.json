@@ -1,5 +1,5 @@
 {
-  "name": "@mas-chat/runtime",
+  "name": "@mas-chat/runtime-openai",
   "version": "0.0.0",
   "private": true,
   "type": "module",

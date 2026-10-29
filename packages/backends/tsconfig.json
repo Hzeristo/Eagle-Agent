@@ -1,0 +1,28 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "tsBuildInfoFile": "dist/.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "references": [
+    {
+      "path": "../protocol"
+    },
+    {
+      "path": "../storage"
+    },
+    {
+      "path": "../runtime-openai"
+    },
+    {
+      "path": "../runtime-gemini"
+    },
+    {
+      "path": "../config"
+    }
+  ]
+}

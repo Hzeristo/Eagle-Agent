@@ -11,10 +11,11 @@
     "build": "pnpm -r build",
     "cli": "node --use-env-proxy apps/cli/dist/index.js",
     "web": "pnpm run build && node --use-env-proxy apps/web/dist/server.js",
-    "smoke:api": "pnpm run build && node --use-env-proxy apps/cli/dist/api-smoke.js",
-    "test:prompt-abc": "pnpm run build && node --use-env-proxy apps/cli/dist/prompt-ab.js",
     "test": "pnpm run build && vitest run",
-    "typecheck": "tsc -b --pretty false"
+    "typecheck": "tsc -b --pretty false",
+    "smoke:gemini": "pnpm run build && node --use-env-proxy apps/cli/dist/gemini-smoke.js",
+    "smoke:openai": "pnpm run build && node --use-env-proxy apps/cli/dist/api-smoke.js",
+    "test:openai-prompt": "pnpm run build && node --use-env-proxy apps/cli/dist/prompt-ab.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -12,7 +12,6 @@
     "@mas-chat/application": "workspace:*",
     "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/runtime": "workspace:*",
     "@mas-chat/storage": "workspace:*",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-mathematics": "^3.31.3",
@@ -21,7 +20,7 @@
     "@tiptap/starter-kit": "^3.31.3",
     "katex": "^0.16.47",
     "marked": "^15.0.12",
-    "openai": "^7.20.0"
+    "@mas-chat/backends": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "^0.25.12"

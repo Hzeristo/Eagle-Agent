@@ -5,11 +5,18 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": ["src/**/*.ts"],
+  "include": [
+    "src/**/*.ts"
+  ],
   "references": [
-    { "path": "../protocol" },
-    { "path": "../storage" },
-    { "path": "../runtime" },
-    { "path": "../config" }
+    {
+      "path": "../protocol"
+    },
+    {
+      "path": "../storage"
+    },
+    {
+      "path": "../runtime-openai"
+    }
   ]
 }

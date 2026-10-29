@@ -3,7 +3,35 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-09-22（明确 `sequence_number` 允许稀疏；配置从客户端入口独立）
+最近更新：2026-10-29（配置并列化、SDK 工厂封装与旧装配入口清理）
+
+### 2026-10-29：并列配置与封闭后端工厂
+
+配置结构改为一个 `AppConfig`，一次读取 `.env` 与环境并加载 `providers.openai`、`providers.gemini`。`MAS_CHAT_BACKEND` 只有显式选择的含义，没有供应商缺省值；CLI、Web 和创建会话 API 均可明确选择。供应商参数分别采用 `OPENAI_*`、`GEMINI_*`，两家都做结构校验，密钥只在使用对应工厂时要求。删除单家配置 union、loader 的 backend/model 重载、运行时补加载与旧字段别名；旧字段不再解析，也不再保留运行时迁移检测。本地 `.env` 的字段更名一次完成，运行时无迁移或双读路径。
+
+原 `runtime` 更名为 `runtime-openai`，与 `runtime-gemini` 对称。SDK client 及 transport/controller 的创建只发生在各自包内；公开工厂接收显式配置和 `RunStore` 依赖，直接返回实现 `RunBackend` 的后端对象。内部对象不作为实例属性暴露，模块根入口不导出它们的构造类。原生模型和参数由工厂绑定，公共逐次调用只含会话、提示词、分支与取消信号；删除 JSON parameters 通道和强制转换。注册器按 provider/API/model 缓存，调用不能覆盖实例模型或把原生历史送到另一家。
+
+`backends` 不直接依赖供应商 SDK，不解析环境，只选择工厂并分派纯本地投影；application 不含供应商停止特判，恢复能力通过可选 attach 接口表达。application/storage 创建会话必须取得明确绑定，删除 OpenAI 默认绑定。CLI 与 Web 的配置输出同时展示两家的脱敏 profile；Web 的选择框只影响新会话，启动时没有选择便不自动创建会话。
+
+验证增加两家在同一服务中的交替运行、独立凭据及原生历史、配置快照不回读、显式选择缺省错误，以及工厂构造与路由的行为回归。原 journal v2 与原生 replay 结构保持，之前的协议修复继续回归。OpenAI/Gemini live smoke 分别用 `OPENAI_LIVE_TEST=1`、`GEMINI_LIVE_TEST=1` opt-in，默认不调用真实端点。
+
+### 2026-10-28：双后端与数据格式决策
+
+采用 [Gemini 后端方案](gemini-backend-plan.md)：OpenAI Responses 与 Gemini Interactions 分别使用官方 SDK，原生请求、事件归并、签名及 replay 由各后端处理。`protocol` 定义最小 `RunBackend` 契约与分支路径；`application` 共用会话用例和所有权；`storage` 接收显式状态与游标，不解析 provider 事件；`backends` 只负责配置到具体后端的装配及本地投影分派。共享层不依赖任一家 SDK 类型。
+
+新版使用 journal schema v2 和 `.chat-runtime-v2`。每个 session 绑定 provider/API/model，修改默认后端只影响新会话。旧日志原样保留，不提供兼容读取或迁移；若显式指向旧目录，拒绝写入并要求新目录。两家原生对象统一保存在 `turn.input/output.items` 外层字段，Gemini 的数组元素仍是完整原生 Step，不转换成 Responses item。
+
+每个持久化事件同时记录应用状态和本地 `eventIndex`；OpenAI 数字 `sequence_number` 与 Gemini 字符串 `event_id` 分别保存，不能互相冒充。后端在 UI 事件发布前落盘，终态发布前提交完整原生输出；只有完成的 output 用于重放，用户输入仍可沿显式选定路径保留。
+
+Gemini 首版仅启用 `store:false` 的前台流式文本、摘要和 Google Search，不使用 `previous_interaction_id`。按 `step.start/delta/stop` 构建完整 steps，保留 thought 和工具签名；终态缺 steps 时仍能从本地归并得到完整输出。用户停止通过 SDK signal 关闭连接并记录 local cancellation，不宣称服务端已取消或费用已停止。SDK 请求关闭自动重试；没有有效终态的断流、未知不可重建原生 delta 和 requires_action 均失败封存。
+
+本节替代下文单厂商公共边界；下文 Responses 参数、background fallback、encrypted reasoning 和 attach 算法继续限定于 OpenAI 后端。Gemini 不增加后台断线恢复。离线验证包括合成流 fixture、原生历史重放，以及通过真实 SDK 连接本地模拟 HTTP 端点的 CLI/服务端集成测试；真实 Gemini API 兼容性仍需用户配置凭据并显式运行 live smoke。
+
+2026-10-28 的官方 Gemini Argon 两轮 live smoke 已完成：AI Studio key、Google Search、引用、签名重放和落盘通过；该样本没有可见思考摘要，真实停止与超时仍只做了本地模拟验证。此次 `store:false` 流在创建事件中省略 status，且整条流及终态均省略 interaction ID。Gemini 允许 provider ID 缺省，创建状态缺省解释为 queued，展示 itemId 始终使用本地 turn ID；日志终态无需虚构 responseId，也不据此提供 attach。该差异由独立合成 fixture 和跨进程续轮测试覆盖。
+
+Gemini 协议加固：首个 interaction ID 之前的旁路元数据可以原样落盘而不虚构 ID，也不推进 provider 游标。终态 steps 明确提供的字段覆盖流式归并值，省略的顶层原生字段保留已接收状态；不再比较整个对象的结构全等，但仍验证 step 身份及已显示文本的一致性。工具结构字段按原生字段更新，签名按不透明标量更新；存在片段/替换歧义的工具数组必须由终态快照消解，缺失快照时失败封存，避免把猜测结果用于续轮。
+
+传输层对首次响应及逐次读取设置可配置的空闲超时（默认五分钟），通过 SDK signal 关闭连接，保持超时失败与用户取消的不同语义。错误只保留本地分类、阶段、HTTP 状态和白名单错误码；上游报错正文不进入 CLI/smoke，SSE error 事件脱敏后落盘。引用展示使用独立的 URL/标题投影，不暴露签名或工具结果；流式引用与历史读取共用该投影。
 
 ## 1. 产品目标
 
@@ -41,16 +69,17 @@ Base developer prompt 的目标是复刻网页端的回答轨迹，而不是建�
 | --- | --- |
 | 语言 | TypeScript，Node.js 24 |
 | 包管理 | pnpm workspace |
-| API 客户端 | 官方 `openai` JavaScript SDK |
+| 开发环境 | macOS/Linux 使用 Bash 或 zsh，Windows 使用 PowerShell 7；构建与启动脚本保持跨平台，不要求 macOS/Linux 安装 PowerShell |
+| API 客户端 | OpenAI 使用官方 `openai`；Gemini 使用固定版本 `@google/genai@2.31.0` |
 | API 地址 | `OPENAI_BASE_URL` 可配置；默认官方 `/v1`，替代端点必须兼容所需 Responses 生命周期接口 |
 | 上层 agent 框架 | 不采用 Agents SDK、LangChain 或其他 agent runtime |
-| 模型 | 默认 `gpt-6-astra`，允许配置 |
+| 模型 | 无隐式默认后端；两家默认模型分别为 `gpt-6-astra` 和 `gemini-4-argon`，独立配置 |
 | 推理 | `reasoning.effort: "max"`，`reasoning.summary: "auto"` |
 | 长任务 | 优先 Responses `background: true` + `stream: true`；可全局启用窄范围 foreground fallback |
 | 断线恢复 | 服务 owner 丢失时，Background 持久化 `response_id`、`sequence_number` 并以 `starting_after` 显式重新附着；当前流错误或无终态断流直接失败 |
 | 会话延续 | 强制 `store: false`；本地保存并原样重放完整 native input/output item history |
 | 工具 | 第一阶段仅启用 OpenAI hosted tools；默认允许 `web_search`，`code_interpreter` 显式开启 |
-| 本地状态 | append-only JSONL 事件日志 + 原子写入的会话元数据 JSON |
+| 本地状态 | v2 append-only JSONL 事件日志 + 原子写入的会话元数据 JSON，独立新数据目录 |
 | 首个客户端 | 简单 CLI；不先投入完整 TUI/Web UI |
 | 测试 | Vitest；协议 reducer、重放、断线恢复为核心 |
 
@@ -108,14 +137,14 @@ Event reducer ───────► normalized UI events
 
 ### `config`
 
-环境和 `.env` 只在 composition root 解析为显式 `MasChatConfig` 与 `RunPolicy`。API key 只进入 transport 构造；运行策略通过 application service 流入每次 turn，并以实际 request snapshot 写入 journal。Web 不依赖 CLI 模块。
+环境和 `.env` 只在 composition root 一次解析为完整 `AppConfig`。两家 profile 进入各自工厂，API key 只用于内部 SDK 构造；原生模型与参数在后端实例中绑定，application 仅传公共会话上下文与提示词。实际 request snapshot 仍逐 turn 写入 journal，Web 不依赖 CLI 模块。
 
 ### `storage`
 
 第一阶段采用文件存储，不立即引入数据库：
 
 ```text
-.chat-runtime/
+.chat-runtime-v2/
   sessions/<session-id>/metadata.json
   sessions/<session-id>/events.jsonl
 ```
@@ -162,7 +191,7 @@ JSONL 是 append-only write-ahead journal，保留四类记录：新 turn 的原
 
 CLI 从当前工作目录静态解析 `.env`，不依赖 `dotenv` 包。配置优先级固定为 `.env`、进程或系统环境变量、源码默认值。`OPENAI_BASE_URL` 显式传给官方 SDK；API key 只保留在进程内存中，不进入 request snapshot、JSONL 或日志。
 
-`MAS_CHAT_BACKGROUND_FALLBACK` 默认为 `on_unsupported`，也可设为 `never`。Fallback 只匹配 HTTP 400 且错误明确为不支持 `background`；foreground 请求完全省略该字段，而不是发送 `background:false`。两次尝试分别拥有独立 turn 记录，首次 background turn 以 abort 封存，下一轮历史只纳入成功完成的 foreground turn。
+`OPENAI_BACKGROUND_FALLBACK` 默认为 `on_unsupported`，也可设为 `never`。Fallback 只匹配 HTTP 400 且错误明确为不支持 `background`；foreground 请求完全省略该字段，而不是发送 `background:false`。两次尝试分别拥有独立 turn 记录，首次 background turn 以 abort 封存，下一轮历史只纳入成功完成的 foreground turn。
 
 `store: false` 是不可降级的产品边界。每轮请求由本地已完成 turn 的 input/output items 加上本轮新 input 组成，不设置 `previous_response_id`，也不依赖 Conversations API。reasoning item 的 `encrypted_content` 必须随其它 output item 一起原样保存和重放；开发者提示词与请求配置按 turn 保存，但凭据不落盘。
 
@@ -290,3 +319,12 @@ Application service 维护进程内 run registry，用来区分“页面连接�
 - Prompting: <https://developers.openai.com/api/docs/guides/prompting>
 - Reasoning best practices: <https://developers.openai.com/api/docs/guides/reasoning-best-practices>
 - GPT-6 Astra: <https://developers.openai.com/api/docs/models/gpt-6-astra>
+
+
+### 2026-10-29：内部数据契约与测试清理
+
+校验集中在环境配置、HTTP/CLI、provider stream 和持久化 journal 等外部入口。会话 provider/API/model 在读取 journal 时核对一次；注册器、工厂和 application 信任已解析的绑定，移除逐层复核、附加的元数据读取及只转发调用的 façade。工厂直接返回内部后端实现，SDK 依赖仍是私有字段；readonly 类型代替运行时逐层冻结和防御性复制。
+
+原生推理参数由 config 校验一次，request/transport 只映射参数。OpenAI reducer 校验 provider 游标后直接把解释出的 checkpoint 交给 storage，不再经第二个解释器复核；storage 保留锁内 active turn、响应身份、状态转换及重复事件处理，这些判断涉及异步竞争。两家统一使用 protocol 的 `buildNativeHistory`，保留分支选择、未完成输出隔离和已提交输出要求。
+
+移除旧字段检测、旧目录迁移用例、对象冻结/任意参数注入用例及重复的配置回读证明。保留用户可观察的配置选择与凭据隔离、原生协议/历史、断流、取消、引用、分支及持久化恢复测试。协议输入校验和磁盘损坏检测不作为“冗余内部校验”删除。

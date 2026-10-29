@@ -1,6 +1,7 @@
 import katex from "katex";
 import splitAtDelimiters from "katex/contrib/auto-render/splitAtDelimiters.ts";
 import { Marked } from "marked";
+import { citationFromAnnotation } from "@mas-chat/protocol";
 import { Editor } from "@tiptap/core";
 import { Mathematics } from "@tiptap/extension-mathematics";
 import { Markdown } from "@tiptap/markdown";
@@ -8,6 +9,7 @@ import Placeholder from "@tiptap/extension-placeholder";
 import StarterKit from "@tiptap/starter-kit";
 
 const elements = {
+  backendSelect: document.querySelector("#backend-select"),
   cancelFork: document.querySelector("#cancel-fork"),
   composer: document.querySelector("#composer"),
   empty: document.querySelector("#empty-state"),
@@ -22,6 +24,7 @@ const elements = {
 };
 
 const state = {
+  newSessionBackend: null,
   sessionId: null,
   headTurnId: null,
   running: false,
@@ -336,7 +339,8 @@ function setStatus(status) {
 }
 
 function updateComposerState() {
-  const disabled = state.running || !state.canContinue || state.editingTurnId !== null;
+  const disabled = state.running || !state.canContinue || state.editingTurnId !== null || (!state.sessionId && !state.newSessionBackend);
+  elements.newSession.disabled = state.running || !state.newSessionBackend;
   promptEditor.setEditable(!disabled);
   elements.prompt.toggleAttribute("inert", disabled);
   elements.prompt.setAttribute("aria-disabled", String(disabled));
@@ -415,15 +419,15 @@ function updateReasoning(event) {
     node = {
       content: addActivity("推理摘要", event.delta),
       raw: event.delta,
-      sequenceNumber: event.sequenceNumber,
+      sequenceNumber: event.eventIndex ?? event.sequenceNumber,
     };
     state.reasoningNodes.set(key, node);
     return;
   }
-  if (event.sequenceNumber <= node.sequenceNumber) return;
+  if ((event.eventIndex ?? event.sequenceNumber) <= node.sequenceNumber) return;
   const follow = elements.log.scrollHeight - elements.log.scrollTop - elements.log.clientHeight < 36;
   node.raw += event.delta;
-  node.sequenceNumber = event.sequenceNumber;
+  node.sequenceNumber = event.eventIndex ?? event.sequenceNumber;
   renderRichText(node.content, node.raw);
   if (follow) elements.log.scrollTop = elements.log.scrollHeight;
 }
@@ -468,9 +472,18 @@ function addMessage(message) {
   wrapper.dataset.messageId = message.id;
   const bubble = document.createElement("div");
   bubble.className = "message-bubble";
-  const node = { wrapper, bubble, raw: message.text };
+  const sources = document.createElement("div");
+  sources.className = "message-sources";
+  sources.setAttribute("aria-label", "来源");
+  sources.hidden = true;
+  const node = { wrapper, bubble, sources, raw: message.text, citations: new Map() };
   renderRichText(bubble, node.raw);
-  wrapper.append(bubble);
+  wrapper.append(bubble, sources);
+  for (const citation of message.citations ?? []) {
+    const safe = citationFromAnnotation({ type: "url_citation", ...citation });
+    if (safe) node.citations.set(safe.url, safe);
+  }
+  renderSources(node);
   if (message.role === "user" && message.turnId) {
     state.userMessages.set(message.turnId, {
       bubble,
@@ -676,6 +689,34 @@ function updateAssistant(event) {
   }
 }
 
+function renderSources(node) {
+  node.sources.replaceChildren();
+  node.sources.hidden = node.citations.size === 0;
+  for (const citation of node.citations.values()) {
+    const link = document.createElement("a");
+    link.href = citation.url;
+    link.textContent = citation.title;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    node.sources.append(link);
+  }
+}
+
+function updateCitations(event) {
+  const values = event.kind === "citations" ? event.citations : [citationFromAnnotation(event.annotation)];
+  const safe = values.filter(Boolean).map(citation => citationFromAnnotation({ type: "url_citation", ...citation })).filter(Boolean);
+  if (event.kind !== "citations" && safe.length === 0) return;
+  let node = state.assistantNodes.get(event.itemId);
+  if (!node && safe.length === 0) return;
+  if (!node) {
+    updateAssistant({ ...event, phase: "unknown" });
+    node = state.assistantNodes.get(event.itemId);
+  }
+  if (event.kind === "citations") node.citations.clear();
+  for (const citation of safe) node.citations.set(citation.url, citation);
+  renderSources(node);
+}
+
 function handleEvent(event) {
   if (event.kind === "lifecycle") {
     setStatus(event.status);
@@ -684,6 +725,8 @@ function handleEvent(event) {
     updateAssistant(event);
   } else if (event.kind === "reasoning") {
     updateReasoning(event);
+  } else if (event.kind === "annotation" || event.kind === "citations") {
+    updateCitations(event);
   } else if (event.kind === "tool") {
     addActivity("工具", `${event.toolType} · ${event.status}`);
   } else if (event.kind === "terminal") {
@@ -803,7 +846,8 @@ async function loadSession(headTurnId = state.headTurnId, options = {}) {
 }
 
 async function createSession() {
-  const result = await requestJson("/api/sessions", { method: "POST" });
+  if (!state.newSessionBackend) throw new Error("请先选择新会话后端");
+  const result = await requestJson("/api/sessions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend: state.newSessionBackend }) });
   state.sessionId = result.sessionId;
   state.headTurnId = null;
   localStorage.setItem(SESSION_STORAGE_KEY, state.sessionId);
@@ -979,6 +1023,10 @@ async function stopGeneration() {
 }
 
 elements.composer.addEventListener("submit", sendPrompt);
+elements.backendSelect.addEventListener("change", () => {
+  state.newSessionBackend = elements.backendSelect.value || null;
+  updateComposerState();
+});
 elements.stop.addEventListener("click", stopGeneration);
 elements.newSession.addEventListener("click", async () => {
   if (state.running) return;
@@ -1060,8 +1108,10 @@ elements.messages.addEventListener("submit", async (event) => {
 });
 async function boot() {
   try {
-    await requestJson("/api/health");
-    // The model/config status is intentionally not displayed in the chat shell.
+    const config = await requestJson("/api/health");
+    state.newSessionBackend = config.selectedBackend ?? null;
+    elements.backendSelect.value = state.newSessionBackend ?? "";
+    await refreshSessionList();
     const savedSessionId = localStorage.getItem(SESSION_STORAGE_KEY);
     if (savedSessionId) {
       state.sessionId = savedSessionId;
@@ -1069,11 +1119,14 @@ async function boot() {
       try {
         await loadSession();
       } catch {
-        await createSession();
+        state.sessionId = null;
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        if (state.newSessionBackend) await createSession();
       }
-    } else {
+    } else if (state.newSessionBackend) {
       await createSession();
     }
+    updateComposerState();
     promptEditor.commands.focus();
   } catch (error) {
     addActivity("错误", error.message);

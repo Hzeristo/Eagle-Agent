@@ -2,11 +2,13 @@
 
 状态：Initial slice complete
 
+2026-10-29：新会话后端通过并列的 OpenAI/Gemini 选择框明确指定；配置只提供可选的显式初始选择，未选时不自动建会话。选择框只作用于新会话，既有会话仍按持久化绑定运行。服务端统一使用后端注册器和各家封闭工厂，不持有或装配原始 SDK client。
+
 第一版前端是一个本地 Web 壳，不是新的 agent framework：
 
 - `apps/web` 使用 Node 内置 `http` 服务，不增加 React、UI kit、状态库或 Markdown 依赖；
 - HTTP server 只负责请求解析、状态码/SSE 和静态资源；session 用例统一进入 `@mas-chat/application`；
-- 服务端持有 OpenAI client、配置和 `SessionStore`，浏览器永远不接触 API key；
+- 服务端持有配置快照、后端注册器和 `SessionStore`；各原生 runtime 工厂内部持有对应 SDK client，浏览器永远不接触 API key；
 - `/api/sessions/:id/turn` 和 `/attach` 以 SSE 转发 runtime 的 `NormalizedEvent`；
 - `/api/sessions/:id` 只返回由本地 journal 投影出的 user/assistant 文本和状态，不把 encrypted reasoning 或原始事件发送到浏览器；
 - 浏览器只维护临时渲染状态，session ID 放在 localStorage，刷新时可重新投影并尝试 attach；
@@ -26,7 +28,9 @@
 
 启动：
 
-```powershell
+在仓库根目录执行，macOS/Linux 可用 Bash 或 zsh，Windows 可用 PowerShell 7：
+
+```sh
 pnpm web
 ```
 

@@ -1,64 +1,68 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { parseEnv } from "node:util";
-
 import {
+  DEFAULT_DATA_DIRECTORY,
   DEFAULT_DEVELOPER_PROMPT,
   DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
-} from "@mas-chat/runtime";
-import type {
-  BackgroundFallbackPolicy,
-  StartRunOptions,
-} from "@mas-chat/runtime";
+  type BackendProvider,
+  type BackendRunPolicy,
+  type SessionBinding,
+} from "@mas-chat/protocol";
 
-export type ReasoningEffort =
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "max";
-
-export type ReasoningSummary = "auto" | "concise" | "detailed";
-export type TextVerbosity = "low" | "medium" | "high";
 export type ApiKeySource = ".env" | "environment" | "missing";
-
-export interface MasChatConfig {
-  apiKey?: string;
-  apiKeySource: ApiKeySource;
-  backgroundFallback: BackgroundFallbackPolicy;
-  baseURL: string;
-  codeInterpreter: boolean;
-  dataDirectory: string;
-  developerPrompt: string;
-  sessionFollowingInstruction: string;
-  envFileLoaded: boolean;
-  envFilePath: string;
-  model: string;
-  reasoningEffort: ReasoningEffort;
-  reasoningSummary: ReasoningSummary;
-  textVerbosity: TextVerbosity;
-  webSearch: boolean;
+interface ConnectionConfig {
+  readonly apiKey?: string;
+  readonly apiKeySource: ApiKeySource;
+  readonly baseURL: string;
+  readonly model: string;
+  readonly webSearch: boolean;
 }
-
+export interface OpenAIConfig extends ConnectionConfig {
+  readonly provider: "openai";
+  readonly api: "responses";
+  readonly backgroundFallback: "never" | "on_unsupported";
+  readonly codeInterpreter: boolean;
+  readonly reasoningEffort:
+    | "minimal"
+    | "low"
+    | "medium"
+    | "high"
+    | "xhigh"
+    | "max";
+  readonly reasoningSummary: "auto" | "concise" | "detailed";
+  readonly textVerbosity: "low" | "medium" | "high";
+}
+export interface GeminiConfig extends ConnectionConfig {
+  readonly provider: "gemini";
+  readonly api: "interactions";
+  readonly apiVersion: "v1beta";
+  readonly thinkingLevel: "low" | "medium" | "high";
+  readonly thinkingSummaries: "auto" | "none";
+  readonly maxOutputTokens: number;
+  readonly idleTimeoutMs: number;
+}
+export type ProviderConfig = OpenAIConfig | GeminiConfig;
+export interface AppConfig {
+  readonly selectedBackend?: BackendProvider;
+  readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
+  readonly dataDirectory: string;
+  readonly developerPrompt: string;
+  readonly sessionFollowingInstruction: string;
+  readonly envFileLoaded: boolean;
+  readonly envFilePath: string;
+}
 export interface LoadConfigOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   envFileName?: string;
 }
-
-export type RunPolicy = Omit<
-  StartRunOptions,
-  "fork" | "parentTurnId" | "sessionId"
->;
-
 export class ConfigError extends Error {
-  constructor(message: string, cause?: unknown) {
-    super(message, cause === undefined ? undefined : { cause });
+  constructor(message: string) {
+    super(message);
     this.name = "ConfigError";
   }
 }
-
 function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(
@@ -66,65 +70,15 @@ function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
     ),
   );
 }
-
-function loadDotEnv(filePath: string): Record<string, string> {
-  if (!existsSync(filePath)) {
-    return {};
-  }
-  try {
-    return definedEnvironment(parseEnv(readFileSync(filePath, "utf8")));
-  } catch (error) {
-    throw new ConfigError(`Cannot parse ${filePath}`, error);
-  }
-}
-
-function optionalNonEmpty(
-  values: Record<string, string>,
-  name: string,
-): string | undefined {
-  const value = values[name]?.trim();
-  return value === undefined || value === "" ? undefined : value;
-}
-
-function requiredString(
+function stringValue(
   values: Record<string, string>,
   name: string,
   fallback: string,
 ): string {
-  const value = values[name] ?? fallback;
-  if (value.trim() === "") {
-    throw new ConfigError(`${name} must not be empty`);
-  }
+  const value = (values[name] ?? fallback).trim();
+  if (!value) throw new ConfigError(`${name} must not be empty`);
   return value;
 }
-
-function booleanValue(
-  values: Record<string, string>,
-  name: string,
-  fallback: boolean,
-): boolean {
-  const raw = values[name];
-  if (raw === undefined) {
-    return fallback;
-  }
-  switch (raw.trim().toLowerCase()) {
-    case "1":
-    case "true":
-    case "yes":
-    case "on":
-      return true;
-    case "0":
-    case "false":
-    case "no":
-    case "off":
-      return false;
-    default:
-      throw new ConfigError(
-        `${name} must be true/false, yes/no, on/off, or 1/0`,
-      );
-  }
-}
-
 function enumValue<const T extends readonly string[]>(
   values: Record<string, string>,
   name: string,
@@ -132,121 +86,226 @@ function enumValue<const T extends readonly string[]>(
   fallback: T[number],
 ): T[number] {
   const value = values[name]?.trim().toLowerCase() ?? fallback;
-  if (!allowed.includes(value)) {
+  if (!allowed.includes(value))
     throw new ConfigError(`${name} must be one of: ${allowed.join(", ")}`);
-  }
   return value;
 }
-
-function baseUrlValue(values: Record<string, string>): string {
-  const value = requiredString(
-    values,
-    "OPENAI_BASE_URL",
-    "https://api.openai.com/v1",
-  );
+function booleanValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: boolean,
+): boolean {
+  const value = values[name]?.trim().toLowerCase();
+  if (value === undefined) return fallback;
+  if (["1", "true", "yes", "on"].includes(value)) return true;
+  if (["0", "false", "no", "off"].includes(value)) return false;
+  throw new ConfigError(`${name} must be true/false, yes/no, on/off, or 1/0`);
+}
+function integerValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: number,
+  max: number,
+): number {
+  const value = Number(values[name] ?? fallback);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max)
+    throw new ConfigError(`${name} must be an integer from 1 to ${max}`);
+  return value;
+}
+function baseUrlValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: string,
+): string {
+  const value = stringValue(values, name, fallback);
   let url: URL;
   try {
     url = new URL(value);
-  } catch (error) {
-    throw new ConfigError("OPENAI_BASE_URL must be an absolute URL", error);
+  } catch {
+    throw new ConfigError(`${name} must be an absolute URL`);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    throw new ConfigError("OPENAI_BASE_URL must use http or https");
-  }
-  if (url.username !== "" || url.password !== "") {
-    throw new ConfigError("OPENAI_BASE_URL must not contain credentials");
-  }
+  if (!["http:", "https:"].includes(url.protocol))
+    throw new ConfigError(`${name} must use http or https`);
+  if (url.username || url.password || url.search || url.hash)
+    throw new ConfigError(
+      `${name} must not contain credentials, a query, or a fragment`,
+    );
   return value.replace(/\/+$/, "");
 }
+export function parseBackend(value: string): BackendProvider {
+  if (value !== "openai" && value !== "gemini")
+    throw new ConfigError(
+      "Backend must be explicitly selected as openai or gemini",
+    );
+  return value;
+}
+function credentials(
+  values: Record<string, string>,
+  dotEnv: Record<string, string>,
+  provider: BackendProvider,
+) {
+  const name = `${provider.toUpperCase()}_API_KEY`;
+  const apiKey = values[name]?.trim() || undefined;
+  const apiKeySource: ApiKeySource =
+    apiKey === undefined
+      ? "missing"
+      : Object.hasOwn(dotEnv, name)
+        ? ".env"
+        : "environment";
+  return { ...(apiKey === undefined ? {} : { apiKey }), apiKeySource };
+}
 
-export function loadConfig(options: LoadConfigOptions = {}): MasChatConfig {
+/** Read once, validate both peers, and return an readonly application configuration. */
+export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const envFilePath = path.resolve(cwd, options.envFileName ?? ".env");
-  const environment = definedEnvironment(options.env ?? process.env);
-  const dotEnv = loadDotEnv(envFilePath);
-  const values = { ...environment, ...dotEnv };
-  const apiKey = optionalNonEmpty(values, "OPENAI_API_KEY");
-  const dotEnvDefinesApiKey = Object.hasOwn(dotEnv, "OPENAI_API_KEY");
-  const dataDirectoryValue = requiredString(
-    values,
-    "MAS_CHAT_DATA_DIR",
-    ".chat-runtime",
-  );
-  const config: MasChatConfig = {
-    apiKeySource:
-      dotEnvDefinesApiKey
-        ? apiKey === undefined
-          ? "missing"
-          : ".env"
-        : optionalNonEmpty(environment, "OPENAI_API_KEY") !== undefined
-          ? "environment"
-          : "missing",
+  let dotEnv: Record<string, string> = {};
+  const envFileLoaded = existsSync(envFilePath);
+  if (envFileLoaded) {
+    try {
+      dotEnv = definedEnvironment(parseEnv(readFileSync(envFilePath, "utf8")));
+    } catch {
+      throw new ConfigError(`Cannot parse ${envFilePath}`);
+    }
+  }
+  const values = {
+    ...definedEnvironment(options.env ?? process.env),
+    ...dotEnv,
+  };
+  const selected = values.MAS_CHAT_BACKEND?.trim();
+  const selectedBackend = selected ? parseBackend(selected) : undefined;
+  const openai: OpenAIConfig = {
+    provider: "openai",
+    api: "responses",
+    ...credentials(values, dotEnv, "openai"),
+    baseURL: baseUrlValue(
+      values,
+      "OPENAI_BASE_URL",
+      "https://api.openai.com/v1",
+    ),
+    model: stringValue(values, "OPENAI_MODEL", "gpt-6-astra"),
+    webSearch: booleanValue(values, "OPENAI_WEB_SEARCH", true),
     backgroundFallback: enumValue(
       values,
-      "MAS_CHAT_BACKGROUND_FALLBACK",
+      "OPENAI_BACKGROUND_FALLBACK",
       ["never", "on_unsupported"] as const,
       "on_unsupported",
     ),
-    baseURL: baseUrlValue(values),
-    codeInterpreter: booleanValue(
-      values,
-      "MAS_CHAT_CODE_INTERPRETER",
-      false,
-    ),
-    dataDirectory: path.resolve(cwd, dataDirectoryValue),
-    developerPrompt:
-      values.MAS_CHAT_DEVELOPER_PROMPT ?? DEFAULT_DEVELOPER_PROMPT,
-    sessionFollowingInstruction:
-      values.MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION ??
-      DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
-    envFileLoaded: existsSync(envFilePath),
-    envFilePath,
-    model: requiredString(values, "MAS_CHAT_MODEL", "gpt-6-astra"),
+    codeInterpreter: booleanValue(values, "OPENAI_CODE_INTERPRETER", false),
     reasoningEffort: enumValue(
       values,
-      "MAS_CHAT_REASONING_EFFORT",
+      "OPENAI_REASONING_EFFORT",
       ["minimal", "low", "medium", "high", "xhigh", "max"] as const,
       "max",
     ),
     reasoningSummary: enumValue(
       values,
-      "MAS_CHAT_REASONING_SUMMARY",
+      "OPENAI_REASONING_SUMMARY",
       ["auto", "concise", "detailed"] as const,
       "auto",
     ),
     textVerbosity: enumValue(
       values,
-      "MAS_CHAT_TEXT_VERBOSITY",
+      "OPENAI_TEXT_VERBOSITY",
       ["low", "medium", "high"] as const,
       "medium",
     ),
-    webSearch: booleanValue(values, "MAS_CHAT_WEB_SEARCH", true),
   };
-  if (apiKey !== undefined) {
-    config.apiKey = apiKey;
-  }
-  return config;
-}
-
-export function requireApiKey(config: MasChatConfig): string {
-  if (config.apiKey === undefined) {
+  if (booleanValue(values, "GEMINI_CODE_EXECUTION", false))
     throw new ConfigError(
-      "OPENAI_API_KEY is not configured in .env or the process environment",
+      "Gemini code execution is not enabled in this release",
     );
-  }
+  const gemini: GeminiConfig = {
+    provider: "gemini",
+    api: "interactions",
+    apiVersion: "v1beta",
+    ...credentials(values, dotEnv, "gemini"),
+    baseURL: baseUrlValue(
+      values,
+      "GEMINI_BASE_URL",
+      "https://generativelanguage.googleapis.com",
+    ),
+    model: stringValue(values, "GEMINI_MODEL", "gemini-4-argon"),
+    webSearch: booleanValue(values, "GEMINI_WEB_SEARCH", true),
+    thinkingLevel: enumValue(
+      values,
+      "GEMINI_THINKING_LEVEL",
+      ["low", "medium", "high"] as const,
+      "medium",
+    ),
+    thinkingSummaries: enumValue(
+      values,
+      "GEMINI_THINKING_SUMMARIES",
+      ["auto", "none"] as const,
+      "auto",
+    ),
+    maxOutputTokens: integerValue(
+      values,
+      "GEMINI_MAX_OUTPUT_TOKENS",
+      65536,
+      65536,
+    ),
+    idleTimeoutMs: integerValue(
+      values,
+      "GEMINI_IDLE_TIMEOUT_MS",
+      300000,
+      3600000,
+    ),
+  };
+  return {
+    ...(selectedBackend === undefined ? {} : { selectedBackend }),
+    providers: { openai, gemini },
+    dataDirectory: path.resolve(
+      cwd,
+      stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY),
+    ),
+    developerPrompt:
+      values.MAS_CHAT_DEVELOPER_PROMPT ?? DEFAULT_DEVELOPER_PROMPT,
+    sessionFollowingInstruction:
+      values.MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION ??
+      DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
+    envFileLoaded,
+    envFilePath,
+  };
+}
+export function requireApiKey(config: ProviderConfig): string {
+  if (!config.apiKey)
+    throw new ConfigError(
+      `${config.provider.toUpperCase()}_API_KEY is not configured`,
+    );
   return config.apiKey;
 }
-
-export function runPolicyFromConfig(config: MasChatConfig): RunPolicy {
+export function sessionBinding(
+  config: AppConfig,
+  provider: BackendProvider | undefined = config.selectedBackend,
+): SessionBinding {
+  if (provider === undefined)
+    throw new ConfigError(
+      "Select openai or gemini explicitly with --backend, the session API, or MAS_CHAT_BACKEND",
+    );
+  const profile = config.providers[provider];
   return {
-    backgroundFallback: config.backgroundFallback,
-    model: config.model,
+    provider: profile.provider,
+    api: profile.api,
+    model: profile.model,
+  } as SessionBinding;
+}
+export function conversationPolicy(config: AppConfig): BackendRunPolicy {
+  return {
     developerPrompt: config.developerPrompt,
     sessionFollowingInstruction: config.sessionFollowingInstruction,
-    reasoningEffort: config.reasoningEffort,
-    reasoningSummary: config.reasoningSummary,
-    textVerbosity: config.textVerbosity,
-    enableWebSearch: config.webSearch,
-    enableCodeInterpreter: config.codeInterpreter,
+  };
+}
+export function publicConfig(config: AppConfig) {
+  const redact = <T extends ProviderConfig>(profile: T) => {
+    const { apiKey, ...safe } = profile;
+    return { ...safe, apiKeyConfigured: apiKey !== undefined };
+  };
+  return {
+    selectedBackend: config.selectedBackend ?? null,
+    providers: {
+      openai: redact(config.providers.openai),
+      gemini: redact(config.providers.gemini),
+    },
   };
 }

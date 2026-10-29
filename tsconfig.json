@@ -1,12 +1,32 @@
 {
   "files": [],
   "references": [
-    { "path": "./packages/protocol" },
-    { "path": "./packages/storage" },
-    { "path": "./packages/runtime" },
-    { "path": "./packages/config" },
-    { "path": "./packages/application" },
-    { "path": "./apps/cli" },
-    { "path": "./apps/web" }
+    {
+      "path": "./packages/protocol"
+    },
+    {
+      "path": "./packages/storage"
+    },
+    {
+      "path": "./packages/runtime-openai"
+    },
+    {
+      "path": "./packages/config"
+    },
+    {
+      "path": "./packages/application"
+    },
+    {
+      "path": "./apps/cli"
+    },
+    {
+      "path": "./apps/web"
+    },
+    {
+      "path": "./packages/runtime-gemini"
+    },
+    {
+      "path": "./packages/backends"
+    }
   ]
 }

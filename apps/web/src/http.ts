@@ -136,7 +136,7 @@ export function statusForError(error: unknown): number {
   ) {
     return 409;
   }
-  if (/request body|prompt|parentTurnId|too large/i.test(message)) {
+  if (/request body|prompt|parentTurnId|too large|backend|select openai or gemini/i.test(message)) {
     return 400;
   }
   return 500;

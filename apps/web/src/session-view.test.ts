@@ -28,6 +28,8 @@ const configuration: RunConfigurationSnapshot = {
 
 function metadata(status: SessionMetadata["status"]): SessionMetadata {
   return {
+    binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    lastEventIndex: 2,
     schemaVersion: JOURNAL_SCHEMA_VERSION,
     sessionId: "session-1",
     status,
@@ -42,7 +44,7 @@ function metadata(status: SessionMetadata["status"]): SessionMetadata {
 
 function records(includeRetry: boolean): JournalRecord[] {
   const values: JournalRecord[] = [
-    { ...base, kind: "session.created" },
+    { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
     {
       ...base,
       kind: "turn.input",
@@ -78,6 +80,7 @@ function records(includeRetry: boolean): JournalRecord[] {
     {
       ...base,
       kind: "response.event",
+      eventIndex: 0, status: "in_progress",
       turnId: "failed",
       responseId: "resp-failed",
       sequenceNumber: 0,
@@ -90,6 +93,7 @@ function records(includeRetry: boolean): JournalRecord[] {
     {
       ...base,
       kind: "response.event",
+      eventIndex: 0, status: "in_progress",
       turnId: "failed",
       responseId: "resp-failed",
       sequenceNumber: 1,
@@ -111,6 +115,7 @@ function records(includeRetry: boolean): JournalRecord[] {
     {
       ...base,
       kind: "response.event",
+      eventIndex: 0, status: "in_progress",
       turnId: "failed",
       responseId: "resp-failed",
       sequenceNumber: 2,

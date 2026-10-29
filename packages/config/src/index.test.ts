@@ -1,111 +1,130 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
 import { afterEach, describe, expect, it } from "vitest";
-
-import { ConfigError, loadConfig, requireApiKey } from "./index.js";
-
-const temporaryDirectories: string[] = [];
-
-async function temporaryDirectory(): Promise<string> {
-  const directory = await mkdtemp(path.join(tmpdir(), "mas-chat-config-"));
-  temporaryDirectories.push(directory);
-  return directory;
+import {
+  ConfigError,
+  loadConfig,
+  requireApiKey,
+  sessionBinding,
+  conversationPolicy,
+  publicConfig,
+} from "./index.js";
+const directories: string[] = [];
+async function cwd() {
+  const dir = await mkdtemp(path.join(tmpdir(), "chatter-config-"));
+  directories.push(dir);
+  return dir;
 }
-
 afterEach(async () => {
   await Promise.all(
-    temporaryDirectories.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    directories
+      .splice(0)
+      .map((dir) => rm(dir, { recursive: true, force: true })),
   );
 });
 
-describe("application configuration", () => {
-  it("uses .env before process environment and resolves relative data paths", async () => {
-    const cwd = await temporaryDirectory();
+describe("peer backend configuration", () => {
+  it("loads both providers without choosing a default or requiring credentials", async () => {
+    const config = loadConfig({ cwd: await cwd(), env: {} });
+    expect(config.selectedBackend).toBeUndefined();
+    expect(config.providers.openai).toMatchObject({
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+      reasoningEffort: "max",
+    });
+    expect(config.providers.gemini).toMatchObject({
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+      thinkingLevel: "medium",
+    });
+    expect(config.providers.openai.apiKeySource).toBe("missing");
+    expect(config.providers.gemini.apiKeySource).toBe("missing");
+    expect(() => sessionBinding(config)).toThrow("explicitly");
+    expect(sessionBinding(config, "gemini")).toEqual({
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+    });
+  });
+  it.each(["openai", "gemini"] as const)(
+    "records an explicit %s selection without changing the other profile",
+    async (provider) => {
+      const config = loadConfig({
+        cwd: await cwd(),
+        env: {
+          MAS_CHAT_BACKEND: provider,
+          OPENAI_MODEL: "openai-model",
+          GEMINI_MODEL: "gemini-model",
+          OPENAI_WEB_SEARCH: "false",
+          GEMINI_WEB_SEARCH: "true",
+        },
+      });
+      expect(config.selectedBackend).toBe(provider);
+      expect(sessionBinding(config).model).toBe(`${provider}-model`);
+      expect(config.providers.openai.webSearch).toBe(false);
+      expect(config.providers.gemini.webSearch).toBe(true);
+    },
+  );
+  it("honors .env precedence and explicit empty credentials independently for each peer", async () => {
+    const dir = await cwd();
     await writeFile(
-      path.join(cwd, ".env"),
-      [
-        "OPENAI_API_KEY=file-key",
-        "OPENAI_BASE_URL=http://localhost:8080/v1/",
-        "MAS_CHAT_MODEL=file-model",
-        "MAS_CHAT_DATA_DIR=state",
-        "MAS_CHAT_WEB_SEARCH=false",
-        "MAS_CHAT_CODE_INTERPRETER=yes",
-        "MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION=follow the thread",
-      ].join("\n"),
-      "utf8",
+      path.join(dir, ".env"),
+      "OPENAI_API_KEY=\nGEMINI_API_KEY=file-gemini-key\nOPENAI_MODEL=file-model\nMAS_CHAT_DATA_DIR=state\n",
     );
-
     const config = loadConfig({
-      cwd,
+      cwd: dir,
       env: {
-        OPENAI_API_KEY: "environment-key",
-        OPENAI_BASE_URL: "https://api.openai.com/v1",
-        MAS_CHAT_MODEL: "environment-model",
+        OPENAI_API_KEY: "environment-openai",
+        GEMINI_API_KEY: "environment-gemini",
+        OPENAI_MODEL: "environment-model",
       },
     });
-
-    expect(config).toMatchObject({
-      apiKey: "file-key",
-      apiKeySource: ".env",
-      baseURL: "http://localhost:8080/v1",
-      model: "file-model",
-      webSearch: false,
-      codeInterpreter: true,
-      sessionFollowingInstruction: "follow the thread",
-      backgroundFallback: "on_unsupported",
-      envFileLoaded: true,
-    });
-    expect(config.dataDirectory).toBe(path.join(cwd, "state"));
-  });
-
-  it("falls back to environment and then safe defaults", async () => {
-    const cwd = await temporaryDirectory();
-    const config = loadConfig({
-      cwd,
-      env: { OPENAI_API_KEY: "environment-key" },
-    });
-
-    expect(config.apiKeySource).toBe("environment");
-    expect(config.baseURL).toBe("https://api.openai.com/v1");
-    expect(config.model).toBe("gpt-6-astra");
-    expect(config.reasoningEffort).toBe("max");
-    expect(config.sessionFollowingInstruction).toContain(
-      "Continue the established conversation naturally",
+    expect(config.providers.openai.apiKey).toBeUndefined();
+    expect(config.providers.openai.apiKeySource).toBe("missing");
+    expect(config.providers.gemini.apiKey).toBe("file-gemini-key");
+    expect(config.providers.gemini.apiKeySource).toBe(".env");
+    expect(config.providers.openai.model).toBe("file-model");
+    expect(config.dataDirectory).toBe(path.join(dir, "state"));
+    expect(() => requireApiKey(config.providers.openai)).toThrow(
+      "OPENAI_API_KEY",
     );
-    expect(config.dataDirectory).toBe(path.join(cwd, ".chat-runtime"));
+    expect(requireApiKey(config.providers.gemini)).toBe("file-gemini-key");
   });
-
-  it("lets an explicit empty .env value mask the process API key", async () => {
-    const cwd = await temporaryDirectory();
-    await writeFile(path.join(cwd, ".env"), "OPENAI_API_KEY=\n", "utf8");
-
+  it("validates both peers even if only one is selected", async () => {
+    const dir = await cwd();
+    for (const env of [
+      { MAS_CHAT_BACKEND: "openai", GEMINI_THINKING_LEVEL: "max" },
+      { MAS_CHAT_BACKEND: "gemini", OPENAI_REASONING_EFFORT: "infinite" },
+      { MAS_CHAT_BACKEND: "gemini", OPENAI_BASE_URL: "not-a-url" },
+      { GEMINI_MAX_OUTPUT_TOKENS: "65537" },
+      { GEMINI_IDLE_TIMEOUT_MS: "0" },
+      { GEMINI_THINKING_SUMMARIES: "detailed" },
+      { GEMINI_CODE_EXECUTION: "true" },
+      { GEMINI_BASE_URL: "https://example.com?key=secret" },
+      { OPENAI_WEB_SEARCH: "sometimes" },
+      { MAS_CHAT_BACKEND: "automatic" },
+    ])
+      expect(() => loadConfig({ cwd: dir, env })).toThrow(ConfigError);
+  });
+  it("prints both providers without credentials", async () => {
     const config = loadConfig({
-      cwd,
-      env: { OPENAI_API_KEY: "environment-key" },
+      cwd: await cwd(),
+      env: {
+        OPENAI_API_KEY: "private-openai",
+        GEMINI_API_KEY: "private-gemini",
+      },
     });
-
-    expect(config.apiKey).toBeUndefined();
-    expect(config.apiKeySource).toBe("missing");
-    expect(() => requireApiKey(config)).toThrow(ConfigError);
-  });
-
-  it("reports invalid boundary values", async () => {
-    const cwd = await temporaryDirectory();
-    expect(() =>
-      loadConfig({ cwd, env: { OPENAI_BASE_URL: "not-a-url" } }),
-    ).toThrow(ConfigError);
-    expect(() =>
-      loadConfig({ cwd, env: { MAS_CHAT_REASONING_EFFORT: "infinite" } }),
-    ).toThrow(ConfigError);
-    expect(() =>
-      loadConfig({ cwd, env: { MAS_CHAT_WEB_SEARCH: "sometimes" } }),
-    ).toThrow(ConfigError);
-    expect(() => requireApiKey(loadConfig({ cwd, env: {} }))).toThrow(
-      ConfigError,
-    );
+    const safe = publicConfig(config);
+    expect(safe.selectedBackend).toBeNull();
+    expect(safe.providers.openai.apiKeyConfigured).toBe(true);
+    expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
+    expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
+    expect(conversationPolicy(config)).toEqual({
+      developerPrompt: config.developerPrompt,
+      sessionFollowingInstruction: config.sessionFollowingInstruction,
+    });
   });
 });

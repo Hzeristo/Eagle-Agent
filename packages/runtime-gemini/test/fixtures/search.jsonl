@@ -1,0 +1,17 @@
+{"event_type":"interaction.created","event_id":"evt:start","interaction":{"id":"interaction-1","status":"in_progress"}}
+{"event_type":"step.start","event_id":"evt:thought","index":0,"step":{"type":"thought"}}
+{"event_type":"step.delta","event_id":"evt:summary1","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"Check "}}}
+{"event_type":"step.delta","event_id":"evt:summary2","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"the source."}}}
+{"event_type":"step.delta","event_id":"evt:signature","index":0,"delta":{"type":"thought_signature","signature":"synthetic-thought-signature"}}
+{"event_type":"step.stop","event_id":"evt:thought-stop","index":0}
+{"event_type":"step.start","event_id":"evt:search","index":1,"step":{"type":"google_search_call","id":"search-1","arguments":{}}}
+{"event_type":"step.delta","event_id":"evt:queries","index":1,"delta":{"type":"google_search_call","arguments":{"queries":["official source"]},"signature":"synthetic-call-signature"}}
+{"event_type":"step.stop","event_id":"evt:search-stop","index":1}
+{"event_type":"step.start","event_id":"evt:result","index":2,"step":{"type":"google_search_result","call_id":"search-1","result":[]}}
+{"event_type":"step.delta","event_id":"evt:results","index":2,"delta":{"type":"google_search_result","result":[{"search_suggestions":"synthetic search result"}],"signature":"synthetic-result-signature"}}
+{"event_type":"step.stop","event_id":"evt:result-stop","index":2}
+{"event_type":"step.start","event_id":"evt:text-start","index":3,"step":{"type":"model_output","content":[{"type":"text","text":"The "}]}}
+{"event_type":"step.delta","event_id":"evt:text","index":3,"delta":{"type":"text","text":"answer."}}
+{"event_type":"step.delta","event_id":"evt:annotation","index":3,"delta":{"type":"text_annotation_delta","annotations":[{"type":"url_citation","url":"https://example.com/source","title":"Source","start_index":0,"end_index":11}]}}
+{"event_type":"step.stop","event_id":"evt:text-stop","index":3}
+{"event_type":"interaction.completed","event_id":"evt:end","interaction":{"id":"interaction-1","status":"completed","usage":{"total_input_tokens":12,"total_output_tokens":5,"total_thought_tokens":7,"total_tokens":24}}}

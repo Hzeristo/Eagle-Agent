@@ -1,0 +1,9 @@
+{"interaction":{"object":"interaction","model":"gemini-4-argon"},"event_type":"interaction.created"}
+{"status":"in_progress","event_type":"interaction.status_update"}
+{"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+{"index":0,"delta":{"signature":"synthetic-stateless-signature","type":"thought_signature"},"event_type":"step.delta"}
+{"index":0,"event_type":"step.stop"}
+{"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+{"index":1,"delta":{"text":"OK","type":"text"},"event_type":"step.delta"}
+{"index":1,"event_type":"step.stop"}
+{"interaction":{"status":"completed","usage":{"total_input_tokens":4,"total_output_tokens":1,"total_thought_tokens":2,"total_tokens":7},"object":"interaction","model":"gemini-4-argon"},"event_type":"interaction.completed"}

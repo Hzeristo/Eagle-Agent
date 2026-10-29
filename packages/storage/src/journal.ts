@@ -1,23 +1,19 @@
 import { randomUUID } from "node:crypto";
-import {
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-} from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 
 import {
   JOURNAL_SCHEMA_VERSION,
   type JournalRecord,
   type JsonObject,
-  type OpenAINativeItem,
+  type NativeItem,
   type ResponseEventRecord,
   type RunConfigurationSnapshot,
   type RunStatus,
   type SessionForkMetadata,
   type SessionMetadata,
+  type SessionBinding,
+  type EventCheckpoint,
   type TerminalStatus,
   type TurnLineage,
   type TurnAbortedRecord,
@@ -44,30 +40,6 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function eventType(event: JsonObject): string | undefined {
-  return typeof event.type === "string" ? event.type : undefined;
-}
-
-function statusFromEvent(event: JsonObject, fallback: RunStatus): RunStatus {
-  switch (eventType(event)) {
-    case "response.created":
-    case "response.queued":
-      return "queued";
-    case "response.in_progress":
-      return "in_progress";
-    case "response.completed":
-      return "completed";
-    case "response.failed":
-      return "failed";
-    case "response.incomplete":
-      return "incomplete";
-    case "response.cancelled":
-      return "cancelled";
-    default:
-      return fallback;
-  }
-}
-
 function isTerminalStatus(status: RunStatus): status is TerminalStatus {
   return (
     status === "completed" ||
@@ -81,7 +53,10 @@ function isNotFound(error: unknown): boolean {
   return isObject(error) && error.code === "ENOENT";
 }
 
-async function appendAndSync(filePath: string, record: JournalRecord): Promise<void> {
+async function appendAndSync(
+  filePath: string,
+  record: JournalRecord,
+): Promise<void> {
   const file = await open(filePath, "a");
   try {
     await file.writeFile(`${JSON.stringify(record)}\n`, "utf8");
@@ -118,9 +93,31 @@ export function parseJournal(text: string): JournalRecord[] {
     }
 
     try {
-      records.push(JSON.parse(line) as JournalRecord);
+      const record = JSON.parse(line) as JournalRecord;
+      if (record.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
+        throw new SessionStateError(
+          "Unsupported journal format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        );
+      }
+      if (record.kind === "session.created") {
+        const binding = record.binding;
+        if (
+          !binding ||
+          typeof binding.model !== "string" ||
+          !binding.model.trim() ||
+          !(
+            (binding.provider === "openai" && binding.api === "responses") ||
+            (binding.provider === "gemini" && binding.api === "interactions")
+          )
+        ) {
+          throw new SessionStateError("Invalid persisted session binding");
+        }
+      }
+      records.push(record);
     } catch (error) {
-      const isTrailingPartialLine = index === lines.length - 1 && !hasCompleteLastLine;
+      if (error instanceof SessionStateError) throw error;
+      const isTrailingPartialLine =
+        index === lines.length - 1 && !hasCompleteLastLine;
       if (isTrailingPartialLine) {
         break;
       }
@@ -144,6 +141,8 @@ function rebuildMetadata(
 
   let metadata: SessionMetadata = {
     schemaVersion: JOURNAL_SCHEMA_VERSION,
+    binding: created!.binding,
+    lastEventIndex: -1,
     sessionId,
     status: "idle",
     lastSequenceNumber: -1,
@@ -163,11 +162,13 @@ function rebuildMetadata(
       case "session.created":
         break;
       case "turn.input":
-        const { responseId: _previousResponseId, ...withoutResponseId } = metadata;
+        const { responseId: _previousResponseId, ...withoutResponseId } =
+          metadata;
         metadata = {
           ...withoutResponseId,
           activeTurnId: record.turnId,
           lastSequenceNumber: -1,
+          lastEventIndex: -1,
           status: "queued",
           updatedAt: record.at,
         };
@@ -179,23 +180,28 @@ function rebuildMetadata(
           lastSequenceNumber: record.unsequenced
             ? metadata.lastSequenceNumber
             : Math.max(metadata.lastSequenceNumber, record.sequenceNumber),
-          responseId: record.responseId,
-          status: statusFromEvent(record.event, metadata.status),
+          ...(record.responseId ? { responseId: record.responseId } : {}),
+          status: record.status,
+          lastEventIndex: record.eventIndex,
           updatedAt: record.at,
         };
         break;
       case "turn.output":
-        const { activeTurnId: _finishedTurnId, ...withoutActiveTurn } = metadata;
+        const { activeTurnId: _finishedTurnId, ...withoutActiveTurn } =
+          metadata;
         metadata = {
           ...withoutActiveTurn,
-          responseId: record.responseId,
+          ...(record.responseId ? { responseId: record.responseId } : {}),
           status: record.status,
           updatedAt: record.at,
         };
         break;
       case "turn.aborted":
-        const { activeTurnId: _abortedTurnId, responseId: _responseId, ...stable } =
-          metadata;
+        const {
+          activeTurnId: _abortedTurnId,
+          responseId: _responseId,
+          ...stable
+        } = metadata;
         metadata = {
           ...stable,
           lastSequenceNumber: -1,
@@ -239,6 +245,7 @@ export type HistoricalJournalRecord = Exclude<
 export class SessionStore {
   readonly rootDirectory: string;
   readonly sessionsDirectory: string;
+  #formatReady: Promise<void> | undefined;
   readonly #locks = new Map<string, Promise<void>>();
 
   constructor(rootDirectory: string) {
@@ -250,8 +257,13 @@ export class SessionStore {
   readonly archivedDirectory: string;
   readonly #archivedIds = new Set<string>();
 
-  async createSession(sessionId: string, now = new Date()): Promise<SessionMetadata> {
+  async createSession(
+    sessionId: string,
+    binding: SessionBinding,
+    now = new Date(),
+  ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
+    await this.ensureFormat();
     const at = now.toISOString();
     const directory = this.sessionDirectory(sessionId);
     await mkdir(this.sessionsDirectory, { recursive: true });
@@ -261,6 +273,8 @@ export class SessionStore {
       schemaVersion: JOURNAL_SCHEMA_VERSION,
       sessionId,
       status: "idle",
+      binding,
+      lastEventIndex: -1,
       lastSequenceNumber: -1,
       createdAt: at,
       updatedAt: at,
@@ -268,6 +282,7 @@ export class SessionStore {
     const record: JournalRecord = {
       schemaVersion: JOURNAL_SCHEMA_VERSION,
       kind: "session.created",
+      binding,
       sessionId,
       at,
     };
@@ -281,16 +296,17 @@ export class SessionStore {
     sessionId: string,
     history: HistoricalJournalRecord[],
     fork: SessionForkMetadata,
+    binding: SessionBinding,
     now = new Date(),
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
-    assertSafeId(fork.sourceSessionId);
-    assertSafeId(fork.sourceTurnId);
+    await this.ensureFormat();
     const at = now.toISOString();
     const records: JournalRecord[] = [
       {
         schemaVersion: JOURNAL_SCHEMA_VERSION,
         kind: "session.created",
+        binding,
         sessionId,
         at,
         fork,
@@ -305,7 +321,9 @@ export class SessionStore {
         rebuilt.updatedAt.localeCompare(at) < 0 ? at : rebuilt.updatedAt,
     };
     if (metadata.activeTurnId !== undefined) {
-      throw new SessionStateError("Fork history must not contain an active turn");
+      throw new SessionStateError(
+        "Fork history must not contain an active turn",
+      );
     }
 
     const directory = this.sessionDirectory(sessionId);
@@ -331,7 +349,9 @@ export class SessionStore {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (this.#archivedIds.has(sessionId)) return current;
       if (current.activeTurnId !== undefined) {
-        throw new SessionStateError(`Session ${sessionId} is still running and cannot be archived`);
+        throw new SessionStateError(
+          `Session ${sessionId} is still running and cannot be archived`,
+        );
       }
       const source = this.sessionDirectory(sessionId);
       const target = this.archivedSessionDirectory(sessionId);
@@ -345,31 +365,12 @@ export class SessionStore {
   async beginTurn(
     sessionId: string,
     turnId: string,
-    items: OpenAINativeItem[],
+    items: NativeItem[],
     configuration: RunConfigurationSnapshot,
     lineage?: TurnLineage,
     now = new Date(),
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
-    assertSafeId(turnId);
-    if (lineage !== undefined) {
-      if (lineage.parentTurnId !== null) {
-        assertSafeId(lineage.parentTurnId);
-      }
-      if (lineage.fork !== undefined) {
-        assertSafeId(lineage.fork.sourceTurnId);
-      }
-      if (lineage.parentTurnId === turnId) {
-        throw new SessionStateError("A turn cannot be its own parent");
-      }
-    }
-    if (configuration.store !== false) {
-      throw new SessionStateError("MAS Chat requires store:false for every turn");
-    }
-    if (items.length === 0) {
-      throw new SessionStateError("A turn must contain at least one input item");
-    }
-
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== undefined) {
@@ -394,6 +395,7 @@ export class SessionStore {
         ...withoutResponseId,
         activeTurnId: turnId,
         lastSequenceNumber: -1,
+        lastEventIndex: -1,
         status: "queued",
         updatedAt: at,
       };
@@ -404,35 +406,17 @@ export class SessionStore {
     });
   }
 
-  async recordResponseEvent(
+  async recordEvent(
     sessionId: string,
     turnId: string,
-    responseId: string,
+    responseId: string | undefined,
     event: JsonObject,
+    checkpoint: EventCheckpoint,
     now = new Date(),
   ): Promise<RecordResponseEventResult> {
     assertSafeId(sessionId);
-    assertSafeId(turnId);
-    assertSafeId(responseId);
-
-    const rawSequenceNumber = event.sequence_number;
-    const eventType = typeof event.type === "string" ? event.type : undefined;
-    const unsequenced =
-      rawSequenceNumber === undefined &&
-      (eventType === "response.created" ||
-        eventType === "response.queued" ||
-        eventType === "response.in_progress" ||
-        eventType === "response.completed" ||
-        eventType === "response.failed" ||
-        eventType === "response.incomplete" ||
-        eventType === "response.cancelled");
-    if (
-      (!unsequenced &&
-        (!Number.isSafeInteger(rawSequenceNumber) ||
-          (rawSequenceNumber as number) < 0))
-    ) {
-      throw new SessionStateError("Response event has no valid sequence_number");
-    }
+    const rawSequenceNumber = checkpoint.sequenceNumber;
+    const unsequenced = rawSequenceNumber === undefined;
 
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
@@ -441,7 +425,11 @@ export class SessionStore {
           `Turn ${turnId} is not active for session ${sessionId}`,
         );
       }
-      if (current.responseId !== undefined && current.responseId !== responseId) {
+      if (
+        current.responseId !== undefined &&
+        responseId !== undefined &&
+        current.responseId !== responseId
+      ) {
         throw new SessionStateError(
           `Response ${responseId} does not match active response ${current.responseId}`,
         );
@@ -454,23 +442,43 @@ export class SessionStore {
         return { duplicate: true, metadata: current };
       }
 
+      if (checkpoint.providerEventId !== undefined) {
+        const records = await this.readJournalUnlocked(sessionId);
+        if (
+          records.some(
+            (record) =>
+              record.kind === "response.event" &&
+              record.turnId === turnId &&
+              record.providerEventId === checkpoint.providerEventId,
+          )
+        ) {
+          return { duplicate: true, metadata: current };
+        }
+      }
       const at = now.toISOString();
+      const eventIndex = current.lastEventIndex + 1;
       const record: ResponseEventRecord = {
         schemaVersion: JOURNAL_SCHEMA_VERSION,
         kind: "response.event",
         sessionId,
         turnId,
-        responseId,
+        ...(responseId === undefined ? {} : { responseId }),
         sequenceNumber: sequence,
         event,
+        eventIndex,
+        status: checkpoint.status,
+        ...(checkpoint.providerEventId === undefined
+          ? {}
+          : { providerEventId: checkpoint.providerEventId }),
         at,
         ...(unsequenced ? { unsequenced: true } : {}),
       };
       const metadata: SessionMetadata = {
         ...current,
-        responseId,
+        ...(responseId === undefined ? {} : { responseId }),
         lastSequenceNumber: unsequenced ? current.lastSequenceNumber : sequence,
-        status: statusFromEvent(event, current.status),
+        status: checkpoint.status,
+        lastEventIndex: eventIndex,
         updatedAt: at,
       };
 
@@ -483,15 +491,13 @@ export class SessionStore {
   async recordTurnOutput(
     sessionId: string,
     turnId: string,
-    responseId: string,
+    responseId: string | undefined,
     status: TerminalStatus,
-    items: OpenAINativeItem[],
+    items: NativeItem[],
     response?: JsonObject,
     now = new Date(),
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
-    assertSafeId(turnId);
-    assertSafeId(responseId);
 
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
@@ -500,7 +506,11 @@ export class SessionStore {
           `Turn ${turnId} is not active for session ${sessionId}`,
         );
       }
-      if (current.responseId !== responseId) {
+      if (
+        current.responseId !== undefined &&
+        responseId !== undefined &&
+        current.responseId !== responseId
+      ) {
         throw new SessionStateError(
           `Response ${responseId} does not match active response ${String(current.responseId)}`,
         );
@@ -523,7 +533,7 @@ export class SessionStore {
         kind: "turn.output",
         sessionId,
         turnId,
-        responseId,
+        ...(responseId === undefined ? {} : { responseId }),
         status,
         items,
         at,
@@ -535,9 +545,39 @@ export class SessionStore {
       const metadata: SessionMetadata = {
         ...withoutActiveTurn,
         status,
+        ...(responseId === undefined ? {} : { responseId }),
         updatedAt: at,
       };
 
+      await appendAndSync(this.journalPath(sessionId), record);
+      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      return metadata;
+    });
+  }
+
+  async stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata> {
+    assertSafeId(sessionId);
+    return this.withLock(sessionId, async () => {
+      const current = await this.loadMetadataUnlocked(sessionId);
+      if (current.activeTurnId !== turnId) return current;
+      const at = new Date().toISOString();
+      const record: TurnOutputRecord = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.output",
+        sessionId,
+        turnId,
+        at,
+        status: "cancelled",
+        items: [],
+        response: { localStop: true },
+        ...(current.responseId ? { responseId: current.responseId } : {}),
+      };
+      const { activeTurnId: _finished, ...rest } = current;
+      const metadata: SessionMetadata = {
+        ...rest,
+        status: "cancelled",
+        updatedAt: at,
+      };
       await appendAndSync(this.journalPath(sessionId), record);
       await writeJsonAtomically(this.metadataPath(sessionId), metadata);
       return metadata;
@@ -551,7 +591,6 @@ export class SessionStore {
     now = new Date(),
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
-    assertSafeId(turnId);
 
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
@@ -600,7 +639,6 @@ export class SessionStore {
     now = new Date(),
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
-    assertSafeId(turnId);
 
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
@@ -662,15 +700,22 @@ export class SessionStore {
    * caller can load a specific journal when it needs a conversation view.
    */
   async listSessions(): Promise<SessionMetadata[]> {
-    return (await this.listSessionSnapshots()).map((snapshot) => snapshot.metadata);
+    return (await this.listSessionSnapshots()).map(
+      (snapshot) => snapshot.metadata,
+    );
   }
 
   async listSessionSnapshots(): Promise<StoredSessionSnapshot[]> {
+    await this.ensureFormat();
     await mkdir(this.sessionsDirectory, { recursive: true });
     await mkdir(this.archivedDirectory, { recursive: true });
     const entries = [
-      ...(await readdir(this.sessionsDirectory, { withFileTypes: true })).map((entry) => ({ entry, archived: false })),
-      ...(await readdir(this.archivedDirectory, { withFileTypes: true })).map((entry) => ({ entry, archived: true })),
+      ...(await readdir(this.sessionsDirectory, { withFileTypes: true })).map(
+        (entry) => ({ entry, archived: false }),
+      ),
+      ...(await readdir(this.archivedDirectory, { withFileTypes: true })).map(
+        (entry) => ({ entry, archived: true }),
+      ),
     ];
     const sessions: StoredSessionSnapshot[] = [];
     for (const { entry, archived } of entries) {
@@ -686,12 +731,15 @@ export class SessionStore {
   }
 
   sessionDirectory(sessionId: string): string {
-    assertSafeId(sessionId);
-    return path.join(this.#archivedIds.has(sessionId) ? this.archivedDirectory : this.sessionsDirectory, sessionId);
+    return path.join(
+      this.#archivedIds.has(sessionId)
+        ? this.archivedDirectory
+        : this.sessionsDirectory,
+      sessionId,
+    );
   }
 
   archivedSessionDirectory(sessionId: string): string {
-    assertSafeId(sessionId);
     return path.join(this.archivedDirectory, sessionId);
   }
 
@@ -725,6 +773,7 @@ export class SessionStore {
   }
 
   async readJournalUnlocked(sessionId: string): Promise<JournalRecord[]> {
+    await this.ensureFormat();
     await this.locateSession(sessionId);
     const text = await readFile(this.journalPath(sessionId), "utf8");
     return parseJournal(text);
@@ -733,20 +782,84 @@ export class SessionStore {
   private async locateSession(sessionId: string): Promise<void> {
     if (this.#archivedIds.has(sessionId)) return;
     try {
-      await readFile(path.join(this.sessionsDirectory, sessionId, "events.jsonl"));
+      await readFile(
+        path.join(this.sessionsDirectory, sessionId, "events.jsonl"),
+      );
       return;
     } catch (error) {
       if (!isNotFound(error)) throw error;
     }
     try {
-      await readFile(path.join(this.archivedDirectory, sessionId, "events.jsonl"));
+      await readFile(
+        path.join(this.archivedDirectory, sessionId, "events.jsonl"),
+      );
       this.#archivedIds.add(sessionId);
     } catch (error) {
       if (!isNotFound(error)) throw error;
     }
   }
 
-  async withLock<T>(sessionId: string, operation: () => Promise<T>): Promise<T> {
+  async ensureFormat(): Promise<void> {
+    this.#formatReady ??= this.#checkFormat();
+    return this.#formatReady;
+  }
+
+  async #checkFormat(): Promise<void> {
+    const marker = path.join(this.rootDirectory, "format.json");
+    try {
+      const format = JSON.parse(await readFile(marker, "utf8")) as {
+        schemaVersion?: number;
+      };
+      if (format.schemaVersion !== JOURNAL_SCHEMA_VERSION)
+        throw new SessionStateError(
+          "Unsupported data format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        );
+      return;
+    } catch (error) {
+      if (!isNotFound(error)) throw error;
+    }
+    for (const directory of [this.sessionsDirectory, this.archivedDirectory]) {
+      let entries;
+      try {
+        entries = await readdir(directory, { withFileTypes: true });
+      } catch (error) {
+        if (isNotFound(error)) continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const text = await readFile(
+          path.join(directory, entry.name, "events.jsonl"),
+          "utf8",
+        );
+        parseJournal(text);
+      }
+    }
+    await mkdir(this.rootDirectory, { recursive: true });
+    try {
+      const file = await open(marker, "wx");
+      try {
+        await file.writeFile(
+          JSON.stringify({ schemaVersion: JOURNAL_SCHEMA_VERSION }) + "\n",
+        );
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      if (!isObject(error) || error.code !== "EEXIST") throw error;
+      const format = JSON.parse(await readFile(marker, "utf8")) as {
+        schemaVersion?: number;
+      };
+      if (format.schemaVersion !== JOURNAL_SCHEMA_VERSION)
+        throw new SessionStateError("Unsupported data format");
+    }
+  }
+
+  async withLock<T>(
+    sessionId: string,
+    operation: () => Promise<T>,
+  ): Promise<T> {
     const previous = this.#locks.get(sessionId) ?? Promise.resolve();
     let release: (() => void) | undefined;
     const current = new Promise<void>((resolve) => {

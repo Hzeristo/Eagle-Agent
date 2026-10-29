@@ -14,14 +14,13 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/runtime": "workspace:*",
     "@mas-chat/storage": "workspace:*",
-    "openai": "^7.20.0",
     "proper-lockfile": "^4.1.2"
   },
   "devDependencies": {
-    "@types/proper-lockfile": "^4.1.4"
+    "@types/proper-lockfile": "^4.1.4",
+    "@mas-chat/runtime-openai": "workspace:*",
+    "openai": "^7.20.0"
   }
 }

@@ -24,10 +24,7 @@ import {
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import { buildReplayHistory, latestCompletedTurnId } from "./history.js";
-import {
-  createResponseProjection,
-  reduceResponseEvent,
-} from "./reducer.js";
+import { createResponseProjection, reduceResponseEvent } from "./reducer.js";
 import {
   buildStatelessResponseRequest,
   snapshotRunConfiguration,
@@ -35,42 +32,7 @@ import {
 } from "./request.js";
 import type { ResponsesTransport } from "./transport.js";
 
-export interface RunStore {
-  abortTurn(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata>;
-  beginTurn(
-    sessionId: string,
-    turnId: string,
-    items: OpenAINativeItem[],
-    configuration: RunConfigurationSnapshot,
-    lineage?: TurnLineage,
-  ): Promise<SessionMetadata>;
-  failTurn(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata>;
-  loadMetadata(sessionId: string): Promise<SessionMetadata>;
-  readJournal(sessionId: string): Promise<JournalRecord[]>;
-  recordResponseEvent(
-    sessionId: string,
-    turnId: string,
-    responseId: string,
-    event: JsonObject,
-  ): Promise<unknown>;
-  recordTurnOutput(
-    sessionId: string,
-    turnId: string,
-    responseId: string,
-    status: TerminalStatus,
-    items: OpenAINativeItem[],
-    response?: JsonObject,
-  ): Promise<SessionMetadata>;
-}
-
+import type { RunStore } from "@mas-chat/protocol";
 export interface StartRunOptions extends StatelessRequestOptions {
   backgroundFallback?: BackgroundFallbackPolicy;
   fork?: TurnForkMetadata;
@@ -258,7 +220,10 @@ export class RunController {
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
     const metadata = await this.#store.loadMetadata(sessionId);
-    if (metadata.activeTurnId === undefined || metadata.responseId === undefined) {
+    if (
+      metadata.activeTurnId === undefined ||
+      metadata.responseId === undefined
+    ) {
       throw new Error(`Session ${sessionId} has no resumable response`);
     }
 
@@ -298,17 +263,15 @@ export class RunController {
       metadata.lastSequenceNumber,
       signal,
     );
-    yield* this.consume(
-      sessionId,
-      metadata.activeTurnId,
-      stream,
-      projection,
-    );
+    yield* this.consume(sessionId, metadata.activeTurnId, stream, projection);
   }
 
   async cancel(sessionId: string): Promise<NormalizedEvent> {
     const metadata = await this.#store.loadMetadata(sessionId);
-    if (metadata.activeTurnId === undefined || metadata.responseId === undefined) {
+    if (
+      metadata.activeTurnId === undefined ||
+      metadata.responseId === undefined
+    ) {
       throw new Error(`Session ${sessionId} has no cancellable response`);
     }
 
@@ -386,11 +349,17 @@ export class RunController {
           );
         }
 
-        await this.#store.recordResponseEvent(
+        const persisted = await this.#store.recordEvent(
           sessionId,
           turnId,
           responseId,
           event,
+          {
+            status: projection.status,
+            ...(result.unsequenced
+              ? {}
+              : { sequenceNumber: projection.lastSequenceNumber }),
+          },
         );
 
         if (isTerminalStatus(projection.status)) {
@@ -417,7 +386,11 @@ export class RunController {
         }
 
         for (const normalized of result.normalized) {
-          yield normalized;
+          yield {
+            ...normalized,
+            provider: "openai",
+            eventIndex: persisted.metadata.lastEventIndex,
+          };
         }
 
         if (sawTerminal) {

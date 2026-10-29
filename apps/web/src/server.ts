@@ -2,7 +2,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import OpenAI from "openai";
+import { createBackendRegistry } from "@mas-chat/backends";
 
 import {
   acquireDataDirectoryLease,
@@ -11,13 +11,11 @@ import {
 } from "@mas-chat/application";
 import {
   loadConfig,
-  requireApiKey,
-  runPolicyFromConfig,
+  sessionBinding,
+  conversationPolicy,
+  publicConfig,
+  parseBackend,
 } from "@mas-chat/config";
-import {
-  OpenAIResponsesTransport,
-  RunController,
-} from "@mas-chat/runtime";
 import { SessionStore } from "@mas-chat/storage";
 import type { SessionForkMetadata } from "@mas-chat/protocol";
 
@@ -29,10 +27,7 @@ import {
   statusForError,
   streamEvents,
 } from "./http.js";
-import {
-  createSessionView,
-  type SessionView,
-} from "./session-view.js";
+import { createSessionView, type SessionView } from "./session-view.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
@@ -82,16 +77,9 @@ function parseTurnRequest(body: unknown): TurnRequest {
 
 function configView(config: ReturnType<typeof loadConfig>) {
   return {
-    model: config.model,
-    reasoningEffort: config.reasoningEffort,
-    reasoningSummary: config.reasoningSummary,
-    textVerbosity: config.textVerbosity,
-    webSearch: config.webSearch,
-    codeInterpreter: config.codeInterpreter,
-    backgroundFallback: config.backgroundFallback,
+    ...publicConfig(config),
     developerPrompt: config.developerPrompt,
     sessionFollowingInstruction: config.sessionFollowingInstruction,
-    apiKeyConfigured: config.apiKey !== undefined,
   };
 }
 
@@ -99,25 +87,11 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const store = new SessionStore(config.dataDirectory);
   const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
-  let controller: RunController | undefined;
-
-  function getController(): RunController {
-    if (controller !== undefined) {
-      return controller;
-    }
-    const client = new OpenAI({
-      apiKey: requireApiKey(config),
-      baseURL: config.baseURL,
-      maxRetries: 0,
-    });
-    controller = new RunController(store, new OpenAIResponsesTransport(client));
-    return controller;
-  }
-
+  const backends = createBackendRegistry(store, config);
   const service = new SessionService(
     store,
-    getController,
-    runPolicyFromConfig(config),
+    (binding) => backends.get(binding),
+    conversationPolicy(config),
   );
   try {
     await service.reconcileInterruptedSessions();
@@ -167,9 +141,8 @@ async function main(): Promise<void> {
       ...(preview === undefined || preview === ""
         ? {}
         : { preview: preview.slice(0, 96) }),
-      messageCount: view.messages.filter(
-        (message) => message.kind !== "status",
-      ).length,
+      messageCount: view.messages.filter((message) => message.kind !== "status")
+        .length,
     };
   }
 
@@ -180,7 +153,9 @@ async function main(): Promise<void> {
   const host = process.env.MAS_CHAT_WEB_HOST?.trim() || DEFAULT_HOST;
   const configuredPort = Number(process.env.MAS_CHAT_WEB_PORT ?? DEFAULT_PORT);
   const port =
-    Number.isInteger(configuredPort) && configuredPort > 0
+    Number.isInteger(configuredPort) &&
+    configuredPort >= 0 &&
+    configuredPort <= 65535
       ? configuredPort
       : DEFAULT_PORT;
 
@@ -198,7 +173,16 @@ async function main(): Promise<void> {
       }
 
       if (request.method === "POST" && pathname === "/api/sessions") {
-        const sessionId = await service.createSession();
+        const body = await readBody(request);
+        const backend = isObject(body) ? body.backend : undefined;
+        if (backend !== undefined && typeof backend !== "string")
+          throw new Error("backend must be openai or gemini");
+        const sessionId = await service.createSession(
+          sessionBinding(
+            config,
+            backend === undefined ? undefined : parseBackend(backend),
+          ),
+        );
         sendJson(response, 201, { sessionId });
         return;
       }
@@ -213,7 +197,9 @@ async function main(): Promise<void> {
         return;
       }
 
-      const archiveMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/archive$/);
+      const archiveMatch = pathname.match(
+        /^\/api\/sessions\/([^/]+)\/archive$/,
+      );
       if (request.method === "POST" && archiveMatch?.[1] !== undefined) {
         const sessionId = decodeURIComponent(archiveMatch[1]);
         await service.archiveSession(sessionId);
@@ -225,11 +211,7 @@ async function main(): Promise<void> {
       if (request.method === "GET" && sessionMatch?.[1] !== undefined) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const selectedHead = url.searchParams.get("head") ?? undefined;
-        sendJson(
-          response,
-          200,
-          await loadSessionView(sessionId, selectedHead),
-        );
+        sendJson(response, 200, await loadSessionView(sessionId, selectedHead));
         return;
       }
 
@@ -347,9 +329,14 @@ async function main(): Promise<void> {
       server.once("error", reject);
       server.listen(port, host, () => {
         server.off("error", reject);
-        process.stdout.write(`MAS Chat web listening at http://${host}:${port}\n`);
+        const address = server.address();
+        const actualPort =
+          typeof address === "object" && address ? address.port : port;
         process.stdout.write(
-          `Model: ${config.model}; API key configured: ${config.apiKey !== undefined}\n`,
+          `MAS Chat web listening at http://${host}:${actualPort}\n`,
+        );
+        process.stdout.write(
+          `Selected backend: ${config.selectedBackend ?? "none"}\n`,
         );
         resolve();
       });

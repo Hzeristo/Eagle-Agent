@@ -31,7 +31,7 @@ async function temporaryStore(): Promise<SessionStore> {
   const directory = await mkdtemp(path.join(tmpdir(), "mas-chat-controller-"));
   temporaryDirectories.push(directory);
   const store = new SessionStore(directory);
-  await store.createSession("session-1");
+  await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
   return store;
 }
 
@@ -303,7 +303,7 @@ describe("RunController", () => {
         reasoning: {}, text: {}, tools: [], include: [],
       },
     );
-    await store.recordResponseEvent("session-1", "turn-bootstrap", "resp-bootstrap", {
+    await recordOpenAIEvent(store, "session-1", "turn-bootstrap", "resp-bootstrap", {
       type: "response.created",
       response: { id: "resp-bootstrap", status: "in_progress", output: [] },
     });
@@ -684,7 +684,7 @@ describe("RunController", () => {
       [{ role: "user", content: "Question" }],
       configuration,
     );
-    await store.recordResponseEvent(
+    await recordOpenAIEvent(store,
       "session-1",
       "turn-foreground",
       "resp-foreground",
@@ -858,3 +858,14 @@ describe("RunController", () => {
     });
   });
 });
+
+async function recordOpenAIEvent(store: SessionStore, session: string, turn: string, response: string, event: JsonObject) {
+  const statuses: Record<string, import("@mas-chat/protocol").RunStatus> = {
+    "response.created": "queued", "response.queued": "queued", "response.in_progress": "in_progress",
+    "response.completed": "completed", "response.failed": "failed", "response.incomplete": "incomplete", "response.cancelled": "cancelled",
+  };
+  return store.recordEvent(session, turn, response, event, {
+    status: statuses[String(event.type)] ?? "in_progress",
+    ...(typeof event.sequence_number === "number" ? { sequenceNumber: event.sequence_number } : {}),
+  });
+}

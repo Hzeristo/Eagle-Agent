@@ -20,7 +20,7 @@ export function renderEvent(event: NormalizedEvent, writer: OutputWriter): void 
       if (event.delta === undefined) {
         return;
       }
-      if (event.phase === "final_answer") {
+      if (event.phase === "final_answer" || (event.provider === "gemini" && event.phase === "unknown")) {
         writer.write(event.delta);
       } else {
         writer.error(event.delta);
@@ -43,6 +43,7 @@ export function renderEvent(event: NormalizedEvent, writer: OutputWriter): void 
     case "error":
       writer.error(`\n[stream error: ${JSON.stringify(event.error)}]\n`);
       return;
+    case "citations":
     case "annotation":
     case "lifecycle":
     case "unknown":

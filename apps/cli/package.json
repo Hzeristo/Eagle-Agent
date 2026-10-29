@@ -21,8 +21,9 @@
     "@mas-chat/application": "workspace:*",
     "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/runtime": "workspace:*",
+    "@mas-chat/runtime-openai": "workspace:*",
     "@mas-chat/storage": "workspace:*",
-    "openai": "^7.20.0"
+    "@mas-chat/backends": "workspace:*",
+    "@mas-chat/runtime-gemini": "workspace:*"
   }
 }

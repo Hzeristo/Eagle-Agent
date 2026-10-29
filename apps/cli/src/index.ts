@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import OpenAI from "openai";
+import { createBackendRegistry } from "@mas-chat/backends";
 
 import {
   acquireDataDirectoryLease,
@@ -8,16 +8,13 @@ import {
 } from "@mas-chat/application";
 import {
   loadConfig,
-  requireApiKey,
-  runPolicyFromConfig,
-  type MasChatConfig,
+  sessionBinding,
+  conversationPolicy,
+  publicConfig,
+  parseBackend,
+  type AppConfig,
 } from "@mas-chat/config";
 
-import {
-  OpenAIResponsesTransport,
-  RunController,
-  StreamEndedWithoutTerminalError,
-} from "@mas-chat/runtime";
 import { SessionStore } from "@mas-chat/storage";
 
 import { consoleWriter, renderEvent } from "./render.js";
@@ -25,8 +22,11 @@ import { consoleWriter, renderEvent } from "./render.js";
 const USAGE = `MAS Chat
 
 Usage:
-  mas-chat new <prompt>
+  mas-chat new [--backend openai|gemini] <prompt>
   mas-chat continue <session-id> <prompt>
+  mas-chat retry <session-id> <turn-id>
+  mas-chat edit <session-id> <turn-id> <prompt>
+  mas-chat fork <session-id> <turn-id> <prompt>
   mas-chat attach <session-id>
   mas-chat cancel <session-id>
   mas-chat config
@@ -45,58 +45,36 @@ function requireText(parts: string[], label: string): string {
   return text;
 }
 
-function apiController(
-  store: SessionStore,
-  config: MasChatConfig,
-): RunController {
-  const client = new OpenAI({
-    apiKey: requireApiKey(config),
-    baseURL: config.baseURL,
-  });
-  return new RunController(store, new OpenAIResponsesTransport(client));
-}
-
 function sessionService(
   store: SessionStore,
-  config: MasChatConfig,
+  config: AppConfig,
 ): SessionService {
+  const backends = createBackendRegistry(store, config);
   return new SessionService(
     store,
-    () => apiController(store, config),
-    runPolicyFromConfig(config),
+    (binding) => backends.get(binding),
+    conversationPolicy(config),
+    undefined,
+    undefined,
   );
 }
 
-function printableConfig(config: MasChatConfig) {
+function printableConfig(config: AppConfig) {
   return {
+    ...publicConfig(config),
     envFile: config.envFilePath,
     envFileLoaded: config.envFileLoaded,
     precedence: [".env", "process/system environment", "defaults"],
-    apiKeyConfigured: config.apiKey !== undefined,
-    apiKeySource: config.apiKeySource,
-    backgroundFallback: config.backgroundFallback,
-    baseURL: config.baseURL,
     dataDirectory: config.dataDirectory,
-    model: config.model,
-    reasoningEffort: config.reasoningEffort,
-    reasoningSummary: config.reasoningSummary,
-    textVerbosity: config.textVerbosity,
-    webSearch: config.webSearch,
-    codeInterpreter: config.codeInterpreter,
     developerPrompt: config.developerPrompt,
     sessionFollowingInstruction: config.sessionFollowingInstruction,
-    execution: {
-      preferred: "background",
-      fallback: config.backgroundFallback,
-    },
-    locked: {
-      stream: true,
-      store: false,
-    },
+    locked: { stream: true, store: false },
   };
 }
 
-async function render(stream: AsyncIterable<Parameters<typeof renderEvent>[0]>) {
+async function render(
+  stream: AsyncIterable<Parameters<typeof renderEvent>[0]>,
+) {
   for await (const event of stream) {
     renderEvent(event, consoleWriter);
   }
@@ -111,18 +89,38 @@ async function main(argv: string[]): Promise<void> {
 
   const config = loadConfig();
   if (command === "config") {
-    process.stdout.write(`${JSON.stringify(printableConfig(config), null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify(printableConfig(config), null, 2)}\n`,
+    );
     return;
   }
 
   const store = new SessionStore(config.dataDirectory);
   const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
   const service = sessionService(store, config);
+  let activeSessionId: string | undefined;
+  const stop = () => {
+    if (activeSessionId)
+      void service.cancel(activeSessionId).catch(() => {
+        process.stderr.write("Could not stop the current turn cleanly.\n");
+      });
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
 
   try {
+    await service.reconcileInterruptedSessions();
     if (command === "new") {
+      let provider;
+      if (args[0] === "--backend") {
+        if (!args[1]) throw new Error("--backend requires openai or gemini");
+        provider = parseBackend(args.splice(0, 2)[1]!);
+      }
       const prompt = requireText(args, "prompt");
-      const sessionId = await service.createSession();
+      const sessionId = await service.createSession(
+        sessionBinding(config, provider),
+      );
+      activeSessionId = sessionId;
       process.stderr.write(`[session ${sessionId}]\n`);
       await render(await service.continueSession(sessionId, prompt));
       return;
@@ -134,12 +132,42 @@ async function main(argv: string[]): Promise<void> {
         throw new Error("session-id is required");
       }
       const prompt = requireText(promptParts, "prompt");
+      activeSessionId = sessionId;
       await render(await service.continueSession(sessionId, prompt));
+      return;
+    }
+
+    if (["retry", "edit", "fork"].includes(command)) {
+      const [sessionId, turnId, ...parts] = args;
+      if (!sessionId || !turnId)
+        throw new Error("session-id and turn-id are required");
+      activeSessionId = sessionId;
+      if (command === "retry")
+        await render(await service.retryTurn(sessionId, turnId));
+      else if (command === "edit")
+        await render(
+          await service.editTurn(
+            sessionId,
+            turnId,
+            requireText(parts, "prompt"),
+          ),
+        );
+      else {
+        const fork = await service.forkTurn(
+          sessionId,
+          turnId,
+          requireText(parts, "prompt"),
+        );
+        activeSessionId = fork.sessionId;
+        process.stderr.write(`[session ${fork.sessionId}]\n`);
+        await render(fork.events);
+      }
       return;
     }
 
     if (command === "attach") {
       const sessionId = requireText(args.slice(0, 1), "session-id");
+      activeSessionId = sessionId;
       await render(await service.attach(sessionId));
       return;
     }
@@ -152,18 +180,15 @@ async function main(argv: string[]): Promise<void> {
 
     throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
   } finally {
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
     await releaseLease();
   }
 }
 
 main(process.argv.slice(2)).catch((error: unknown) => {
-  if (error instanceof StreamEndedWithoutTerminalError) {
-    process.stderr.write(
-      `\n[stream ended without a terminal event at sequence ${error.lastSequenceNumber}; run failed]\n`,
-    );
-  } else {
-    const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`Error: ${message}\n`);
-  }
+  process.stderr.write(
+    `Error: ${error instanceof Error ? error.message : String(error)}\n`,
+  );
   process.exitCode = 1;
 });

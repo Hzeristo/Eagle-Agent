@@ -1,17 +1,15 @@
 import type {
   JournalRecord,
-  OpenAINativeItem,
   RunStatus,
   SessionForkMetadata,
   SessionMetadata,
 } from "@mas-chat/protocol";
 import {
   buildTurnPath,
-  createResponseProjection,
-  reduceResponseEvent,
   resolveTurns,
   type ResolvedTurn,
-} from "@mas-chat/runtime";
+} from "@mas-chat/protocol";
+import { projectTurn } from "@mas-chat/backends";
 
 export type SessionRecovery = "attachable" | "running";
 
@@ -28,6 +26,7 @@ export interface SessionMessageView {
   phase?: "commentary" | "final_answer" | "unknown";
   role: "user" | "assistant";
   text: string;
+  citations?: import("@mas-chat/protocol").SourceCitation[];
   turnId: string;
   turnStatus?: RunStatus;
   versions?: TurnVersionView[];
@@ -46,76 +45,6 @@ export interface SessionView {
   responseId?: string;
   sessionId: string;
   status: RunStatus;
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function textValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map(textValue).join("");
-  }
-  if (isObject(value)) {
-    return stringValue(value.text) ?? "";
-  }
-  return "";
-}
-
-function itemText(item: OpenAINativeItem): string {
-  return textValue(item.content);
-}
-
-function phaseValue(
-  item: OpenAINativeItem,
-): SessionMessageView["phase"] {
-  const phase = stringValue(item.phase);
-  return phase === "commentary" || phase === "final_answer"
-    ? phase
-    : "unknown";
-}
-
-function turnAssistantItems(
-  turn: ResolvedTurn,
-  records: JournalRecord[],
-): Array<{ id: string; phase: SessionMessageView["phase"]; text: string }> {
-  if (turn.output !== undefined) {
-    return turn.output.items.flatMap((item, index) => {
-      if (item.type !== "message") {
-        return [];
-      }
-      const text = itemText(item);
-      return text === ""
-        ? []
-        : [{
-            id: stringValue(item.id) ?? `${turn.input.turnId}:assistant:${index}`,
-            phase: phaseValue(item),
-            text,
-          }];
-    });
-  }
-
-  let projection = createResponseProjection();
-  for (const record of records) {
-    if (record.kind === "response.event" && record.turnId === turn.input.turnId) {
-      projection = reduceResponseEvent(projection, record.event).state;
-    }
-  }
-  return Object.values(projection.assistantMessages)
-    .sort((left, right) => left.outputIndex - right.outputIndex)
-    .filter((message) => message.text !== "")
-    .map((message) => ({
-      id: message.id,
-      phase: message.phase,
-      text: message.text,
-    }));
 }
 
 function sameParent(left: ResolvedTurn, right: ResolvedTurn): boolean {
@@ -172,19 +101,13 @@ function statusNotice(status: RunStatus): string | undefined {
   }
 }
 
-function userText(turn: ResolvedTurn): string {
-  return turn.input.items
-    .filter((item) => stringValue(item.role) === "user")
-    .map(itemText)
-    .join("\n");
-}
-
 export function createSessionView(
   sessionId: string,
   metadata: SessionMetadata,
   records: JournalRecord[],
   selectedHeadTurnId: string | undefined,
   locallyActive: boolean,
+  project = projectTurn,
 ): SessionView {
   const turns = resolveTurns(records);
   const hidden = hiddenTransportAttempts(turns);
@@ -207,13 +130,16 @@ export function createSessionView(
   const messages: SessionMessageView[] = [];
 
   for (const turn of path) {
-    const siblings = visibleTurns.filter((candidate) => sameParent(candidate, turn));
+    const siblings = visibleTurns.filter((candidate) =>
+      sameParent(candidate, turn),
+    );
     const versions = siblings.map((sibling) => ({
       turnId: sibling.input.turnId,
       headTurnId: latestDescendantHead(sibling.input.turnId, visibleTurns),
       status: sibling.status,
     }));
-    const text = userText(turn);
+    const projected = project(turn, records);
+    const text = projected.userText;
     const userMessage: SessionMessageView = {
       id: `${turn.input.turnId}:user`,
       role: "user",
@@ -233,11 +159,14 @@ export function createSessionView(
     messages.push(userMessage);
 
     const partial = turn.status !== "completed";
-    for (const assistant of turnAssistantItems(turn, records)) {
+    for (const assistant of projected.assistantMessages) {
       const message: SessionMessageView = {
         id: assistant.id,
         role: "assistant",
         text: assistant.text,
+        ...(assistant.citations?.length
+          ? { citations: assistant.citations }
+          : {}),
         turnId: turn.input.turnId,
         ...(partial ? { partial: true } : {}),
       };
@@ -265,7 +194,8 @@ export function createSessionView(
   const activeInput =
     metadata.activeTurnId === undefined
       ? undefined
-      : turns.find((turn) => turn.input.turnId === metadata.activeTurnId)?.input;
+      : turns.find((turn) => turn.input.turnId === metadata.activeTurnId)
+          ?.input;
   const recovery: SessionRecovery | undefined =
     metadata.activeTurnId === undefined
       ? undefined
@@ -276,8 +206,7 @@ export function createSessionView(
           ? "attachable"
           : undefined;
   const canSupersedeActiveHead =
-    recovery === "attachable" &&
-    head?.input.turnId === metadata.activeTurnId;
+    recovery === "attachable" && head?.input.turnId === metadata.activeTurnId;
 
   return {
     sessionId,

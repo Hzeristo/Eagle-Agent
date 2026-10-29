@@ -7,9 +7,9 @@ import type { ResponseCreateParamsStreaming } from "openai/resources/responses/r
 
 import type { JsonObject, RunConfigurationSnapshot } from "@mas-chat/protocol";
 import {
-  RunController,
+  createOpenAIBackend,
   type ResponsesTransport,
-} from "@mas-chat/runtime";
+} from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 
 import { SessionRunOwnedError } from "./errors.js";
@@ -157,11 +157,7 @@ function createService(
   resumeError?: Error,
   sessionIds = ["fork-session"],
 ): SessionService {
-  const controller = new RunController(
-    store,
-    new CompletingTransport(resumeError),
-    () => turnIds.shift()!,
-  );
+  const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport: new CompletingTransport(resumeError), ids: () => turnIds.shift()! });
   return new SessionService(
     store,
     () => controller,
@@ -184,10 +180,10 @@ describe("SessionService", () => {
     "keeps repeated root %s requests free of sibling answers",
     async (kind) => {
       const store = await temporaryStore();
-      await store.createSession("session-1");
+      await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
       const transport = new CompletingTransport();
       const turnIds = ["root", "replacement", "retry-again", "next"];
-      const controller = new RunController(store, transport, () => turnIds.shift()!);
+      const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => turnIds.shift()! });
       const service = new SessionService(store, () => controller, {});
       const prompt = kind === "edit" ? "Edited root" : "Root";
 
@@ -221,7 +217,7 @@ describe("SessionService", () => {
 
   it("keeps inspect and list pure, then reconciles interrupted work explicitly", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: false,
@@ -258,7 +254,7 @@ describe("SessionService", () => {
 
   it("serializes local ownership before stream consumption", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const service = createService(store, ["turn-1"]);
     const first = await service.continueSession("session-1", "First");
 
@@ -275,7 +271,7 @@ describe("SessionService", () => {
     ["transport", new Error("socket closed during attach")],
   ] as const)("turns any %s attach error into a terminal failed turn", async (_kind, error) => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: true,
@@ -292,7 +288,7 @@ describe("SessionService", () => {
       [{ role: "user", content: "Question" }],
       configuration,
     );
-    await store.recordResponseEvent("session-1", "turn-remote", "response-remote", {
+    await recordOpenAIEvent(store, "session-1", "turn-remote", "response-remote", {
       type: "response.in_progress",
       sequence_number: 0,
       response_id: "response-remote",
@@ -308,7 +304,7 @@ describe("SessionService", () => {
 
   it("stops locally when remote cancellation fails", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: true,
@@ -325,7 +321,7 @@ describe("SessionService", () => {
       [{ role: "user", content: "Long task" }],
       configuration,
     );
-    await store.recordResponseEvent("session-1", "turn-stop", "response-stop", {
+    await recordOpenAIEvent(store, "session-1", "turn-stop", "response-stop", {
       type: "response.in_progress",
       sequence_number: 0,
       response_id: "response-stop",
@@ -334,7 +330,7 @@ describe("SessionService", () => {
     transport.cancelError = Object.assign(new Error("500 cancel unavailable"), {
       status: 500,
     });
-    const controller = new RunController(store, transport);
+    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport });
     const service = new SessionService(store, () => controller, {});
 
     const terminal = await service.cancel("session-1");
@@ -353,9 +349,9 @@ describe("SessionService", () => {
 
   it("propagates stop through the active stream and aborts the SDK request", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const transport = new BlockingTransport(false);
-    const controller = new RunController(store, transport, () => "turn-stop");
+    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => "turn-stop" });
     const service = new SessionService(store, () => controller, {});
     expect((await store.readJournal("session-1"))).toHaveLength(1);
     const stream = await service.continueSession("session-1", "Long task");
@@ -376,9 +372,9 @@ describe("SessionService", () => {
 
   it("uses remote cancellation, then aborts the local consumer", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const transport = new BlockingTransport(true);
-    const controller = new RunController(store, transport, () => "turn-stop");
+    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => "turn-stop" });
     const service = new SessionService(store, () => controller, {});
     expect((await store.readJournal("session-1"))).toHaveLength(1);
     const stream = await service.continueSession("session-1", "Long task");
@@ -408,7 +404,7 @@ describe("SessionService", () => {
 
   it("keeps retry and edit in place but creates a new session for explicit fork", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1");
+    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
     const service = createService(store, ["root", "retry", "edit", "fork"]);
 
     await consume(await service.continueSession("session-1", "Root"));
@@ -459,3 +455,14 @@ describe("SessionService", () => {
     await releaseAgain();
   });
 });
+
+async function recordOpenAIEvent(store: SessionStore, session: string, turn: string, response: string, event: JsonObject) {
+  const statuses: Record<string, import("@mas-chat/protocol").RunStatus> = {
+    "response.created": "queued", "response.queued": "queued", "response.in_progress": "in_progress",
+    "response.completed": "completed", "response.failed": "failed", "response.incomplete": "incomplete", "response.cancelled": "cancelled",
+  };
+  return store.recordEvent(session, turn, response, event, {
+    status: statuses[String(event.type)] ?? "in_progress",
+    ...(typeof event.sequence_number === "number" ? { sequenceNumber: event.sequence_number } : {}),
+  });
+}

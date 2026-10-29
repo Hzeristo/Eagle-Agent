@@ -1,0 +1,666 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it } from "vitest";
+import { SessionStore } from "@mas-chat/storage";
+import type { JsonObject } from "@mas-chat/protocol";
+
+const exec = promisify(execFile);
+const cliPath = fileURLToPath(
+  new URL("../../cli/dist/index.js", import.meta.url),
+);
+const webPath = fileURLToPath(new URL("../dist/server.js", import.meta.url));
+const fixture = await readFile(
+  new URL(
+    "../../../packages/runtime-gemini/test/fixtures/search.jsonl",
+    import.meta.url,
+  ),
+  "utf8",
+);
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  for (const dispose of cleanup.splice(0).reverse()) await dispose();
+});
+
+async function nativeEndpoint() {
+  const requests: Array<{
+    url: string;
+    body: JsonObject;
+    key: string | undefined;
+    authorization: string | undefined;
+  }> = [];
+  let behavior: "complete" | "hang" | "fail" = "complete";
+  let customEvents: JsonObject[] | undefined;
+  let received!: () => void;
+  const requestReceived = new Promise<void>((resolve) => {
+    received = resolve;
+  });
+  const server = createServer((request, response) => {
+    void serve(request, response);
+  });
+  async function serve(request: IncomingMessage, response: ServerResponse) {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    requests.push({
+      url: request.url!,
+      body: JSON.parse(Buffer.concat(chunks).toString()) as JsonObject,
+      key: request.headers["x-goog-api-key"] as string | undefined,
+      authorization: request.headers.authorization,
+    });
+    received();
+    if (behavior === "fail") {
+      response.writeHead(429);
+      response.end(
+        JSON.stringify({
+          error: {
+            code: 429,
+            status: "RESOURCE_EXHAUSTED",
+            message: "fixture-key should never appear in diagnostics",
+          },
+        }),
+      );
+      return;
+    }
+    if (request.url === "/v1/responses") {
+      const output = [
+        {
+          type: "message",
+          id: "openai-message",
+          role: "assistant",
+          phase: "final_answer",
+          status: "completed",
+          content: [
+            { type: "output_text", text: "OpenAI answer.", annotations: [] },
+          ],
+        },
+      ];
+      const events = [
+        {
+          type: "response.created",
+          sequence_number: 0,
+          response: {
+            id: "openai-response",
+            status: "in_progress",
+            output: [],
+          },
+        },
+        {
+          type: "response.output_item.added",
+          sequence_number: 1,
+          output_index: 0,
+          item: { ...output[0], content: [] },
+        },
+        {
+          type: "response.output_text.delta",
+          sequence_number: 2,
+          item_id: "openai-message",
+          output_index: 0,
+          content_index: 0,
+          delta: "OpenAI answer.",
+        },
+        {
+          type: "response.completed",
+          sequence_number: 3,
+          response: { id: "openai-response", status: "completed", output },
+        },
+      ];
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const event of events)
+        response.write(
+          `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
+        );
+      response.end();
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    const events =
+      customEvents ??
+      fixture
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as JsonObject);
+    for (const [index, event] of events.entries()) {
+      if (behavior === "hang" && index > 13) break;
+      response.write(
+        `event: ${String(event.event_type)}\ndata: ${JSON.stringify(event)}\n\n`,
+      );
+    }
+    if (behavior !== "hang") response.end("event: done\ndata: [DONE]\n\n");
+  }
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanup.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    requestReceived,
+    setEvents(events: JsonObject[]) {
+      customEvents = events;
+    },
+    setBehavior(value: typeof behavior) {
+      behavior = value;
+    },
+  };
+}
+
+async function environment(baseURL: string) {
+  const cwd = await mkdtemp(
+    path.join(tmpdir(), "chatter-backend-integration-"),
+  );
+  cleanup.push(() => rm(cwd, { recursive: true, force: true }));
+  const data = path.join(cwd, "state");
+  const env = {
+    ...process.env,
+    MAS_CHAT_BACKEND: "gemini",
+    GEMINI_API_KEY: "fixture-key",
+    OPENAI_API_KEY: "",
+    GEMINI_BASE_URL: baseURL,
+    GEMINI_MODEL: "gemini-4-argon",
+    GEMINI_THINKING_LEVEL: "medium",
+    GEMINI_MAX_OUTPUT_TOKENS: "2048",
+    GEMINI_CODE_EXECUTION: "false",
+    MAS_CHAT_DATA_DIR: data,
+    NO_PROXY: "127.0.0.1,localhost",
+    no_proxy: "127.0.0.1,localhost",
+  };
+  return { cwd, data, env };
+}
+
+async function startWeb(env: NodeJS.ProcessEnv, cwd: string) {
+  const child = spawn(process.execPath, ["--use-env-proxy", webPath], {
+    cwd,
+    env: { ...env, MAS_CHAT_WEB_PORT: "0", MAS_CHAT_WEB_HOST: "127.0.0.1" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  cleanup.push(() => stop(child));
+  return new Promise<string>((resolve, reject) => {
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += String(chunk);
+      const match = /listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);
+      if (match) resolve(match[1]!);
+    });
+    child.once("error", reject);
+    child.once("exit", (code) =>
+      reject(new Error(`Web exited before readiness: ${code}`)),
+    );
+  });
+}
+
+async function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.kill("SIGTERM");
+  });
+}
+
+describe("native SDK through application entry points", () => {
+  it("switches peer backends in one service while preserving each session's native history and credentials", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const url = await startWeb(
+      {
+        ...context.env,
+        MAS_CHAT_BACKEND: "",
+        OPENAI_API_KEY: "fixture-openai",
+        OPENAI_BASE_URL: endpoint.url + "/v1",
+        OPENAI_MODEL: "fixture-openai-model",
+      },
+      context.cwd,
+    );
+    const post = (route: string, body: object) =>
+      fetch(url + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    const health = (await (await fetch(url + "/api/health")).json()) as {
+      selectedBackend: null;
+      providers: { openai: object; gemini: object };
+    };
+    expect(health.selectedBackend).toBeNull();
+    expect(health.providers.openai).toMatchObject({
+      provider: "openai",
+      model: "fixture-openai-model",
+      apiKeyConfigured: true,
+    });
+    expect(health.providers.gemini).toMatchObject({
+      provider: "gemini",
+      model: "gemini-4-argon",
+      apiKeyConfigured: true,
+    });
+    expect(JSON.stringify(health)).not.toMatch(/fixture-openai"|fixture-key/);
+    expect((await post("/api/sessions", {})).status).toBe(400);
+    const a = (await (
+      await post("/api/sessions", { backend: "openai" })
+    ).json()) as { sessionId: string };
+    const b = (await (
+      await post("/api/sessions", { backend: "gemini" })
+    ).json()) as { sessionId: string };
+    for (const session of [a, b, a, b]) {
+      const result = await (
+        await post(`/api/sessions/${session.sessionId}/turn`, {
+          prompt: "Question",
+        })
+      ).text();
+      expect(result).toContain('"status":"completed"');
+    }
+    expect(endpoint.requests.map((request) => request.url)).toEqual([
+      "/v1/responses",
+      "/v1beta/interactions",
+      "/v1/responses",
+      "/v1beta/interactions",
+    ]);
+    for (const request of endpoint.requests.filter(
+      (request) => request.url === "/v1/responses",
+    )) {
+      expect(request.authorization).toBe("Bearer fixture-openai");
+      expect(request.key).toBeUndefined();
+      expect(request.body.model).toBe("fixture-openai-model");
+      expect(request.body).not.toHaveProperty("generation_config");
+      expect(
+        (request.body.input as JsonObject[]).some((item) =>
+          ["thought", "user_input", "model_output"].includes(String(item.type)),
+        ),
+      ).toBe(false);
+    }
+    for (const request of endpoint.requests.filter(
+      (request) => request.url === "/v1beta/interactions",
+    )) {
+      expect(request.key).toBe("fixture-key");
+      expect(request.authorization).toBeUndefined();
+      expect(request.body.model).toBe("gemini-4-argon");
+      expect(request.body).not.toHaveProperty("reasoning");
+    }
+    const store = new SessionStore(context.data);
+    expect((await store.loadMetadata(a.sessionId)).binding.provider).toBe(
+      "openai",
+    );
+    expect((await store.loadMetadata(b.sessionId)).binding.provider).toBe(
+      "gemini",
+    );
+  }, 20_000);
+
+  it("allows explicit CLI selection with no configured default and prints peer configuration without keys", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const env = { ...context.env, MAS_CHAT_BACKEND: "" };
+    const summary = await exec(process.execPath, [cliPath, "config"], {
+      ...context,
+      env,
+    });
+    const safe = JSON.parse(summary.stdout) as {
+      selectedBackend: null;
+      providers: object;
+    };
+    expect(safe.selectedBackend).toBeNull();
+    expect(Object.keys(safe.providers)).toEqual(["openai", "gemini"]);
+    expect(summary.stdout).not.toContain("fixture-key");
+    await expect(
+      exec(process.execPath, [cliPath, "new", "Question"], { ...context, env }),
+    ).rejects.toThrow();
+    expect(endpoint.requests).toHaveLength(0);
+    expect(
+      (
+        await exec(
+          process.execPath,
+          [cliPath, "new", "--backend", "gemini", "Question"],
+          { ...context, env },
+        )
+      ).stdout.trim(),
+    ).toBe("The answer.");
+  });
+
+  it("replays ID-less stateless native history across CLI processes", async () => {
+    const endpoint = await nativeEndpoint();
+    const events = (
+      await readFile(
+        new URL(
+          "../../../packages/runtime-gemini/test/fixtures/stateless-no-id.jsonl",
+          import.meta.url,
+        ),
+        "utf8",
+      )
+    )
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as JsonObject);
+    endpoint.setEvents(events);
+    const context = await environment(endpoint.url);
+    const first = await exec(
+      process.execPath,
+      [cliPath, "new", "Question"],
+      context,
+    );
+    const id = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    expect(first.stdout.trim()).toBe("OK");
+    expect(
+      (
+        await exec(
+          process.execPath,
+          [cliPath, "continue", id, "Again"],
+          context,
+        )
+      ).stdout.trim(),
+    ).toBe("OK");
+    const store = new SessionStore(context.data);
+    expect((await store.loadMetadata(id)).responseId).toBeUndefined();
+    expect(
+      (endpoint.requests[1]!.body.input as JsonObject[]).map(
+        (step) => step.type,
+      ),
+    ).toEqual(["user_input", "thought", "model_output", "user_input"]);
+  });
+
+  it("runs CLI new/continue/retry/edit/fork and preserves native steps across process restarts", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const first = await exec(
+      process.execPath,
+      ["--use-env-proxy", cliPath, "new", "Question"],
+      context,
+    );
+    expect(first.stdout.trim()).toBe("The answer.");
+    const sessionId = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    const store = new SessionStore(context.data);
+    const root = (await store.readJournal(sessionId)).find(
+      (record) => record.kind === "turn.input",
+    )!;
+    if (root.kind !== "turn.input") throw new Error("missing root");
+    await exec(
+      process.execPath,
+      [cliPath, "continue", sessionId, "Follow-up"],
+      {
+        ...context,
+        env: {
+          ...context.env,
+          MAS_CHAT_BACKEND: "openai",
+          GEMINI_MODEL: "different-default",
+        },
+      },
+    );
+    expect(endpoint.requests[1]!.body.model).toBe("gemini-4-argon");
+    expect(
+      (endpoint.requests[1]!.body.input as JsonObject[]).map(
+        (step) => step.type,
+      ),
+    ).toEqual([
+      "user_input",
+      "thought",
+      "google_search_call",
+      "google_search_result",
+      "model_output",
+      "user_input",
+    ]);
+    await exec(
+      process.execPath,
+      [cliPath, "retry", sessionId, root.turnId],
+      context,
+    );
+    expect(endpoint.requests[2]!.body.input).toEqual(
+      endpoint.requests[0]!.body.input,
+    );
+    await exec(
+      process.execPath,
+      [cliPath, "edit", sessionId, root.turnId, "Edited"],
+      context,
+    );
+    const forked = await exec(
+      process.execPath,
+      [cliPath, "fork", sessionId, root.turnId, "Fork follow-up"],
+      context,
+    );
+    expect(forked.stderr).toMatch(/\[session /);
+    expect(
+      endpoint.requests.every(
+        (request) =>
+          request.url === "/v1beta/interactions" &&
+          request.key === "fixture-key" &&
+          request.body.store === false,
+      ),
+    ).toBe(true);
+    expect(await store.listSessions()).toHaveLength(2);
+  }, 20_000);
+
+  it("serves Gemini HTTP/SSE, projects history without signatures, and stops the current connection", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const url = await startWeb(context.env, context.cwd);
+    const call = (route: string, body?: object) =>
+      fetch(url + route, {
+        method: body ? "POST" : "GET",
+        ...(body
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            }
+          : {}),
+      });
+    const health = (await (await call("/api/health")).json()) as JsonObject;
+    expect(health.selectedBackend).toBe("gemini");
+    const created = (await (await call("/api/sessions", {})).json()) as {
+      sessionId: string;
+    };
+    const session = `/api/sessions/${created.sessionId}`;
+    const result = await (
+      await call(session + "/turn", { prompt: "Question" })
+    ).text();
+    expect(result).toContain('"kind":"terminal"');
+    expect(result).not.toContain("synthetic-thought-signature");
+    const projected = await (await call(session)).text();
+    expect(projected).toContain("The answer.");
+    expect(projected).not.toContain("synthetic-");
+    const view = JSON.parse(projected) as {
+      messages: Array<{ role: string; citations?: object[] }>;
+    };
+    expect(
+      view.messages.find((message) => message.role === "assistant")?.citations,
+    ).toEqual([{ url: "https://example.com/source", title: "Source" }]);
+    endpoint.setBehavior("hang");
+    const stream = await call(session + "/turn", { prompt: "Wait" });
+    const reader = stream.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(firstChunk.done).toBe(false);
+    const cancelled = (await (
+      await call(session + "/cancel", {})
+    ).json()) as JsonObject;
+    expect(cancelled.status).toBe("cancelled");
+    await reader.cancel();
+    const stopped = (await (await call(session)).json()) as JsonObject;
+    expect(stopped.status).toBe("cancelled");
+    expect(stopped.recovery).toBeUndefined();
+    expect(stopped.canContinue).toBe(true);
+  }, 20_000);
+
+  it("does not automatically retry a failed native generation", async () => {
+    const endpoint = await nativeEndpoint();
+    endpoint.setBehavior("fail");
+    const context = await environment(endpoint.url);
+    await expect(
+      exec(process.execPath, [cliPath, "new", "Question"], context),
+    ).rejects.toThrow();
+    expect(endpoint.requests).toHaveLength(1);
+    expect(
+      (await new SessionStore(context.data).listSessions())[0]?.status,
+    ).toBe("failed");
+  });
+
+  it("accepts sideband metadata through the real SDK and persists authoritative terminal fields", async () => {
+    const endpoint = await nativeEndpoint();
+    const events = fixture
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as JsonObject);
+    const complete = [
+      {
+        type: "thought",
+        signature: "canonical-signature",
+        summary: [{ type: "text", text: "Check the source." }],
+      },
+      {
+        type: "google_search_call",
+        id: "search-1",
+        arguments: { queries: ["official source"] },
+        signature: "canonical-tool",
+      },
+      {
+        type: "google_search_result",
+        call_id: "search-1",
+        result: [{ search_suggestions: "result" }],
+        signature: "canonical-result",
+      },
+      {
+        type: "model_output",
+        content: [
+          {
+            type: "text",
+            text: "The answer.",
+            annotations: [
+              {
+                type: "url_citation",
+                url: "https://example.com/final",
+                title: "Final",
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    events[events.length - 1] = {
+      event_type: "interaction.completed",
+      interaction: {
+        id: "interaction-1",
+        status: "completed",
+        steps: complete,
+      },
+    };
+    endpoint.setEvents([
+      { event_type: "provider.metadata", event_id: "pre-id" },
+      ...events,
+    ]);
+    const context = await environment(endpoint.url);
+    const first = await exec(
+      process.execPath,
+      [cliPath, "new", "Question"],
+      context,
+    );
+    const session = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    expect(first.stdout.trim()).toBe("The answer.");
+    await exec(
+      process.execPath,
+      [cliPath, "continue", session, "Again"],
+      context,
+    );
+    expect(
+      (endpoint.requests[1]!.body.input as JsonObject[]).slice(1, 5),
+    ).toEqual(complete);
+  });
+
+  it("ends a stalled native stream as a timeout failure rather than cancellation", async () => {
+    const endpoint = await nativeEndpoint();
+    endpoint.setBehavior("hang");
+    const context = await environment(endpoint.url);
+    let stderr = "";
+    try {
+      await exec(process.execPath, [cliPath, "new", "Question"], {
+        ...context,
+        env: { ...context.env, GEMINI_IDLE_TIMEOUT_MS: "300" },
+      });
+    } catch (error) {
+      stderr = (error as { stderr: string }).stderr;
+    }
+    expect(stderr).toContain("idle for 300 ms");
+    expect(stderr).toContain("[stream]");
+    expect(endpoint.requests).toHaveLength(1);
+    const store = new SessionStore(context.data);
+    const session = (await store.listSessions())[0]!;
+    expect(session.status).toBe("failed");
+    expect((await store.readJournal(session.sessionId)).at(-1)).toMatchObject({
+      error: { category: "timeout", stage: "stream" },
+    });
+  });
+
+  it("prints structured live-smoke diagnostics without provider-echoed credentials", async () => {
+    const endpoint = await nativeEndpoint();
+    endpoint.setBehavior("fail");
+    const context = await environment(endpoint.url);
+    const script = fileURLToPath(
+      new URL("../../cli/dist/gemini-smoke.js", import.meta.url),
+    );
+    let stderr = "";
+    try {
+      await exec(process.execPath, [script], {
+        ...context,
+        env: { ...context.env, GEMINI_LIVE_TEST: "1" },
+      });
+    } catch (error) {
+      stderr = (error as { stderr: string }).stderr;
+    }
+    const diagnostic = JSON.parse(stderr) as JsonObject;
+    expect(diagnostic).toMatchObject({
+      event: "gemini.smoke.failed",
+      category: "rate_limit",
+      status: 429,
+      code: "RESOURCE_EXHAUSTED",
+      stage: "request",
+    });
+    expect(stderr).not.toContain("fixture-key");
+    expect(endpoint.requests).toHaveLength(1);
+    cleanup.push(() =>
+      rm(String(diagnostic.dataDirectory), { recursive: true, force: true }),
+    );
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "records local cancellation when the CLI receives SIGINT",
+    async () => {
+      const endpoint = await nativeEndpoint();
+      endpoint.setBehavior("hang");
+      const context = await environment(endpoint.url);
+      const child = spawn(process.execPath, [cliPath, "new", "Question"], {
+        cwd: context.cwd,
+        env: context.env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      cleanup.push(() => stop(child));
+      child.stdout.resume();
+      child.stderr.resume();
+      const exited = new Promise<void>((resolve, reject) => {
+        child.once("exit", () => resolve());
+        child.once("error", reject);
+      });
+      await endpoint.requestReceived;
+      child.kill("SIGINT");
+      await exited;
+      expect(
+        (await new SessionStore(context.data).listSessions())[0]?.status,
+      ).toBe("cancelled");
+    },
+  );
+
+  it("skips live smoke without an explicit opt-in even when a key is configured", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const script = fileURLToPath(
+      new URL("../../cli/dist/gemini-smoke.js", import.meta.url),
+    );
+    const result = await exec(process.execPath, [script], {
+      ...context,
+      env: { ...context.env, GEMINI_LIVE_TEST: "0" },
+    });
+    expect(result.stdout).toContain("skipped");
+    expect(endpoint.requests).toHaveLength(0);
+  });
+});
