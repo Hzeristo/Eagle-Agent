@@ -1,0 +1,20 @@
+{"event_type":"interaction.created","event_id":"url:start","interaction":{"id":"interaction-url","status":"in_progress"}}
+{"event_type":"step.start","event_id":"url:thought","index":0,"step":{"type":"thought","signature":"synthetic-url-thought-signature"}}
+{"event_type":"step.stop","event_id":"url:thought-stop","index":0}
+{"event_type":"step.start","event_id":"url:blocked-call","index":1,"step":{"type":"url_context_call","id":"url-1","arguments":{}}}
+{"event_type":"step.delta","event_id":"url:blocked-args","index":1,"delta":{"type":"url_context_call","arguments":{"urls":["https://example.com/blocked"]},"signature":"synthetic-url-call-1-signature"}}
+{"event_type":"step.stop","event_id":"url:blocked-call-stop","index":1}
+{"event_type":"step.start","event_id":"url:blocked-result","index":2,"step":{"type":"url_context_result","call_id":"url-1","result":[]}}
+{"event_type":"step.delta","event_id":"url:blocked-status","index":2,"delta":{"type":"url_context_result","result":[{"url":"https://example.com/blocked","status":"paywall"}],"is_error":true,"signature":"synthetic-url-result-1-signature"}}
+{"event_type":"step.stop","event_id":"url:blocked-result-stop","index":2}
+{"event_type":"step.start","event_id":"url:source-call","index":3,"step":{"type":"url_context_call","id":"url-2","arguments":{}}}
+{"event_type":"step.delta","event_id":"url:source-args","index":3,"delta":{"type":"url_context_call","arguments":{"urls":["https://example.com/source"]},"signature":"synthetic-url-call-2-signature"}}
+{"event_type":"step.stop","event_id":"url:source-call-stop","index":3}
+{"event_type":"step.start","event_id":"url:source-result","index":4,"step":{"type":"url_context_result","call_id":"url-2","result":[]}}
+{"event_type":"step.delta","event_id":"url:source-status","index":4,"delta":{"type":"url_context_result","result":[{"url":"https://example.com/source","status":"success"}],"is_error":false,"signature":"synthetic-url-result-2-signature","future_metadata":{"opaque":"preserve-verbatim"}}}
+{"event_type":"step.stop","event_id":"url:source-result-stop","index":4}
+{"event_type":"step.start","event_id":"url:text-start","index":5,"step":{"type":"model_output","content":[]}}
+{"event_type":"step.delta","event_id":"url:text","index":5,"delta":{"type":"text","text":"Read source."}}
+{"event_type":"step.delta","event_id":"url:citation","index":5,"delta":{"type":"text_annotation_delta","annotations":[{"type":"url_citation","url":"https://example.com/source","title":"Source","start_index":0,"end_index":12}]}}
+{"event_type":"step.stop","event_id":"url:text-stop","index":5}
+{"event_type":"interaction.completed","event_id":"url:end","interaction":{"id":"interaction-url","status":"completed","usage":{"total_tokens":40}}}

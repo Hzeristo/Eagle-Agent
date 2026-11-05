@@ -1,15 +1,12 @@
-import { createBackendRegistry } from "@mas-chat/backends";
-
 import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
 import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
-import { inspectOpenAIModels } from "@mas-chat/runtime-openai";
+import { createOpenAIBackend, inspectOpenAIModels } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 import {
   loadConfig,
-  requireApiKey,
   conversationPolicy,
   sessionBinding,
 } from "@mas-chat/config";
@@ -80,13 +77,13 @@ async function main(): Promise<void> {
   }
   const app = loadConfig();
   const config = app.providers.openai;
-  if (!config.apiKey) {
+  if (config.apiKeySource === "missing") {
     process.stdout.write(
       "OpenAI live smoke skipped: OPENAI_API_KEY is not configured.\n",
     );
     return;
   }
-  const apiKey = requireApiKey(config);
+  const apiKey = config.apiKey!;
   const prompt = process.argv.slice(2).join(" ").trim() || DEFAULT_PROMPT;
   writeStage("config", {
     envFileLoaded: app.envFileLoaded,
@@ -112,10 +109,10 @@ async function main(): Promise<void> {
   const releaseLease = await acquireDataDirectoryLease(app.dataDirectory);
   const store = new SessionStore(app.dataDirectory);
   try {
-    const registry = createBackendRegistry(store, app);
+    const backend = createOpenAIBackend({ ...config, apiKey }, { store });
     const service = new SessionService(
       store,
-      (binding) => registry.get(binding),
+      () => backend,
       conversationPolicy(app),
     );
     const sessionId = await service.createSession(

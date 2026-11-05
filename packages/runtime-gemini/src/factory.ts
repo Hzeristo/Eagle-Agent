@@ -1,4 +1,5 @@
 import type { RunBackend, RunStore } from "@mas-chat/protocol";
+import { createWebTools, type LocalWebTools, type WebToolsSettings } from "@mas-chat/web-tools";
 import { GeminiBackend } from "./backend.js";
 import {
   createGoogleInteractionsTransport,
@@ -7,6 +8,7 @@ import {
 import type { GeminiParameters, buildGeminiRequest } from "./request.js";
 
 export interface GeminiBackendConfig {
+  localWebTools?: WebToolsSettings;
   apiKey: string;
   baseURL: string;
   model: string;
@@ -15,8 +17,11 @@ export interface GeminiBackendConfig {
   maxOutputTokens?: number;
   idleTimeoutMs?: number;
   webSearch?: boolean;
+  codeExecution?: boolean;
+  urlContext?: boolean;
 }
 export interface GeminiBackendDependencies {
+  webTools?: LocalWebTools;
   store: RunStore;
   transport?: GeminiTransport;
   ids?: () => string;
@@ -40,8 +45,12 @@ export function createGeminiBackend(
       onRequest?.(structuredClone(request));
       return nativeTransport.create(request, signal);
     },
+    resume: (id, cursor, signal) => nativeTransport.resume(id, cursor, signal),
+    retrieve: (id, signal) => nativeTransport.retrieve(id, signal),
+    cancel: (id, signal) => nativeTransport.cancel(id, signal),
   };
   const parameters: GeminiParameters = {
+    ...(config.localWebTools ? { enableLocalWebTools: true } : {}),
     ...(config.thinkingLevel === undefined
       ? {}
       : { thinkingLevel: config.thinkingLevel }),
@@ -57,6 +66,14 @@ export function createGeminiBackend(
     ...(config.webSearch === undefined
       ? {}
       : { enableWebSearch: config.webSearch }),
+    ...(config.codeExecution === undefined
+      ? {}
+      : { enableCodeExecution: config.codeExecution }),
+    ...(config.urlContext === undefined
+      ? {}
+      : { enableUrlContext: config.urlContext }),
   };
-  return new GeminiBackend(store, transport, ids, parameters, config.model);
+  const webTools = config.localWebTools
+    ? dependencies.webTools ?? createWebTools(config.localWebTools) : undefined;
+  return new GeminiBackend(store, transport, ids, parameters, config.model, webTools);
 }

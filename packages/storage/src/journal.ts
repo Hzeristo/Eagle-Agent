@@ -9,7 +9,8 @@ import {
   type NativeItem,
   type ResponseEventRecord,
   type RunConfigurationSnapshot,
-  type RunStatus,
+  type RunSession,
+  type SessionCreatedRecord,
   type SessionForkMetadata,
   type SessionMetadata,
   type SessionBinding,
@@ -20,13 +21,17 @@ import {
   type TurnFailedRecord,
   type TurnInputRecord,
   type TurnOutputRecord,
+  type InteractionInputRecord,
+  type ToolResultRecord,
 } from "@mas-chat/protocol";
 
 import {
   InvalidSessionIdError,
-  JournalCorruptionError,
   SessionStateError,
 } from "./errors.js";
+
+import { parseJournal } from "./parse-journal.js";
+export { parseJournal } from "./parse-journal.js";
 
 const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -38,15 +43,6 @@ function assertSafeId(id: string): void {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function isTerminalStatus(status: RunStatus): status is TerminalStatus {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "incomplete" ||
-    status === "cancelled"
-  );
 }
 
 function isNotFound(error: unknown): boolean {
@@ -81,88 +77,32 @@ async function writeJsonAtomically(
   await rename(temporaryPath, filePath);
 }
 
-export function parseJournal(text: string): JournalRecord[] {
-  const hasCompleteLastLine = text.length === 0 || text.endsWith("\n");
-  const lines = text.split("\n");
-  const records: JournalRecord[] = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line === undefined || line.trim() === "") {
-      continue;
-    }
-
-    try {
-      const record = JSON.parse(line) as JournalRecord;
-      if (record.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
-        throw new SessionStateError(
-          "Unsupported journal format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
-        );
-      }
-      if (record.kind === "session.created") {
-        const binding = record.binding;
-        if (
-          !binding ||
-          typeof binding.model !== "string" ||
-          !binding.model.trim() ||
-          !(
-            (binding.provider === "openai" && binding.api === "responses") ||
-            (binding.provider === "gemini" && binding.api === "interactions")
-          )
-        ) {
-          throw new SessionStateError("Invalid persisted session binding");
-        }
-      }
-      records.push(record);
-    } catch (error) {
-      if (error instanceof SessionStateError) throw error;
-      const isTrailingPartialLine =
-        index === lines.length - 1 && !hasCompleteLastLine;
-      if (isTrailingPartialLine) {
-        break;
-      }
-      throw new JournalCorruptionError(index + 1, error);
-    }
-  }
-
-  return records;
-}
 
 function rebuildMetadata(
   sessionId: string,
   records: JournalRecord[],
-  fallback?: SessionMetadata,
 ): SessionMetadata {
-  const created = records.find((record) => record.kind === "session.created");
-  const createdAt = fallback?.createdAt ?? created?.at;
-  if (createdAt === undefined) {
-    throw new SessionStateError(`Session ${sessionId} has no creation record`);
-  }
+  const created = records[0] as SessionCreatedRecord;
+  const createdAt = created.at;
 
   let metadata: SessionMetadata = {
     schemaVersion: JOURNAL_SCHEMA_VERSION,
-    binding: created!.binding,
+    binding: created.binding,
     lastEventIndex: -1,
     sessionId,
     status: "idle",
     lastSequenceNumber: -1,
     createdAt,
     updatedAt: createdAt,
-    ...(created?.fork === undefined ? {} : { fork: created.fork }),
+    ...(created.fork === undefined ? {} : { fork: created.fork }),
   };
 
   for (const record of records) {
-    if (record.sessionId !== sessionId) {
-      throw new SessionStateError(
-        `Journal for ${sessionId} contains record for ${record.sessionId}`,
-      );
-    }
-
     switch (record.kind) {
       case "session.created":
         break;
       case "turn.input":
-        const { responseId: _previousResponseId, ...withoutResponseId } =
+        const { responseId: _previousResponseId, interactionIndex: _previousInteraction, ...withoutResponseId } =
           metadata;
         metadata = {
           ...withoutResponseId,
@@ -172,6 +112,15 @@ function rebuildMetadata(
           status: "queued",
           updatedAt: record.at,
         };
+        break;
+      case "interaction.input": {
+        const { responseId: _oldResponseId, ...stable } = metadata;
+        metadata = { ...stable, interactionIndex: record.interactionIndex,
+          lastEventIndex: record.eventIndex, status: "queued", updatedAt: record.at };
+        break;
+      }
+      case "tool.result":
+        metadata = { ...metadata, lastEventIndex: record.eventIndex, updatedAt: record.at };
         break;
       case "response.event":
         metadata = {
@@ -223,18 +172,15 @@ function rebuildMetadata(
     }
   }
 
-  return metadata;
+  return {
+    ...metadata,
+    updatedAt: metadata.updatedAt.localeCompare(createdAt) < 0
+      ? createdAt : metadata.updatedAt,
+  };
 }
 
-export interface RecordResponseEventResult {
-  duplicate: boolean;
-  metadata: SessionMetadata;
-}
-
-export interface StoredSessionSnapshot {
+export interface StoredSessionSnapshot extends RunSession {
   archived: boolean;
-  metadata: SessionMetadata;
-  records: JournalRecord[];
 }
 
 export type HistoricalJournalRecord = Exclude<
@@ -247,6 +193,9 @@ export class SessionStore {
   readonly sessionsDirectory: string;
   #formatReady: Promise<void> | undefined;
   readonly #locks = new Map<string, Promise<void>>();
+  // The data-directory lease gives this store sole ownership. Disk data enters
+  // once; subsequent writes extend the trusted snapshot after the journal fsync.
+  readonly #sessions = new Map<string, RunSession>();
 
   constructor(rootDirectory: string) {
     this.rootDirectory = path.resolve(rootDirectory);
@@ -288,6 +237,7 @@ export class SessionStore {
     };
 
     await appendAndSync(this.journalPath(sessionId), record);
+    this.#sessions.set(sessionId, { metadata, records: [record] });
     await writeJsonAtomically(this.metadataPath(sessionId), metadata);
     return metadata;
   }
@@ -313,19 +263,7 @@ export class SessionStore {
       },
       ...history.map((record) => ({ ...record, sessionId })),
     ];
-    const rebuilt = rebuildMetadata(sessionId, records);
-    const metadata: SessionMetadata = {
-      ...rebuilt,
-      createdAt: at,
-      updatedAt:
-        rebuilt.updatedAt.localeCompare(at) < 0 ? at : rebuilt.updatedAt,
-    };
-    if (metadata.activeTurnId !== undefined) {
-      throw new SessionStateError(
-        "Fork history must not contain an active turn",
-      );
-    }
-
+    const metadata = rebuildMetadata(sessionId, records);
     const directory = this.sessionDirectory(sessionId);
     await mkdir(this.sessionsDirectory, { recursive: true });
     await mkdir(directory);
@@ -339,12 +277,12 @@ export class SessionStore {
     } finally {
       await journal.close();
     }
+    this.#sessions.set(sessionId, { metadata, records });
     await writeJsonAtomically(this.metadataPath(sessionId), metadata);
     return metadata;
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (this.#archivedIds.has(sessionId)) return current;
@@ -370,7 +308,6 @@ export class SessionStore {
     lineage?: TurnLineage,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== undefined) {
@@ -390,7 +327,7 @@ export class SessionStore {
         configuration,
         ...(lineage === undefined ? {} : { lineage }),
       };
-      const { responseId: _previousResponseId, ...withoutResponseId } = current;
+      const { responseId: _previousResponseId, interactionIndex: _previousInteraction, ...withoutResponseId } = current;
       const metadata: SessionMetadata = {
         ...withoutResponseId,
         activeTurnId: turnId,
@@ -400,8 +337,49 @@ export class SessionStore {
         updatedAt: at,
       };
 
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      await this.appendRecord(sessionId, record, metadata);
+      return metadata;
+    });
+  }
+
+  async beginInteraction(
+    sessionId: string, turnId: string, interactionIndex: number,
+    outputOffset: number, items: NativeItem[], configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata> {
+    return this.withLock(sessionId, async () => {
+      const current = await this.loadMetadataUnlocked(sessionId);
+      if (current.activeTurnId !== turnId || interactionIndex !== (current.interactionIndex ?? 0) + 1)
+        throw new SessionStateError("Interaction continuation lost turn ownership");
+      const at = new Date().toISOString();
+      const eventIndex = current.lastEventIndex + 1;
+      const record: InteractionInputRecord = { schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "interaction.input", sessionId, turnId, at, interactionIndex,
+        outputOffset, items, configuration, eventIndex };
+      const { responseId: _oldResponseId, ...stable } = current;
+      const metadata: SessionMetadata = { ...stable, interactionIndex,
+        lastEventIndex: eventIndex, status: "queued", updatedAt: at };
+      await this.appendRecord(sessionId, record, metadata);
+      return metadata;
+    });
+  }
+
+  async recordToolResult(
+    sessionId: string, turnId: string, interactionIndex: number, callId: string, item: NativeItem,
+  ): Promise<SessionMetadata> {
+    return this.withLock(sessionId, async () => {
+      const snapshot = await this.readSessionUnlocked(sessionId);
+      const current = snapshot.metadata;
+      if (current.activeTurnId !== turnId || (current.interactionIndex ?? 0) !== interactionIndex)
+        throw new SessionStateError("Tool result lost turn ownership");
+      if (snapshot.records.some((record) => record.kind === "tool.result" &&
+        record.turnId === turnId && record.interactionIndex === interactionIndex && record.callId === callId))
+        return current;
+      const at = new Date().toISOString();
+      const eventIndex = current.lastEventIndex + 1;
+      const record: ToolResultRecord = { schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "tool.result", sessionId, turnId, interactionIndex, callId, item, at, eventIndex };
+      const metadata = { ...current, lastEventIndex: eventIndex, updatedAt: at };
+      await this.appendRecord(sessionId, record, metadata);
       return metadata;
     });
   }
@@ -413,8 +391,7 @@ export class SessionStore {
     event: JsonObject,
     checkpoint: EventCheckpoint,
     now = new Date(),
-  ): Promise<RecordResponseEventResult> {
-    assertSafeId(sessionId);
+  ): Promise<SessionMetadata> {
     const rawSequenceNumber = checkpoint.sequenceNumber;
     const unsequenced = rawSequenceNumber === undefined;
 
@@ -425,36 +402,11 @@ export class SessionStore {
           `Turn ${turnId} is not active for session ${sessionId}`,
         );
       }
-      if (
-        current.responseId !== undefined &&
-        responseId !== undefined &&
-        current.responseId !== responseId
-      ) {
-        throw new SessionStateError(
-          `Response ${responseId} does not match active response ${current.responseId}`,
-        );
-      }
-
+      if (checkpoint.interactionIndex !== undefined && checkpoint.interactionIndex !== (current.interactionIndex ?? 0))
+        throw new SessionStateError("Provider event lost interaction ownership");
       const sequence = unsequenced
         ? Math.max(current.lastSequenceNumber, 0)
         : (rawSequenceNumber as number);
-      if (!unsequenced && sequence <= current.lastSequenceNumber) {
-        return { duplicate: true, metadata: current };
-      }
-
-      if (checkpoint.providerEventId !== undefined) {
-        const records = await this.readJournalUnlocked(sessionId);
-        if (
-          records.some(
-            (record) =>
-              record.kind === "response.event" &&
-              record.turnId === turnId &&
-              record.providerEventId === checkpoint.providerEventId,
-          )
-        ) {
-          return { duplicate: true, metadata: current };
-        }
-      }
       const at = now.toISOString();
       const eventIndex = current.lastEventIndex + 1;
       const record: ResponseEventRecord = {
@@ -467,6 +419,10 @@ export class SessionStore {
         event,
         eventIndex,
         status: checkpoint.status,
+        ...(checkpoint.diagnostic ? { diagnostic: checkpoint.diagnostic } : {}),
+        ...(checkpoint.interactionIndex === undefined ? {} : { interactionIndex: checkpoint.interactionIndex }),
+        ...(checkpoint.reducedItems ? { reducedItems: checkpoint.reducedItems } : {}),
+        ...(checkpoint.rejected ? { rejected: true as const } : {}),
         ...(checkpoint.providerEventId === undefined
           ? {}
           : { providerEventId: checkpoint.providerEventId }),
@@ -482,9 +438,8 @@ export class SessionStore {
         updatedAt: at,
       };
 
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
-      return { duplicate: false, metadata };
+      await this.appendRecord(sessionId, record, metadata);
+      return metadata;
     });
   }
 
@@ -496,9 +451,8 @@ export class SessionStore {
     items: NativeItem[],
     response?: JsonObject,
     now = new Date(),
+    interactionIndex?: number,
   ): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
-
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== turnId) {
@@ -506,27 +460,8 @@ export class SessionStore {
           `Turn ${turnId} is not active for session ${sessionId}`,
         );
       }
-      if (
-        current.responseId !== undefined &&
-        responseId !== undefined &&
-        current.responseId !== responseId
-      ) {
-        throw new SessionStateError(
-          `Response ${responseId} does not match active response ${String(current.responseId)}`,
-        );
-      }
-      const confirmedCancellation =
-        status === "cancelled" &&
-        (current.status === "queued" || current.status === "in_progress");
-      if (
-        !confirmedCancellation &&
-        (!isTerminalStatus(current.status) || current.status !== status)
-      ) {
-        throw new SessionStateError(
-          `Cannot finalize ${turnId} as ${status} from state ${current.status}`,
-        );
-      }
-
+      if (interactionIndex !== undefined && interactionIndex !== (current.interactionIndex ?? 0))
+        throw new SessionStateError("Output commit lost interaction ownership");
       const at = now.toISOString();
       const record: TurnOutputRecord = {
         schemaVersion: JOURNAL_SCHEMA_VERSION,
@@ -549,14 +484,12 @@ export class SessionStore {
         updatedAt: at,
       };
 
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      await this.appendRecord(sessionId, record, metadata);
       return metadata;
     });
   }
 
   async stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== turnId) return current;
@@ -578,8 +511,7 @@ export class SessionStore {
         status: "cancelled",
         updatedAt: at,
       };
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      await this.appendRecord(sessionId, record, metadata);
       return metadata;
     });
   }
@@ -590,8 +522,6 @@ export class SessionStore {
     error: JsonObject,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
-
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== turnId) {
@@ -626,8 +556,7 @@ export class SessionStore {
         updatedAt: at,
       };
 
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      await this.appendRecord(sessionId, record, metadata);
       return metadata;
     });
   }
@@ -638,8 +567,6 @@ export class SessionStore {
     error: JsonObject,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
-
     return this.withLock(sessionId, async () => {
       const current = await this.loadMetadataUnlocked(sessionId);
       if (current.activeTurnId !== turnId) {
@@ -667,31 +594,35 @@ export class SessionStore {
         updatedAt: at,
       };
 
-      await appendAndSync(this.journalPath(sessionId), record);
-      await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      await this.appendRecord(sessionId, record, metadata);
       return metadata;
     });
   }
 
   async loadMetadata(sessionId: string): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
-    return this.withLock(sessionId, () => this.loadMetadataUnlocked(sessionId));
+    return this.withLock(sessionId, async () => {
+      const metadata = await this.loadMetadataUnlocked(sessionId);
+      // metadata.json is a disposable view, never another source of session data.
+      let persisted: string | undefined;
+      try {
+        persisted = await readFile(this.metadataPath(sessionId), "utf8");
+      } catch (error) {
+        if (!isNotFound(error)) throw error;
+      }
+      if (persisted !== `${JSON.stringify(metadata, null, 2)}\n`)
+        await writeJsonAtomically(this.metadataPath(sessionId), metadata);
+      return metadata;
+    });
   }
 
   async readJournal(sessionId: string): Promise<JournalRecord[]> {
-    assertSafeId(sessionId);
     return this.withLock(sessionId, () => this.readJournalUnlocked(sessionId));
   }
 
   async inspectSession(sessionId: string): Promise<StoredSessionSnapshot> {
-    assertSafeId(sessionId);
     return this.withLock(sessionId, async () => {
-      const records = await this.readJournalUnlocked(sessionId);
-      return {
-        archived: this.#archivedIds.has(sessionId),
-        metadata: rebuildMetadata(sessionId, records),
-        records,
-      };
+      const session = await this.readSessionUnlocked(sessionId);
+      return { ...session, archived: this.#archivedIds.has(sessionId) };
     });
   }
 
@@ -719,11 +650,13 @@ export class SessionStore {
     ];
     const sessions: StoredSessionSnapshot[] = [];
     for (const { entry, archived } of entries) {
-      if (!entry.isDirectory() || !SAFE_ID.test(entry.name)) {
-        continue;
-      }
+      if (!entry.isDirectory()) continue;
       if (archived) this.#archivedIds.add(entry.name);
-      sessions.push(await this.inspectSession(entry.name));
+      try {
+        sessions.push(await this.inspectSession(entry.name));
+      } catch (error) {
+        if (!(error instanceof InvalidSessionIdError)) throw error;
+      }
     }
     return sessions.sort((left, right) =>
       right.metadata.updatedAt.localeCompare(left.metadata.updatedAt),
@@ -751,32 +684,37 @@ export class SessionStore {
     return path.join(this.sessionDirectory(sessionId), "metadata.json");
   }
 
-  async loadMetadataUnlocked(sessionId: string): Promise<SessionMetadata> {
-    await this.locateSession(sessionId);
-    let persisted: SessionMetadata | undefined;
-    try {
-      persisted = JSON.parse(
-        await readFile(this.metadataPath(sessionId), "utf8"),
-      ) as SessionMetadata;
-    } catch (error) {
-      if (!isNotFound(error) && !(error instanceof SyntaxError)) {
-        throw error;
-      }
-    }
-
-    const records = await this.readJournalUnlocked(sessionId);
-    const rebuilt = rebuildMetadata(sessionId, records, persisted);
-    if (JSON.stringify(persisted) !== JSON.stringify(rebuilt)) {
-      await writeJsonAtomically(this.metadataPath(sessionId), rebuilt);
-    }
-    return rebuilt;
+  private async loadMetadataUnlocked(sessionId: string): Promise<SessionMetadata> {
+    return (await this.readSessionUnlocked(sessionId)).metadata;
   }
 
-  async readJournalUnlocked(sessionId: string): Promise<JournalRecord[]> {
+  private async readJournalUnlocked(sessionId: string): Promise<JournalRecord[]> {
+    return (await this.readSessionUnlocked(sessionId)).records;
+  }
+
+  private async readSessionUnlocked(sessionId: string): Promise<RunSession> {
+    const cached = this.#sessions.get(sessionId);
+    if (cached) return cached;
+    assertSafeId(sessionId);
     await this.ensureFormat();
     await this.locateSession(sessionId);
     const text = await readFile(this.journalPath(sessionId), "utf8");
-    return parseJournal(text);
+    const records = parseJournal(text, sessionId);
+    const session = { metadata: rebuildMetadata(sessionId, records), records };
+    this.#sessions.set(sessionId, session);
+    return session;
+  }
+
+  private async appendRecord(
+    sessionId: string,
+    record: JournalRecord,
+    metadata: SessionMetadata,
+  ): Promise<void> {
+    await appendAndSync(this.journalPath(sessionId), record);
+    const { records } = this.#sessions.get(sessionId)!;
+    // New arrays preserve earlier request snapshots while the journal advances.
+    this.#sessions.set(sessionId, { metadata, records: [...records, record] });
+    await writeJsonAtomically(this.metadataPath(sessionId), metadata);
   }
 
   private async locateSession(sessionId: string): Promise<void> {
@@ -826,14 +764,10 @@ export class SessionStore {
         if (isNotFound(error)) continue;
         throw error;
       }
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const text = await readFile(
-          path.join(directory, entry.name, "events.jsonl"),
-          "utf8",
+      if (entries.some((entry) => entry.isDirectory()))
+        throw new SessionStateError(
+          "Unmarked data directory; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
         );
-        parseJournal(text);
-      }
     }
     await mkdir(this.rootDirectory, { recursive: true });
     try {

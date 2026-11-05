@@ -20,6 +20,8 @@ The core must not automatically:
 
 Provider-hosted tools may be enabled explicitly per run. Local tools require a separate architecture decision and must remain opt-in.
 
+The 2026-10-29 local web-reader decision authorizes opt-in `GEMINI_LOCAL_WEB_TOOLS`: public HTTP(S) GET, immutable webpage snapshots, literal search and range reads of those snapshots. Keep it independent of provider SDKs. It does not authorize general filesystem or shell tools.
+
 ## Architecture rules
 
 - Use the official `openai` and `@google/genai` JavaScript SDKs directly. Do not introduce agent frameworks without an explicit decision record.
@@ -32,8 +34,9 @@ Provider-hosted tools may be enabled explicitly per run. Local tools require a s
 - Every Response request must use `store: false`. Do not use `previous_response_id` or Conversations as the source of cross-turn state; replay the complete locally persisted native item history instead.
 - Preserve every completed `response.output` item, including encrypted reasoning content and assistant phase values, before allowing the next turn.
 - For OpenAI, prefer background streaming. Foreground fallback is allowed only after an explicit HTTP 400 unsupported-`background` error and only when the global policy enables it; never fallback for authentication, rate-limit, model, or network failures.
-- Gemini uses foreground Interactions streaming with `store:false` and no `previous_interaction_id`. Persist complete native steps, including thought/tool signatures, then replay them unchanged. Do not flatten them into text or Responses items.
-- Gemini local abort stops the connection and records a local cancellation; do not claim server-confirmed cancellation, background recovery, or stopped billing.
+- New Gemini turns use background Interactions streaming with `store:true` and no `previous_interaction_id`. Local journals remain the source of cross-turn history. Persist complete native steps, including thought/tool signatures, then replay them unchanged. Existing foreground records remain readable.
+- A local-tool turn may span multiple Interactions. Persist tool results before continuation, scope provider IDs/cursors to each interaction, and keep one monotonically increasing local event index across the user turn. Never recreate a continuation whose task ID was lost; retain the unknown outcome for explicit local stop.
+- Persist Gemini task IDs and opaque event cursors before publication. Recover interrupted background reads using the same task, with output-only retrieval and idempotent cursor replay; never repeat create to recover a read failure. Keep unknown remote outcomes attachable/cancellable. Confirm background cancellation using the server endpoint; local abort alone does not confirm remote cancellation.
 - Journal the actual execution mode. Foreground runs are not attachable after disconnect and cannot use the server-side cancel endpoint; do not represent them as durable background runs.
 - Persist the provider response ID, raw event, application status, and local event index before publishing an event to the UI. Commit completed native output before publishing terminal completion.
 - Keep provider cursors separate from local event indices. Gemini event IDs are opaque strings; never treat them as OpenAI sequence numbers.
@@ -43,6 +46,7 @@ Provider-hosted tools may be enabled explicitly per run. Local tools require a s
 - Treat `response.completed`, `response.failed`, `response.incomplete`, and `response.cancelled` as distinct terminal outcomes.
 
 - Validate untrusted data at entry points (environment, HTTP/CLI, provider streams, and persisted journals). Internal typed modules trust each other's results; avoid rechecking bindings, inference settings, and already-reduced events in multiple layers.
+- Enforce at most one validation pass for each of these paths: configuration injection into a backend, a persisted session entering a client request, and a client result entering the journal. Reuse the loaded configuration and session snapshots; do not reread journals or rerun stream validators during projection or persistence. Keep lock-protected turn ownership checks, which govern concurrent writes rather than data shape.
 
 ## Verification
 

@@ -9,6 +9,7 @@
     "src/**/*.ts"
   ],
   "references": [
+    { "path": "../web-tools" },
     {
       "path": "../protocol"
     },

@@ -1,0 +1,9 @@
+{
+  "name": "@mas-chat/web-tools",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
+  "dependencies": { "@mas-chat/protocol": "workspace:*", "cheerio": "1.1.2", "undici": "7.30.1" }
+}

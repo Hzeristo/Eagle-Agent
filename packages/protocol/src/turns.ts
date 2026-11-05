@@ -7,6 +7,7 @@ export class TurnHistoryError extends Error {
   }
 }
 
+/** Projects a validated journal; this function does not validate records. */
 export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
   const turns: ResolvedTurn[] = [];
   const byId = new Map<string, ResolvedTurn>();
@@ -17,20 +18,10 @@ export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
       case "session.created":
         break;
       case "turn.input": {
-        if (byId.has(record.turnId)) {
-          throw new TurnHistoryError(
-            `Turn ${record.turnId} has duplicate input`,
-          );
-        }
         const parentTurnId =
           record.lineage === undefined
             ? latestCompletedTurnId
             : record.lineage.parentTurnId;
-        if (parentTurnId !== null && !byId.has(parentTurnId)) {
-          throw new TurnHistoryError(
-            `Turn ${record.turnId} references unknown parent ${parentTurnId}`,
-          );
-        }
         const turn: ResolvedTurn = {
           input: record,
           parentTurnId,
@@ -41,22 +32,17 @@ export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
         break;
       }
       case "response.event": {
-        const turn = byId.get(record.turnId);
-        if (turn === undefined) {
-          throw new TurnHistoryError(
-            `Response event references unknown turn ${record.turnId}`,
-          );
-        }
+        const turn = byId.get(record.turnId)!;
         turn.status = record.status;
         break;
       }
+      case "interaction.input":
+        byId.get(record.turnId)!.status = "queued";
+        break;
+      case "tool.result":
+        break;
       case "turn.output": {
-        const turn = byId.get(record.turnId);
-        if (turn === undefined) {
-          throw new TurnHistoryError(
-            `Output references unknown turn ${record.turnId}`,
-          );
-        }
+        const turn = byId.get(record.turnId)!;
         turn.output = record;
         turn.status = record.status;
         if (record.status === "completed") {
@@ -66,12 +52,7 @@ export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
       }
       case "turn.aborted":
       case "turn.failed": {
-        const turn = byId.get(record.turnId);
-        if (turn === undefined) {
-          throw new TurnHistoryError(
-            `Failure references unknown turn ${record.turnId}`,
-          );
-        }
+        const turn = byId.get(record.turnId)!;
         turn.failure = record;
         turn.status = "failed";
         break;
@@ -100,12 +81,9 @@ export function buildTurnPath(
 function turnPath(turns: ResolvedTurn[], headTurnId: string): ResolvedTurn[] {
   const byId = new Map(turns.map((turn) => [turn.input.turnId, turn]));
   const reversePath: ResolvedTurn[] = [];
-  if (!byId.has(headTurnId))
-    throw new TurnHistoryError(`Unknown turn ${headTurnId}`);
   let turnId: string | null = headTurnId;
 
-  // resolveTurns accepts only parents already present earlier in the journal.
-  // Ancestors therefore exist and cannot form a cycle.
+  // Storage has already checked references and parent ordering.
   while (turnId !== null) {
     const turn: ResolvedTurn = byId.get(turnId)!;
     reversePath.push(turn);
@@ -124,13 +102,8 @@ export function buildNativeHistory(
   let head = headTurnId;
   if (head === undefined) {
     const latest = turns.at(-1);
-    if (latest?.status === "queued" || latest?.status === "in_progress") {
-      throw new TurnHistoryError(
-        `Cannot build next-turn history while ${latest.input.turnId} is still active`,
-      );
-    }
     head =
-      latest?.status === "completed"
+      latest?.status === "completed" || latest?.status === "queued" || latest?.status === "in_progress"
         ? latest.input.turnId
         : (latest?.parentTurnId ?? null);
   }

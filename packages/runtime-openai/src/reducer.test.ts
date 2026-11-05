@@ -84,6 +84,14 @@ describe("response event reducer", () => {
     ).toThrow(ResponseSequenceError);
   });
 
+  it("rejects malformed native output at the provider boundary", () => {
+    expect(() => reduceResponseEvent(createResponseProjection(), {
+      type: "response.completed",
+      sequence_number: 0,
+      response: { id: "response", status: "completed", output: [null] },
+    })).toThrow("native objects");
+  });
+
   it("accepts an unsequenced lifecycle bootstrap without advancing the cursor", () => {
     const bootstrap = reduceResponseEvent(createResponseProjection(), {
       type: "response.created",

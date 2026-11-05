@@ -1,6 +1,6 @@
 import type { JsonObject } from "@mas-chat/protocol";
 
-export type GeminiFailureStage = "request" | "stream" | "persist";
+export type GeminiFailureStage = "request" | "stream" | "task" | "persist" | "tool";
 
 export class GeminiProtocolError extends Error {
   constructor(message: string) {
@@ -82,7 +82,7 @@ function providerFields(error: unknown): { status?: number; code?: string } {
       value >= 100 &&
       value <= 599,
   ) as number | undefined;
-  const code = [root.code, root.status, body.status, cause.code].find(
+  const code = [root.code, root.status, body.code, body.status, cause.code].find(
     (value) => typeof value === "string" && codes.has(value),
   ) as string | undefined;
   return {
@@ -127,7 +127,11 @@ export function geminiFailure(
     description = "Could not persist the Gemini turn";
   } else if (fields.status === 401 || fields.code === "UNAUTHENTICATED") {
     category = "authentication";
-    description = "Gemini API key was not accepted";
+    description = stage === "request"
+      ? "Gemini request authentication failed"
+      : stage === "task"
+        ? "Gemini task failed authentication after it was accepted; this does not establish an invalid API key"
+        : "Gemini authentication failed while reading an existing task; this does not establish an invalid API key";
   } else if (fields.status === 403 || fields.code === "PERMISSION_DENIED") {
     category = "permission";
     description = "Gemini project or model access was denied";
@@ -140,7 +144,7 @@ export function geminiFailure(
   } else if (fields.status === 400 || fields.code === "INVALID_ARGUMENT") {
     category = "request";
     description = "Gemini rejected the request parameters";
-  } else if (!fields.status && !(error instanceof GeminiProviderError)) {
+  } else if (!fields.status && !(error instanceof GeminiProviderError) && stage !== "task") {
     category = "network";
     description = "Gemini connection failed";
   }
@@ -156,5 +160,20 @@ export function geminiFailure(
     stage,
     ...fields,
     message: `${description} [${stage}${details ? `; ${details}` : ""}]`,
+  };
+}
+
+/** Native task errors are distinct from HTTP authentication of create/get. */
+export function geminiTaskFailure(response: JsonObject, taskId?: string): JsonObject | undefined {
+  if (response.status !== "failed") return undefined;
+  const errors = Array.isArray(response.errors) ? response.errors : [];
+  const error = errors.find((entry) => typeof entry === "object" && entry !== null);
+  const diagnostic = geminiFailure(new GeminiProviderError(error ?? {}), "task");
+  const code = String(diagnostic.code ?? "");
+  return { ...diagnostic,
+    source: "remote_task", taskAccepted: true,
+    ...(taskId ? { taskId } : {}),
+    ...(code === "UNAUTHENTICATED" ? { credentialValidity: "unknown" } : {}),
+    remoteStatus: "failed",
   };
 }

@@ -3,9 +3,21 @@ import {
   geminiFailure,
   GeminiIdleTimeoutError,
   GeminiProtocolError,
+  GeminiProviderError,
+  geminiTaskFailure,
 } from "./errors.js";
 
 describe("safe Gemini diagnostics", () => {
+  it("distinguishes request, read and accepted-task authentication errors without blaming the key", () => {
+    const error = new GeminiProviderError({ code: "UNAUTHENTICATED", message: "secret from upstream" });
+    expect(geminiFailure(error, "request")).toMatchObject({ category: "authentication", stage: "request", code: "UNAUTHENTICATED" });
+    expect(geminiFailure(error, "stream").message).toContain("reading an existing task");
+    const diagnostic = geminiTaskFailure({ status: "failed", errors: [{ code: "UNAUTHENTICATED", message: "secret from upstream" }] });
+    expect(diagnostic).toMatchObject({ category: "authentication", stage: "task", code: "UNAUTHENTICATED", source: "remote_task", taskAccepted: true, credentialValidity: "unknown" });
+    expect(diagnostic!.message).toContain("after it was accepted");
+    expect(JSON.stringify(diagnostic)).not.toContain("secret from upstream");
+    expect(geminiTaskFailure({ status: "completed" })).toBeUndefined();
+  });
   it.each([
     [401, "UNAUTHENTICATED", "authentication"],
     [403, "PERMISSION_DENIED", "permission"],

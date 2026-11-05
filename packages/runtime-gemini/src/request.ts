@@ -1,6 +1,8 @@
 import type { Interactions } from "@google/genai";
+import { webToolDefinitions } from "@mas-chat/web-tools";
 import {
   DEFAULT_DEVELOPER_PROMPT,
+  DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
   DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
   type BackendStartOptions,
   type NativeItem,
@@ -8,13 +10,17 @@ import {
 } from "@mas-chat/protocol";
 
 export interface GeminiParameters {
+  enableLocalWebTools?: boolean;
   thinkingLevel?: "low" | "medium" | "high";
   thinkingSummaries?: "auto" | "none";
   maxOutputTokens?: number;
   idleTimeoutMs?: number;
   enableWebSearch?: boolean;
+  enableCodeExecution?: boolean;
+  enableUrlContext?: boolean;
 }
-export interface GeminiRequestOptions extends BackendStartOptions {
+export interface GeminiRequestOptions extends Pick<BackendStartOptions,
+  "developerPrompt" | "sessionFollowingInstruction"> {
   model?: string;
   parameters?: GeminiParameters;
 }
@@ -50,29 +56,35 @@ export function buildGeminiRequest(
     input: [...history, ...input] as unknown as Interactions.Step[],
     ...(instructions ? { system_instruction: instructions } : {}),
     stream: true,
-    store: false,
-    background: false,
+    store: true,
+    background: true,
     generation_config: {
       thinking_level: level,
       thinking_summaries: summaries,
       max_output_tokens: maxTokens,
     },
-    tools:
-      parameters.enableWebSearch === false
-        ? []
-        : [{ type: "google_search" as const }],
+    tools: [
+      ...(parameters.enableLocalWebTools
+        ? webToolDefinitions.map((definition) => ({ ...definition, type: "function" as const })) : []),
+      ...(parameters.enableWebSearch === false
+        ? [] : [{ type: "google_search" as const }]),
+      ...(parameters.enableCodeExecution
+        ? [{ type: "code_execution" as const }] : []),
+      ...(parameters.enableUrlContext
+        ? [{ type: "url_context" as const }] : []),
+    ],
   } satisfies Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
 }
 
 export function snapshotGeminiRequest(
   request: ReturnType<typeof buildGeminiRequest>,
-  idleTimeoutMs = 300000,
+  idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
 ): RunConfigurationSnapshot {
   return {
     model: request.model,
-    background: false,
+    background: request.background,
     stream: true,
-    store: false,
+    store: request.store,
     api: "interactions",
     apiVersion: "v1beta",
     idleTimeoutMs,

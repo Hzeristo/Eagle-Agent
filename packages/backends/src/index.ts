@@ -43,6 +43,8 @@ export function createBackendRegistry(
 ) {
   const profiles = config.providers;
   const cached = new Map<string, RunBackend>();
+  let openai: (OpenAIConfig & { apiKey: string }) | undefined;
+  let gemini: (GeminiConfig & { apiKey: string }) | undefined;
   return {
     get(binding: SessionBinding): RunBackend {
       const key = JSON.stringify([
@@ -54,21 +56,15 @@ export function createBackendRegistry(
       if (existing) return existing;
       let backend: RunBackend;
       if (binding.provider === "openai") {
+        openai ??= { ...profiles.openai, apiKey: requireApiKey(profiles.openai) };
         backend = implementations.openai(
-          {
-            ...profiles.openai,
-            model: binding.model,
-            apiKey: requireApiKey(profiles.openai),
-          },
+          { ...openai, model: binding.model },
           { store },
         );
       } else {
+        gemini ??= { ...profiles.gemini, apiKey: requireApiKey(profiles.gemini) };
         backend = implementations.gemini(
-          {
-            ...profiles.gemini,
-            model: binding.model,
-            apiKey: requireApiKey(profiles.gemini),
-          },
+          { ...gemini, model: binding.model },
           { store },
         );
       }

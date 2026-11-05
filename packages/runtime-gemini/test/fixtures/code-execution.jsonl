@@ -1,0 +1,19 @@
+{"event_type":"interaction.created","event_id":"code:start","interaction":{"id":"interaction-code","status":"in_progress"}}
+{"event_type":"step.start","event_id":"code:thought","index":0,"step":{"type":"thought","signature":"synthetic-code-thought-signature"}}
+{"event_type":"step.stop","event_id":"code:thought-stop","index":0}
+{"event_type":"step.start","event_id":"code:first-call","index":1,"step":{"type":"code_execution_call","id":"code-1","arguments":{}}}
+{"event_type":"step.delta","event_id":"code:first-source","index":1,"delta":{"type":"code_execution_call","arguments":{"language":"python","code":"print(total)"},"signature":"synthetic-code-call-1-signature"}}
+{"event_type":"step.stop","event_id":"code:first-call-stop","index":1}
+{"event_type":"step.start","event_id":"code:first-result","index":2,"step":{"type":"code_execution_result","call_id":"code-1","result":""}}
+{"event_type":"step.delta","event_id":"code:first-error","index":2,"delta":{"type":"code_execution_result","result":"NameError: name 'total' is not defined\n","is_error":true,"signature":"synthetic-code-result-1-signature"}}
+{"event_type":"step.stop","event_id":"code:first-result-stop","index":2}
+{"event_type":"step.start","event_id":"code:second-call","index":3,"step":{"type":"code_execution_call","id":"code-2","arguments":{}}}
+{"event_type":"step.delta","event_id":"code:second-source","index":3,"delta":{"type":"code_execution_call","arguments":{"language":"python","code":"print(sum(range(1, 11)))"},"signature":"synthetic-code-call-2-signature"}}
+{"event_type":"step.stop","event_id":"code:second-call-stop","index":3}
+{"event_type":"step.start","event_id":"code:second-result","index":4,"step":{"type":"code_execution_result","call_id":"code-2","result":""}}
+{"event_type":"step.delta","event_id":"code:second-output","index":4,"delta":{"type":"code_execution_result","result":"55\n","is_error":false,"signature":"synthetic-code-result-2-signature"}}
+{"event_type":"step.stop","event_id":"code:second-result-stop","index":4}
+{"event_type":"step.start","event_id":"code:text-start","index":5,"step":{"type":"model_output","content":[]}}
+{"event_type":"step.delta","event_id":"code:text","index":5,"delta":{"type":"text","text":"55"}}
+{"event_type":"step.stop","event_id":"code:text-stop","index":5}
+{"event_type":"interaction.completed","event_id":"code:end","interaction":{"id":"interaction-code","status":"completed","usage":{"total_input_tokens":20,"total_output_tokens":20,"total_tokens":40}}}

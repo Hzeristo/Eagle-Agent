@@ -2,6 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as configBoundary from "@mas-chat/config";
 import { loadConfig, sessionBinding } from "@mas-chat/config";
 import type { BackendProvider, RunBackend } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
@@ -9,6 +10,7 @@ import { createBackendRegistry, type BackendFactories } from "./index.js";
 
 const directories: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     directories
       .splice(0)
@@ -38,6 +40,8 @@ function stub(provider: BackendProvider): RunBackend {
 describe("backend registry", () => {
   it("keeps separate cached instances for provider and model bindings", async () => {
     const cwd = await directory();
+    const load = vi.spyOn(configBoundary, "loadConfig");
+    const credentials = vi.spyOn(configBoundary, "requireApiKey");
     const config = loadConfig({
       cwd,
       env: { OPENAI_API_KEY: "fixture-a", GEMINI_API_KEY: "fixture-b" },
@@ -61,6 +65,9 @@ describe("backend registry", () => {
       model: "second-openai-model",
       apiKey: "fixture-a",
     });
+    registry.get({ ...b, model: "second-gemini-model" });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(credentials.mock.calls.map(([profile]) => profile.provider)).toEqual(["openai", "gemini"]);
     expect(gemini.mock.calls[0]?.[0]).toMatchObject({
       model: "gemini-4-argon",
       apiKey: "fixture-b",

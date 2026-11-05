@@ -25,6 +25,13 @@ afterEach(async () => {
 });
 
 describe("peer backend configuration", () => {
+  it("enables local web tools explicitly and resolves their snapshots within the chosen data directory", async () => {
+    const dir = await cwd();
+    expect(loadConfig({ cwd: dir, env: {} }).providers.gemini.localWebTools).toBeUndefined();
+    expect(loadConfig({ cwd: dir, env: { GEMINI_LOCAL_WEB_TOOLS: "true", MAS_CHAT_DATA_DIR: "state" } }).providers.gemini.localWebTools)
+      .toEqual({ directory: path.join(dir, "state", "web-documents") });
+    expect(() => loadConfig({ cwd: dir, env: { GEMINI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
+  });
   it("loads both providers without choosing a default or requiring credentials", async () => {
     const config = loadConfig({ cwd: await cwd(), env: {} });
     expect(config.selectedBackend).toBeUndefined();
@@ -39,6 +46,9 @@ describe("peer backend configuration", () => {
       api: "interactions",
       model: "gemini-4-argon",
       thinkingLevel: "medium",
+      codeExecution: false,
+      urlContext: false,
+      idleTimeoutMs: 1_800_000,
     });
     expect(config.providers.openai.apiKeySource).toBe("missing");
     expect(config.providers.gemini.apiKeySource).toBe("missing");
@@ -60,12 +70,17 @@ describe("peer backend configuration", () => {
           GEMINI_MODEL: "gemini-model",
           OPENAI_WEB_SEARCH: "false",
           GEMINI_WEB_SEARCH: "true",
+          GEMINI_CODE_EXECUTION: "true",
+          GEMINI_URL_CONTEXT: "true",
         },
       });
       expect(config.selectedBackend).toBe(provider);
       expect(sessionBinding(config).model).toBe(`${provider}-model`);
       expect(config.providers.openai.webSearch).toBe(false);
       expect(config.providers.gemini.webSearch).toBe(true);
+      expect(config.providers.gemini.codeExecution).toBe(true);
+      expect(config.providers.gemini.urlContext).toBe(true);
+      expect(config.providers.openai.codeInterpreter).toBe(false);
     },
   );
   it("honors .env precedence and explicit empty credentials independently for each peer", async () => {
@@ -102,7 +117,8 @@ describe("peer backend configuration", () => {
       { GEMINI_MAX_OUTPUT_TOKENS: "65537" },
       { GEMINI_IDLE_TIMEOUT_MS: "0" },
       { GEMINI_THINKING_SUMMARIES: "detailed" },
-      { GEMINI_CODE_EXECUTION: "true" },
+      { GEMINI_CODE_EXECUTION: "sometimes" },
+      { GEMINI_URL_CONTEXT: "sometimes" },
       { GEMINI_BASE_URL: "https://example.com?key=secret" },
       { OPENAI_WEB_SEARCH: "sometimes" },
       { MAS_CHAT_BACKEND: "automatic" },

@@ -11,11 +11,10 @@ import type {
   JsonValue,
   NormalizedEvent,
   OpenAINativeItem,
-  RunConfigurationSnapshot,
-  SessionMetadata,
-  TerminalStatus,
+  RunSession,
   TurnForkMetadata,
   TurnLineage,
+  TurnInputRecord,
 } from "@mas-chat/protocol";
 
 import {
@@ -24,7 +23,13 @@ import {
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import { buildReplayHistory, latestCompletedTurnId } from "./history.js";
-import { createResponseProjection, reduceResponseEvent } from "./reducer.js";
+import {
+  acceptCancellation,
+  createResponseProjection,
+  reduceResponseEvent,
+  replayResponseEvent,
+  type TerminalResponse,
+} from "./reducer.js";
 import {
   buildStatelessResponseRequest,
   snapshotRunConfiguration,
@@ -39,7 +44,7 @@ export interface StartRunOptions extends StatelessRequestOptions {
   /** `null` starts a new root branch; omitted continues the latest completed turn. */
   parentTurnId?: string | null;
   signal?: AbortSignal;
-  sessionId: string;
+  session: RunSession;
 }
 
 export type BackgroundFallbackPolicy = "never" | "on_unsupported";
@@ -53,37 +58,6 @@ function objectValue(value: JsonValue | undefined): JsonObject | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value
     : undefined;
-}
-
-function responseIdFromEvent(event: JsonObject): string | undefined {
-  if (typeof event.response_id === "string") {
-    return event.response_id;
-  }
-  const response = objectValue(event.response);
-  return typeof response?.id === "string" ? response.id : undefined;
-}
-
-function responseOutputFromEvent(event: JsonObject): OpenAINativeItem[] {
-  const response = objectValue(event.response);
-  const output = response?.output;
-  if (!Array.isArray(output)) {
-    return [];
-  }
-  return output.filter(
-    (item): item is OpenAINativeItem =>
-      typeof item === "object" && item !== null && !Array.isArray(item),
-  );
-}
-
-function responseOutput(response: JsonObject): OpenAINativeItem[] {
-  const output = response.output;
-  if (!Array.isArray(output)) {
-    return [];
-  }
-  return output.filter(
-    (item): item is OpenAINativeItem =>
-      typeof item === "object" && item !== null && !Array.isArray(item),
-  );
 }
 
 function errorRecord(error: unknown): JsonObject {
@@ -106,15 +80,6 @@ function errorRecord(error: unknown): JsonObject {
   return { name: "UnknownError", message: String(error) };
 }
 
-function isTerminalStatus(value: string): value is TerminalStatus {
-  return (
-    value === "completed" ||
-    value === "failed" ||
-    value === "incomplete" ||
-    value === "cancelled"
-  );
-}
-
 function nativeItems(items: ResponseInputItem[]): OpenAINativeItem[] {
   return items as unknown as OpenAINativeItem[];
 }
@@ -132,12 +97,10 @@ function isUnsupportedBackgroundError(error: unknown): boolean {
 
 function turnUsesBackground(records: JournalRecord[], turnId: string): boolean {
   const input = records.find(
-    (record) => record.kind === "turn.input" && record.turnId === turnId,
+    (record): record is TurnInputRecord =>
+      record.kind === "turn.input" && record.turnId === turnId,
   );
-  if (input === undefined || input.kind !== "turn.input") {
-    throw new Error(`Turn ${turnId} has no persisted request configuration`);
-  }
-  return input.configuration.background;
+  return input!.configuration.background;
 }
 
 export class RunController {
@@ -159,7 +122,8 @@ export class RunController {
     newItems: ResponseInputItem[],
     options: StartRunOptions,
   ): AsyncGenerator<NormalizedEvent> {
-    const records = await this.#store.readJournal(options.sessionId);
+    const { metadata, records } = options.session;
+    const { sessionId } = metadata;
     const parentTurnId =
       options.parentTurnId === undefined
         ? latestCompletedTurnId(records)
@@ -173,7 +137,7 @@ export class RunController {
     let prepared: PreparedTurn;
     try {
       prepared = await this.prepareTurn(
-        options.sessionId,
+        sessionId,
         history,
         newItems,
         options,
@@ -190,7 +154,7 @@ export class RunController {
         throw error;
       }
       prepared = await this.prepareTurn(
-        options.sessionId,
+        sessionId,
         history,
         newItems,
         options,
@@ -208,7 +172,7 @@ export class RunController {
     }
 
     yield* this.consume(
-      options.sessionId,
+      sessionId,
       prepared.turnId,
       prepared.stream,
       createResponseProjection(),
@@ -216,10 +180,11 @@ export class RunController {
   }
 
   async *attach(
-    sessionId: string,
+    session: RunSession,
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
-    const metadata = await this.#store.loadMetadata(sessionId);
+    const { metadata, records } = session;
+    const { sessionId } = metadata;
     if (
       metadata.activeTurnId === undefined ||
       metadata.responseId === undefined
@@ -227,29 +192,27 @@ export class RunController {
       throw new Error(`Session ${sessionId} has no resumable response`);
     }
 
-    const records = await this.#store.readJournal(sessionId);
     let projection = createResponseProjection();
-    let terminalEvent: JsonObject | undefined;
+    let terminal: TerminalResponse | undefined;
     for (const record of records) {
       if (
         record.kind === "response.event" &&
         record.turnId === metadata.activeTurnId
       ) {
-        projection = reduceResponseEvent(projection, record.event).state;
-        if (isTerminalStatus(projection.status)) {
-          terminalEvent = record.event;
-        }
+        const result = replayResponseEvent(projection, record);
+        projection = result.state;
+        terminal = result.terminal ?? terminal;
       }
     }
 
-    if (terminalEvent !== undefined && isTerminalStatus(projection.status)) {
+    if (terminal !== undefined) {
       await this.#store.recordTurnOutput(
         sessionId,
         metadata.activeTurnId,
         metadata.responseId,
-        projection.status,
-        responseOutputFromEvent(terminalEvent),
-        objectValue(terminalEvent.response),
+        terminal.status,
+        terminal.items,
+        terminal.response,
       );
       return;
     }
@@ -266,8 +229,9 @@ export class RunController {
     yield* this.consume(sessionId, metadata.activeTurnId, stream, projection);
   }
 
-  async cancel(sessionId: string): Promise<NormalizedEvent> {
-    const metadata = await this.#store.loadMetadata(sessionId);
+  async cancel(session: RunSession): Promise<NormalizedEvent> {
+    const { metadata, records } = session;
+    const { sessionId } = metadata;
     if (
       metadata.activeTurnId === undefined ||
       metadata.responseId === undefined
@@ -275,25 +239,19 @@ export class RunController {
       throw new Error(`Session ${sessionId} has no cancellable response`);
     }
 
-    const records = await this.#store.readJournal(sessionId);
     if (!turnUsesBackground(records, metadata.activeTurnId)) {
       throw new ForegroundResponseNotCancellableError(sessionId);
     }
 
     const response = await this.#transport.cancel(metadata.responseId);
-    const rawStatus = response.status;
-    if (typeof rawStatus !== "string" || !isTerminalStatus(rawStatus)) {
-      throw new Error(
-        `Cancel did not return a terminal response: ${String(rawStatus)}`,
-      );
-    }
+    const terminal = acceptCancellation(response, metadata.responseId);
 
     await this.#store.recordTurnOutput(
       sessionId,
       metadata.activeTurnId,
       metadata.responseId,
-      rawStatus,
-      responseOutput(response),
+      terminal.status,
+      terminal.items,
       response,
     );
 
@@ -303,7 +261,7 @@ export class RunController {
       sourceType: "response.cancel",
       responseId: metadata.responseId,
       sequenceNumber: metadata.lastSequenceNumber,
-      status: rawStatus,
+      status: terminal.status,
       ...(usage === undefined ? {} : { usage }),
     };
   }
@@ -319,35 +277,13 @@ export class RunController {
 
     try {
       for await (const event of stream) {
-        const type = event.type;
-        if (
-          typeof type === "string" &&
-          type !== "error" &&
-          !type.startsWith("response.")
-        ) {
-          continue;
-        }
-        if (type === "error" && event.sequence_number === undefined) {
-          const message =
-            typeof event.message === "string"
-              ? event.message
-              : "The response stream emitted an error event";
-          const streamError = new Error(`Response stream error: ${message}`);
-          streamError.name = "ResponseStreamError";
-          throw streamError;
-        }
         const result = reduceResponseEvent(projection, event);
         projection = result.state;
-        if (result.duplicate) {
+        if (result.duplicate || result.ignored) {
           continue;
         }
 
-        const responseId = projection.responseId ?? responseIdFromEvent(event);
-        if (responseId === undefined) {
-          throw new Error(
-            "Response stream emitted an event before response ID was known",
-          );
-        }
+        const responseId = projection.responseId!;
 
         const persisted = await this.#store.recordEvent(
           sessionId,
@@ -362,34 +298,25 @@ export class RunController {
           },
         );
 
-        if (isTerminalStatus(projection.status)) {
-          const response = objectValue(event.response);
+        if (result.terminal) {
           await this.#store.recordTurnOutput(
             sessionId,
             turnId,
             responseId,
-            projection.status,
-            responseOutputFromEvent(event),
-            response,
+            result.terminal.status,
+            result.terminal.items,
+            result.terminal.response,
           );
           sawTerminal = true;
         }
 
-        if (event.type === "error") {
-          const message =
-            typeof event.message === "string"
-              ? event.message
-              : "The response stream emitted an error event";
-          const streamError = new Error(`Response stream error: ${message}`);
-          streamError.name = "ResponseStreamError";
-          throw streamError;
-        }
+        if (result.error) throw result.error;
 
         for (const normalized of result.normalized) {
           yield {
             ...normalized,
             provider: "openai",
-            eventIndex: persisted.metadata.lastEventIndex,
+            eventIndex: persisted.lastEventIndex,
           };
         }
 

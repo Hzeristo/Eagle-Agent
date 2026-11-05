@@ -3,6 +3,8 @@ import type {
   JsonObject,
   JsonValue,
   NormalizedEvent,
+  NativeItem,
+  ResponseEventRecord,
   ReasoningProjection,
   ResponseProjection,
   RunStatus,
@@ -14,10 +16,63 @@ import { ResponseIdentityError, ResponseSequenceError } from "./errors.js";
 
 export interface ReduceResult {
   duplicate: boolean;
+  ignored?: boolean;
+  error?: Error;
+  terminal?: TerminalResponse;
   normalized: NormalizedEvent[];
   state: ResponseProjection;
   /** True when the provider event was handled without advancing its cursor. */
   unsequenced?: boolean;
+}
+
+export interface TerminalResponse {
+  status: TerminalStatus;
+  items: NativeItem[];
+  response?: JsonObject;
+}
+
+function terminalResponse(
+  status: TerminalStatus,
+  response?: JsonObject,
+): TerminalResponse {
+  const output = response?.output ?? [];
+  if (
+    !Array.isArray(output) ||
+    output.some((item) => objectValue(item) === undefined)
+  ) {
+    throw new Error("Response terminal output must contain native objects");
+  }
+  return {
+    status,
+    items: output as NativeItem[],
+    ...(response === undefined ? {} : { response }),
+  };
+}
+
+/** Cancellation is a separate external response, accepted here just like SSE. */
+export function acceptCancellation(
+  response: JsonObject,
+  responseId: string,
+): TerminalResponse {
+  if (typeof response.id === "string" && response.id !== responseId)
+    throw new ResponseIdentityError(responseId, response.id);
+  const status = response.status;
+  if (
+    status !== "completed" && status !== "failed" &&
+    status !== "incomplete" && status !== "cancelled"
+  ) {
+    throw new Error(`Cancel did not return a terminal response: ${String(status)}`);
+  }
+  return terminalResponse(status, response);
+}
+
+function streamError(event: JsonObject): Error {
+  const message = typeof event.message === "string"
+    ? event.message
+    : "The response stream emitted an error event";
+  const error = new Error(`Response stream error: ${message}`);
+  error.name = "ResponseStreamError";
+  return error;
 }
 
 function objectValue(value: JsonValue | undefined): JsonObject | undefined {
@@ -167,6 +222,10 @@ export function reduceResponseEvent(
   event: JsonObject,
 ): ReduceResult {
   const type = stringValue(event.type) ?? "unknown";
+  if (type !== "unknown" && type !== "error" && !type.startsWith("response."))
+    return { state, normalized: [], duplicate: false, ignored: true };
+  if (type === "error" && event.sequence_number === undefined)
+    throw streamError(event);
   const sequenceNumber = numberValue(event.sequence_number);
   const unsequenced =
     sequenceNumber === undefined && canHandleWithoutCursor(type);
@@ -192,13 +251,49 @@ export function reduceResponseEvent(
     throw new ResponseIdentityError(state.responseId, incomingResponseId);
   }
 
+  const responseId = incomingResponseId ?? state.responseId;
+  if (responseId === undefined)
+    throw new Error("Response stream emitted an event before response ID was known");
+  const terminalStatus = statusFromTerminalType(type);
+  const terminal = terminalStatus === undefined
+    ? undefined
+    : terminalResponse(terminalStatus, objectValue(event.response));
+  return applyResponseEvent(state, event, type, sequenceNumber, responseId, terminal);
+}
+
+/** Rebuild projections from accepted journal events without validating them again. */
+export function replayResponseEvent(
+  state: ResponseProjection,
+  record: ResponseEventRecord,
+): ReduceResult {
+  const event = record.event;
+  const type = stringValue(event.type) ?? "unknown";
+  const sequenceNumber = record.unsequenced ? undefined : record.sequenceNumber;
+  const responseId = record.responseId ?? state.responseId;
+  const status = statusFromTerminalType(type);
+  const response = objectValue(event.response);
+  const terminal: TerminalResponse | undefined = status === undefined
+    ? undefined
+    : {
+        status,
+        items: (response?.output ?? []) as NativeItem[],
+        ...(response === undefined ? {} : { response }),
+      };
+  return applyResponseEvent(state, event, type, sequenceNumber, responseId, terminal);
+}
+
+function applyResponseEvent(
+  state: ResponseProjection,
+  event: JsonObject,
+  type: string,
+  sequenceNumber: number | undefined,
+  responseId: string | undefined,
+  terminal: TerminalResponse | undefined,
+): ReduceResult {
+  const unsequenced = sequenceNumber === undefined;
   const next = cloneProjection(state);
-  if (sequenceNumber !== undefined) {
-    next.lastSequenceNumber = sequenceNumber;
-  }
-  if (incomingResponseId !== undefined) {
-    next.responseId = incomingResponseId;
-  }
+  if (sequenceNumber !== undefined) next.lastSequenceNumber = sequenceNumber;
+  if (responseId !== undefined) next.responseId = responseId;
   const base = {
     sequenceNumber: sequenceNumber ?? Math.max(state.lastSequenceNumber, 0),
     sourceType: type,
@@ -402,6 +497,8 @@ export function reduceResponseEvent(
     state: next,
     normalized,
     duplicate: false,
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(type === "error" ? { error: streamError(event) } : {}),
     ...(unsequenced ? { unsequenced: true } : {}),
   };
 }

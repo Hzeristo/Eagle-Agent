@@ -9,7 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { JsonObject, RunConfigurationSnapshot } from "@mas-chat/protocol";
 
@@ -18,6 +18,8 @@ import {
   SessionStore,
   type HistoricalJournalRecord,
 } from "./journal.js";
+
+import * as journalBoundary from "./parse-journal.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -40,6 +42,7 @@ const configuration: RunConfigurationSnapshot = {
 };
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -48,6 +51,79 @@ afterEach(async () => {
 });
 
 describe("session journal", () => {
+  it.each([
+    { provider: "gemini", api: "interactions", background: false, store: false, accepted: true },
+    { provider: "gemini", api: "interactions", background: true, store: true, accepted: true },
+    { provider: "openai", api: "responses", background: true, store: true, accepted: false },
+  ] as const)("reads $provider background=$background store=$store at its journal boundary", async (mode) => {
+    const store = await temporaryStore();
+    const binding = mode.provider === "gemini"
+      ? { provider: "gemini", api: "interactions", model: "gemini-4-argon" } as const
+      : { provider: "openai", api: "responses", model: "gpt-6-astra" } as const;
+    await store.createSession("session", binding);
+    await store.beginTurn("session", "turn", [], { ...configuration, background: mode.background, store: mode.store });
+    const reopening = new SessionStore(store.rootDirectory).inspectSession("session");
+    if (mode.accepted) await expect(reopening).resolves.toMatchObject({ metadata: { activeTurnId: "turn" } });
+    else await expect(reopening).rejects.toThrow("request configuration");
+  });
+
+  it("validates a loaded session once across repeated reads and streaming writes", async () => {
+    const original = await temporaryStore();
+    await original.createSession("once", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    const parse = vi.spyOn(journalBoundary, "parseJournal");
+    const store = new SessionStore(original.rootDirectory);
+    const initial = await store.inspectSession("once");
+    await store.readJournal("once");
+    await store.loadMetadata("once");
+    await store.listSessionSnapshots();
+    await store.beginTurn("once", "turn", [{ role: "user", content: "Hello" }], configuration);
+    await recordOpenAIEvent(store, "once", "turn", "response", {
+      type: "response.completed", sequence_number: 0,
+      response: { id: "response", status: "completed", output: [] },
+    });
+    await store.recordTurnOutput("once", "turn", "response", "completed", []);
+    const final = await store.inspectSession("once");
+    expect(parse).toHaveBeenCalledTimes(1);
+    expect(initial.records).toHaveLength(1);
+    expect(final.records).toHaveLength(4);
+    expect(final.metadata.status).toBe("completed");
+  });
+
+  it("rejects a stale turn's writes after a new turn takes ownership", async () => {
+    const store = await temporaryStore();
+    await store.createSession("session", {
+      provider: "openai", api: "responses", model: "gpt-6-astra",
+    });
+    await store.beginTurn("session", "old", [], configuration);
+    await store.stopTurn("session", "old");
+    await store.beginTurn("session", "new", [], configuration);
+    const before = await store.readJournal("session");
+    await expect(store.recordEvent("session", "old", "response", {}, {
+      status: "completed", sequenceNumber: 1,
+    })).rejects.toThrow("not active");
+    await expect(store.recordTurnOutput("session", "old", "response", "completed", []))
+      .rejects.toThrow("not active");
+    expect(await store.readJournal("session")).toBe(before);
+    expect((await store.loadMetadata("session")).activeTurnId).toBe("new");
+  });
+
+  it("rejects broken record references at the disk boundary", async () => {
+    const original = await temporaryStore();
+    await original.createSession("session", {
+      provider: "openai", api: "responses", model: "gpt-6-astra",
+    });
+    await original.beginTurn("session", "turn", [], configuration);
+    const text = await readFile(original.journalPath("session"), "utf8");
+    const records = text.trim().split("\n");
+    const input = JSON.parse(records[1]!) as JsonObject;
+    expect(() => parseJournal(text + records[1] + "\n", "session"))
+      .toThrow("duplicate input");
+    input.lineage = { parentTurnId: "missing" };
+    expect(() => parseJournal(records[0] + "\n" + JSON.stringify(input) + "\n", "session"))
+      .toThrow("unknown parent");
+    expect(() => parseJournal(text, "another-session")).toThrow("contains record");
+  });
+
   it("moves an idle session into the archive directory", async () => {
     const store = await temporaryStore();
     await store.createSession("to-archive", {
@@ -120,7 +196,7 @@ describe("session journal", () => {
     expect(await readFile(metadataPath, "utf8")).toBe(staleText);
   });
 
-  it("flushes events before advancing the cursor and ignores duplicate delivery", async () => {
+  it("flushes accepted events before advancing the cursor", async () => {
     const store = await temporaryStore();
     await store.createSession(
       "session-1",
@@ -154,15 +230,6 @@ describe("session journal", () => {
 
     await recordOpenAIEvent(store, "session-1", "turn-1", "resp-1", events[0]!);
     await recordOpenAIEvent(store, "session-1", "turn-1", "resp-1", events[1]!);
-    const duplicate = await recordOpenAIEvent(
-      store,
-      "session-1",
-      "turn-1",
-      "resp-1",
-      events[1]!,
-    );
-    expect(duplicate.duplicate).toBe(true);
-
     await recordOpenAIEvent(store, "session-1", "turn-1", "resp-1", {
       type: "response.output_text.delta",
       sequence_number: 3,
@@ -231,8 +298,7 @@ describe("session journal", () => {
       },
     );
 
-    expect(result.duplicate).toBe(false);
-    expect(result.metadata).toMatchObject({
+    expect(result).toMatchObject({
       responseId: "resp-1",
       lastSequenceNumber: -1,
       status: "queued",
@@ -280,22 +346,7 @@ describe("session journal", () => {
       content_index: 0,
       delta: "Hello",
     };
-    const first = await recordOpenAIEvent(
-      reopened,
-      "session-1",
-      "turn-1",
-      "resp-1",
-      event,
-    );
-    const duplicate = await recordOpenAIEvent(
-      reopened,
-      "session-1",
-      "turn-1",
-      "resp-1",
-      event,
-    );
-    expect(first.duplicate).toBe(false);
-    expect(duplicate.duplicate).toBe(true);
+    await recordOpenAIEvent(reopened, "session-1", "turn-1", "resp-1", event);
     expect((await reopened.loadMetadata("session-1")).lastSequenceNumber).toBe(
       0,
     );
@@ -338,7 +389,7 @@ describe("session journal", () => {
       },
     );
 
-    expect(result.metadata.lastSequenceNumber).toBe(0);
+    expect(result.lastSequenceNumber).toBe(0);
     expect(await store.readJournal("session-1")).toContainEqual(
       expect.objectContaining({
         kind: "response.event",
@@ -391,6 +442,8 @@ describe("session journal", () => {
       fork: { sourceSessionId: "source", sourceTurnId: "turn-1" },
     });
     expect(snapshot.metadata.activeTurnId).toBeUndefined();
+    expect(await new SessionStore(store.rootDirectory).inspectSession("forked"))
+      .toEqual(snapshot);
     expect(snapshot.records.map((record) => record.sessionId)).toEqual([
       "forked",
       "forked",
@@ -460,7 +513,7 @@ describe("session journal", () => {
       model: "gpt-6-astra",
     });
     await appendFile(store.journalPath("session-torn"), '{"kind":', "utf8");
-    expect(await store.readJournal("session-torn")).toHaveLength(1);
+    expect(await new SessionStore(store.rootDirectory).readJournal("session-torn")).toHaveLength(1);
   });
 });
 

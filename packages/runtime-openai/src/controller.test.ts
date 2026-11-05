@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   ResponseCreateParamsStreaming,
@@ -16,6 +16,9 @@ import type {
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 
+import * as streamBoundary from "./reducer.js";
+import { projectOpenAITurn } from "./backend.js";
+import { resolveTurns } from "@mas-chat/protocol";
 import { RunController } from "./controller.js";
 import {
   ForegroundResponseNotCancellableError,
@@ -133,6 +136,7 @@ class FakeTransport implements ResponsesTransport {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true }),
@@ -141,6 +145,20 @@ afterEach(async () => {
 });
 
 describe("RunController", () => {
+  it("accepts each provider event once even while projecting and persisting every update", async () => {
+    const fixture = await loadFixture();
+    const accept = vi.spyOn(streamBoundary, "reduceResponseEvent");
+    const store = await temporaryStore();
+    const controller = new RunController(store, new FakeTransport({ createEvents: fixture }));
+    for await (const _event of controller.start(
+      [{ role: "user", content: "Question" }], { session: await store.inspectSession("session-1") },
+    )) {
+      const snapshot = await store.inspectSession("session-1");
+      projectOpenAITurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
+    }
+    expect(accept.mock.calls.map(([, event]) => event)).toEqual(fixture);
+  });
+
   it("ignores unsequenced Codex sideband events before and during a response", async () => {
     const store = await temporaryStore();
     const rateLimits = {
@@ -178,7 +196,7 @@ describe("RunController", () => {
     const events = await collect(
       controller.start(
         [{ role: "user", content: "Question" }] as ResponseInputItem[],
-        { sessionId: "session-1" },
+        { session: await store.inspectSession("session-1") },
       ),
     );
 
@@ -226,7 +244,7 @@ describe("RunController", () => {
     const events = await collect(
       controller.start(
         [{ role: "user", content: "Question" }] as ResponseInputItem[],
-        { sessionId: "session-1" },
+        { session: await store.inspectSession("session-1") },
       ),
     );
 
@@ -271,7 +289,7 @@ describe("RunController", () => {
     const events = await collect(
       controller.start(
         [{ role: "user", content: "Question" }] as ResponseInputItem[],
-        { sessionId: "session-1" },
+        { session: await store.inspectSession("session-1") },
       ),
     );
 
@@ -331,8 +349,10 @@ describe("RunController", () => {
       },
     ] });
     const reopened = new SessionStore(store.rootDirectory);
-    const normalized = await collect(new RunController(reopened, transport).attach("session-1"));
+    const accept = vi.spyOn(streamBoundary, "reduceResponseEvent");
+    const normalized = await collect(new RunController(reopened, transport).attach(await reopened.inspectSession("session-1")));
 
+    expect(accept.mock.calls.map(([, event]) => event)).toEqual(transport.resumeEvents);
     expect(transport.resumeCalls).toEqual([{ responseId: "resp-bootstrap", startingAfter: -1 }]);
     expect(normalized.filter((event) => event.kind === "assistant_text"))
       .toEqual([expect.objectContaining({ sequenceNumber: 0, delta: "Recovered" })]);
@@ -361,7 +381,7 @@ describe("RunController", () => {
       collect(
         controller.start(
           [{ role: "user", content: "Question" }] as ResponseInputItem[],
-          { sessionId: "session-1" },
+          { session: await store.inspectSession("session-1") },
         ),
       ),
     ).rejects.toMatchObject({
@@ -387,7 +407,7 @@ describe("RunController", () => {
       collect(
         controller.start(
           [{ role: "user", content: "Question" }] as ResponseInputItem[],
-          { sessionId: "session-1" },
+          { session: await store.inspectSession("session-1") },
         ),
       ),
     ).rejects.toMatchObject({ name: "ResponseSequenceError" });
@@ -412,7 +432,7 @@ describe("RunController", () => {
     ] as ResponseInputItem[];
     const normalized: NormalizedEvent[] = [];
 
-    for await (const event of controller.start(input, { sessionId: "session-1" })) {
+    for await (const event of controller.start(input, { session: await store.inspectSession("session-1") })) {
       const metadata = await store.loadMetadata("session-1");
       expect(metadata.lastSequenceNumber).toBeGreaterThanOrEqual(
         event.sequenceNumber,
@@ -462,7 +482,6 @@ describe("RunController", () => {
       () => turnIds.shift()!,
     );
     const options = {
-      sessionId: "session-1",
       developerPrompt: "Base behavior",
       sessionFollowingInstruction: "Follow the established thread",
     } as const;
@@ -470,13 +489,13 @@ describe("RunController", () => {
     await collect(
       controller.start(
         [{ role: "user", content: "First" }] as ResponseInputItem[],
-        options,
+        { ...options, session: await store.inspectSession("session-1") },
       ),
     );
     await collect(
       controller.start(
         [{ role: "user", content: "Second" }] as ResponseInputItem[],
-        options,
+        { ...options, session: await store.inspectSession("session-1") },
       ),
     );
 
@@ -515,7 +534,7 @@ describe("RunController", () => {
     const input = [{ role: "user", content: "Question" }] as ResponseInputItem[];
 
     await expect(
-      collect(controller.start(input, { sessionId: "session-1" })),
+      collect(controller.start(input, { session: await store.inspectSession("session-1") })),
     ).rejects.toBeInstanceOf(StreamEndedWithoutTerminalError);
 
     const interrupted = await store.loadMetadata("session-1");
@@ -540,7 +559,7 @@ describe("RunController", () => {
     const input = [{ role: "user", content: "Never sent" }] as ResponseInputItem[];
 
     await expect(
-      collect(controller.start(input, { sessionId: "session-1" })),
+      collect(controller.start(input, { session: await store.inspectSession("session-1") })),
     ).rejects.toThrow("offline fixture failure");
 
     const metadata = await store.loadMetadata("session-1");
@@ -565,7 +584,7 @@ describe("RunController", () => {
 
     const normalized = await collect(
       controller.start(input, {
-        sessionId: "session-1",
+        session: await store.inspectSession("session-1"),
         backgroundFallback: "on_unsupported",
       }),
     );
@@ -621,7 +640,7 @@ describe("RunController", () => {
     await expect(
       collect(
         controller.start(input, {
-          sessionId: "session-1",
+          session: await store.inspectSession("session-1"),
           backgroundFallback: "on_unsupported",
         }),
       ),
@@ -647,7 +666,7 @@ describe("RunController", () => {
     await expect(
       collect(
         controller.start(input, {
-          sessionId: "session-1",
+          session: await store.inspectSession("session-1"),
           backgroundFallback: "on_unsupported",
         }),
       ),
@@ -700,10 +719,10 @@ describe("RunController", () => {
     );
     const controller = new RunController(store, new FakeTransport({}));
 
-    await expect(collect(controller.attach("session-1"))).rejects.toBeInstanceOf(
+    await expect(collect(controller.attach(await store.inspectSession("session-1")))).rejects.toBeInstanceOf(
       ForegroundResponseNotResumableError,
     );
-    await expect(controller.cancel("session-1")).rejects.toBeInstanceOf(
+    await expect(controller.cancel(await store.inspectSession("session-1"))).rejects.toBeInstanceOf(
       ForegroundResponseNotCancellableError,
     );
   });
@@ -728,7 +747,7 @@ describe("RunController", () => {
       collect(
         controller.start(
           [{ role: "user", content: "Question" }] as ResponseInputItem[],
-          { sessionId: "session-1" },
+          { session: await store.inspectSession("session-1") },
         ),
       ),
     ).rejects.toMatchObject({ status: 429 });
@@ -761,7 +780,7 @@ describe("RunController", () => {
       collect(
         controller.start(
           [{ role: "user", content: "Question" }] as ResponseInputItem[],
-          { sessionId: "session-1" },
+          { session: await store.inspectSession("session-1") },
         ),
       ),
     ).rejects.toThrow("socket closed during stream");
@@ -800,7 +819,7 @@ describe("RunController", () => {
       collect(
         controller.start(
           [{ role: "user", content: "Question" }] as ResponseInputItem[],
-          { sessionId: "session-1" },
+          { session: await store.inspectSession("session-1") },
         ),
       ),
     ).rejects.toMatchObject({
@@ -819,6 +838,7 @@ describe("RunController", () => {
   });
 
   it("records cancellation as a terminal snapshot without inventing an SSE cursor", async () => {
+    const accept = vi.spyOn(streamBoundary, "acceptCancellation");
     const store = await temporaryStore();
     const transport = new FakeTransport({
       createEvents: [
@@ -829,16 +849,18 @@ describe("RunController", () => {
         },
       ],
     });
+    transport.cancelResponse = { id: "resp_cancel", status: "cancelled", output: [] };
     const controller = new RunController(store, transport, () => "turn-cancel");
     const input = [{ role: "user", content: "Long task" }] as ResponseInputItem[];
 
-    const stream = controller.start(input, { sessionId: "session-1" });
+    const stream = controller.start(input, { session: await store.inspectSession("session-1") });
     const first = await stream.next();
     expect(first.value).toMatchObject({ kind: "lifecycle", status: "queued" });
     const before = await store.loadMetadata("session-1");
     expect(before.lastSequenceNumber).toBe(0);
 
-    const terminal = await controller.cancel("session-1");
+    const terminal = await controller.cancel(await store.inspectSession("session-1"));
+    expect(accept).toHaveBeenCalledTimes(1);
     expect(terminal).toMatchObject({
       kind: "terminal",
       sourceType: "response.cancel",

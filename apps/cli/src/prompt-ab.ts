@@ -13,7 +13,6 @@ import type {
 } from "@mas-chat/protocol";
 import {
   loadConfig,
-  requireApiKey,
   conversationPolicy,
   sessionBinding,
 } from "@mas-chat/config";
@@ -96,7 +95,6 @@ async function main(): Promise<void> {
   }
   const app = loadConfig();
   const config = app.providers.openai;
-  requireApiKey(config);
   const store = new SessionStore(app.dataDirectory);
   const registry = createBackendRegistry(store, app);
   const { developerPrompt: _configuredPrompt, ...sharedOptions } =

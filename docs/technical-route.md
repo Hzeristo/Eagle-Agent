@@ -3,7 +3,51 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-10-29（配置并列化、SDK 工厂封装与旧装配入口清理）
+最近更新：2026-10-29（显式本地网页工具、Interaction 续轮与错误诊断）
+
+### 2026-10-29：显式本地网页读取与 Gemini 函数续轮
+
+用户明确授权增加本地工具。新增独立 `@mas-chat/web-tools`，只实现公共 HTTP(S) GET、不可变网页快照、字面搜索和分段读取；通过 `GEMINI_LOCAL_WEB_TOOLS` 显式启用，默认关闭。供应商工厂持有工具实例，工具包不依赖 SDK、CLI、Web UI 或其他 provider 实现。Google 托管工具保持独立配置；不加入 agent 框架、通用 shell、任意文件读取或隐藏提示词。
+
+抓取保存原始字节、来源 URL、最终 URL、时间、哈希及静态 DOM 文本。表格逐行保留原编号和单元格列，提取行号与源行号分别返回。`fetch_page` 只返回元数据和短预览；`find_document/read_document` 返回可核验位置和有限正文，长行通过字符游标接续。完整 HTTP 正文不等于动态网页已完成渲染；首版支持静态 HTML/文本。限制公共地址、重定向次数、正文体积和等待时间。快照位于数据目录，不进入 Git。
+
+Gemini 原生 `function_call`、流式 `arguments_delta`、`function_result` 和 `requires_action` 纳入 reducer/controller。等待工具时应用状态保持 in_progress，原生 requires_action 原样记录。一次用户 turn 可以跨多个 Interaction；新增 journal v2 记录 `interaction.input/tool.result`，每段独立任务 ID/opaque cursor，本地 eventIndex 跨段单调递增。续轮输入及工具结果在请求前 fsync，完整本地 native history 重放，不发送 previous_interaction_id。新记录不迁移旧数据，旧 v2 日志继续读取；旧二进制不支持新记录类型。
+
+已归并的调用参数和边界 steps 随事件保存为可信 reducedItems；重启从可信状态恢复，不重跑 accept。函数封装在 provider stream 入口校验，具体工具参数只在工具入口校验一次，内部模块信任类型化结果。已有工具结果按 turn/interaction/call ID 复用；抓取按调用 ID 固定路径原子保存快照，让结果落盘前后的重试也复用同一文档。锁内保留 turn/interaction 所有权检查。
+
+工具续轮创建已记录意图但未收到任务 ID 时，保留未知结果，不自动重复 create。用户只能显式本地停止后再决定重试；这不证明远端取消。最多 16 次工具续轮。工具结果先落盘再发布，最终完整 native output 先提交再发 terminal。投影和 item IDs 支持多段，前端页面及交互代码不改。
+
+错误诊断保留白名单 code 和阶段，区分 request、stream、task；远端已受理任务返回 UNAUTHENTICATED 时标注 credentialValidity=unknown，不断言 key 无效。终态快照 errors 派生安全的 error 事件，先提交失败终态再发布，既不泄露任意上游消息，也不因远端 failed 自动创建付费替代请求。
+
+实际公共网页验证（无 Gemini API 调用）：本地抓取 Baka-Tsuki 3908/3907，识别主台本表分别为 797/792 行；查找并分段读取原行号 797/792 均完整返回。页尾另有数字导航表，元数据按表区分，不能用整页最后一个数字推断台本末行。证据位于临时目录 chatter-web-reader-live-M2hW98，不入 Git。这验证抓取与快照读取，不代表 Argon 的真实函数调用或语义分析已通过付费验收。
+
+### 2026-10-29：Gemini URL Context 指定网址读取
+
+增加 `GEMINI_URL_CONTEXT`（默认 false）和 Gemini 工厂的类型化 `urlContext` 设置。配置入口只解析一次，request 映射到官方 `tools:[{type:"url_context"}]`，可与 Google Search、Code Execution 同时启用。用户明确要求后在本地 `.env` 开启，不增加隐藏提示词、客户端 HTTP 抓取器或执行循环。
+
+`url_context_call` 与 `url_context_result` 使用既有原生工具字段归并、事件落盘、终态快照和本地历史重放链路。完整保存 arguments.urls、id/call_id、每个网址的 success/error/paywall/unsafe 状态、is_error、签名及未知原生字段；工具失败与整轮失败保持独立。既有 CLI/Web 工具进度和正文引用直接复用，界面不改。历史展示及恢复不重新跑 provider 校验。
+
+合成 URL Context fixture 覆盖付费墙后读取其他网址、重复事件、签名和扩展字段无损保存、终态缺 steps、终态仅有快照、进程重启接回及下一轮原生重放。官方 SDK 到本地端点的 CLI 集成测试同时启用三个工具，验证请求和跨进程重放；live smoke 新增 `--url-context`，必须显式 `GEMINI_LIVE_TEST=1`，在独立临时目录验证实际调用及第二轮事实复述。
+
+2026-10-29 真实 Argon 验收：后台两轮均 completed，实际出现 1 个 URL Context call/result，目标官方页面返回 success，模型正确读取并在第二轮复述页面事实；共 4 个带签名 step，完整本地历史重放核对通过。临时证据目录 `chatter-gemini-live-u7tsrb` 不入 Git。类型检查、构建和 200 项离线测试通过。
+
+另对用户关心的 Baka-Tsuki `White_Album_2/Script/3908` 做 Argon 真实试读：主 URL 返回 success，raw/fragment 变体返回 error；本轮 completed，但模型报告末行 363，与原页面 797 行不符。因此只能确认工具可用和主页面读取成功，不能宣称大表格全文读取或页尾识别已通过，也不能仅凭该样本将不完整结果归因于 Googlebot。临时证据 `chatter-url-baka-FIzfM4` 不入 Git。
+
+### 2026-10-29：Gemini 后台任务与断流取回
+
+本节替代先前 Gemini 仅前台、`store:false`、不恢复的决定。新 Gemini turn 使用 `background:true`、`store:true`、`stream:true`；OpenAI 的 `store:false` 规则不变。Google 保存后台 interaction，但每轮仍由本地 journal 完整构造 input，不设置 `previous_interaction_id`，当前不自动删除远端任务。
+
+create 流返回的任务 ID、原始事件和不透明 `event_id` 在发布前落盘。断流后查询同一个任务：`get(include_input:false)` 取回本轮输出；任务仍运行时用 `get(stream:true,last_event_id,include_input:false)` 恢复读取。缺少事件游标时使用输出快照查询，避免无游标重播重复正文。读取错误最多连续退避重试三次；仍不能读取则保留 active turn 和 ID，交由现有 attach/cancel 处理，不重复 create。远端明确的 completed/failed/incomplete/cancelled 才提交相应终态。
+
+进程重启后直接从可信 journal 重建 assembler，不重新调用流校验。被拒绝的原始事件用 `rejected:true` 保留，展示和恢复不消费；它们不推进已接受的 provider cursor。终态事件先落盘、输出提交前崩溃时，attach 直接补交本地输出。取消通过 Google cancel，再用 output-only get 获取真实终态；取消失败保留任务归属，重试/编辑不得绕过该远端任务另起生成。任务 ID 尚未取得时只能终止本地连接，不宣称服务器已取消。
+
+journal 继续使用 v2，读取入口允许 Gemini 的后台 `store:true` 快照，同时接受既有前台 `store:false` 记录；OpenAI 仍拒绝 `store:true`。新日志不可由仍强制 `store:false` 的旧版本读取，回退代码前须考虑该格式语义差异。原有 session、分支、完整原生历史、单次校验和 UI 展示结构继续沿用。
+
+官方 Argon 短时实测发现：后台读取有任务 ID，但事件仍可能没有 `event_id`；`get(include_input:false)` 仍返回完整输入前缀。终态在 Gemini 入口一次核对该前缀与本轮提交 input 完全一致后剥离，仅将新增原生输出提交为 `turn.output.items`；raw response 保留。重启恢复与展示信任已接受记录，不重复前缀或流校验。SDK 的 `sdkHttpResponse`、HTTP headers 和 computed output 属性不进入 journal，transport 通过 SDK 提供的原始 JSON body 读取原生字段。
+
+2026-10-29 真实验证通过：Argon 后台两轮、一次代码 call/result、3 个带签名 step，主动关闭首条事件后的读取连接再 attach 同一任务，完整历史重放与 SHA-256 结果正确；另一次真实服务端取消返回 cancelled，输出已落盘且 active turn 清除。证据只在本地临时目录 `chatter-gemini-live-4E96Ub`、`chatter-background-cancel-hvmqud`，不入 Git。这是短时恢复/取消验证，尚未完成超过十分钟的长任务验收。
+
+后台流的 provider error 也先查询该任务终态，不能仅凭流错误就把已失败的任务永久保留为进行中。真实样本返回 `failed`、`errors.code=UNAUTHENTICATED`，取回 steps 只含输入历史，省略先前已流出的输出；非 completed 终态允许保留本地已接受片段用于展示，然后提交真实终态并清除 active turn。completed 仍要求原生输出完整、一致。该失败任务已通过隔离 journal 副本验证收尾，原会话数据未改写。
 
 ### 2026-10-29：并列配置与封闭后端工厂
 
@@ -31,7 +75,7 @@ Gemini 首版仅启用 `store:false` 的前台流式文本、摘要和 Google Se
 
 Gemini 协议加固：首个 interaction ID 之前的旁路元数据可以原样落盘而不虚构 ID，也不推进 provider 游标。终态 steps 明确提供的字段覆盖流式归并值，省略的顶层原生字段保留已接收状态；不再比较整个对象的结构全等，但仍验证 step 身份及已显示文本的一致性。工具结构字段按原生字段更新，签名按不透明标量更新；存在片段/替换歧义的工具数组必须由终态快照消解，缺失快照时失败封存，避免把猜测结果用于续轮。
 
-传输层对首次响应及逐次读取设置可配置的空闲超时（默认五分钟），通过 SDK signal 关闭连接，保持超时失败与用户取消的不同语义。错误只保留本地分类、阶段、HTTP 状态和白名单错误码；上游报错正文不进入 CLI/smoke，SSE error 事件脱敏后落盘。引用展示使用独立的 URL/标题投影，不暴露签名或工具结果；流式引用与历史读取共用该投影。
+传输层对首次响应及逐次读取设置可配置的空闲超时（默认 30 分钟），通过 SDK signal 关闭连接，保持超时失败与用户取消的不同语义。错误只保留本地分类、阶段、HTTP 状态和白名单错误码；上游报错正文不进入 CLI/smoke，SSE error 事件脱敏后落盘。引用展示使用独立的 URL/标题投影，不暴露签名或工具结果；流式引用与历史读取共用该投影。
 
 ## 1. 产品目标
 
@@ -325,6 +369,38 @@ Application service 维护进程内 run registry，用来区分“页面连接�
 
 校验集中在环境配置、HTTP/CLI、provider stream 和持久化 journal 等外部入口。会话 provider/API/model 在读取 journal 时核对一次；注册器、工厂和 application 信任已解析的绑定，移除逐层复核、附加的元数据读取及只转发调用的 façade。工厂直接返回内部后端实现，SDK 依赖仍是私有字段；readonly 类型代替运行时逐层冻结和防御性复制。
 
-原生推理参数由 config 校验一次，request/transport 只映射参数。OpenAI reducer 校验 provider 游标后直接把解释出的 checkpoint 交给 storage，不再经第二个解释器复核；storage 保留锁内 active turn、响应身份、状态转换及重复事件处理，这些判断涉及异步竞争。两家统一使用 protocol 的 `buildNativeHistory`，保留分支选择、未完成输出隔离和已提交输出要求。
+原生推理参数由 config 校验一次，request/transport 只映射参数。OpenAI reducer 校验 provider 游标后直接把解释出的 checkpoint 交给 storage，不再经第二个解释器复核。响应身份、游标、重复事件及终态数据由各自 reducer 统一处理；storage 只保留锁内 active turn 归属和开始/归档的并发状态判断，不再重复校验这些 provider 结果。两家统一使用 protocol 的 `buildNativeHistory`，保留分支选择、未完成输出隔离和已提交输出要求。
 
 移除旧字段检测、旧目录迁移用例、对象冻结/任意参数注入用例及重复的配置回读证明。保留用户可观察的配置选择与凭据隔离、原生协议/历史、断流、取消、引用、分支及持久化恢复测试。协议输入校验和磁盘损坏检测不作为“冗余内部校验”删除。
+
+### 2026-10-29：三条数据链路至多校验一次
+
+这是一项按实际执行次数验收的约束，不以“集中到一个函数但反复调用”代替。
+
+| 数据链路 | 唯一校验入口 | 下游行为 |
+| --- | --- | --- |
+| 环境配置 → backend → SDK | `loadConfig` 统一解析配置并计算密钥可用状态 | 首次启用对应 provider 时消费已计算的状态，缺失错误此时才报告，不复核 key；注册器缓存已就绪配置，不同 model 共用；工厂、request 和 transport 只映射类型化字段 |
+| session 文件 → client 请求 | `parseJournal` 在 `SessionStore` 首次加载该 session 时执行一次 | 同时校验 journal 封套、绑定与记录引用；后续使用可信快照，`RunBackend.start/attach/cancel` 接收 `RunSession`，不再自行读取文件 |
+| client 事件/取消结果 → session 文件 | OpenAI reducer / `acceptCancellation`，Gemini assembler | 去重、身份和协议检查在此完成；storage 直接写入 raw event、checkpoint 和原生 output，不重新解析、过滤或校验结果 |
+
+`SessionStore` 在独占数据目录租约期间持有已加载的 session。自行创建和追加的类型化记录不重新送入 parser；journal fsync 后更新内存快照，再写 metadata。历史快照通过追加新数组保持稳定，后续读取不重放整个文件。`metadata.json` 是可修复投影，不能覆盖 journal 的创建时间或绑定。进程重启或重新创建 store 是新的磁盘入口，需要重新校验一次；运行期间不支持其他进程或手工修改 journal 后自动热加载。
+
+OpenAI 历史恢复使用不校验的事件投影；Gemini 的部分回答直接从已接收事件投影，不再调用 assembler。启动、分支选择、已提交输出隔离及锁内 turn 归属仍是业务/并发规则，不在后续层重复进行数据结构校验。无格式标记但已有 session 的目录直接拒绝，不再为探测版本提前遍历并解析所有 journal。
+
+长期回归用例统计实际调用次数：配置校验/加载一次、每家密钥状态消费一次；重复读取及流式写入中 journal parser 一次；两家每个原始事件只进入一次 provider 校验，展示投影不会增加次数。
+
+### 2026-10-29：Gemini 按需运行代码
+
+`GEMINI_CODE_EXECUTION`（默认 false）在配置入口解析一次，通过 Gemini 工厂绑定到 `tools: [{type:"code_execution"}]`，可与 `google_search` 同时开启。模型决定是否需要运行脚本；执行环境和“运行结果反馈给模型”的循环由 Google 提供，应用不增加本地执行器、agent 或客户端工具回传循环。
+
+原生 `code_execution_call` 保存 id、arguments.language/code 与签名，`code_execution_result` 保存 call_id、result、is_error 与签名。它们与搜索共用工具字段更新、终态快照覆盖和完整 native history 重放机制。签名不拼接；代码和结果不当作 assistant 正文发布。工具 `is_error` 只映射为该工具失败，允许模型随后修正脚本，整个 interaction 的终态保持独立。配置、session 和流结果沿用单次校验边界。
+
+CLI/Web 直接展示现有工具进度。离线测试覆盖失败后修正、原生结果与签名持久化、重复事件、终态快照和下一进程请求；`GEMINI_LIVE_TEST=1 pnpm smoke:gemini --code-execution` 在临时目录验证真实代码调用、计算结果和第二轮完整历史重放，默认不调用 API。
+
+本日官方 Argon 真实两轮验收通过：1 次代码 call/result，SHA-256 输出匹配，第二轮复述结果正确，3 个带签名 step 完整保留且原生历史重放核对通过。证据位于本地临时目录 `chatter-gemini-live-d7uDVx`，不入 Git；此次没有触发搜索。类型检查、全量构建和 154 项离线测试通过，包括经真实 SDK 到本地模拟端点的 CLI/Web 工具接线。
+
+### 2026-10-29：延长 Gemini 静默等待
+
+Argon 可能长时间不发送事件，Gemini 的默认空闲超时从 5 分钟改为 30 分钟（`GEMINI_IDLE_TIMEOUT_MS=1800000`）；配置入口、transport 与请求快照共用同一默认常量。每收到事件重新开始计时，不给持续输出的会话设置总时长上限。保留用户主动停止和自定义 1–3,600,000 毫秒范围。以虚拟时钟验证首次响应和相邻事件分别等待 6 分钟时仍成功，不将此测试称为真实长任务耐久性验证。
+
+为排查持续输出但约 600 秒断流的情况，Gemini create 请求通过官方 SDK 的请求选项发送 `X-Server-Timeout: 1800`，向服务端请求 30 分钟等待窗口。该提示独立于本地空闲超时；Google 是否在 Interactions 上遵守它仍待实测。使用真实 SDK 到本地 HTTP 端点验证实际请求头，无新增错误识别或后台执行逻辑。

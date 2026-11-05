@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 
-import type { JsonObject, RunConfigurationSnapshot } from "@mas-chat/protocol";
+import { RunInterruptedError, type RunBackend, type JsonObject, type RunConfigurationSnapshot } from "@mas-chat/protocol";
 import {
   createOpenAIBackend,
   type ResponsesTransport,
@@ -176,6 +176,35 @@ afterEach(async () => {
 });
 
 describe("SessionService", () => {
+  it("keeps interrupted background tasks owned across attach, cancel and retry failures", async () => {
+    const store = await temporaryStore();
+    await store.createSession("session", { provider: "gemini", api: "interactions", model: "gemini-4-argon" });
+    await store.beginTurn("session", "remote", [], {
+      model: "gemini-4-argon", background: true, store: true, stream: true, tools: [],
+    });
+    await store.recordEvent("session", "remote", "task", {
+      event_type: "interaction.created", interaction: { id: "task", status: "in_progress" },
+    }, { status: "in_progress", providerEventId: "opaque:cursor" });
+    let creates = 0;
+    const backend: RunBackend = {
+      provider: "gemini", promptInput: () => [],
+      start: async function* () { creates++; },
+      attach: async function* () { throw new RunInterruptedError({ message: "read unavailable" }); },
+      cancel: async () => { throw new RunInterruptedError({ message: "cancel unconfirmed" }); },
+      project: () => ({ userText: "", assistantMessages: [] }),
+    };
+    const service = new SessionService(store, () => backend, {});
+    await service.reconcileInterruptedSessions();
+    await expect(consume(await service.attach("session"))).rejects.toBeInstanceOf(RunInterruptedError);
+    await expect(service.cancel("session")).rejects.toBeInstanceOf(RunInterruptedError);
+    await expect(service.retryTurn("session", "remote")).rejects.toBeInstanceOf(RunInterruptedError);
+    const snapshot = await service.inspectSession("session");
+    expect(snapshot.locallyActive).toBe(false);
+    expect(snapshot.metadata).toMatchObject({ activeTurnId: "remote", responseId: "task", status: "in_progress" });
+    expect(snapshot.records).toHaveLength(3);
+    expect(creates).toBe(0);
+  });
+
   it.each(["retry", "edit"] as const)(
     "keeps repeated root %s requests free of sibling answers",
     async (kind) => {

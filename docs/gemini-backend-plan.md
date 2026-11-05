@@ -1,6 +1,6 @@
 # Gemini 后端增量方案
 
-状态：已实现四批的代码与离线验证；2026-10-28 已通过官方 Gemini API 的 Argon 两轮烟测，思考摘要与真实端点停止仍待验证。
+状态：已实现四批及后台恢复代码；2026-10-28 通过 Argon 搜索两轮烟测；2026-10-29 通过代码运行、主动断流后取回、续轮重放及真实服务端取消验证。超过十分钟的后台任务与可见思考摘要仍待单独验收。
 
 调研日期：2026-10-28。依据 Google 官方文档及 `@google/genai@2.31.0` 发布包的 TypeScript 声明，未调用 Gemini API。
 
@@ -8,7 +8,9 @@
 
 新增 Gemini 原生 Interactions 后端，首个模型为 `gemini-4-argon`。保留当前 OpenAI Responses 后端；共用 session 用例、journal 外层与界面事件，两个后端分别负责自己的请求、事件归并、原生历史和投影。
 
-首版提供文本聊天、可见思考摘要、Google Search、引用、本地历史续轮、retry/edit/fork，以及停止当前连接。采用 `store:false` 的前台流；不增加后台恢复、多模态输入、托管 agent、MCP 或本地工具。
+当前提供文本聊天、可见思考摘要、Google Search、显式开启的 Code Execution 和 URL Context、引用、本地历史续轮、retry/edit/fork，以及后台任务取回和服务端取消。2026-10-29 将新请求改为 `store:true`、`background:true`，完整本地历史仍不通过 `previous_interaction_id` 串联。同日按用户授权新增 opt-in 本地公共网页读取函数；不增加多模态输入、托管 agent、MCP 或通用 shell/文件工具。
+
+本地工具由独立 `@mas-chat/web-tools` 提供 `fetch_page/find_document/read_document`，`GEMINI_LOCAL_WEB_TOOLS=true` 后由工厂注入。requires_action 为问答中间状态，函数结果落盘后以完整原生 steps 创建下一段 Interaction。journal v2 的 interaction.input/tool.result 表示段边界与可信结果；每段分别恢复任务和游标，未知创建结果不自动重发。完整设计与边界见 technical-route.md 的 2026-10-29 决策。
 
 本次直接采用新的 journal 格式和数据目录，不实现旧 session 的兼容读取、续写或迁移。已有日志原样保留；OpenAI 功能继续做回归验证，新版本创建的 OpenAI 与 Gemini 会话使用同一套公共基础设施。
 
@@ -21,10 +23,12 @@
 | 原生 HTTP | `POST /v1beta/interactions`，API key 通过 `x-goog-api-key` 发送 |
 | Argon 模型 | `gemini-4-argon`；thinking level 为 `low/medium/high`，官方默认是 `medium` |
 | 请求格式 | `input`、`system_instruction`、`generation_config`、`tools`，Interactions 字段使用 snake_case |
-| 本地历史 | `store:false`，每次发送完整原生 steps；不发送 `previous_interaction_id` |
+| 本地历史 | 后台任务 `store:true`，每次仍发送完整本地原生 steps；不发送 `previous_interaction_id` |
 | 流协议 | `interaction.created/status_update/completed` 和 `step.start/delta/stop`，另有 error |
 | 思考状态 | `thought.summary` 和 `thought.signature`；内置工具的 call/result 也可能带 signature，必须完整重放 |
 | 托管搜索 | `tools: [{ type: "google_search" }]`；保留 call、result、签名与正文引用 |
+| 代码运行 | `tools: [{ type: "code_execution" }]`；保存 `code_execution_call.arguments` 和 `code_execution_result.result/is_error` 及签名，由 Google 完成运行和结果反馈 |
+| 指定网址读取 | `tools: [{ type: "url_context" }]`；保存 `url_context_call.arguments.urls`、result 网址/读取状态、`is_error` 及签名，可与搜索、代码运行同时启用 |
 | 前台限制 | `store:false` 不能配合 background；Argon 前台 `max_output_tokens` 至多 65,536，包含思考和可见输出 |
 
 示意请求如下。`history`、`instructions` 和事件持久化由后端负责，示例不是一个已经实现的 CLI：
@@ -46,15 +50,19 @@ const request = {
   model: config.model,
   input: [...history, userStep],
   system_instruction: instructions,
-  store: false,
-  background: false,
+    store: true,
+    background: true,
   stream: true,
   generation_config: {
     thinking_level: "medium",
     thinking_summaries: "auto",
     max_output_tokens: 65_536,
   },
-  tools: config.webSearch ? [{ type: "google_search" }] : [],
+  tools: [
+    ...(config.webSearch ? [{ type: "google_search" as const }] : []),
+    ...(config.codeExecution ? [{ type: "code_execution" as const }] : []),
+    ...(config.urlContext ? [{ type: "url_context" as const }] : []),
+  ],
 } satisfies Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
 
 const events = await client.interactions.create(request, {
@@ -141,7 +149,7 @@ GEMINI_MODEL=gemini-4-argon
 GEMINI_THINKING_LEVEL=medium
 GEMINI_THINKING_SUMMARIES=auto
 GEMINI_MAX_OUTPUT_TOKENS=65536
-GEMINI_IDLE_TIMEOUT_MS=300000
+GEMINI_IDLE_TIMEOUT_MS=1800000
 GEMINI_WEB_SEARCH=true
 GEMINI_CODE_EXECUTION=false
 ```
@@ -166,6 +174,8 @@ Gemini 需要专门的 step assembler：按 index 保存 `step.start` 的初始�
 | `thought_signature` / 工具签名 | 归并到原生 step 并落盘，不渲染、不解密 |
 | `model_output` 的 text | 映射为 assistant_text；native 无 phase 时保留 unknown，CLI 仍将普通回答输出到 stdout |
 | Google Search call/result | 映射为工具活动，同时保留查询、结果、call ID、错误和签名 |
+| Code Execution call/result | 映射为工具活动；保存脚本 language/code、结果、call ID 和签名，`is_error` 单独映射工具失败，不使整个回答自动失败 |
+| URL Context call/result | 映射为工具活动；保存 urls、每个网址的读取状态、call ID、原生扩展字段及签名，引用沿用 model output annotations |
 | 文本 annotations | 映射为引用展示，保留原生定位与来源 |
 | usage | 单独保留 Google 原始统计，不套用 OpenAI token 字段含义 |
 
@@ -177,7 +187,7 @@ Gemini 需要专门的 step assembler：按 index 保存 `step.start` 的初始�
 
 Google `event_id` 是字符串游标，不能转换成 OpenAI 的非负数字 `sequence_number`。v2 外层用本地 `eventIndex` 保证落盘及 UI 投影幂等，原生 cursor 另存；展示层区分本地序号和 provider 恢复游标。
 
-Gemini 首版 capabilities 明确为 foreground streaming、local abort、无后台 attach。用户停止通过传给 SDK 的 `AbortSignal` 关闭当前消费并记录本地 cancelled；不声称服务器已确认取消或费用一定停止。服务进程丢失、网络异常或 EOF 未见有效终态记为 failed；不自动发起第二次生成。用户重试复用同一分支机制。
+Gemini 新 turn 使用 background streaming，支持 attach 与服务端取消。流连接丢失时查询同一个任务，有游标则恢复流，缺少游标则查询输出快照；读取错误不自动创建第二次生成，也不把未知远端结果写成失败。没有 ID 的旧前台 turn 仍不支持恢复。用户重试复用同一分支机制，并先取消仍在远端运行的任务。
 
 ## 5. 建议开发批次与验收
 
@@ -194,13 +204,15 @@ Gemini 首版 capabilities 明确为 foreground streaming、local abort、无后
 
 2026-10-28 真实验收：AI Studio key 连接 `generativelanguage.googleapis.com`，`gemini-4-argon/medium` 两轮均 completed；第一轮 1 个 Google Search call、4 条来源引用，两轮共 4 个带签名的原生 step，第二轮请求已核对为完整本地历史重放。样本没有可见 thought summary，未实测真实端点上的停止或空闲超时，因此不扩大这些能力的实测结论。
 
+2026-10-29 代码运行真实验收：Argon 两轮 completed，第一轮实际触发 1 个 `code_execution_call` 和 1 个 `code_execution_result`，SHA-256 输出与本地标准库计算一致；第二轮正确复述结果，完整原生历史重放已核对。共 3 个带签名 step，代码及输出仅保留在临时 journal；该测试未触发搜索，不据此声称已实测同轮交替调用搜索与代码。
+
 真实流与 SDK 声明存在一个差异：此次 `store:false` 的创建事件没有 status，整条流及终态均没有 interaction ID。客户端以 queued 作为缺少初始 status 时的应用状态，不虚构 provider ID；step 展示身份始终使用本地 turn ID，日志 output 允许没有 responseId。新增 `stateless-no-id.jsonl` 合成 fixture 保留该事件形态，使用合成签名与 token 统计，覆盖原生 SDK 接线及跨进程两轮重放。
 
-Web 接线作为第四批单独交付。首版 code execution 默认关闭，后续需要时补充 Google 托管工具 fixture 和显式开关，不因 SDK 带有 function/MCP/agent 接口就自动启用。
+Web 接线已完成。2026-10-29 增加 `GEMINI_CODE_EXECUTION` 显式开关（默认 false），request 同时支持 search/code。工具原生 step 通过现有 reducer/落盘/历史重放通路处理；CLI/Web 复用工具进度，不增加执行器。合成 fixture 覆盖脚本出错后修正、终态省略 steps、终态仅有快照、重复事件、签名重放及跨进程续轮。function/MCP/agent 接口仍不自动启用。
 
 所有构建和验证命令沿用 Node.js 24、pnpm、跨平台脚本。Gemini SDK 继承代理、超时、中止和禁止自动重试的行为要单独验证，不能仅凭现有 OpenAI 烟测推断。live 测试必须同时满足显式 opt-in 与 Gemini key 存在；不打印 key、headers、签名或完整 native payload。
 
-当前加固增加首个响应/相邻事件的空闲超时（默认五分钟、可配置），并验证连接打开但没有事件时会失败收敛。CLI 和 smoke 保留脱敏后的分类、阶段与可用的 HTTP/Google 错误码，禁止打印上游原始错误正文；错误事件本身也脱敏落盘。来源链接在流式和历史投影中保留，只向浏览器提供安全 URL 与文字标题。
+当前加固增加首个响应/相邻事件的空闲超时（默认 30 分钟、可配置），并验证连接打开但没有事件时会失败收敛。CLI 和 smoke 保留脱敏后的分类、阶段与可用的 HTTP/Google 错误码，禁止打印上游原始错误正文；错误事件本身也脱敏落盘。来源链接在流式和历史投影中保留，只向浏览器提供安全 URL 与文字标题。
 
 ## 6. 官方依据
 
@@ -216,6 +228,8 @@ Web 接线作为第四批单独交付。首版 code execution 默认关闭，后
 配置统一为 `AppConfig.providers.openai/gemini`，一次读取两家 readonly profile；`selectedBackend` 只保留用户的明确选择，缺省时不选择供应商。删除单家配置 union、按 backend/model 重载的 loader、运行时补加载回调、供应商参数转换 policy，以及旧字段别名和迁移检测。密钥仅在构造所选后端时检查。
 
 原 `runtime` 更名为 `runtime-openai`。两家分别提供 `createOpenAIBackend`、`createGeminiBackend`，只接收显式配置和持久化依赖；内部拥有 SDK、transport、controller 与原生参数，对外直接返回 `RunBackend` 实现。模块根入口不导出 client/transport/controller 构造类。公共 `BackendStartOptions` 不再携带 model 或任意 JSON parameters，原生设置由绑定 provider/API/model 的工厂闭包持有，不能从逐次调用中覆盖。
+
+配置注入、session 读取进入 client、client 结果落盘三条链路分别至多校验一次。后端接收已加载的 `RunSession`；storage 在数据目录独占期间复用可信快照，写入不重新解析 journal。Gemini 的历史展示直接投影已接收事件，不再重跑 assembler；事件去重和协议校验只在流入口执行。实际调用次数纳入长期回归测试。
 
 `backends` 只按完整绑定创建和缓存实例，不导入 SDK、不解析环境、不返回供应商参数 policy。application/storage 的 OpenAI 默认绑定与停止的 Gemini 特判已删除；createSession 必须取得显式绑定。CLI、Web 和诊断均使用正式工厂；独立诊断仅在 runtime 内接触 SDK。Web 后端选择只创建新会话，不转换既有原生历史。
 

@@ -8,12 +8,12 @@
 
 - TypeScript + Node.js 24，使用 pnpm workspace。
 - 直接使用官方 `openai` JavaScript SDK；不使用 Agents SDK。
-- Gemini 使用官方 `@google/genai@2.31.0` 与 Interactions API，默认模型 `gemini-4-argon`，前台流式生成并本地重放完整 steps 和签名。
+- Gemini 使用官方 `@google/genai@2.31.0` 与 Interactions API，默认模型 `gemini-4-argon`，后台流式生成并本地重放完整 steps 和签名，断流后取回同一任务。
 - 核心是 UI 无关的 Responses runtime，UI 通过事件订阅接入。
 - 没有隐式默认后端。OpenAI profile 的默认模型为 `gpt-6-astra`、effort 为 `max`；Gemini profile 的默认模型为 `gemini-4-argon`、thinking level 为 `medium`。
-- 长任务优先使用 `background: true` 与 `stream: true`；端点明确拒绝 `background` 时可按全局策略重试一次 foreground。只有 background 模式支持断线后 `starting_after` 恢复。
-- 所有请求强制 `store: false`；跨轮会话通过本地保存并原样重放全部 Responses input/output items 延续，不使用 `previous_response_id`。
-- 第一阶段只允许 OpenAI 托管工具，如 `web_search` 和 `code_interpreter`；不提供本地 shell、文件系统、仓库读取、MCP 或子代理。
+- OpenAI 长任务优先使用 `background: true` 与 `stream: true`；端点明确拒绝 `background` 时可按全局策略重试一次 foreground。OpenAI background 通过 `starting_after` 恢复，Gemini 通过原生任务 ID 与事件游标恢复。
+- OpenAI 强制 `store:false`，Gemini 后台任务使用 `store:true`；两家跨轮会话均由本地完整原生历史延续，不使用 `previous_response_id` 或 `previous_interaction_id`。
+- 工具限于供应商服务端提供的搜索，以及显式启用的代码运行和 URL Context 网页读取；不提供本地 shell、文件系统、仓库读取、MCP 或子代理。
 - 开发者提示词保持短小、可见、可编辑：首轮 `instructions` 为 base prompt 加 following cue，后续每轮只发送 following cue。
 
 正式决策见 [docs/technical-route.md](docs/technical-route.md)，开源项目审计见 [docs/open-source-audit.md](docs/open-source-audit.md)。
@@ -77,7 +77,7 @@ pnpm run cli fork SESSION_ID TURN_ID "新分支问题"
 pnpm run cli config
 ```
 
-将 `SESSION_ID` 和 `TURN_ID` 替换为实际 ID。脚本名后直接传入参数，不需要额外添加 `--`。Gemini 支持本地停止，不提供 attach 或后台恢复；CLI 的 `cancel` 用于同一服务进程可控制的运行，独立 CLI 进程运行中可按 Ctrl+C 中止。
+将 `SESSION_ID` 和 `TURN_ID` 替换为实际 ID。脚本名后直接传入参数，不需要额外添加 `--`。Gemini 支持后台 attach 和服务端取消；独立 CLI 进程运行中按 Ctrl+C 会请求停止当前任务。
 
 ## 最小 Web 前端
 
@@ -89,7 +89,7 @@ pnpm web
 # 可用 MAS_CHAT_WEB_HOST / MAS_CHAT_WEB_PORT 覆盖监听地址和端口
 ```
 
-当前 Web API 覆盖建会话、列出及读取脱敏会话投影、发送 turn、attach、cancel、retry、edit 和显式 fork。消息与输入预览支持 Markdown 和 inline LaTeX；重新生成与原位编辑在同一 session 内形成 sibling turn，显式 fork 则复制所选祖先路径并创建具有唯一 ID 的独立 session。失败或截断回答不会进入新分支的 replay history。远端 API 的 4xx/5xx、streaming error、`type: "error"` 事件以及没有 terminal event 就结束的流都会将当前 turn 终结为 failed，不会继续伪装成可 attach 的进行中响应；Web composer 提供停止生成入口。设置页、主题系统与更复杂的视觉设计仍等实际使用反馈后再决定。
+当前 Web API 覆盖建会话、列出及读取脱敏会话投影、发送 turn、attach、cancel、retry、edit 和显式 fork。消息与输入预览支持 Markdown 和 inline LaTeX；重新生成与原位编辑在同一 session 内形成 sibling turn，显式 fork 则复制所选祖先路径并创建具有唯一 ID 的独立 session。失败或截断回答不会进入新分支的 replay history。远端错误按执行模式处理：Gemini 已有 ID 的后台任务在断流后尝试取回，读取失败时保留 attach/cancel，收到远端明确终态后结束任务；Web composer 提供停止生成入口。设置页、主题系统与更复杂的视觉设计仍等实际使用反馈后再决定。
 
 CLI、Web 和测试入口对同一 data directory 使用进程级单写者租约。Web 在取得租约后、开始监听前统一处理上一实例遗留的不可恢复 turn；读取和列出 session 只从 journal 投影，不改变 journal 或 metadata。因而 Web 运行期间不能再用 CLI 写入同一 data directory。
 
@@ -140,8 +140,11 @@ CLI 和 Web 会静态读取当前工作目录的 `.env`，无需 `source .env`�
 | `OPENAI_BASE_URL` | `GEMINI_BASE_URL` | 分别是 Responses API root 和 Interactions 服务根地址 |
 | `OPENAI_MODEL` | `GEMINI_MODEL` | 默认分别为 `gpt-6-astra`、`gemini-4-argon` |
 | `OPENAI_WEB_SEARCH` | `GEMINI_WEB_SEARCH` | 独立搜索开关，均默认为 true |
+| `OPENAI_CODE_INTERPRETER` | `GEMINI_CODE_EXECUTION` | 各家的服务端代码运行工具，均默认为 false，显式开启后由模型按需使用 |
+| — | `GEMINI_URL_CONTEXT` | 默认 false；显式开启 Google 的指定网址读取工具，可与搜索、代码运行同时使用 |
+| — | `GEMINI_LOCAL_WEB_TOOLS` | 默认 false；开启本地公共网页抓取、快照检索与分段读取，快照保存在数据目录的 `web-documents` |
 
-OpenAI 原生参数使用 `OPENAI_REASONING_EFFORT`、`OPENAI_REASONING_SUMMARY`、`OPENAI_TEXT_VERBOSITY`、`OPENAI_CODE_INTERPRETER` 和 `OPENAI_BACKGROUND_FALLBACK`。Gemini 原生参数使用 `GEMINI_THINKING_LEVEL`、`GEMINI_THINKING_SUMMARIES`、`GEMINI_MAX_OUTPUT_TOKENS` 和 `GEMINI_IDLE_TIMEOUT_MS`；不将两家的参数互相换算。
+OpenAI 原生参数使用 `OPENAI_REASONING_EFFORT`、`OPENAI_REASONING_SUMMARY`、`OPENAI_TEXT_VERBOSITY`、`OPENAI_CODE_INTERPRETER` 和 `OPENAI_BACKGROUND_FALLBACK`。Gemini 原生参数使用 `GEMINI_THINKING_LEVEL`、`GEMINI_THINKING_SUMMARIES`、`GEMINI_MAX_OUTPUT_TOKENS`、`GEMINI_CODE_EXECUTION`、`GEMINI_URL_CONTEXT` 和 `GEMINI_IDLE_TIMEOUT_MS`；不将两家的参数互相换算。
 
 在 `.env` 中可以同时配置两家，完整字段和默认值见 `.env.example`：
 
@@ -165,9 +168,23 @@ CLI `config` 和 Web health 返回两家的脱敏配置。Web 的“新会话后
 
 旧字段不再参与配置解析，也不保留别名读取、迁移检测或迁移分支；请以 `.env.example` 中的 `OPENAI_*`、`GEMINI_*` 字段为准。配置结果在内部按 readonly 类型使用，不做逐层冻结、复制或重复校验。
 
-`GEMINI_BASE_URL` 是不带 API 版本的服务根地址；SDK 添加 `/v1beta/interactions`。Gemini 原生接口与 OpenAI `/v1/responses` 不同，兼容网关须显式支持 Interactions。thinking level 可选 `low/medium/high`，摘要可选 `auto/none`；输出上限为 1–65,536 token。首版仅开放 Google Search，code execution 和客户端工具均未启用。
+配置注入、session 读入请求、client 结果写入 journal 三条链路分别至多校验一次。数据目录由单进程独占，session 首次加载后使用可信内存快照；后端不重复读盘，storage 不重复校验 reducer 结果，历史展示也不重跑 provider 校验。运行期间手工修改 journal 不会热加载，重新启动后才重新读入校验。
 
-`GEMINI_IDLE_TIMEOUT_MS` 默认为 300,000 毫秒，可设为 1–3,600,000 毫秒。它限制等待首次响应或下一条流事件的时间，不限制持续有事件的总运行时长。超时将中止当前连接并把本地 turn 标记为 failed，用户主动停止记录为 cancelled。CLI 和 smoke 的错误包含脱敏后的失败阶段、分类及可用的 HTTP 状态码/Google 错误码；不输出上游原始报错正文、凭据或请求 payload。
+`GEMINI_BASE_URL` 是不带 API 版本的服务根地址；SDK 添加 `/v1beta/interactions`。Gemini 原生接口与 OpenAI `/v1/responses` 不同，兼容网关须显式支持 Interactions。thinking level 可选 `low/medium/high`，摘要可选 `auto/none`；输出上限为 1–65,536 token。
+
+Gemini 支持 Google Search，以及显式开启的 `GEMINI_CODE_EXECUTION=true`。开启代码运行后，模型可按需生成短脚本，由 Google 执行并把结果交回模型；同一请求可同时启用搜索。工具活动映射到现有 CLI/Web 进度，原生 `code_execution_call/result`、代码、输出、错误和签名完整保存并用于续轮。工具报错后模型仍可修正脚本继续回答。
+
+`GEMINI_URL_CONTEXT=true` 开启 Google 的 URL Context 工具，让 Argon 按需读取你提供的公共网页地址，也可配合搜索取得更详细内容。原生 `url_context_call/result`、网址列表、每个网址的 `success/error/paywall/unsafe` 状态和签名完整落盘并重放；工具级 `is_error` 继续与整轮结果区分。正文引用复用现有来源展示。网站限制或工具读取失败应按返回状态判断，不能据此断言网页未被 Google 收录；开启工具也不保证所有网页全文均可取得。
+
+`GEMINI_LOCAL_WEB_TOOLS=true` 增加三个显式客户端函数：`fetch_page` 抓取公共静态 HTML/文本并保存完整 HTTP 正文；`find_document` 在快照中查找原句；`read_document` 按固定行号分段读取。HTML 表格保留原行号和各列，提取行号与原台本行号分别返回。抓取只返回元数据和短预览，正文通过分段读取交给模型；长行可用字符游标继续读取，截断不会伪装成全文。
+
+网页快照、原始字节、来源、时间和 SHA-256 保存在 `MAS_CHAT_DATA_DIR/web-documents`，进程重启后继续复用；支持公共 HTTP(S)、最多 5 次重定向、8 MiB 正文、30 秒等待，拒绝私有地址。当前不执行网页 JavaScript。工具错误作为原生 `function_result/is_error` 回传，由模型决定如何回答。
+
+一次用户问答可以包含多个 Gemini Interaction：等待工具结果时保持问答进行中，工具结果先落盘，再完整重放本地原生 steps 继续生成；不发送 `previous_interaction_id`。每段独立保存任务 ID 与事件游标，恢复不重新执行已落盘工具结果。续轮创建后未收到任务 ID 时保留未知状态，不自动重发；本地停止不表示远端已取消。每轮最多 16 次工具续轮，避免无界调用。
+
+Gemini 错误诊断区分请求入口、读取已有任务、已受理任务失败三个阶段。任务执行中的 `UNAUTHENTICATED` 不直接解释为 API key 无效；已确认远端 failed 的任务不会自动创建替代请求。
+
+`GEMINI_IDLE_TIMEOUT_MS` 默认为 1,800,000 毫秒（30 分钟），可设为 1–3,600,000 毫秒。它限制等待首次响应或下一条流事件的时间，不限制持续有事件的总运行时长。超时中止当前读取连接；已有后台任务 ID 时尝试取回，未确认远端终态前保留任务。用户停止请求服务端取消，并保存实际返回的终态。CLI 和 smoke 的错误包含脱敏后的失败阶段、分类及可用的 HTTP 状态码/Google 错误码；不输出上游原始报错正文、凭据或请求 payload。
 
 Google Search 引用会在回答下方显示为来源链接，刷新历史后保留；展示仅使用 http/https URL 和文字标题，不把工具原始结果、HTML 或签名交给前端。
 
@@ -177,7 +194,9 @@ Google Search 引用会在回答下方显示为来源链接，刷新历史后保
 
 标准 `pnpm cli` 与 `pnpm smoke:openai` 入口使用 Node 24 的 `--use-env-proxy`，因此会在系统设置 `HTTP_PROXY`、`HTTPS_PROXY` 或 `NO_PROXY` 时自动遵循这些代理变量；未设置代理时仍直接连接。
 
-`store:false` 与 `stream:true` 是不可覆盖的边界。OpenAI 的 Background 是首选模式；foreground fallback 只在服务端以 400 明确报告 `Unsupported parameter: background` 时触发，不用于掩盖鉴权、限流、模型或网络错误。
+OpenAI 固定 `store:false`、`stream:true`，Background 是首选模式；foreground fallback 只在服务端以 400 明确报告 `Unsupported parameter: background` 时触发，不用于掩盖鉴权、限流、模型或网络错误。
+
+Gemini 新 turn 固定 `background:true`、`store:true`、`stream:true`。Google 保存后台任务供取回，本地 journal 仍是跨轮历史的来源，每轮完整重放原生 steps，不使用 `previous_interaction_id`。任务 ID 和事件游标先落盘；读取断流后自动查询同一个任务，使用游标恢复流，缺少游标时查询完整输出。连续读取失败后保留任务，可用现有 attach/cancel 操作处理；恢复不会再次创建生成请求。停止调用服务端取消并取回真实终态；如果完成先于取消，保存完成结果。已有前台记录仍可阅读和续聊；没有远端任务 ID 的旧失败 turn 无法恢复。当前不自动删除远端 interaction。
 
 ## API 烟测
 
@@ -191,6 +210,12 @@ Gemini 提供独立的两轮 smoke。默认跳过；必须显式 opt-in 且配�
 
 ```bash
 GEMINI_LIVE_TEST=1 pnpm smoke:gemini
+# 两轮代码运行验收：执行 SHA-256 计算，然后从本地重放历史回忆结果。
+GEMINI_LIVE_TEST=1 pnpm smoke:gemini --code-execution
+# 主动关闭首条事件后的读取连接，再通过持久化任务 ID 接回。
+GEMINI_LIVE_TEST=1 pnpm smoke:gemini --code-execution --disconnect-once
+# 实际调用 URL Context 读取官方页面，再从本地历史复述页面事实。
+GEMINI_LIVE_TEST=1 pnpm smoke:gemini --url-context
 ```
 
 Windows PowerShell：

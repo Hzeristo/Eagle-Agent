@@ -1,10 +1,13 @@
-import { collectCitations, citationFromAnnotation } from "@mas-chat/protocol";
+import { collectCitations, citationFromAnnotation, buildNativeHistory, resolveTurns } from "@mas-chat/protocol";
 import { isDeepStrictEqual } from "node:util";
 import { GeminiProtocolError, GeminiProviderError } from "./errors.js";
+import { geminiTaskFailure } from "./errors.js";
 export { GeminiProtocolError } from "./errors.js";
 import type {
   JsonObject,
   JsonValue,
+  JournalRecord,
+  NativeItem,
   NormalizedEvent,
   RunStatus,
   TerminalStatus,
@@ -28,10 +31,7 @@ function textContent(value: unknown): string {
 
 function status(value: unknown): Exclude<RunStatus, "idle"> {
   if (value === "budget_exceeded") return "incomplete";
-  if (value === "requires_action")
-    throw new GeminiProtocolError(
-      "Gemini requested unsupported client tool execution",
-    );
+  if (value === "requires_action") return "in_progress";
   if (
     [
       "queued",
@@ -48,6 +48,19 @@ function status(value: unknown): Exclude<RunStatus, "idle"> {
 
 export function isTerminal(value: RunStatus): value is TerminalStatus {
   return ["completed", "failed", "incomplete", "cancelled"].includes(value);
+}
+
+const TOOL_STEP_TYPES = new Set([
+  "google_search_call", "google_search_result",
+  "code_execution_call", "code_execution_result",
+  "url_context_call", "url_context_result",
+  "function_call", "function_result",
+]);
+const NATIVE_STEP_TYPES = new Set(["thought", "model_output", ...TOOL_STEP_TYPES]);
+
+/** The wire may echo input despite include_input:false. Used only after acceptance. */
+export function snapshotOutput(steps: JsonObject[], inputCount: number): JsonObject[] {
+  return steps[0]?.type === "user_input" ? steps.slice(inputCount) : steps;
 }
 
 // Text deltas append text. Native tool fields and opaque signatures replace fields.
@@ -103,7 +116,7 @@ function appendText(
   } else parts.push(structuredClone(content));
 }
 
-/** A fresh assembler belongs to exactly one foreground interaction. */
+/** A fresh assembler belongs to exactly one interaction, across read connections. */
 export class GeminiAssembler {
   readonly steps = new Map<number, JsonObject>();
   readonly stopped = new Set<number>();
@@ -112,10 +125,83 @@ export class GeminiAssembler {
   responseId: string | undefined;
   status: RunStatus = "queued";
   terminal = false;
+  boundary = false;
+  requiresAction = false;
+  readonly argumentFragments = new Map<number, string>();
   usage: JsonObject | undefined;
   response: JsonObject | undefined;
+  diagnostic: JsonObject | undefined;
 
-  constructor(readonly streamId = "gemini-stream") {}
+  readonly #submittedInput: NativeItem[];
+  constructor(readonly streamId = "gemini-stream", submittedInput: NativeItem[] = [], readonly outputOffset = 0) {
+    this.#submittedInput = submittedInput;
+  }
+  get submittedInput(): NativeItem[] { return this.#submittedInput; }
+
+  /** Trusted journal replay only: never send accepted events through accept again. */
+  static restore(turnId: string, records: JournalRecord[]): GeminiAssembler {
+    const turn = resolveTurns(records).find((turn) => turn.input.turnId === turnId)!;
+    const continuation = records.findLast((record) => record.kind === "interaction.input" && record.turnId === turnId);
+    const state = new GeminiAssembler(turnId, continuation?.kind === "interaction.input" ? continuation.items : [
+      ...buildNativeHistory(records, turn.parentTurnId), ...turn.input.items,
+    ], continuation?.kind === "interaction.input" ? continuation.outputOffset : 0);
+    for (const record of records.slice(continuation ? records.indexOf(continuation) + 1 : 0)) {
+      if (record.kind !== "response.event" || record.turnId !== turnId || record.rejected) continue;
+      const event = record.event;
+      if (record.providerEventId) state.seenEventIds.add(record.providerEventId);
+      state.responseId = record.responseId ?? state.responseId;
+      state.status = record.status;
+      state.diagnostic = record.diagnostic ?? state.diagnostic;
+      const interaction = event.interaction as JsonObject | undefined;
+      if (interaction) state.response = interaction;
+      state.usage = (interaction?.usage ?? event.usage ?? state.usage) as JsonObject | undefined;
+      const index = event.index as number;
+      if (event.event_type === "step.start") {
+        state.steps.set(index, structuredClone(event.step as JsonObject));
+      } else if (event.event_type === "step.stop") {
+        state.stopped.add(index);
+      } else if (event.event_type === "step.delta") {
+        const step = state.steps.get(index)!;
+        const delta = event.delta as JsonObject;
+        if (delta.type === "text") {
+          const parts = (step.content ??= []) as JsonObject[];
+          const last = parts.at(-1);
+          if (last?.type === "text") last.text = String(last.text) + String(delta.text);
+          else parts.push({ type: "text", text: delta.text! });
+        } else if (delta.type === "thought_summary") {
+          ((step.summary ??= []) as JsonValue[]).push(structuredClone(delta.content!));
+        } else if (delta.type === "thought_signature") {
+          step.signature = delta.signature!;
+        } else if (delta.type === "arguments_delta") {
+          state.argumentFragments.set(index, (state.argumentFragments.get(index) ?? "") + String(delta.arguments ?? ""));
+        } else if (delta.type === "text_annotation_delta") {
+          const part = (step.content as JsonObject[]).at(-1)!;
+          part.annotations = [...(part.annotations as JsonValue[] ?? []), ...delta.annotations as JsonValue[]];
+        } else {
+          applyToolFields(step, delta, () => state.ambiguousSteps.add(index));
+        }
+      } else if (event.event_type === "interaction.completed" || interaction?.status === "requires_action" || event.status === "requires_action") {
+        if (interaction?.steps) {
+          const previous = new Map(state.steps);
+          state.steps.clear();
+          state.stopped.clear();
+          state.ambiguousSteps.clear();
+          snapshotOutput(interaction.steps as JsonObject[], state.#submittedInput.length).forEach((step, index) => {
+            state.steps.set(index, { ...previous.get(index), ...structuredClone(step) });
+            state.stopped.add(index);
+          });
+        }
+        state.requiresAction = interaction?.status === "requires_action" || event.status === "requires_action";
+        state.boundary = true;
+        state.terminal = !state.requiresAction;
+      }
+      if (record.reducedItems) {
+        state.steps.clear();
+        record.reducedItems.forEach((step, index) => state.steps.set(index, structuredClone(step)));
+      }
+    }
+    return state;
+  }
 
   output(): JsonObject[] {
     return [...this.steps].sort(([a], [b]) => a - b).map(([, value]) => value);
@@ -180,36 +266,41 @@ export class GeminiAssembler {
       "interaction.completed",
     ].includes(String(event.event_type));
     if (lifecycle) {
-      this.status = status(
-        interaction?.status ??
+      const nativeStatus = interaction?.status ??
           event.status ??
-          (type === "interaction.created" ? "queued" : undefined),
-      );
+          (type === "interaction.created" ? "queued" : undefined);
+      this.status = status(nativeStatus);
       this.response = interaction
         ? structuredClone(interaction)
         : this.response;
       this.usage =
         object(interaction?.usage) ?? object(event.usage) ?? this.usage;
-      if (event.event_type === "interaction.completed") {
-        if (!isTerminal(this.status))
+      if (event.event_type === "interaction.completed" || nativeStatus === "requires_action") {
+        this.requiresAction = nativeStatus === "requires_action";
+        if (!isTerminal(this.status) && !this.requiresAction)
           throw new GeminiProtocolError(
             "Gemini completed event did not contain a terminal status",
           );
         if (Array.isArray(interaction?.steps)) {
-          const complete = interaction.steps.map((step, index) => {
+          const steps = interaction.steps;
+          const echoedInput = object(steps[0])?.type === "user_input";
+          if (echoedInput && (
+            this.#submittedInput.length === 0 ||
+            !this.#submittedInput.every((item, index) => isDeepStrictEqual(item, steps[index]))
+          )) throw new GeminiProtocolError("Gemini retrieved input history does not match the submitted request");
+          const output = echoedInput ? steps.slice(this.#submittedInput.length) : steps;
+          const complete = output.map((step, index) => {
             const native = object(step);
             if (
               !native ||
-              ![
-                "thought",
-                "model_output",
-                "google_search_call",
-                "google_search_result",
-              ].includes(String(native.type))
+              !NATIVE_STEP_TYPES.has(String(native.type))
             )
               throw new GeminiProtocolError(
                 "Unsupported Gemini terminal native step",
               );
+            if (native.type === "function_call" && (typeof native.id !== "string" || !native.id ||
+              typeof native.name !== "string" || !object(native.arguments)))
+              throw new GeminiProtocolError("Incomplete Gemini terminal function call");
             // Omitted optional fields do not revoke state already received,
             // especially opaque signatures. Explicit terminal fields win.
             return {
@@ -218,7 +309,14 @@ export class GeminiAssembler {
             };
           });
           for (const [index, streamed] of this.steps) {
-            const native = complete[index];
+            let native = complete[index];
+            // Failed/cancelled tasks may return no output, or only a truncated
+            // snapshot. Keep already accepted partial steps for display; they
+            // are never used as successful next-turn history.
+            if (!native && this.status !== "completed") {
+              native = structuredClone(streamed);
+              complete[index] = native;
+            }
             if (
               !native ||
               native.type !== streamed.type ||
@@ -251,15 +349,15 @@ export class GeminiAssembler {
                     ? {
                         ...base,
                         kind: "reasoning",
-                        itemId: `${this.streamId}:step:${index}`,
-                        outputIndex: index,
+                        itemId: `${this.streamId}:step:${this.outputOffset + index}`,
+                        outputIndex: this.outputOffset + index,
                         delta: suffix,
                       }
                     : {
                         ...base,
                         kind: "assistant_text",
-                        itemId: `${this.streamId}:step:${index}`,
-                        outputIndex: index,
+                        itemId: `${this.streamId}:step:${this.outputOffset + index}`,
+                        outputIndex: this.outputOffset + index,
                         phase: "unknown",
                         delta: suffix,
                       },
@@ -268,10 +366,20 @@ export class GeminiAssembler {
                 events.push({
                   ...base,
                   kind: "citations",
-                  itemId: `${this.streamId}:step:${index}`,
-                  outputIndex: index,
+                  itemId: `${this.streamId}:step:${this.outputOffset + index}`,
+                  outputIndex: this.outputOffset + index,
                   citations: collectCitations(native.content),
                 });
+            }
+            if (TOOL_STEP_TYPES.has(String(native.type))) {
+              events.push({
+                ...base,
+                kind: "tool",
+                itemId: `${this.streamId}:step:${this.outputOffset + index}`,
+                outputIndex: this.outputOffset + index,
+                toolType: String(native.type),
+                status: native.is_error ? "failed" : "completed",
+              });
             }
           }
           // The terminal native snapshot is authoritative, including segmentation,
@@ -284,23 +392,32 @@ export class GeminiAssembler {
             this.stopped.add(index);
           });
         }
-        if (this.status === "completed" && this.ambiguousSteps.size) {
+        if ((this.status === "completed" || this.requiresAction) && this.ambiguousSteps.size) {
           throw new GeminiProtocolError(
             "Ambiguous Gemini tool updates require a terminal native snapshot",
           );
         }
         if (
-          this.status === "completed" &&
+          (this.status === "completed" || this.requiresAction) &&
           [...this.steps.keys()].some((index) => !this.stopped.has(index))
         )
           throw new GeminiProtocolError(
             "Gemini completed before all steps stopped",
           );
-        this.terminal = true;
-        events.push({
+        this.boundary = true;
+        if (this.requiresAction) {
+          const ids = this.output().filter((step) => step.type === "function_call").map((step) => step.id);
+          if (ids.length !== new Set(ids).size) throw new GeminiProtocolError("Duplicate Gemini function call IDs");
+        }
+        this.terminal = !this.requiresAction;
+        const diagnostic = this.response && geminiTaskFailure(this.response, this.responseId);
+        this.diagnostic = diagnostic || undefined;
+        if (diagnostic) events.push({ ...base, kind: "error", error: diagnostic });
+        if (this.requiresAction) events.push({ ...base, kind: "lifecycle", status: "in_progress" });
+        else events.push({
           ...base,
           kind: "terminal",
-          status: this.status,
+          status: this.status as TerminalStatus,
           ...(this.usage ? { usage: this.usage } : {}),
         });
       } else {
@@ -322,7 +439,7 @@ export class GeminiAssembler {
         index < 0
       )
         throw new GeminiProtocolError("Invalid Gemini step index");
-      const itemId = `${this.streamId}:step:${index}`;
+      const itemId = `${this.streamId}:step:${this.outputOffset + index}`;
       const before = this.steps.get(index);
       if (event.event_type === "step.start") {
         if (before)
@@ -332,12 +449,7 @@ export class GeminiAssembler {
         const step = object(event.step);
         if (
           !step ||
-          ![
-            "thought",
-            "model_output",
-            "google_search_call",
-            "google_search_result",
-          ].includes(String(step.type))
+          !NATIVE_STEP_TYPES.has(String(step.type))
         )
           throw new GeminiProtocolError("Unsupported Gemini native step type");
         this.steps.set(index, structuredClone(step));
@@ -359,10 +471,14 @@ export class GeminiAssembler {
             ...base,
             kind: "assistant_text",
             itemId,
-            outputIndex: index,
+            outputIndex: this.outputOffset + index,
             phase: "unknown",
             delta: delta.text,
           });
+        } else if (
+          delta.type === "arguments_delta" && step.type === "function_call" && typeof delta.arguments === "string"
+        ) {
+          this.argumentFragments.set(index, (this.argumentFragments.get(index) ?? "") + delta.arguments);
         } else if (
           delta.type === "thought_summary" &&
           step.type === "thought"
@@ -382,7 +498,7 @@ export class GeminiAssembler {
             ...base,
             kind: "reasoning",
             itemId,
-            outputIndex: index,
+            outputIndex: this.outputOffset + index,
             delta: content.text,
           });
         } else if (
@@ -415,15 +531,13 @@ export class GeminiAssembler {
                 ...base,
                 kind: "annotation",
                 itemId,
-                outputIndex: index,
+                outputIndex: this.outputOffset + index,
                 annotation: { type: "url_citation", ...citation },
               });
           }
         } else if (
           delta.type === step.type &&
-          ["google_search_call", "google_search_result"].includes(
-            String(step.type),
-          )
+          TOOL_STEP_TYPES.has(String(step.type))
         ) {
           applyToolFields(step, delta, () => this.ambiguousSteps.add(index));
         } else
@@ -431,7 +545,10 @@ export class GeminiAssembler {
             "Unsupported Gemini native delta type; history cannot be safely replayed",
           );
       }
-      if (event.event_type === "step.start") {
+      if (
+        event.event_type === "step.start" &&
+        (step.type === "thought" || step.type === "model_output")
+      ) {
         const text = textContent(
           step.type === "thought" ? step.summary : step.content,
         );
@@ -442,14 +559,14 @@ export class GeminiAssembler {
                   ...base,
                   kind: "reasoning",
                   itemId,
-                  outputIndex: index,
+                  outputIndex: this.outputOffset + index,
                   delta: text,
                 }
               : {
                   ...base,
                   kind: "assistant_text",
                   itemId,
-                  outputIndex: index,
+                  outputIndex: this.outputOffset + index,
                   phase: "unknown",
                   delta: text,
                 },
@@ -460,21 +577,28 @@ export class GeminiAssembler {
           ...base,
           kind: "citations",
           itemId,
-          outputIndex: index,
+          outputIndex: this.outputOffset + index,
           citations: collectCitations(step.content),
         });
       }
-      if (event.event_type === "step.stop") this.stopped.add(index);
-      if (
-        ["google_search_call", "google_search_result"].includes(
-          String(step.type),
-        )
-      )
+      if (event.event_type === "step.stop") {
+        if (step.type === "function_call") {
+          const fragments = this.argumentFragments.get(index);
+          if (fragments !== undefined) {
+            try { step.arguments = JSON.parse(fragments) as JsonObject; }
+            catch { throw new GeminiProtocolError("Invalid Gemini function argument JSON"); }
+          }
+          if (typeof step.id !== "string" || !step.id || typeof step.name !== "string" || !object(step.arguments))
+            throw new GeminiProtocolError("Incomplete Gemini function call");
+        }
+        this.stopped.add(index);
+      }
+      if (TOOL_STEP_TYPES.has(String(step.type)))
         events.push({
           ...base,
           kind: "tool",
           itemId,
-          outputIndex: index,
+          outputIndex: this.outputOffset + index,
           toolType: String(step.type),
           status: step.is_error
             ? "failed"

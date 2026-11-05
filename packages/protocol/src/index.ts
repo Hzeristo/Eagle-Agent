@@ -21,6 +21,7 @@ export type SessionBinding =
   | { provider: "gemini"; api: "interactions"; model: string };
 
 export const DEFAULT_DATA_DIRECTORY = ".chat-runtime-v2";
+export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_DEVELOPER_PROMPT =
   "Help the user complete the requested task. Keep progress updates concise and provide a clear final answer.";
 export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1 =
@@ -44,7 +45,7 @@ export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
   instructions?: string;
   model: string;
-  store: false;
+  store: boolean;
   stream: true;
   tools: JsonObject[];
 }
@@ -87,7 +88,30 @@ export interface TurnInputRecord extends JournalRecordBase {
   turnId: string;
 }
 
+/** A client-tool continuation within the same user turn, with its own task/cursor. */
+export interface InteractionInputRecord extends JournalRecordBase {
+  kind: "interaction.input";
+  turnId: string;
+  interactionIndex: number;
+  outputOffset: number;
+  items: NativeItem[];
+  configuration: RunConfigurationSnapshot;
+  eventIndex: number;
+}
+
+export interface ToolResultRecord extends JournalRecordBase {
+  kind: "tool.result";
+  turnId: string;
+  interactionIndex: number;
+  callId: string;
+  item: NativeItem;
+  eventIndex: number;
+}
+
 export interface ResponseEventRecord extends JournalRecordBase {
+  diagnostic?: JsonObject;
+  interactionIndex?: number;
+  reducedItems?: NativeItem[];
   event: JsonObject;
   kind: "response.event";
   responseId?: string;
@@ -97,6 +121,7 @@ export interface ResponseEventRecord extends JournalRecordBase {
   eventIndex: number;
   status: RunStatus;
   providerEventId?: string;
+  rejected?: true;
 }
 
 export interface TurnOutputRecord extends JournalRecordBase {
@@ -124,6 +149,8 @@ export interface TurnFailedRecord extends JournalRecordBase {
 export type JournalRecord =
   | SessionCreatedRecord
   | TurnInputRecord
+  | InteractionInputRecord
+  | ToolResultRecord
   | ResponseEventRecord
   | TurnOutputRecord
   | TurnAbortedRecord
@@ -133,6 +160,7 @@ export interface SessionMetadata {
   binding: SessionBinding;
   lastEventIndex: number;
   activeTurnId?: string;
+  interactionIndex?: number;
   createdAt: string;
   fork?: SessionForkMetadata;
   lastSequenceNumber: number;
@@ -253,8 +281,22 @@ export type NormalizedEvent =
   | ErrorNormalizedEvent
   | UnknownNormalizedEvent;
 
+/** Parsed once by storage; consumers reuse this snapshot without rereading it. */
+export interface RunSession {
+  metadata: SessionMetadata;
+  records: JournalRecord[];
+}
+
+/** Reading stopped, but the remote task still owns this turn and may be attached. */
+export class RunInterruptedError extends Error {
+  constructor(readonly diagnostic: JsonObject) {
+    super(String(diagnostic.message));
+    this.name = "RunInterruptedError";
+  }
+}
+
 export interface BackendStartOptions {
-  sessionId: string;
+  session: RunSession;
   developerPrompt?: string | null;
   sessionFollowingInstruction?: string | null;
   signal?: AbortSignal;
@@ -264,7 +306,7 @@ export interface BackendStartOptions {
 
 export type BackendRunPolicy = Omit<
   BackendStartOptions,
-  "sessionId" | "signal" | "parentTurnId" | "fork"
+  "session" | "signal" | "parentTurnId" | "fork"
 >;
 
 export interface TurnTextProjection {
@@ -286,10 +328,10 @@ export interface RunBackend {
     options: BackendStartOptions,
   ): AsyncIterable<NormalizedEvent>;
   attach?(
-    sessionId: string,
+    session: RunSession,
     signal?: AbortSignal,
   ): AsyncIterable<NormalizedEvent>;
-  cancel(sessionId: string): Promise<NormalizedEvent>;
+  cancel(session: RunSession): Promise<NormalizedEvent>;
   project(turn: ResolvedTurn, records: JournalRecord[]): TurnTextProjection;
 }
 
@@ -305,13 +347,32 @@ export * from "./turns.js";
 export * from "./citations.js";
 
 export interface EventCheckpoint {
+  diagnostic?: JsonObject;
+  interactionIndex?: number;
+  reducedItems?: NativeItem[];
   status: RunStatus;
   sequenceNumber?: number;
   providerEventId?: string;
+  rejected?: true;
 }
 
-/** Persistence dependency shared by native runtimes; no SDK or environment access. */
+/** Trusts reduced provider data; only turn ownership is checked when writing. */
 export interface RunStore {
+  beginInteraction(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    outputOffset: number,
+    items: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata>;
+  recordToolResult(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    callId: string,
+    item: NativeItem,
+  ): Promise<SessionMetadata>;
   abortTurn(
     sessionId: string,
     turnId: string,
@@ -331,14 +392,13 @@ export interface RunStore {
   ): Promise<SessionMetadata>;
   stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata>;
   loadMetadata(sessionId: string): Promise<SessionMetadata>;
-  readJournal(sessionId: string): Promise<JournalRecord[]>;
   recordEvent(
     sessionId: string,
     turnId: string,
     responseId: string | undefined,
     event: JsonObject,
     checkpoint: EventCheckpoint,
-  ): Promise<{ duplicate: boolean; metadata: SessionMetadata }>;
+  ): Promise<SessionMetadata>;
   recordTurnOutput(
     sessionId: string,
     turnId: string,
@@ -346,5 +406,7 @@ export interface RunStore {
     status: TerminalStatus,
     items: NativeItem[],
     response?: JsonObject,
+    now?: Date,
+    interactionIndex?: number,
   ): Promise<SessionMetadata>;
 }

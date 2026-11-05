@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import {
   DEFAULT_DATA_DIRECTORY,
+  DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
   DEFAULT_DEVELOPER_PROMPT,
   DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
   type BackendProvider,
@@ -34,6 +35,7 @@ export interface OpenAIConfig extends ConnectionConfig {
   readonly textVerbosity: "low" | "medium" | "high";
 }
 export interface GeminiConfig extends ConnectionConfig {
+  readonly localWebTools?: Readonly<{ directory: string }>;
   readonly provider: "gemini";
   readonly api: "interactions";
   readonly apiVersion: "v1beta";
@@ -41,6 +43,8 @@ export interface GeminiConfig extends ConnectionConfig {
   readonly thinkingSummaries: "auto" | "none";
   readonly maxOutputTokens: number;
   readonly idleTimeoutMs: number;
+  readonly codeExecution: boolean;
+  readonly urlContext: boolean;
 }
 export type ProviderConfig = OpenAIConfig | GeminiConfig;
 export interface AppConfig {
@@ -145,14 +149,11 @@ function credentials(
   provider: BackendProvider,
 ) {
   const name = `${provider.toUpperCase()}_API_KEY`;
-  const apiKey = values[name]?.trim() || undefined;
+  const apiKey = values[name]?.trim();
+  if (!apiKey) return { apiKeySource: "missing" as const };
   const apiKeySource: ApiKeySource =
-    apiKey === undefined
-      ? "missing"
-      : Object.hasOwn(dotEnv, name)
-        ? ".env"
-        : "environment";
-  return { ...(apiKey === undefined ? {} : { apiKey }), apiKeySource };
+    Object.hasOwn(dotEnv, name) ? ".env" : "environment";
+  return { apiKey, apiKeySource };
 }
 
 /** Read once, validate both peers, and return an readonly application configuration. */
@@ -172,6 +173,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ...definedEnvironment(options.env ?? process.env),
     ...dotEnv,
   };
+  const dataDirectory = path.resolve(cwd, stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY));
   const selected = values.MAS_CHAT_BACKEND?.trim();
   const selectedBackend = selected ? parseBackend(selected) : undefined;
   const openai: OpenAIConfig = {
@@ -211,11 +213,9 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       "medium",
     ),
   };
-  if (booleanValue(values, "GEMINI_CODE_EXECUTION", false))
-    throw new ConfigError(
-      "Gemini code execution is not enabled in this release",
-    );
   const gemini: GeminiConfig = {
+    ...(booleanValue(values, "GEMINI_LOCAL_WEB_TOOLS", false)
+      ? { localWebTools: { directory: path.join(dataDirectory, "web-documents") } } : {}),
     provider: "gemini",
     api: "interactions",
     apiVersion: "v1beta",
@@ -227,6 +227,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ),
     model: stringValue(values, "GEMINI_MODEL", "gemini-4-argon"),
     webSearch: booleanValue(values, "GEMINI_WEB_SEARCH", true),
+    codeExecution: booleanValue(values, "GEMINI_CODE_EXECUTION", false),
+    urlContext: booleanValue(values, "GEMINI_URL_CONTEXT", false),
     thinkingLevel: enumValue(
       values,
       "GEMINI_THINKING_LEVEL",
@@ -248,17 +250,14 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     idleTimeoutMs: integerValue(
       values,
       "GEMINI_IDLE_TIMEOUT_MS",
-      300000,
+      DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
       3600000,
     ),
   };
   return {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
-    dataDirectory: path.resolve(
-      cwd,
-      stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY),
-    ),
+    dataDirectory,
     developerPrompt:
       values.MAS_CHAT_DEVELOPER_PROMPT ?? DEFAULT_DEVELOPER_PROMPT,
     sessionFollowingInstruction:
@@ -268,12 +267,13 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     envFilePath,
   };
 }
+/** Consume the readiness computed by loadConfig; never validate the key again. */
 export function requireApiKey(config: ProviderConfig): string {
-  if (!config.apiKey)
+  if (config.apiKeySource === "missing")
     throw new ConfigError(
       `${config.provider.toUpperCase()}_API_KEY is not configured`,
     );
-  return config.apiKey;
+  return config.apiKey!;
 }
 export function sessionBinding(
   config: AppConfig,
@@ -299,7 +299,7 @@ export function conversationPolicy(config: AppConfig): BackendRunPolicy {
 export function publicConfig(config: AppConfig) {
   const redact = <T extends ProviderConfig>(profile: T) => {
     const { apiKey, ...safe } = profile;
-    return { ...safe, apiKeyConfigured: apiKey !== undefined };
+    return { ...safe, apiKeyConfigured: profile.apiKeySource !== "missing" };
   };
   return {
     selectedBackend: config.selectedBackend ?? null,

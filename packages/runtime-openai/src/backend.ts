@@ -8,10 +8,11 @@ import type {
   TurnTextProjection,
   OpenAINativeItem,
   NormalizedEvent,
+  RunSession,
 } from "@mas-chat/protocol";
 import type { ResponseInputItem } from "openai/resources/responses/responses";
 import { RunController } from "./controller.js";
-import { createResponseProjection, reduceResponseEvent } from "./reducer.js";
+import { createResponseProjection, replayResponseEvent } from "./reducer.js";
 type SessionMessageView = { phase: "commentary" | "final_answer" | "unknown" };
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -79,7 +80,7 @@ function turnAssistantItems(
       record.kind === "response.event" &&
       record.turnId === turn.input.turnId
     ) {
-      projection = reduceResponseEvent(projection, record.event).state;
+      projection = replayResponseEvent(projection, record).state;
     }
   }
   return Object.values(projection.assistantMessages)
@@ -118,11 +119,11 @@ export class OpenAIBackend implements RunBackend {
   readonly #controller: RunController;
   readonly #settings: Omit<
     import("./controller.js").StartRunOptions,
-    "sessionId"
+    "session"
   >;
   constructor(
     controller: RunController,
-    settings: Omit<import("./controller.js").StartRunOptions, "sessionId"> = {},
+    settings: Omit<import("./controller.js").StartRunOptions, "session"> = {},
   ) {
     this.#controller = controller;
     this.#settings = settings;
@@ -140,11 +141,11 @@ export class OpenAIBackend implements RunBackend {
     });
   }
 
-  attach(sessionId: string, signal?: AbortSignal) {
-    return this.#controller.attach(sessionId, signal);
+  attach(session: RunSession, signal?: AbortSignal) {
+    return this.#controller.attach(session, signal);
   }
-  cancel(sessionId: string) {
-    return this.#controller.cancel(sessionId);
+  cancel(session: RunSession) {
+    return this.#controller.cancel(session);
   }
   project(turn: ResolvedTurn, records: JournalRecord[]): TurnTextProjection {
     return projectOpenAITurn(turn, records);

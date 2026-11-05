@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { SessionStore } from "@mas-chat/storage";
 import type { JsonObject } from "@mas-chat/protocol";
+import { GeminiAssembler } from "../../../packages/runtime-gemini/src/reducer.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(
@@ -39,6 +40,7 @@ async function nativeEndpoint() {
   }> = [];
   let behavior: "complete" | "hang" | "fail" = "complete";
   let customEvents: JsonObject[] | undefined;
+  let cancelled = false;
   let received!: () => void;
   const requestReceived = new Promise<void>((resolve) => {
     received = resolve;
@@ -51,11 +53,27 @@ async function nativeEndpoint() {
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     requests.push({
       url: request.url!,
-      body: JSON.parse(Buffer.concat(chunks).toString()) as JsonObject,
+      body: JSON.parse(Buffer.concat(chunks).toString() || "{}") as JsonObject,
       key: request.headers["x-goog-api-key"] as string | undefined,
       authorization: request.headers.authorization,
     });
     received();
+    const route = new URL(request.url!, "http://localhost");
+    if (route.pathname.startsWith("/v1beta/interactions/")) {
+      if (route.pathname.endsWith("/cancel")) cancelled = true;
+      if (behavior === "hang" && !cancelled) {
+        response.writeHead(404, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }));
+        return;
+      }
+      const assembler = new GeminiAssembler();
+      for (const event of customEvents ?? fixture.trim().split("\n").map((line) => JSON.parse(line) as JsonObject))
+        assembler.accept(event, 0);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "interaction-1", status: cancelled ? "cancelled" : assembler.status, steps: assembler.output() }));
+      return;
+    }
+    cancelled = false;
     if (behavior === "fail") {
       response.writeHead(429);
       response.end(
@@ -170,6 +188,7 @@ async function environment(baseURL: string) {
     GEMINI_THINKING_LEVEL: "medium",
     GEMINI_MAX_OUTPUT_TOKENS: "2048",
     GEMINI_CODE_EXECUTION: "false",
+    GEMINI_URL_CONTEXT: "false",
     MAS_CHAT_DATA_DIR: data,
     NO_PROXY: "127.0.0.1,localhost",
     no_proxy: "127.0.0.1,localhost",
@@ -428,7 +447,7 @@ describe("native SDK through application entry points", () => {
         (request) =>
           request.url === "/v1beta/interactions" &&
           request.key === "fixture-key" &&
-          request.body.store === false,
+          request.body.store === true && request.body.background === true,
       ),
     ).toBe(true);
     expect(await store.listSessions()).toHaveLength(2);
@@ -476,12 +495,48 @@ describe("native SDK through application entry points", () => {
     const cancelled = (await (
       await call(session + "/cancel", {})
     ).json()) as JsonObject;
-    expect(cancelled.status).toBe("cancelled");
+    expect(cancelled).toMatchObject({ status: "cancelled" });
     await reader.cancel();
     const stopped = (await (await call(session)).json()) as JsonObject;
     expect(stopped.status).toBe("cancelled");
     expect(stopped.recovery).toBeUndefined();
     expect(stopped.canContinue).toBe(true);
+  }, 20_000);
+
+  it("runs code through the real SDK with search enabled and exposes only tool progress", async () => {
+    const endpoint = await nativeEndpoint();
+    const code = await readFile(new URL(
+      "../../../packages/runtime-gemini/test/fixtures/code-execution.jsonl", import.meta.url,
+    ), "utf8");
+    endpoint.setEvents(code.trim().split("\n").map((line) => JSON.parse(line) as JsonObject));
+    const context = await environment(endpoint.url);
+    context.env.GEMINI_CODE_EXECUTION = "true";
+    const url = await startWeb(context.env, context.cwd);
+    const call = (route: string, body?: object) => fetch(url + route, {
+      method: body ? "POST" : "GET",
+      ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
+    });
+    const created = await (await call("/api/sessions", {})).json() as { sessionId: string };
+    const route = `/api/sessions/${created.sessionId}`;
+    const stream = await (await call(route + "/turn", { prompt: "Calculate" })).text();
+    expect(endpoint.requests[0]!.body.tools).toEqual([
+      { type: "google_search" }, { type: "code_execution" },
+    ]);
+    expect(stream).toContain('"toolType":"code_execution_call"');
+    expect(stream).toContain('"toolType":"code_execution_result","status":"failed"');
+    expect(stream).toContain('"status":"completed"');
+    expect(stream).not.toMatch(/synthetic-code|print\(|NameError/);
+    const view = await (await call(route)).text();
+    expect(view).toContain('"text":"55"');
+    expect(view).not.toMatch(/synthetic-code|print\(|NameError/);
+    await (await call(route + "/turn", { prompt: "Recall" })).text();
+    const history = endpoint.requests[1]!.body.input as JsonObject[];
+    expect(history.find((step) => step.type === "code_execution_call")).toMatchObject({
+      id: "code-1", arguments: { code: "print(total)", language: "python" },
+    });
+    expect(history.find((step) => step.type === "code_execution_result")).toMatchObject({
+      call_id: "code-1", is_error: true, result: "NameError: name 'total' is not defined\n",
+    });
   }, 20_000);
 
   it("does not automatically retry a failed native generation", async () => {
@@ -496,6 +551,36 @@ describe("native SDK through application entry points", () => {
       (await new SessionStore(context.data).listSessions())[0]?.status,
     ).toBe("failed");
   });
+
+  it("sends URL Context through the official SDK and replays URL results across CLI processes", async () => {
+    const endpoint = await nativeEndpoint();
+    const text = await readFile(new URL(
+      "../../../packages/runtime-gemini/test/fixtures/url-context.jsonl", import.meta.url,
+    ), "utf8");
+    endpoint.setEvents(text.trim().split("\n").map((line) => JSON.parse(line) as JsonObject));
+    const context = await environment(endpoint.url);
+    context.env.GEMINI_URL_CONTEXT = "true";
+    context.env.GEMINI_CODE_EXECUTION = "true";
+    const first = await exec(process.execPath, [cliPath, "new", "Read this URL"], context);
+    const sessionId = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    expect(first.stdout.trim()).toBe("Read source.");
+    expect(first.stderr).toContain("url_context_call");
+    expect(first.stderr).toContain("[url_context_result: failed]");
+    expect(first.stdout + first.stderr).not.toMatch(/synthetic-url|future_metadata|paywall/);
+    await exec(process.execPath, [cliPath, "continue", sessionId, "Recall the source"], context);
+    expect(endpoint.requests[0]!.body.tools).toEqual([
+      { type: "google_search" }, { type: "code_execution" }, { type: "url_context" },
+    ]);
+    expect(endpoint.requests[1]!.body).not.toHaveProperty("previous_interaction_id");
+    const history = endpoint.requests[1]!.body.input as JsonObject[];
+    expect(history.find((step) => step.type === "url_context_call")).toMatchObject({
+      id: "url-1", arguments: { urls: ["https://example.com/blocked"] },
+      signature: "synthetic-url-call-1-signature",
+    });
+    expect(history.find((step) => step.type === "url_context_result")).toMatchObject({
+      call_id: "url-1", is_error: true, result: [{ url: "https://example.com/blocked", status: "paywall" }],
+    });
+  }, 20_000);
 
   it("accepts sideband metadata through the real SDK and persists authoritative terminal fields", async () => {
     const endpoint = await nativeEndpoint();
@@ -568,7 +653,7 @@ describe("native SDK through application entry points", () => {
     ).toEqual(complete);
   });
 
-  it("ends a stalled native stream as a timeout failure rather than cancellation", async () => {
+  it("preserves a stalled background task when reading cannot recover", async () => {
     const endpoint = await nativeEndpoint();
     endpoint.setBehavior("hang");
     const context = await environment(endpoint.url);
@@ -581,15 +666,15 @@ describe("native SDK through application entry points", () => {
     } catch (error) {
       stderr = (error as { stderr: string }).stderr;
     }
-    expect(stderr).toContain("idle for 300 ms");
-    expect(stderr).toContain("[stream]");
-    expect(endpoint.requests).toHaveLength(1);
+    expect(stderr).toContain("task remains available");
+    expect(stderr).toContain("[stream");
+    expect(endpoint.requests.filter((request) => request.url === "/v1beta/interactions")).toHaveLength(1);
     const store = new SessionStore(context.data);
     const session = (await store.listSessions())[0]!;
-    expect(session.status).toBe("failed");
-    expect((await store.readJournal(session.sessionId)).at(-1)).toMatchObject({
-      error: { category: "timeout", stage: "stream" },
-    });
+    expect(session.status).toBe("in_progress");
+    expect(session.activeTurnId).toBeDefined();
+    expect(session.responseId).toBe("interaction-1");
+    expect((await store.readJournal(session.sessionId)).some((record) => record.kind === "turn.failed")).toBe(false);
   });
 
   it("prints structured live-smoke diagnostics without provider-echoed credentials", async () => {
