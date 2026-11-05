@@ -23,6 +23,7 @@
 - 完成的历史 turn 提供显式分支入口；后端为分支创建独立 session ID，复制截至所选 turn 的完整原生历史，并在 session creation metadata 中记录来源 session/turn。原会话与分支会话分别占据会话列表入口；
 - 未终结 turn 会从已落盘 response events 重建 partial 文本。仍在本进程运行时前端轮询，持久化了 response ID 的 background 可 attach；失去进程所有者的 foreground 或没有 response ID 的 background 自动记为失败。attach 断开后允许直接输入，发送时先 supersede 旧 response，再保留其 user input 接续新 turn；
 - 远端 API 4xx/5xx、streaming error、上游 `type: "error"` 事件以及没有 terminal event 就结束的流都会显示为错误并结束当前 turn，重新打开 session 不会再次 attach。composer 在运行中显示“停止生成”，优先调用 cancel，foreground 或 cancel 失败时将本地 turn 收敛为 failed；
+- 浏览器每轮生成持有独立 AbortController 和递增代次；已停止或过期请求的事件、错误、会话/列表回读和 finally 不得写入新一轮。停止流程在取消请求及历史回读完成前保持运行锁，旧流退出不能提前允许重试。SSE 错误收到后立即上报并释放 reader，避免后续 socket 错误覆盖原始错误；本地 fetch 建连失败单独报告，生成 POST 不自动重发；
 - session GET/list 是纯 projection，不执行恢复或写盘。Web 取得 data-directory 单写者租约后，在监听端口前统一处理上一实例遗留的不可恢复 turn；
 - 当前不实现设置编辑、主题系统、鉴权、多用户或跨机器部署。
 

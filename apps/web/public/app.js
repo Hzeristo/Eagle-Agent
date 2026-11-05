@@ -37,6 +37,7 @@ const state = {
   forkSourceTurnId: null,
   pollTimer: null,
   streamAbortController: null,
+  streamGeneration: 0,
   stopRequested: false,
 };
 const SESSION_STORAGE_KEY = "mas-chat.session-id";
@@ -357,8 +358,9 @@ function formatSessionOption(session) {
   return `${preview}${when}`;
 }
 
-async function refreshSessionList() {
+async function refreshSessionList(current = () => true) {
   const result = await requestJson("/api/sessions");
+  if (!current()) return;
   elements.sessionList.replaceChildren();
   for (const session of result.sessions ?? []) {
     const option = document.createElement("div");
@@ -747,7 +749,48 @@ async function requestJson(url, options) {
   return body;
 }
 
-async function consumeSse(response) {
+function beginStream() {
+  if (state.pollTimer !== null) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+  state.streamAbortController?.abort();
+  const controller = new AbortController();
+  state.streamAbortController = controller;
+  state.streamGeneration += 1;
+  state.running = true;
+  state.canStop = true;
+  setStatus("in_progress");
+  updateComposerState();
+  return controller;
+}
+
+function ownsStream(controller) {
+  return state.streamAbortController === controller && !controller.signal.aborted && !state.stopRequested;
+}
+
+function finishStream(controller) {
+  if (state.streamAbortController !== controller || state.stopRequested) return false;
+  state.streamAbortController = null;
+  state.running = false;
+  updateComposerState();
+  return true;
+}
+
+async function fetchStream(url, options, controller) {
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    controller.signal.throwIfAborted();
+    if (error instanceof TypeError) {
+      throw new Error(`无法建立本地服务的生成连接：${error.message}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function consumeSse(response, signal) {
+  signal?.throwIfAborted();
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     throw new Error(body.error?.message || `Stream failed: HTTP ${response.status}`);
@@ -759,28 +802,30 @@ async function consumeSse(response) {
   const decoder = new TextDecoder();
   let buffer = "";
   let terminal = false;
-  let streamError = null;
-  while (true) {
-    const { value, done } = await reader.read();
-    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
-    const frames = buffer.split("\n\n");
-    buffer = frames.pop() || "";
-    for (const frame of frames) {
-      const data = frame.split("\n").find((line) => line.startsWith("data: "));
-      if (!data) continue;
-      const event = JSON.parse(data.slice(6));
-      handleEvent(event);
-      terminal ||= event.kind === "terminal";
-      if (event.kind === "error") {
-        streamError = event.error?.message || "stream error";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop() || "";
+      for (const frame of frames) {
+        const data = frame.split("\n").find((line) => line.startsWith("data: "));
+        if (!data) continue;
+        const event = JSON.parse(data.slice(6));
+        if (event.kind === "error") {
+          throw new Error(event.error?.message || "stream error");
+        }
+        handleEvent(event);
+        terminal ||= event.kind === "terminal";
       }
+      if (done) break;
     }
-    if (done) break;
+    return { terminal };
+  } finally {
+    if (!terminal) void reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  if (streamError !== null) {
-    throw new Error(streamError);
-  }
-  return { terminal };
 }
 
 async function attachIfNeeded(view) {
@@ -791,37 +836,33 @@ async function attachIfNeeded(view) {
     return;
   }
   if (view.recovery !== "attachable") return;
-  state.running = true;
-  const abortController = new AbortController();
-  state.streamAbortController = abortController;
-  updateComposerState();
+  const abortController = beginStream();
   try {
     addActivity("连接", "尝试恢复运行中的响应");
-    const result = await consumeSse(await fetch(
-      `/api/sessions/${state.sessionId}/attach`,
-      { signal: abortController.signal },
-    ));
+    const response = await fetchStream(`/api/sessions/${state.sessionId}/attach`, {}, abortController);
+    const result = await consumeSse(response, abortController.signal);
+    if (!ownsStream(abortController)) return;
     if (result.terminal) {
       state.headTurnId = null;
-      await loadSession(null);
+      await loadSession(null, { recover: false, signal: abortController.signal });
     }
   } catch (error) {
+    if (!ownsStream(abortController)) return;
     addActivity("连接", error.message);
     try {
-      await loadSession(null, { recover: false });
+      await loadSession(null, { recover: false, signal: abortController.signal });
     } catch (reloadError) {
-      addActivity("恢复", reloadError.message);
+      if (ownsStream(abortController)) addActivity("恢复", reloadError.message);
     }
   } finally {
-    if (state.streamAbortController === abortController) {
-      state.streamAbortController = null;
-    }
-    state.running = false;
-    updateComposerState();
+    finishStream(abortController);
   }
 }
 
 async function loadSession(headTurnId = state.headTurnId, options = {}) {
+  const sessionId = state.sessionId;
+  const generation = state.streamGeneration;
+  const current = () => state.sessionId === sessionId && state.streamGeneration === generation;
   if (state.pollTimer !== null) {
     clearTimeout(state.pollTimer);
     state.pollTimer = null;
@@ -829,20 +870,33 @@ async function loadSession(headTurnId = state.headTurnId, options = {}) {
   const query = headTurnId ? `?head=${encodeURIComponent(headTurnId)}` : "";
   let view;
   try {
-    view = await requestJson(`/api/sessions/${state.sessionId}${query}`);
+    view = await requestJson(`/api/sessions/${sessionId}${query}`, { signal: options.signal });
   } catch (error) {
+    if (!current()) return;
+    options.signal?.throwIfAborted();
     if (!headTurnId || !/unknown visible turn/i.test(error.message)) {
       throw error;
     }
     state.headTurnId = null;
     localStorage.removeItem(headStorageKey(state.sessionId));
-    view = await requestJson(`/api/sessions/${state.sessionId}`);
+    try {
+      view = await requestJson(`/api/sessions/${sessionId}`, { signal: options.signal });
+    } catch (reloadError) {
+      if (!current()) return;
+      throw reloadError;
+    }
   }
+  if (!current()) return;
+  options.signal?.throwIfAborted();
   renderSession(view);
   if (options.recover !== false) {
     await attachIfNeeded(view);
   }
-  await refreshSessionList();
+  try {
+    await refreshSessionList(current);
+  } catch (error) {
+    if (current()) throw error;
+  }
 }
 
 async function createSession() {
@@ -859,29 +913,24 @@ async function sendPrompt(event) {
   if (state.running) return;
   const prompt = promptEditor.getMarkdown().trim();
   if (!prompt) return;
-  state.running = true;
-  state.canStop = true;
-  updateComposerState();
+  const abortController = beginStream();
   addMessage({ id: `local-user-${Date.now()}`, role: "user", text: prompt });
   promptEditor.commands.clearContent(false);
   clearActivityLog();
-  setStatus("in_progress");
-  const abortController = new AbortController();
-  state.streamAbortController = abortController;
   try {
     const endpoint = state.forkSourceTurnId
       ? `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(state.forkSourceTurnId)}/fork`
       : `/api/sessions/${state.sessionId}/turn`;
-    const response = await fetch(endpoint, {
+    const response = await fetchStream(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: abortController.signal,
       body: JSON.stringify(
         state.forkSourceTurnId
           ? { prompt }
           : { prompt, parentTurnId: state.headTurnId },
       ),
-    });
+    }, abortController);
+    if (!ownsStream(abortController)) return;
     if (state.forkSourceTurnId && response.ok) {
       const forkedSessionId = response.headers.get("X-MAS-Chat-Session-Id");
       if (!forkedSessionId) {
@@ -891,107 +940,97 @@ async function sendPrompt(event) {
       state.headTurnId = null;
       localStorage.setItem(SESSION_STORAGE_KEY, forkedSessionId);
     }
-    await consumeSse(response);
+    await consumeSse(response, abortController.signal);
+    if (!ownsStream(abortController)) return;
     state.forkSourceTurnId = null;
     state.headTurnId = null;
-    await loadSession(null, { recover: false });
+    await loadSession(null, { recover: false, signal: abortController.signal });
   } catch (error) {
+    if (!ownsStream(abortController)) return;
     addActivity("错误", error.message);
     state.headTurnId = null;
     try {
-      await loadSession(null, { recover: false });
+      await loadSession(null, { recover: false, signal: abortController.signal });
     } catch (reloadError) {
+      if (!ownsStream(abortController)) return;
       setStatus("failed");
       addActivity("恢复", reloadError.message);
     }
   } finally {
-    if (state.streamAbortController === abortController) {
-      state.streamAbortController = null;
-    }
-    state.running = false;
-    updateComposerState();
-    promptEditor.commands.focus();
+    if (finishStream(abortController) && !abortController.signal.aborted) promptEditor.commands.focus();
   }
 }
 
 async function retryTurn(turnId) {
   if (state.running) return;
-  state.running = true;
-  state.canStop = true;
-  updateComposerState();
+  const abortController = beginStream();
   clearActivityLog();
   addActivity("重试", "从该用户消息重新生成");
   const prompt = state.userMessages.get(turnId)?.text;
   if (prompt) prepareForkDisplay(turnId, prompt);
-  const abortController = new AbortController();
-  state.streamAbortController = abortController;
   try {
-    await consumeSse(await fetch(
+    const response = await fetchStream(
       `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(turnId)}/retry`,
-      { method: "POST", signal: abortController.signal },
-    ));
+      { method: "POST" }, abortController,
+    );
+    await consumeSse(response, abortController.signal);
+    if (!ownsStream(abortController)) return;
     state.headTurnId = null;
-    await loadSession(null, { recover: false });
+    await loadSession(null, { recover: false, signal: abortController.signal });
   } catch (error) {
+    if (!ownsStream(abortController)) return;
     addActivity("错误", error.message);
     state.headTurnId = null;
     try {
-      await loadSession(null, { recover: false });
+      await loadSession(null, { recover: false, signal: abortController.signal });
     } catch (reloadError) {
+      if (!ownsStream(abortController)) return;
       addActivity("恢复", reloadError.message);
     }
   } finally {
-    if (state.streamAbortController === abortController) {
-      state.streamAbortController = null;
-    }
-    state.running = false;
-    updateComposerState();
-    promptEditor.commands.focus();
+    if (finishStream(abortController) && !abortController.signal.aborted) promptEditor.commands.focus();
   }
 }
 
 async function editTurn(turnId, prompt) {
   if (state.running) return;
-  state.running = true;
-  state.canStop = true;
+  const abortController = beginStream();
   prepareForkDisplay(turnId, prompt);
   updateComposerState();
   clearActivityLog();
   addActivity("编辑", "从修改后的用户消息重新生成");
-  const abortController = new AbortController();
-  state.streamAbortController = abortController;
   try {
-    await consumeSse(await fetch(
+    const response = await fetchStream(
       `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(turnId)}/edit`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        signal: abortController.signal,
         body: JSON.stringify({ prompt }),
-      },
-    ));
+      }, abortController,
+    );
+    await consumeSse(response, abortController.signal);
+    if (!ownsStream(abortController)) return;
     state.headTurnId = null;
-    await loadSession(null, { recover: false });
+    await loadSession(null, { recover: false, signal: abortController.signal });
   } catch (error) {
+    if (!ownsStream(abortController)) return;
     addActivity("错误", error.message);
     state.headTurnId = null;
     try {
-      await loadSession(null, { recover: false });
+      await loadSession(null, { recover: false, signal: abortController.signal });
     } catch (reloadError) {
+      if (!ownsStream(abortController)) return;
       addActivity("恢复", reloadError.message);
     }
   } finally {
-    if (state.streamAbortController === abortController) {
-      state.streamAbortController = null;
-    }
-    state.running = false;
-    updateComposerState();
-    promptEditor.commands.focus();
+    if (finishStream(abortController) && !abortController.signal.aborted) promptEditor.commands.focus();
   }
 }
 
 async function stopGeneration() {
-  if (!state.sessionId || (!state.running && !state.canStop)) return;
+  if (!state.sessionId || state.stopRequested || (!state.running && !state.canStop)) return;
+  const abortController = state.streamAbortController;
+  state.running = true;
   state.stopRequested = true;
   updateComposerState();
   addActivity("停止", "正在停止生成");
@@ -1005,11 +1044,9 @@ async function stopGeneration() {
   } catch (error) {
     addActivity("停止", error.message);
   } finally {
-    state.streamAbortController?.abort();
-    state.streamAbortController = null;
-    state.running = false;
+    abortController?.abort();
+    if (state.streamAbortController === abortController) state.streamAbortController = null;
     state.canStop = false;
-    state.stopRequested = false;
     try {
       await loadSession(null, { recover: false });
     } catch (reloadError) {
@@ -1018,6 +1055,8 @@ async function stopGeneration() {
     if (!remoteStopped) {
       addActivity("停止", "已断开当前生成连接");
     }
+    state.running = false;
+    state.stopRequested = false;
     updateComposerState();
   }
 }
