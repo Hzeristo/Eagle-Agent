@@ -9,18 +9,20 @@
 
 ## Product boundary
 
-This repository implements a thin chat runtime with native OpenAI Responses and Gemini Interactions backends. It is not a coding agent.
+This repository is transitioning from a thin chat runtime into a lightweight literature-reader agent built on native OpenAI Responses and Gemini Interactions backends. It is not a coding agent.
 
 The core must not automatically:
 
 - inspect the current directory, Git repository, or `AGENTS.md` files;
-- expose shell, filesystem, patch, test, browser-control, or computer-use tools;
+- expose shell, arbitrary filesystem, patch, test, browser-control, or computer-use tools;
 - create subagents, plans, worktrees, commits, or pull requests;
-- inject large hidden prompts or provider-independent agent frameworks.
+- inject bloated hidden system prompts or third-party provider-independent agent frameworks.
 
-Provider-hosted tools may be enabled explicitly per run. Local tools require a separate architecture decision and must remain opt-in.
+A concise, versioned, visible, user-editable LLM-facing literature-reader prompt (on the order of a few hundred words) and focused reading-tool descriptions are authorized. Provider-hosted tools may be enabled explicitly per run. Local tools require an architecture decision and must remain opt-in.
 
-The 2026-10-29 local web-reader decision authorizes opt-in `GEMINI_LOCAL_WEB_TOOLS`: public HTTP(S) GET, immutable webpage snapshots, literal search and range reads of those snapshots. Keep it independent of provider SDKs. It does not authorize general filesystem or shell tools.
+The 2026-10-29 local web-reader decision (refined 2026-11-19) authorizes opt-in `GEMINI_LOCAL_WEB_TOOLS`: public HTTP(S) GET (`fetch_page`), immutable webpage snapshots, and metadata-free range reads and literal context searches (`read_document`). Keep it independent of provider SDKs. It does not authorize general filesystem or shell tools.
+
+Upcoming agent memory capabilities must be designed through a dedicated architecture decision behind narrow, provider-independent ports, keeping the native SDK runtimes, durable WAL journal, and UI cleanly decoupled.
 
 ## Architecture rules
 
@@ -42,7 +44,7 @@ The 2026-10-29 local web-reader decision authorizes opt-in `GEMINI_LOCAL_WEB_TOO
 - Keep provider cursors separate from local event indices. Gemini event IDs are opaque strings; never treat them as OpenAI sequence numbers.
 - Treat `sequence_number` as a non-negative monotonic recovery cursor; provider event numbers may be sparse, so a gap is not by itself a protocol error. Ignore duplicate or replayed events idempotently.
 - Event replay must be idempotent. Duplicate events after reconnect must not duplicate visible text or tool state.
-- Keep the developer prompt short, versioned, visible, and user-editable.
+- Keep the LLM-facing developer/literature-reader prompt concise (a few hundred words), versioned, visible, and user-editable.
 - Treat `response.completed`, `response.failed`, `response.incomplete`, and `response.cancelled` as distinct terminal outcomes.
 
 - Validate untrusted data at entry points (environment, HTTP/CLI, provider streams, and persisted journals). Internal typed modules trust each other's results; avoid rechecking bindings, inference settings, and already-reduced events in multiple layers.

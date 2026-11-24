@@ -1,20 +1,20 @@
 # MAS Chat
 
-本仓库实现本地聊天客户端，分别接入 OpenAI 原生 Responses 与 Gemini 原生 Interactions：保留推理摘要、托管工具进度和最终答案体验，不引入仓库扫描、补丁、测试、子代理与权限编排 harness。
+本仓库正在从本地原生聊天客户端转型为**轻量级文学阅读器 Agent**，底层继续直接接入 OpenAI 原生 Responses 与 Gemini 原生 Interactions：保留推理摘要、托管/本地阅读工具进度与完整原生历史重放，聚焦长篇文学/台本的文本锚定、检索与细读讨论，不引入仓库扫描、shell、任意文件系统、补丁/测试或重型第三方 agent harness。
 
-当前状态：双后端接口、v2 stateless journal、独立事件 reducer、application service、集中配置和 CLI/Web 服务端已实现。OpenAI 已有真实 API 烟测记录；Gemini 已通过 AI Studio key 连接官方端点的 Argon 两轮烟测，验证了 Google Search、引用、签名重放和落盘。此样本未返回可见思考摘要，摘要的真实端点兼容性仍待验证。
+当前状态：双后端接口、v2 stateless journal、独立事件 reducer、application service、本地静态网页快照阅读器 `@mas-chat/web-tools`、集中配置和 CLI/Web 服务端均已实现并通过实测。后续将在精炼的文学阅读器 prompt、工具描述基础上，逐步推进独立的 **Agent Memory** 模块。
 
 ## 已确定的方向
 
+- 产品定位为轻量级文学阅读器 Agent：允许数百字量级、版本化、可见、可编辑的面向 LLM 文学阅读器 prompt 与聚焦文本阅读的工具描述；后续引入独立解耦的 Agent Memory 层，不转向 coding agent。
 - TypeScript + Node.js 24，使用 pnpm workspace。
-- 直接使用官方 `openai` JavaScript SDK；不使用 Agents SDK。
-- Gemini 使用官方 `@google/genai@2.31.0` 与 Interactions API，默认模型 `gemini-4-argon`，后台流式生成并本地重放完整 steps 和签名，断流后取回同一任务。
-- 核心是 UI 无关的 Responses runtime，UI 通过事件订阅接入。
+- 直接使用官方 `openai` JavaScript SDK 与 `@google/genai@2.31.0` Interactions API；不引入第三方 agent 框架。
+- 核心是 UI 无关的 runtime，UI 通过事件订阅接入。
 - 没有隐式默认后端。OpenAI profile 的默认模型为 `gpt-6-astra`、effort 为 `max`；Gemini profile 的默认模型为 `gemini-4-argon`、thinking level 为 `medium`。
 - OpenAI 长任务优先使用 `background: true` 与 `stream: true`；端点明确拒绝 `background` 时可按全局策略重试一次 foreground。OpenAI background 通过 `starting_after` 恢复，Gemini 通过原生任务 ID 与事件游标恢复。
 - OpenAI 强制 `store:false`，Gemini 后台任务使用 `store:true`；两家跨轮会话均由本地完整原生历史延续，不使用 `previous_response_id` 或 `previous_interaction_id`。
-- 工具限于供应商服务端提供的搜索，以及显式启用的代码运行和 URL Context 网页读取；不提供本地 shell、文件系统、仓库读取、MCP 或子代理。
-- 开发者提示词保持短小、可见、可编辑：首轮 `instructions` 为 base prompt 加 following cue，后续每轮只发送 following cue。
+- 托管工具支持搜索、代码运行与 URL Context；本地工具通过 `GEMINI_LOCAL_WEB_TOOLS=true` 显式开启受限公网静态网页快照抓取（`fetch_page`）与无元数据范围读/跨快照检索（`read_document`）；不提供本地 shell、任意文件系统或仓库读取。
+- 面向 LLM 的 prompt 保持精炼（数百字量级）、版本化、可见、可编辑：首轮 `instructions` 为 base prompt 加 following cue，后续每轮只发送 following cue。
 
 正式决策见 [docs/technical-route.md](docs/technical-route.md)，开源项目审计见 [docs/open-source-audit.md](docs/open-source-audit.md)。
 
@@ -29,10 +29,11 @@ apps/
 packages/
   application/         session 命令、运行所有权与启动恢复
   config/              环境配置到显式运行策略的数据流
-  runtime-openai/      RunController、Responses transport、事件归一化
-  runtime-gemini/      Gemini Interactions、step 归并与原生历史重放
+  runtime-openai/      OpenAIBackend、Responses transport、事件归一化与投影
+  runtime-gemini/      Gemini Interactions、step 归并、工具续轮与原生历史重放
+  web-tools/           独立的公网静态网页快照抓取与 read_document 检索引擎
   backends/            配置到后端的装配与本地投影分派
-  protocol/            UI 无关的事件和命令类型
+  protocol/            UI 无关的事件、turn 树与命令类型
   storage/             本地运行日志、会话元数据和恢复游标
 docs/                  架构决策与研究记录
 ```
@@ -176,7 +177,7 @@ Gemini 支持 Google Search，以及显式开启的 `GEMINI_CODE_EXECUTION=true`
 
 `GEMINI_URL_CONTEXT=true` 开启 Google 的 URL Context 工具，让 Argon 按需读取你提供的公共网页地址，也可配合搜索取得更详细内容。原生 `url_context_call/result`、网址列表、每个网址的 `success/error/paywall/unsafe` 状态和签名完整落盘并重放；工具级 `is_error` 继续与整轮结果区分。正文引用复用现有来源展示。网站限制或工具读取失败应按返回状态判断，不能据此断言网页未被 Google 收录；开启工具也不保证所有网页全文均可取得。
 
-`GEMINI_LOCAL_WEB_TOOLS=true` 增加三个显式客户端函数：`fetch_page` 抓取公共静态 HTML/文本并保存完整 HTTP 正文；`find_document` 在快照中查找原句；`read_document` 按固定行号分段读取。HTML 表格保留原行号和各列，提取行号与原台本行号分别返回。抓取只返回元数据和短预览，正文通过分段读取交给模型；长行可用字符游标继续读取，截断不会伪装成全文。
+`GEMINI_LOCAL_WEB_TOOLS=true` 增加两个显式客户端函数：`fetch_page` 抓取公共静态 HTML/文本、保存完整 HTTP 正文并返回完整文档元数据与短预览；`read_document` 对已保存快照做范围读取或单/多文档带上下文的字面搜索（不重复返回文档元数据，按字符预算分页，长行可用字符游标继续读取）。HTML 表格保留原行号和各列，提取行号与原台本行号分别返回；截断不会伪装成全文。
 
 网页快照、原始字节、来源、时间和 SHA-256 保存在 `MAS_CHAT_DATA_DIR/web-documents`，进程重启后继续复用；支持公共 HTTP(S)、最多 5 次重定向、8 MiB 正文、30 秒等待，拒绝私有地址。当前不执行网页 JavaScript。工具错误作为原生 `function_result/is_error` 回传，由模型决定如何回答。
 

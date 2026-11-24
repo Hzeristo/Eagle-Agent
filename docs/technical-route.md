@@ -3,7 +3,25 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-10-29（显式本地网页工具、Interaction 续轮与错误诊断）
+最近更新：2026-11-19（转型为轻量级文学阅读器 Agent、工具瘦身与架构清理）
+
+### 2026-11-19：产品转型为轻量级文学阅读器 Agent 与记忆演进边界
+
+项目定位从纯薄聊天 runtime 转型为**轻量级文学阅读器 Agent**，仍保持原生 OpenAI Responses / Gemini Interactions 双后端底座，不转向 coding agent，也不引入重型第三方 agent 框架：
+
+- **定位与 Prompt 边界**：允许面向 LLM 的精炼文学阅读器 prompt（数百字量级，保持版本化、可见、可由用户编辑）与面向文本研读的工具描述，聚焦长篇文本/台本/文献的锚定读取、跨章检索与细读讨论；依然禁止仓库扫描、shell、任意文件系统读写、补丁/测试执行、浏览器控制或大段不透明隐藏 harness。
+- **Agent Memory 演进边界**：下一步将进入长程文学阅读的 Agent Memory 设计与实验。记忆层须以独立架构决策与窄端口接入（遵循 DIP/ISP），不侵入原生 SDK 传输与 WAL journal 事件落盘职责，也不与具体 UI 绑定。
+- **Gemini SSE 错误码归一化**：`packages/runtime-gemini/src/errors.ts` 补齐 Interactions SSE 小写/别名错误码（如 `invalid_request` → `INVALID_ARGUMENT`、`internal_error` → `INTERNAL`、`too_many_requests` → `RESOURCE_EXHAUSTED` 等）及 SSE 包装 HTTP 错误体解析，仍严格遵守白名单提取规则、不透传上游任意错误文本。
+
+### 2026-11-19：依赖倒置、接口隔离、协议瘦身与前端模块化清理
+
+对全仓按依赖倒置（DIP）、接口隔离（ISP）与关注点分离（SoC）做统一清理，保持三条数据链路「至多校验一次」与 WAL 先落盘后发布边界不变：
+
+- **移除共享肥接口 `RunStore` 与 `EventCheckpoint`**：`@mas-chat/protocol` 不再承载跨厂商写入端口、OpenAI 私有 `ResponseProjection`、Gemini 默认超时常量、`OpenAINativeItem` 别名，以及零调用的 `RunBackend.provider`/`project()`、`NormalizedEvent.provider`/`outputIndex`；`ResponseEventRecord.sequenceNumber` 改为可选，不再为无序号或 Gemini 事件写入假 `0` 与冗余 `unsequenced` 标记。各消费方在自身包内定义最小窄端口：`application` 拥有 `SessionRepository`、`runtime-openai` 拥有 `OpenAIRunStore`、`runtime-gemini` 拥有 `GeminiRunStore`，由 `SessionStore` 通过结构类型直接满足；`application` 与 `backends` 生产依赖不再直接依赖 `@mas-chat/storage`，`acquireDataDirectoryLease` 复用入口注入的 `store.ensureFormat()` 避免重复格式检查。
+- **存储、运行时与共享策略收口**：`SessionStore` 抽出单一 `applyRecordToMetadata` 消除 8 组重复状态转移，拆分纯读 `getMetadata` 与显式 `repairMetadata`，新增锁内原子 `failTurnIfActive`/`abortTurnIfActive` 消除 7 处锁外 TOCTOU 读写，合并 `locateSession` 为单次读盘且读列表不再 `mkdir`，`recordTurnOutput` 改为具名对象参数。`protocol` 提供共享 `buildSessionInstructions`、`classifyActiveTurn` 与基于已解析 `ResolvedTurn[]` 的复用路径辅助函数；同步修正 Gemini `interactionIndex > 0` 丢失 `responseId` 的未知续轮在重启 `reconcileInterruptedSessions` 中被误标失败以及 Web 端无法显式停止的问题。
+- **双 Runtime 对称整理与历史残留清理**：对齐两家配置字段名，消除 `factory.ts` 40+ 行改名搬运与双份默认值，移除空转的 `GeminiConfig.apiVersion` 与无条件 `onRequest` 代理；`runtime-openai` 合并转发壳为单一 `OpenAIBackend`、拆出 `projection.ts`、删除已无生产用途的独立 `sse.ts` 与死代码；`runtime-gemini` 拆分 `#consume`、封装 `GeminiAssembler` 状态并统一可信 step 归并逻辑；`web-tools` 消除初始 URL 二次校验；`apps/cli` 删除损坏的 `./config` 导出与未用 prompt 样本，修正 `mas-chat config` 的 `locked` 展示，CLI `render.ts` 仅按 `phase === "commentary"` 分流而不再判断 `provider`。
+- **Web 后端与前端模块化**：`apps/web/src/http.ts` 改用类型化错误类映射状态码（替换消息正则），`session-view.ts` 显式注入投影函数、移除前端未读的 `lastSequenceNumber`/`responseId` 与 O(T³) 扫描，`GET /api/sessions` 改用轻量根 turn 摘要。`apps/web/public/app.js` 拆分为 `markdown.js`/`editor.js`/`citations.js`/`stream.js`/`app.js` 由 `esbuild` 统一打包，消除前端二次/三次 citation 校验并将 3 组 `source.slice + vm` 前端测试改为正规 ES 模块导入。
+- **本地网页读取工具统一瘦身与预算收口**：将 `find_document` 合并进 `read_document`（本地函数工具收口为 `fetch_page` + `read_document`），并将 `packages/web-tools` 拆分为 `network.ts`/`extract.ts`/`snapshot-store.ts`/`commands.ts`/`reader.ts`/`index.ts`。完整文档元数据仅由 `fetch_page` 返回；`read_document` 统一接收必填 `document_ids`（单份传 1 元素数组、跨文档搜索最多 32 份），明确不返回任何文档元数据与冗余行标记，移除 120 行硬限制、按 24,000 字符预算分页，带 `context_lines` 的字面搜索自动合并重叠上下文窗口并省略零命中文档，磁盘快照保留原始字节但内存读缓存不常驻 `raw_base64`。`runtime-gemini` 触及 16 轮或 64 次调用预算时，先通过持久化 `tool_budget_exceeded` 错误结果给模型一次最终收口续轮以输出答案，仅在模型无视提示继续请求本地工具时才以 `local.tool_round_limit` 结束为 `incomplete`。
 
 ### 2026-10-29：显式本地网页读取与 Gemini 函数续轮
 

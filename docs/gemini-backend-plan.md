@@ -10,7 +10,7 @@
 
 当前提供文本聊天、可见思考摘要、Google Search、显式开启的 Code Execution 和 URL Context、引用、本地历史续轮、retry/edit/fork，以及后台任务取回和服务端取消。2026-10-29 将新请求改为 `store:true`、`background:true`，完整本地历史仍不通过 `previous_interaction_id` 串联。同日按用户授权新增 opt-in 本地公共网页读取函数；不增加多模态输入、托管 agent、MCP 或通用 shell/文件工具。
 
-本地工具由独立 `@mas-chat/web-tools` 提供 `fetch_page/find_document/read_document`，`GEMINI_LOCAL_WEB_TOOLS=true` 后由工厂注入。requires_action 为问答中间状态，函数结果落盘后以完整原生 steps 创建下一段 Interaction。journal v2 的 interaction.input/tool.result 表示段边界与可信结果；每段分别恢复任务和游标，未知创建结果不自动重发。完整设计与边界见 technical-route.md 的 2026-10-29 决策。
+本地工具由独立 `@mas-chat/web-tools` 提供 `fetch_page/read_document`，`GEMINI_LOCAL_WEB_TOOLS=true` 后由工厂注入。requires_action 为问答中间状态，函数结果落盘后以完整原生 steps 创建下一段 Interaction。journal v2 的 interaction.input/tool.result 表示段边界与可信结果；每段分别恢复任务和游标，未知创建结果不自动重发。完整设计与边界见 technical-route.md 的 2026-10-29 与 2026-11-19 决策。
 
 本次直接采用新的 journal 格式和数据目录，不实现旧 session 的兼容读取、续写或迁移。已有日志原样保留；OpenAI 功能继续做回归验证，新版本创建的 OpenAI 与 Gemini 会话使用同一套公共基础设施。
 
