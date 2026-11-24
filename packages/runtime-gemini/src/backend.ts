@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { LocalWebTools } from "@mas-chat/web-tools";
 import {
   buildNativeHistoryFromTurns,
+  describeToolCall,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
   resolveTurns,
@@ -37,8 +38,8 @@ import type { GeminiTransport } from "./transport.js";
 
 export { projectGeminiTurn } from "./projection.js";
 
-const MAX_LOCAL_TOOL_ROUNDS = 16;
-const MAX_LOCAL_TOOL_CALLS = 64;
+const MAX_LOCAL_TOOL_ROUNDS = 10;
+const MAX_LOCAL_TOOL_CALLS = 40;
 const TOOL_BUDGET_EXCEEDED_CODE = "tool_budget_exceeded";
 
 function isToolBudgetExceeded(step: NativeItem): boolean {
@@ -202,17 +203,8 @@ export class GeminiBackend implements RunBackend {
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
     const { activeTurnId, responseId } = session.metadata;
-    if (!activeTurnId) {
+    if (!activeTurnId || !responseId) {
       throw new GeminiProtocolError("Session has no resumable Gemini task");
-    }
-    if (!responseId) {
-      throw new RunInterruptedError({
-        name: "GeminiRunError",
-        category: "unknown_outcome",
-        stage: "request",
-        message:
-          "Gemini task ID was not received; cannot safely recreate this request. Stop locally before explicitly retrying.",
-      });
     }
     const input = session.records.find(
       (record) => record.kind === "turn.input" && record.turnId === activeTurnId,
@@ -383,6 +375,20 @@ export class GeminiBackend implements RunBackend {
             stage = "stream";
             continue;
           }
+          const retryableContinuationCreate =
+            !run.assembler.responseId &&
+            run.interactionIndex > 0 &&
+            stage === "request" &&
+            (diagnostic.category === "network" ||
+              diagnostic.category === "timeout" ||
+              (typeof diagnostic.status === "number" &&
+                diagnostic.status >= 500));
+          if (retryableContinuationCreate && !signal?.aborted && failures < 2) {
+            await delay(1000 * 2 ** failures++, undefined, { signal });
+            open = () => this.#transport.create(run.request, signal);
+            stage = "request";
+            continue;
+          }
           throw error;
         }
       }
@@ -460,13 +466,27 @@ export class GeminiBackend implements RunBackend {
       );
       run.eventIndex = metadata.lastEventIndex;
       run.toolResults.set(callId, item);
+      const desc = describeToolCall({
+        toolType: "function_result",
+        ...(typeof call.name === "string" ? { name: call.name } : {}),
+        ...(isJsonObject(call.arguments)
+          ? { arguments: call.arguments }
+          : {}),
+        phase: result.ok === false ? "failed" : "done",
+        result,
+      });
       yield {
         kind: "tool",
         sourceType: "local.tool.result",
         eventIndex: run.eventIndex,
         itemId: `${run.turnId}:tool:${run.interactionIndex}:${callId}`,
+        callId: `${run.assembler.streamId}:call:${run.assembler.outputOffset}:${callId}`,
         toolType: "function_result",
         status: result.ok === false ? "failed" : "completed",
+        icon: desc.icon,
+        title: desc.title,
+        ...(desc.detail ? { detail: desc.detail } : {}),
+        ...(desc.errorText ? { errorText: desc.errorText } : {}),
       };
     }
 
@@ -541,21 +561,12 @@ export class GeminiBackend implements RunBackend {
     const current = await this.#store.getMetadata(run.sessionId);
     if (current.activeTurnId !== run.turnId) return; // Cancel/completion won the write race.
     const diagnostic = geminiFailure(error, stage);
-    if (
-      run.assembler.responseId ||
-      (run.interactionIndex > 0 &&
-        stage === "request" &&
-        (diagnostic.category === "network" ||
-          diagnostic.category === "timeout" ||
-          Number(diagnostic.status) >= 500))
-    ) {
+    if (run.assembler.responseId) {
       // Retain task ownership and its persisted cursor. Never create a replacement
       // request, or mark a still-running remote task as failed, after a read error.
       throw new RunInterruptedError({
         ...diagnostic,
-        message: run.assembler.responseId
-          ? `${diagnostic.message}; Gemini task remains available for attach or cancel`
-          : `${diagnostic.message}; continuation outcome is unknown and will not be recreated automatically`,
+        message: `${diagnostic.message}; Gemini task remains available for attach or cancel`,
       });
     }
     if (signal?.aborted) {

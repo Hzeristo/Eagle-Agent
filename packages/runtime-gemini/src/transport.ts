@@ -1,10 +1,46 @@
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, type Interactions } from "@google/genai";
 import type { JsonObject } from "@mas-chat/protocol";
 import { GeminiIdleTimeoutError } from "./errors.js";
 import {
   DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
   type buildGeminiRequest,
 } from "./request.js";
+
+const MAX_OPEN_HEADERS_TIMEOUT_MS = 60_000;
+const UNDICI_GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
+
+interface UndiciDispatcherLike {
+  dispatch(options: Record<string, unknown>, handler: unknown): boolean;
+}
+
+function createBoundedHeadersDispatcher(
+  headersTimeoutMs: number,
+): UndiciDispatcherLike {
+  return {
+    dispatch(options, handler) {
+      const globals = globalThis as Record<symbol, unknown>;
+      let globalDispatcher = globals[UNDICI_GLOBAL_DISPATCHER] as
+        | UndiciDispatcherLike
+        | undefined;
+      if (!globalDispatcher && typeof Headers !== "undefined") {
+        new Headers();
+        globalDispatcher = globals[UNDICI_GLOBAL_DISPATCHER] as
+          | UndiciDispatcherLike
+          | undefined;
+      }
+      if (!globalDispatcher || typeof globalDispatcher.dispatch !== "function") {
+        throw new TypeError("Undici globalDispatcher is not available");
+      }
+      return globalDispatcher.dispatch(
+        { ...options, headersTimeout: headersTimeoutMs, bodyTimeout: 0 },
+        handler,
+      );
+    },
+  };
+}
+
+export type GeminiStreamingParams =
+  Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
 
 export interface GeminiTransport {
   create(
@@ -25,38 +61,63 @@ export function createGoogleInteractionsTransport(
   baseURL: string,
   idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
 ): GoogleInteractionsTransport {
+  const headersTimeoutMs = Math.min(idleTimeoutMs, MAX_OPEN_HEADERS_TIMEOUT_MS);
   return new GoogleInteractionsTransport(
     new GoogleGenAI({
       apiKey,
       httpOptions: { apiVersion: "v1beta", baseUrl: baseURL },
     }),
     idleTimeoutMs,
+    createBoundedHeadersDispatcher(headersTimeoutMs),
   );
 }
 
-const requestOptions = (signal: AbortSignal) => ({
-  signal,
-  retries: { strategy: "none" as const },
-  headers: { "X-Server-Timeout": "1800" },
-});
-
 export class GoogleInteractionsTransport implements GeminiTransport {
   readonly #client: GoogleGenAI;
+  readonly #dispatcher: UndiciDispatcherLike | undefined;
 
   constructor(
     client: GoogleGenAI,
     readonly idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
+    dispatcher?: UndiciDispatcherLike,
   ) {
     this.#client = client;
+    this.#dispatcher = dispatcher;
+  }
+
+  #requestOptions(signal: AbortSignal) {
+    return {
+      signal,
+      retries: { strategy: "none" as const },
+      headers: {
+        "X-Server-Timeout": "1800",
+        Connection: "close",
+      },
+      ...(this.#dispatcher
+        ? ({
+            fetchOptions: { dispatcher: this.#dispatcher },
+          } as unknown as Record<string, unknown>)
+        : {}),
+    };
   }
 
   create(
     request: ReturnType<typeof buildGeminiRequest>,
     signal?: AbortSignal,
   ) {
+    return this.createStream(request, signal);
+  }
+
+  createStream(
+    request: GeminiStreamingParams,
+    signal?: AbortSignal,
+  ) {
     return this.#stream(
       (combined) =>
-        this.#client.interactions.create(request, requestOptions(combined)),
+        this.#client.interactions.create(
+          request,
+          this.#requestOptions(combined),
+        ),
       signal,
     );
   }
@@ -71,7 +132,7 @@ export class GoogleInteractionsTransport implements GeminiTransport {
             include_input: false,
             ...(cursor === undefined ? {} : { last_event_id: cursor }),
           },
-          requestOptions(combined),
+          this.#requestOptions(combined),
         ),
       signal,
     );
@@ -82,7 +143,7 @@ export class GoogleInteractionsTransport implements GeminiTransport {
       const response = await this.#client.interactions.get(
         id,
         { include_input: false },
-        requestOptions(combined),
+        this.#requestOptions(combined),
       );
       // Keep the native payload; the SDK's public wrapper also carries HTTP
       // headers, a Response object and computed output convenience properties.
@@ -92,11 +153,15 @@ export class GoogleInteractionsTransport implements GeminiTransport {
 
   cancel(id: string, signal?: AbortSignal): Promise<JsonObject> {
     return this.#call(async (combined) => {
-      await this.#client.interactions.cancel(id, {}, requestOptions(combined));
+      await this.#client.interactions.cancel(
+        id,
+        {},
+        this.#requestOptions(combined),
+      );
       const response = await this.#client.interactions.get(
         id,
         { include_input: false },
-        requestOptions(combined),
+        this.#requestOptions(combined),
       );
       return response.sdkHttpResponse!.json() as Promise<JsonObject>;
     }, signal);
@@ -125,7 +190,8 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     const combined = signal
       ? AbortSignal.any([signal, abort.signal])
       : abort.signal;
-    const wait = <T>(fn: () => PromiseLike<T>) => this.#wait(fn, combined, abort);
+    const wait = <T>(fn: () => PromiseLike<T>) =>
+      this.#wait(fn, combined, abort);
     let events: AsyncIterable<unknown>;
     try {
       events = await wait(() => operation(combined));

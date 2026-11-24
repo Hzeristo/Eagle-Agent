@@ -1,14 +1,32 @@
 import type { JsonObject } from "@mas-chat/protocol";
-import { parseCommand } from "./commands.js";
-import { documentMetadata, extractDocument, sha256Hex } from "./extract.js";
+import {
+  indexBakaTsukiPage,
+  loadBakaTsukiPages,
+  searchBakaTsuki,
+} from "./baka-tsuki-source.js";
+import {
+  parseCommand,
+  resolveWebToolDefinitions,
+  type WebToolDefinition,
+  type WebToolSelection,
+} from "./commands.js";
+import { loadGeneralUrls } from "./general-source.js";
 import { downloadPage, WebToolError, type Downloader } from "./network.js";
-import { readRange, readSearch } from "./reader.js";
+import { executeReadBatch } from "./reader.js";
 import { SnapshotStore } from "./snapshot-store.js";
 
-export { webToolDefinitions } from "./commands.js";
+export {
+  bakaTsukiToolDefinition,
+  readWebToolDefinition,
+  resolveWebToolDefinitions,
+  webToolDefinitions,
+  type WebToolDefinition,
+  type WebToolSelection,
+} from "./commands.js";
 export { downloadPage, publicAddress } from "./network.js";
 
 export interface LocalWebTools {
+  readonly definitions?: readonly WebToolDefinition[];
   execute(
     name: string,
     arguments_: JsonObject,
@@ -17,13 +35,11 @@ export interface LocalWebTools {
   ): Promise<JsonObject>;
 }
 
-export interface WebToolsSettings {
+export interface WebToolsSettings extends WebToolSelection {
   readonly directory: string;
 }
 
 const TOOL_TIMEOUT_MS = 30000;
-const PREVIEW_LINES = 5;
-const PREVIEW_LINE_CLIP = 500;
 
 export function createWebTools(
   settings: WebToolsSettings,
@@ -31,51 +47,45 @@ export function createWebTools(
 ): LocalWebTools {
   const store = new SnapshotStore(settings.directory);
   const download = dependencies.download ?? downloadPage;
+  const definitions = resolveWebToolDefinitions(settings);
 
   return {
-    async execute(name, arguments_, invocationId, parentSignal) {
+    definitions,
+    async execute(name, arguments_, _invocationId, parentSignal) {
       const signal = parentSignal
         ? AbortSignal.any([parentSignal, AbortSignal.timeout(TOOL_TIMEOUT_MS)])
         : AbortSignal.timeout(TOOL_TIMEOUT_MS);
       try {
-        const command = parseCommand(name, arguments_);
+        const command = parseCommand(name, arguments_, settings);
         signal.throwIfAborted();
 
-        if (command.name === "fetch_page") {
-          const id = sha256Hex(invocationId);
-          const document = await store.loadOrSave(id, async () =>
-            extractDocument(
-              await download(command.url, signal),
-              command.url.href,
-              id,
-            ),
+        if (command.name === "read_web") {
+          const batch = await loadGeneralUrls(
+            command.urls,
+            command.options.refresh,
+            store,
+            download,
+            signal,
+            parentSignal,
           );
-          const preview = document.lines
-            .slice(0, PREVIEW_LINES)
-            .map((line, index) => {
-              const text = line.text.slice(0, PREVIEW_LINE_CLIP);
-              return {
-                line: index + 1,
-                text,
-                ...(text.length < line.text.length ? { truncated: true } : {}),
-              };
-            });
-          const hasMoreLines = document.lines.length > PREVIEW_LINES;
-          const previewOnly =
-            hasMoreLines || preview.some((line) => line.truncated === true);
-          return {
-            ok: true,
-            document: documentMetadata(document),
-            preview,
-            preview_only: previewOnly,
-            ...(hasMoreLines ? { next_line: PREVIEW_LINES + 1 } : {}),
-          };
+          return executeReadBatch(batch, command.options);
         }
 
-        if (command.name === "read_search") {
-          return await readSearch(command, (id) => store.load(id));
+        if (command.action === "search") {
+          return await searchBakaTsuki(command.query, download, signal);
         }
-        return readRange(await store.load(command.id), command);
+        if (command.action === "index") {
+          return await indexBakaTsukiPage(command.page, download, signal);
+        }
+        const batch = await loadBakaTsukiPages(
+          command.pages,
+          command.options.refresh,
+          store,
+          download,
+          signal,
+          parentSignal,
+        );
+        return executeReadBatch(batch, command.options);
       } catch (error) {
         if (parentSignal?.aborted) throw parentSignal.reason;
         const known = error instanceof WebToolError;

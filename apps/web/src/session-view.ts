@@ -9,13 +9,15 @@ import {
   type RunStatus,
   type SessionForkMetadata,
   type SessionMetadata,
+  type SessionTitleSource,
   type SourceCitation,
+  type TurnProcessStep,
   type TurnTextProjection,
 } from "@mas-chat/protocol";
 import type { SessionSnapshot } from "@mas-chat/application";
 import { NotFoundError } from "./http.js";
 
-export type SessionRecovery = "attachable" | "running" | "unknown";
+export type SessionRecovery = "attachable" | "running";
 
 export type TurnProjector = (
   turn: ResolvedTurn,
@@ -30,11 +32,13 @@ export interface TurnVersionView {
 }
 
 export interface SessionMessageView {
+  detail?: string;
   id: string;
-  kind?: "status";
+  kind?: "status" | "process";
   partial?: boolean;
   phase?: AssistantMessagePhase;
-  role: "user" | "assistant";
+  processSteps?: TurnProcessStep[];
+  role: "user" | "assistant" | "process";
   text: string;
   citations?: SourceCitation[];
   turnId: string;
@@ -50,9 +54,12 @@ export interface SessionView {
   fork?: SessionForkMetadata;
   headTurnId: string | null;
   messages: SessionMessageView[];
+  provider: BackendProvider;
   recovery?: SessionRecovery;
   sessionId: string;
   status: RunStatus;
+  title?: string;
+  titleSource?: SessionTitleSource;
 }
 
 export interface SessionListItem {
@@ -60,8 +67,11 @@ export interface SessionListItem {
   createdAt: string;
   fork?: SessionForkMetadata;
   preview?: string;
+  provider: BackendProvider;
   sessionId: string;
   status: RunStatus;
+  title?: string;
+  titleSource?: SessionTitleSource;
   updatedAt: string;
 }
 
@@ -98,6 +108,23 @@ function latestDescendantHeads(
     }
   }
   return latest;
+}
+
+function statusDetail(turn: ResolvedTurn): string | undefined {
+  if (turn.status === "failed" && turn.failure) {
+    const raw = turn.failure.error.message;
+    if (typeof raw === "string" && raw.trim()) {
+      const clean = raw.replace(/\s+/g, " ").trim();
+      return clean.length <= 84 ? clean : `${clean.slice(0, 83)}…`;
+    }
+  }
+  if (
+    turn.status === "incomplete" &&
+    turn.output?.response?.localTermination === "tool_round_limit"
+  ) {
+    return "已达单轮本地工具翻阅上限";
+  }
+  return undefined;
 }
 
 function statusNotice(status: RunStatus): string | undefined {
@@ -144,9 +171,7 @@ export function createSessionView(
         ? "running"
         : disposition === "attachable"
           ? "attachable"
-          : disposition === "unknown_continuation"
-            ? "unknown"
-            : undefined;
+          : undefined;
 
   const latestHeads = latestDescendantHeads(visibleTurns);
   const siblingsByParent = new Map<string | null, ResolvedTurn[]>();
@@ -191,6 +216,18 @@ export function createSessionView(
         metadata.activeTurnId === undefined && turn.status === "completed",
     });
 
+    if (projected.processSteps && projected.processSteps.length > 0) {
+      messages.push({
+        id: `${turn.input.turnId}:process`,
+        kind: "process",
+        role: "process",
+        text: "",
+        turnId: turn.input.turnId,
+        turnStatus: turn.status,
+        processSteps: projected.processSteps,
+      });
+    }
+
     const partial = turn.status !== "completed";
     for (const assistant of projected.assistantMessages) {
       messages.push({
@@ -208,11 +245,13 @@ export function createSessionView(
 
     const notice = statusNotice(turn.status);
     if (notice !== undefined) {
+      const detail = statusDetail(turn);
       messages.push({
         id: `${turn.input.turnId}:status`,
         kind: "status",
         role: "assistant",
         text: notice,
+        ...(detail ? { detail } : {}),
         turnId: turn.input.turnId,
         turnStatus: turn.status,
       });
@@ -226,11 +265,16 @@ export function createSessionView(
 
   return {
     sessionId,
+    provider: metadata.binding.provider,
     headTurnId,
     status,
     messages,
     canContinue: canSupersedeActiveHead || metadata.activeTurnId === undefined,
     ...(metadata.fork === undefined ? {} : { fork: metadata.fork }),
+    ...(metadata.title === undefined ? {} : { title: metadata.title }),
+    ...(metadata.titleSource === undefined
+      ? {}
+      : { titleSource: metadata.titleSource }),
     ...(recovery === undefined ? {} : { recovery }),
   };
 }
@@ -251,8 +295,15 @@ export function summarizeSession(
       : turnPathFromTurns(turns, headTurn.input.turnId).find(
           (turn) => !hidden.has(turn.input.turnId),
         );
-  const rawPreview = rootTurn
-    ? project(rootTurn, records, metadata.binding.provider)
+  const previewTurn = metadata.fork
+    ? (visibleTurns.find(
+        (turn) => turn.parentTurnId === metadata.fork!.sourceTurnId,
+      ) ??
+      headTurn ??
+      rootTurn)
+    : rootTurn;
+  const rawPreview = previewTurn
+    ? project(previewTurn, records, metadata.binding.provider)
         .userText.trim()
         .replace(/\s+/g, " ")
     : "";
@@ -260,10 +311,18 @@ export function summarizeSession(
   return {
     archived: snapshot.archived,
     ...(metadata.fork === undefined ? {} : { fork: metadata.fork }),
+    provider: metadata.binding.provider,
     sessionId: metadata.sessionId,
-    status: headTurn?.status ?? "idle",
+    status:
+      metadata.activeTurnId !== undefined
+        ? metadata.status
+        : (headTurn?.status ?? "idle"),
     createdAt: metadata.createdAt,
     updatedAt: metadata.updatedAt,
+    ...(metadata.title === undefined ? {} : { title: metadata.title }),
+    ...(metadata.titleSource === undefined
+      ? {}
+      : { titleSource: metadata.titleSource }),
     ...(rawPreview === "" ? {} : { preview: rawPreview.slice(0, 96) }),
   };
 }

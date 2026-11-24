@@ -531,6 +531,77 @@ describe("session journal", () => {
     await appendFile(store.journalPath("session-torn"), '{"kind":', "utf8");
     expect(await new SessionStore(store.rootDirectory).readJournal("session-torn")).toHaveLength(1);
   });
+
+  it("persists session.titled records, rebuilds metadata on reopen, and protects user titles from auto overwrite", async () => {
+    const store = await temporaryStore();
+    const createdAt = new Date("2026-11-20T00:00:00.000Z");
+    await store.createSession(
+      "titled-session",
+      { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
+      createdAt,
+    );
+
+    const autoMeta = await store.setSessionTitle(
+      "titled-session",
+      "  初拟主题  ",
+      "auto",
+      { onlyIfNotUserTitled: true },
+    );
+    expect(autoMeta).toMatchObject({
+      title: "初拟主题",
+      titleSource: "auto",
+      updatedAt: createdAt.toISOString(),
+    });
+
+    const userMeta = await store.setSessionTitle(
+      "titled-session",
+      "手动重命名主题",
+      "user",
+    );
+    expect(userMeta).toMatchObject({
+      title: "手动重命名主题",
+      titleSource: "user",
+    });
+
+    const skippedAuto = await store.setSessionTitle(
+      "titled-session",
+      "晚到的自动标题",
+      "auto",
+      { onlyIfNotUserTitled: true },
+    );
+    expect(skippedAuto).toMatchObject({
+      title: "手动重命名主题",
+      titleSource: "user",
+    });
+
+    const reopened = new SessionStore(store.rootDirectory);
+    expect(await reopened.getMetadata("titled-session")).toMatchObject({
+      title: "手动重命名主题",
+      titleSource: "user",
+    });
+
+    expect(() =>
+      parseJournal(
+        JSON.stringify({
+          schemaVersion: 2,
+          kind: "session.created",
+          sessionId: "s",
+          at: createdAt.toISOString(),
+          binding: { provider: "gemini", api: "interactions", model: "m" },
+        }) +
+          "\n" +
+          JSON.stringify({
+            schemaVersion: 2,
+            kind: "session.titled",
+            sessionId: "s",
+            at: createdAt.toISOString(),
+            title: "   ",
+            source: "auto",
+          }) +
+          "\n",
+      ),
+    ).toThrow("Invalid persisted session title");
+  });
 });
 
 async function recordOpenAIEvent(

@@ -281,8 +281,8 @@ describe("Gemini native background backend", () => {
       ...backend.promptInput("Follow-up"),
     ]);
     expect(requests.map((request) => request.system_instruction)).toEqual([
+      "base",
       "base\n\nfollow",
-      "follow",
     ]);
     expect(
       requests.every(

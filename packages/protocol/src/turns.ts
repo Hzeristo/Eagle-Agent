@@ -12,10 +12,7 @@ export class TurnHistoryError extends Error {
   }
 }
 
-export type ActiveTurnDisposition =
-  | "attachable"
-  | "unknown_continuation"
-  | "unrecoverable";
+export type ActiveTurnDisposition = "attachable" | "unrecoverable";
 
 /** Projects a validated journal; this function does not validate records. */
 export function resolveTurns(records: readonly JournalRecord[]): ResolvedTurn[] {
@@ -26,6 +23,7 @@ export function resolveTurns(records: readonly JournalRecord[]): ResolvedTurn[] 
   for (const record of records) {
     switch (record.kind) {
       case "session.created":
+      case "session.titled":
       case "tool.result":
         break;
       case "turn.input": {
@@ -155,8 +153,7 @@ export function buildNativeHistory(
 /**
  * Classifies a persisted active turn that is not currently owned in-process:
  * - `attachable`: background task has a persisted provider ID and can be attached/cancelled.
- * - `unknown_continuation`: a continuation recorded intent without a provider ID; retain for explicit local stop.
- * - `unrecoverable`: foreground turn or initial background turn without a provider ID.
+ * - `unrecoverable`: foreground turn or background turn/continuation without a provider ID.
  */
 export function classifyActiveTurn(
   metadata: SessionMetadata,
@@ -169,11 +166,5 @@ export function classifyActiveTurn(
   if (!active || !active.input.configuration.background) {
     return "unrecoverable";
   }
-  if (metadata.responseId !== undefined) {
-    return "attachable";
-  }
-  if ((metadata.interactionIndex ?? 0) > 0) {
-    return "unknown_continuation";
-  }
-  return "unrecoverable";
+  return metadata.responseId !== undefined ? "attachable" : "unrecoverable";
 }

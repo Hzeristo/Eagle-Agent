@@ -3,6 +3,7 @@ import {
   buildNativeHistory,
   citationFromAnnotation,
   collectCitations,
+  describeToolCall,
   isJsonObject,
   type InteractionInputRecord,
   type JournalRecord,
@@ -14,6 +15,8 @@ import {
   type ResponseEventRecord,
   type RunStatus,
   type TerminalStatus,
+  type ToolDisplayDescription,
+  type ToolStatus,
 } from "@mas-chat/protocol";
 import {
   GeminiProtocolError,
@@ -161,7 +164,7 @@ function emitStepTextAndCitations(
   if (delta) {
     events.push(
       step.type === "thought"
-        ? { ...base, kind: "reasoning", itemId, delta }
+        ? { ...base, kind: "reasoning", itemId, delta, expandable: true }
         : { ...base, kind: "assistant_text", itemId, phase: "unknown", delta },
     );
   }
@@ -550,13 +553,15 @@ export class GeminiAssembler {
         emitStepTextAndCitations(native, suffix, itemId, base, events);
       }
       if (TOOL_STEP_TYPES.has(String(native.type))) {
-        events.push({
-          ...base,
-          kind: "tool",
-          itemId,
-          toolType: String(native.type),
-          status: native.is_error ? "failed" : "completed",
-        });
+        events.push(
+          this.#buildToolEvent(
+            native,
+            itemId,
+            native.is_error ? "failed" : "completed",
+            base,
+            complete,
+          ),
+        );
       }
     }
 
@@ -638,17 +643,12 @@ export class GeminiAssembler {
     }
 
     if (TOOL_STEP_TYPES.has(String(step.type))) {
-      events.push({
-        ...base,
-        kind: "tool",
-        itemId,
-        toolType: String(step.type),
-        status: step.is_error
-          ? "failed"
-          : type === "step.stop"
-            ? "completed"
-            : "in_progress",
-      });
+      const status: ToolStatus = step.is_error
+        ? "failed"
+        : type === "step.stop"
+          ? "completed"
+          : "in_progress";
+      events.push(this.#buildToolEvent(step, itemId, status, base));
     }
 
     const metadata = isJsonObject(event.metadata) ? event.metadata : undefined;
@@ -713,6 +713,7 @@ export class GeminiAssembler {
         kind: "reasoning",
         itemId,
         delta: content.text,
+        expandable: true,
       });
     } else if (
       rawDelta.type === "thought_signature" &&
@@ -754,6 +755,79 @@ export class GeminiAssembler {
         "Unsupported Gemini native delta type; history cannot be safely replayed",
       );
     }
+  }
+
+  #buildToolEvent(
+    step: JsonObject,
+    itemId: string,
+    status: ToolStatus,
+    base: EventBase,
+    lookupSteps: Iterable<JsonObject> = this.#steps.values(),
+  ): NormalizedEvent {
+    const stepType = String(step.type);
+    const rawId =
+      typeof step.id === "string" && step.id
+        ? step.id
+        : typeof step.call_id === "string" && step.call_id
+          ? step.call_id
+          : undefined;
+    const callId = rawId
+      ? `${this.streamId}:call:${this.outputOffset}:${rawId}`
+      : itemId;
+
+    let callStep: JsonObject | undefined;
+    if (
+      stepType.endsWith("_result") &&
+      typeof step.call_id === "string" &&
+      step.call_id
+    ) {
+      for (const candidate of lookupSteps) {
+        if (candidate.id === step.call_id) {
+          callStep = candidate;
+          break;
+        }
+      }
+    }
+
+    const name =
+      typeof step.name === "string"
+        ? step.name
+        : typeof callStep?.name === "string"
+          ? callStep.name
+          : undefined;
+    const args = isJsonObject(step.arguments)
+      ? step.arguments
+      : isJsonObject(callStep?.arguments)
+        ? callStep.arguments
+        : undefined;
+    const phase =
+      status === "failed"
+        ? "failed"
+        : stepType === "function_call"
+          ? "active"
+          : status === "completed"
+            ? "done"
+            : "active";
+    const desc: ToolDisplayDescription = describeToolCall({
+      toolType: stepType,
+      ...(name ? { name } : {}),
+      ...(args ? { arguments: args } : {}),
+      phase,
+      ...(isJsonObject(step.result) ? { result: step.result } : {}),
+    });
+
+    return {
+      ...base,
+      kind: "tool",
+      itemId,
+      callId,
+      toolType: stepType,
+      status,
+      icon: desc.icon,
+      title: desc.title,
+      ...(desc.detail ? { detail: desc.detail } : {}),
+      ...(desc.errorText ? { errorText: desc.errorText } : {}),
+    };
   }
 }
 

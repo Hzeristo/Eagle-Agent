@@ -92,6 +92,18 @@ export function parseJournal(
     if (records.length === 0) {
       throw new SessionStateError(`Session ${sessionId} has no creation record`);
     }
+    if (value.kind === "session.titled") {
+      if (
+        typeof value.title !== "string" ||
+        !value.title.trim() ||
+        value.title.length > 200 ||
+        (value.source !== "auto" && value.source !== "user")
+      ) {
+        throw new SessionStateError("Invalid persisted session title");
+      }
+      records.push(value as unknown as JournalRecord);
+      continue;
+    }
     if (typeof value.turnId !== "string") {
       throw new SessionStateError("Invalid persisted turn ID");
     }

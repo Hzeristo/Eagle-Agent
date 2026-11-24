@@ -185,6 +185,7 @@ async function environment(baseURL: string) {
     OPENAI_API_KEY: "",
     GEMINI_BASE_URL: baseURL,
     GEMINI_MODEL: "gemini-4-argon",
+    GEMINI_TITLE_MODEL: "off",
     GEMINI_THINKING_LEVEL: "medium",
     GEMINI_MAX_OUTPUT_TOKENS: "2048",
     GEMINI_CODE_EXECUTION: "false",
@@ -518,9 +519,11 @@ describe("native SDK through application entry points", () => {
     const created = await (await call("/api/sessions", {})).json() as { sessionId: string };
     const route = `/api/sessions/${created.sessionId}`;
     const stream = await (await call(route + "/turn", { prompt: "Calculate" })).text();
-    expect(endpoint.requests[0]!.body.tools).toEqual([
-      { type: "google_search" }, { type: "code_execution" },
-    ]);
+    expect(
+      (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
+        (tool) => tool.name ?? tool.type,
+      ),
+    ).toEqual(["read_web", "baka_tsuki", "google_search", "code_execution"]);
     expect(stream).toContain('"toolType":"code_execution_call"');
     expect(stream).toContain('"toolType":"code_execution_result","status":"failed"');
     expect(stream).toContain('"status":"completed"');
@@ -567,8 +570,16 @@ describe("native SDK through application entry points", () => {
     expect(first.stderr).toContain("[url_context_result: failed]");
     expect(first.stdout + first.stderr).not.toMatch(/synthetic-url|future_metadata|paywall/);
     await exec(process.execPath, [cliPath, "continue", sessionId, "Recall the source"], context);
-    expect(endpoint.requests[0]!.body.tools).toEqual([
-      { type: "google_search" }, { type: "code_execution" }, { type: "url_context" },
+    expect(
+      (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
+        (tool) => tool.name ?? tool.type,
+      ),
+    ).toEqual([
+      "read_web",
+      "baka_tsuki",
+      "google_search",
+      "code_execution",
+      "url_context",
     ]);
     const history = endpoint.requests[1]!.body.input as JsonObject[];
     expect(history.find((step) => step.type === "url_context_call")).toMatchObject({
@@ -746,4 +757,66 @@ describe("native SDK through application entry points", () => {
     expect(result.stdout).toContain("skipped");
     expect(endpoint.requests).toHaveLength(0);
   });
+
+  it("auto-titles untitled sessions asynchronously with GEMINI_TITLE_MODEL and supports manual rename", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const url = await startWeb(
+      { ...context.env, GEMINI_TITLE_MODEL: "gemini-4-hydrogen" },
+      context.cwd,
+    );
+    const call = (route: string, body?: object) =>
+      fetch(url + route, {
+        method: body ? "POST" : "GET",
+        ...(body
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            }
+          : {}),
+      });
+    const created = (await (await call("/api/sessions", {})).json()) as {
+      sessionId: string;
+    };
+    const route = `/api/sessions/${created.sessionId}`;
+    await (await call(route + "/turn", { prompt: "分析冬马曜子" })).text();
+
+    let titled: { title?: string; titleSource?: string } | undefined;
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      const list = (await (await call("/api/sessions")).json()) as {
+        sessions: Array<{
+          sessionId: string;
+          title?: string;
+          titleSource?: string;
+        }>;
+      };
+      titled = list.sessions.find((s) => s.sessionId === created.sessionId);
+      if (titled?.title) break;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+
+    expect(titled).toMatchObject({
+      title: "The answer",
+      titleSource: "auto",
+    });
+    const titleRequest = endpoint.requests.find(
+      (req) => req.body.model === "gemini-4-hydrogen",
+    );
+    expect(titleRequest).toBeDefined();
+    expect(titleRequest?.body).toMatchObject({
+      model: "gemini-4-hydrogen",
+      store: false,
+      background: false,
+      tools: [],
+    });
+
+    const renamed = (await (
+      await call(route + "/title", { title: "冬马曜子与三年流放" })
+    ).json()) as { title: string; titleSource: string };
+    expect(renamed).toEqual({
+      sessionId: created.sessionId,
+      title: "冬马曜子与三年流放",
+      titleSource: "user",
+    });
+  }, 20_000);
 });

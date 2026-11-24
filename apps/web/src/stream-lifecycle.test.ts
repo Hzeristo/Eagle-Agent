@@ -9,6 +9,8 @@ const { consumeSse, createStreamController } = (await import(
     options?: { signal?: AbortSignal; onEvent?: (event: unknown) => void },
   ): Promise<{ terminal: boolean }>;
   createStreamController(deps: Record<string, unknown>): {
+    createSession(): Promise<void>;
+    detachStream(): void;
     retryTurn(turnId: string): Promise<void>;
     editTurn(turnId: string, prompt: string): Promise<void>;
     sendPrompt(event: { preventDefault(): void }): Promise<void>;
@@ -397,5 +399,44 @@ describe("browser stream ownership", () => {
 
     expect(h.state.running).toBe(false);
     expect(h.state.canStop).toBe(false);
+  });
+
+  it("detaches an active stream cleanly when creating a new session or switching sessions", async () => {
+    const h = harness();
+    h.state.newSessionBackend = "gemini";
+    const inFlightTurn = deferred<Response>();
+    h.fetch.mockImplementation(async (url, init) => {
+      if (url === "/api/sessions/session/turn") return inFlightTurn.promise;
+      if (url === "/api/sessions" && init?.method === "POST") {
+        return Response.json({ sessionId: "fresh-session" }, { status: 201 });
+      }
+      if (url === "/api/sessions/fresh-session") {
+        return Response.json({
+          sessionId: "fresh-session",
+          provider: "gemini",
+          status: "idle",
+          messages: [],
+          recovery: undefined,
+        });
+      }
+      throw new Error(`Unexpected request ${String(url)}`);
+    });
+
+    const oldSend = h.sendPrompt({ preventDefault() {} });
+    const oldController = h.state.streamAbortController!;
+    expect(h.state.running).toBe(true);
+
+    await h.createSession();
+    expect(oldController.signal.aborted).toBe(true);
+    expect(h.state.sessionId).toBe("fresh-session");
+    expect(h.state.running).toBe(false);
+    expect(h.state.canStop).toBe(false);
+
+    // Late rejection from the detached stream must not pollute the new session.
+    const activityBefore = h.addActivity.mock.calls.length;
+    inFlightTurn.reject(new TypeError("aborted"));
+    await oldSend;
+    expect(h.state.sessionId).toBe("fresh-session");
+    expect(h.addActivity).toHaveBeenCalledTimes(activityBefore);
   });
 });

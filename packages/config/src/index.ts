@@ -19,6 +19,7 @@ interface ConnectionConfig {
   readonly apiKeySource: ApiKeySource;
   readonly baseURL: string;
   readonly model: string;
+  readonly titleModel?: string;
   readonly webSearch: boolean;
 }
 
@@ -38,8 +39,14 @@ export interface OpenAIConfig extends ConnectionConfig {
   readonly textVerbosity: "low" | "medium" | "high";
 }
 
+export interface GeminiLocalWebToolsConfig {
+  readonly directory: string;
+  readonly generalWeb: boolean;
+  readonly bakaTsuki: boolean;
+}
+
 export interface GeminiConfig extends ConnectionConfig {
-  readonly localWebTools?: Readonly<{ directory: string }>;
+  readonly localWebTools?: GeminiLocalWebToolsConfig;
   readonly provider: "gemini";
   readonly api: "interactions";
   readonly thinkingLevel: "low" | "medium" | "high";
@@ -90,6 +97,21 @@ function stringValue(
 ): string {
   const value = (values[name] ?? fallback).trim();
   if (!value) throw new ConfigError(`${name} must not be empty`);
+  return value;
+}
+
+function optionalModelValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: string,
+): string | undefined {
+  const value = (values[name] ?? fallback).trim();
+  if (
+    !value ||
+    ["0", "false", "no", "off", "none"].includes(value.toLowerCase())
+  ) {
+    return undefined;
+  }
   return value;
 }
 
@@ -200,6 +222,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   );
   const selected = values.MAS_CHAT_BACKEND?.trim();
   const selectedBackend = selected ? parseBackend(selected) : undefined;
+  const openaiTitleModel = optionalModelValue(values, "OPENAI_TITLE_MODEL", "");
   const openai: OpenAIConfig = {
     provider: "openai",
     api: "responses",
@@ -210,6 +233,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       "https://api.openai.com/v1",
     ),
     model: stringValue(values, "OPENAI_MODEL", "gpt-6-astra"),
+    ...(openaiTitleModel === undefined ? {} : { titleModel: openaiTitleModel }),
     webSearch: booleanValue(values, "OPENAI_WEB_SEARCH", true),
     backgroundFallback: enumValue(
       values,
@@ -237,11 +261,28 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       "medium",
     ),
   };
+  const generalWebTools = booleanValue(
+    values,
+    "GEMINI_LOCAL_WEB_TOOLS",
+    true,
+  );
+  const bakaTsukiTools = booleanValue(
+    values,
+    "GEMINI_BAKA_TSUKI_TOOLS",
+    generalWebTools,
+  );
+  const geminiTitleModel = optionalModelValue(
+    values,
+    "GEMINI_TITLE_MODEL",
+    "gemini-4-hydrogen",
+  );
   const gemini: GeminiConfig = {
-    ...(booleanValue(values, "GEMINI_LOCAL_WEB_TOOLS", false)
+    ...(generalWebTools || bakaTsukiTools
       ? {
           localWebTools: {
             directory: path.join(dataDirectory, "web-documents"),
+            generalWeb: generalWebTools,
+            bakaTsuki: bakaTsukiTools,
           },
         }
       : {}),
@@ -254,6 +295,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       "https://generativelanguage.googleapis.com",
     ),
     model: stringValue(values, "GEMINI_MODEL", "gemini-4-argon"),
+    ...(geminiTitleModel === undefined ? {} : { titleModel: geminiTitleModel }),
     webSearch: booleanValue(values, "GEMINI_WEB_SEARCH", true),
     codeExecution: booleanValue(values, "GEMINI_CODE_EXECUTION", false),
     urlContext: booleanValue(values, "GEMINI_URL_CONTEXT", false),

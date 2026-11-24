@@ -4,6 +4,7 @@ import type {
   SessionBinding,
   SessionForkMetadata,
   SessionMetadata,
+  SessionTitleSource,
   StoredSessionSnapshot,
 } from "@mas-chat/protocol";
 
@@ -27,4 +28,10 @@ export interface SessionRepository {
   ): Promise<SessionMetadata | undefined>;
   inspectSession(sessionId: string): Promise<StoredSessionSnapshot>;
   listSessionSnapshots(): Promise<StoredSessionSnapshot[]>;
+  setSessionTitle(
+    sessionId: string,
+    title: string,
+    source?: SessionTitleSource,
+    options?: { now?: Date; onlyIfNotUserTitled?: boolean },
+  ): Promise<SessionMetadata>;
 }

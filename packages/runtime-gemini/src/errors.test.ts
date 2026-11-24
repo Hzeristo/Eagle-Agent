@@ -118,6 +118,62 @@ describe("safe Gemini diagnostics", () => {
     expect(JSON.stringify(diagnostic)).not.toContain("secret-body-detail");
   });
 
+  it("traverses deep cause chains for socket/timeout codes and extracts schema fieldViolations without leaking secrets", () => {
+    const deepSocketError = Object.assign(new Error("APIConnectionError: secret"), {
+      cause: Object.assign(new Error("ConnectionError"), {
+        cause: Object.assign(new TypeError("fetch failed"), {
+          cause: { code: "UND_ERR_SOCKET", syscall: "read" },
+        }),
+      }),
+    });
+    expect(geminiFailure(deepSocketError, "request")).toMatchObject({
+      category: "network",
+      code: "UND_ERR_SOCKET",
+      syscall: "read",
+      message: "Gemini connection failed [request; UND_ERR_SOCKET, syscall=read]",
+    });
+
+    const deepTimeoutError = Object.assign(new Error("APIConnectionError"), {
+      cause: Object.assign(new Error("Unable to make request"), {
+        name: "RequestTimeoutError",
+        cause: { code: "UND_ERR_HEADERS_TIMEOUT" },
+      }),
+    });
+    expect(geminiFailure(deepTimeoutError, "request")).toMatchObject({
+      category: "timeout",
+      code: "UND_ERR_HEADERS_TIMEOUT",
+      message:
+        "Gemini connection timed out waiting for response [request; UND_ERR_HEADERS_TIMEOUT]",
+    });
+
+    const badRequestWithFields = Object.assign(new Error("400"), {
+      status: 400,
+      error: {
+        code: 400,
+        status: "INVALID_ARGUMENT",
+        message: "echo-secret-key invalid schema",
+        details: [
+          {
+            "@type": "type.googleapis.com/google.rpc.BadRequest",
+            fieldViolations: [
+              { field: "tools[0].parameters.required", description: "secret-desc" },
+            ],
+          },
+        ],
+      },
+    });
+    const fieldDiag = geminiFailure(badRequestWithFields, "request");
+    expect(fieldDiag).toMatchObject({
+      status: 400,
+      code: "INVALID_ARGUMENT",
+      invalidFields: ["tools[0].parameters.required"],
+      message:
+        "Gemini rejected the request parameters [request; HTTP 400, INVALID_ARGUMENT, fields=tools[0].parameters.required]",
+    });
+    expect(JSON.stringify(fieldDiag)).not.toContain("echo-secret-key");
+    expect(JSON.stringify(fieldDiag)).not.toContain("secret-desc");
+  });
+
   it("does not expose arbitrary values disguised as error codes", () => {
     const diagnostic = geminiFailure(
       { code: "UPPERCASESECRET", message: "other-secret" },

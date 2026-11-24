@@ -5,9 +5,13 @@ import {
   buildSessionInstructions,
   buildTurnPath,
   classifyActiveTurn,
+  describeToolCall,
   JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnId,
   resolveTurns,
+  sanitizeGeneratedTitle,
+  splitReasoningHeadline,
+  summarizeProcessSteps,
   TurnHistoryError,
   type JournalRecord,
   type RunConfigurationSnapshot,
@@ -370,22 +374,191 @@ describe("stateless history replay and turn classification", () => {
     ]);
 
     expect(classifyActiveTurn({ ...metaBase, responseId: "task-1" }, bgTurn)).toBe("attachable");
-    expect(classifyActiveTurn({ ...metaBase, interactionIndex: 1 }, bgTurn)).toBe("unknown_continuation");
+    expect(classifyActiveTurn({ ...metaBase, interactionIndex: 1 }, bgTurn)).toBe("unrecoverable");
     expect(classifyActiveTurn(metaBase, bgTurn)).toBe("unrecoverable");
     expect(classifyActiveTurn({ ...metaBase, responseId: "resp-1" }, fgTurn)).toBe("unrecoverable");
     const { activeTurnId: _none, ...idle } = metaBase;
     expect(classifyActiveTurn(idle, bgTurn)).toBeUndefined();
   });
 
-  it("builds first-turn and continuation instructions consistently", () => {
+  it("builds stateless first-turn and continuation instructions consistently", () => {
     const policy = {
       developerPrompt: "Base behavior",
       sessionFollowingInstruction: "Continue this session",
     };
-    expect(buildSessionInstructions(false, policy)).toBe("Base behavior\n\nContinue this session");
-    expect(buildSessionInstructions(true, policy)).toBe("Continue this session");
+    expect(buildSessionInstructions(false, policy)).toBe("Base behavior");
+    expect(buildSessionInstructions(true, policy)).toBe("Base behavior\n\nContinue this session");
     expect(buildSessionInstructions(false, { developerPrompt: null })).toBeUndefined();
-    expect(buildSessionInstructions(true, { developerPrompt: "Base", sessionFollowingInstruction: null })).toBeUndefined();
+    expect(buildSessionInstructions(true, { developerPrompt: null })).toBeUndefined();
+    expect(buildSessionInstructions(true, { developerPrompt: "Base", sessionFollowingInstruction: null })).toBe("Base");
     expect(buildSessionInstructions(false, { developerPrompt: "Base", sessionFollowingInstruction: null })).toBe("Base");
+  });
+
+  it("ignores session.titled records when resolving turns and native history", () => {
+    const records: JournalRecord[] = [
+      {
+        ...base,
+        binding: { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
+        kind: "session.created",
+      },
+      {
+        ...base,
+        kind: "turn.input",
+        turnId: "t1",
+        items: [{ type: "user_input", content: [{ type: "text", text: "Hi" }] }],
+        configuration: { ...configuration, store: true },
+      },
+      {
+        ...base,
+        kind: "turn.output",
+        turnId: "t1",
+        status: "completed",
+        items: [{ type: "model_output", content: [{ type: "text", text: "Hello" }] }],
+      },
+      {
+        ...base,
+        kind: "session.titled",
+        title: "初识寒暄",
+        source: "auto",
+      },
+    ];
+    expect(resolveTurns(records)).toHaveLength(1);
+    expect(buildNativeHistory(records)).toHaveLength(2);
+  });
+
+  it("splits Gemini thoughts into two-level headlines and keeps OpenAI reasoning single-level", () => {
+    const geminiMulti = splitReasoningHeadline(
+      "**核对终章行号**\n\n先检查 ScriptChart 中曜子登场的编号，再精读上下文。",
+      true,
+    );
+    expect(geminiMulti).toEqual({
+      title: "核对终章行号",
+      text: "先检查 ScriptChart 中曜子登场的编号，再精读上下文。",
+      expandable: true,
+    });
+
+    const openaiEncrypted = splitReasoningHeadline(
+      "**核对终章行号**\n\nEncrypted summary text.",
+      false,
+    );
+    expect(openaiEncrypted).toEqual({
+      title: "核对终章行号",
+      text: "",
+      expandable: false,
+    });
+
+    const shortSingle = splitReasoningHeadline("简短确认路线。", true);
+    expect(shortSingle).toEqual({
+      title: "简短确认路线。",
+      text: "",
+      expandable: false,
+    });
+  });
+
+  it("formats literary reading tool calls and sanitizes generated titles", () => {
+    expect(
+      describeToolCall({
+        toolType: "function_result",
+        name: "baka_tsuki",
+        arguments: { action: "search", query: "White Album 2" },
+        phase: "done",
+        result: { ok: true, results: [{ title: "White Album 2" }] },
+      }),
+    ).toEqual({
+      icon: "search",
+      title: "在书架中查找《White Album 2》",
+      detail: "找到 1 条书目",
+    });
+
+    expect(
+      describeToolCall({
+        toolType: "function_result",
+        name: "baka_tsuki",
+        arguments: {
+          action: "read",
+          pages: ["White Album 2:Concluding Chapter:Script/2012", "White Album 2:Concluding Chapter:Script/2013"],
+          queries: ["chicken", "鶏"],
+        },
+        phase: "done",
+        result: {
+          ok: true,
+          results: [
+            { target: "p1", matches: [{ match_lines: [12, 44] }] },
+          ],
+        },
+      }),
+    ).toEqual({
+      icon: "search",
+      title: "在 2 节文本中寻检「chicken / 鶏」",
+      detail: "命中 2 处",
+    });
+
+    expect(
+      describeToolCall({
+        toolType: "function_result",
+        name: "baka_tsuki",
+        arguments: {
+          action: "read",
+          pages: ["White Album 2:Concluding Chapter:Script/2012"],
+          start_line: 420,
+          end_line: 460,
+        },
+        phase: "done",
+      }),
+    ).toEqual({
+      icon: "book",
+      title: "细读《Concluding Chapter · Script/2012》 第 420–460 行",
+    });
+
+    expect(
+      summarizeProcessSteps([
+        { kind: "tool" },
+        { kind: "tool", status: "failed" },
+        { kind: "reasoning" },
+      ]),
+    ).toBe("翻阅了 2 处文本 · 经过 1 步思考 · 1 处受阻");
+
+    expect(
+      describeToolCall({
+        toolType: "function_result",
+        name: "baka_tsuki",
+        arguments: { action: "read", pages: ["White Album 2:Script/2012"] },
+        phase: "failed",
+        result: {
+          ok: false,
+          error: {
+            code: "tool_budget_exceeded",
+            message: "Local tool budget reached",
+          },
+        },
+      }),
+    ).toMatchObject({
+      icon: "book",
+      title: "细读《White Album 2 · Script/2012》受阻",
+      detail: "已达单轮翻阅上限",
+      errorText: expect.stringContaining("已触及单轮本地工具翻阅预算上限"),
+    });
+
+    expect(
+      describeToolCall({
+        toolType: "function_result",
+        name: "read_document",
+        arguments: { document_ids: ["abc"], start_line: 1, end_line: 200 },
+        phase: "failed",
+        result: {
+          ok: false,
+          error: { code: "arguments", message: "Read 1 to 120 lines" },
+        },
+      }),
+    ).toMatchObject({
+      icon: "book",
+      title: "细读已缓存篇章受阻",
+      detail: "参数或行号越界",
+      errorText: expect.stringContaining("Read 1 to 120 lines"),
+    });
+
+    expect(sanitizeGeneratedTitle('标题：「冬马曜子与三年流放。」\n多余解释')).toBe(
+      "冬马曜子与三年流放",
+    );
   });
 });

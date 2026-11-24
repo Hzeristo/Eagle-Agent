@@ -3,7 +3,34 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-19（转型为轻量级文学阅读器 Agent、工具瘦身与架构清理）
+最近更新：2026-11-24（Web 居中阅读画布、二层无边框消息内过程流与 `hydrogen` 异步会话标题生成）
+
+### 2026-11-24：Web 居中阅读画布、消息内二层无边框过程流与异步会话标题
+
+围绕文学细读体验对 Web 端与会话标题链路做两项正交升级，保持原生 SDK、无状态重放与单次边界校验不变：
+
+- **消息内二层无边框阅读过程流与持久化投影对齐**：退役侧边栏底部的 `<details class="activity">` 调试盒，将推理与工具轨迹纳入每轮回答上方的消息流（`TurnTextProjection.processSteps`）。`protocol` 提供统一的文人化工具描述器（`describeToolCall`）与标题拆分器（`splitReasoningHeadline`）；实时流与历史 `events.jsonl` 投影均按 `callId` 将单次工具的发起、参数与结果就地归并为单条记录。前端运行中直接无边框展开，正文开始输出或本轮结束后自动收起为一行无边框小字摘要；点击第一层展开步骤标题列表，仅当 Gemini 原生 `thought` 含多段正文（`expandable: true`）时提供第二次点击展开完整思维链正文，OpenAI 加密推理摘要（`expandable: false`）保持单层不设空二级展开。
+- **居中阅读画布与流式选区保护**：对话区与输入框共享居中阅读列，用户消息保持右侧胶囊气泡，Agent 过程流与批评正文去外框居中排版，搭配中日混排字体栈、`requestAnimationFrame` 流式节流与鼠标划词选区保护（选区未收起时暂缓替换气泡 DOM，避免流式输出打断复制）以及离开底部时的「回到最新」浮标与可折叠侧边栏。
+- **基于 `session.titled` 日志记录的异步标题总结与手动重命名**：在 journal schema v2 新增会话级元数据记录 `session.titled`（`source: "auto" | "user"`），不绑定 `turnId`、不改变 `updatedAt` 排序、不进入 `resolveTurns` 或原生重放历史，并在 `forkTurn` 复制祖先历史时剥离父会话标题，使分支会话在首个新轮次完成后获得独立主题名。配置层对等提供 `GEMINI_TITLE_MODEL`（默认 `gemini-4-hydrogen`，前台 `store:false`、`thinking_level:"low"`、无工具）与可选 `OPENAI_TITLE_MODEL`；`SessionService` 在终态释放运行锁之后以 fire-and-forget 方式异步生成标题，锁内 `onlyIfNotUserTitled` 保证绝不覆盖 `POST /api/sessions/:id/title` 的用户手动重命名。
+
+### 2026-11-23：安全与恢复规则治理、Gemini 新鲜连接与续轮重试
+
+清理早期原型阶段留下的三项过度防御规则，并在不放松凭据脱敏与 coding-agent 禁令的前提下修复本地代理长连接空闲僵死问题：
+
+- **废除 `unknown_continuation` 僵尸态，允许无状态续轮有限重试**：本节更新 2026-10-29 关于“续轮未收到任务 ID 严禁重建并挂起等待手动停止”的旧规。由于 Gemini 续轮不传 `previous_interaction_id`、输入完全由本地已落盘的 `prefix + tool.result` 幂等构造，当 `interactionIndex > 0` 的续轮 `create` 在取得 `responseId` 前遭遇网络断连、连接头超时或 5xx 时，允许在新鲜连接上退避重试最多 2 次；若重试仍失败（或进程重启发现无 `responseId` 的遗留续轮），直接收敛为 `failed` 并释放会话可继续/可重试状态，不再挂起阻塞用户操作。已取得 `responseId` 的后台任务仍维持原 `retrieve/resume` 恢复语义不变。
+- **Gemini 传输层防陈旧代理隧道与建连头超时**：针对本地工具拉取多页耗时 >15 秒导致 `--use-env-proxy` 空闲 Keep-Alive 隧道在远端半关闭、且 `@google/genai` 默认 `headersTimeout: 0` 造成 `interactions.create` 卡满 300 秒代理超时的故障，`GoogleInteractionsTransport` 对每次 Interactions 请求发送 `Connection: close` 并通过自定义 Undici dispatcher 设置响应头超时（`Math.min(idleTimeoutMs, 60_000)`，`bodyTimeout: 0` 仍由逐事件 `idleTimeoutMs` 控制），确保每次续轮均走新鲜连接且死连接在 60 秒内快速失败并进入退避重试。
+- **深层 `cause` 链网络码与结构化字段错误诊断**：`packages/runtime-gemini/src/errors.ts` 保持不回显任意上游错误正文与密钥的前提下，向下遍历多层 `error.cause` 提取底层套接字/Undici 错误码（如 `UND_ERR_SOCKET`、`UND_ERR_HEADERS_TIMEOUT`、`ECONNRESET`）、系统调用名（`connect`/`read`/`write` 等）及 `RequestTimeoutError`，并提取 Google RPC `BadRequest.fieldViolations[].field` 字段路径。
+- **文学阅读工具升为一等默认配置**：严禁 shell、任意宿主机文件系统、仓库扫描与浏览器控制的边界保持不变，但受管 `SnapshotStore` 与公网 SSRF 校验下的本地阅读工具（`read_web` + `baka_tsuki`）对 Gemini 默认开启（`GEMINI_LOCAL_WEB_TOOLS` 默认 `true`，仍可显式设为 `false` 关闭）。
+
+### 2026-11-23：透明快照双工具架构（`read_web` + `baka_tsuki`）、双层匹配配额与文学阅读器 Prompt
+
+基于真实长轮次台本核查日志，将 `@mas-chat/web-tools` 收口为共享底层 Write-Through `SnapshotStore` 的**两个自然寻址工具**（`read_web` 与 `baka_tsuki`），消除 `fetch → 十六进制 ID → read_document` 的两步乒乓开销，并正式落地轻量级文学阅读器 Prompt：
+
+- **读写合一的透明快照双工具**：
+  - `read_web`（通用公开网页）：接收 1–16 个公网 HTTP(S) `urls`，纯 W3C HTML/文本提取（零 MediaWiki/台本表特判），底层自动复用或原子落盘本地不可变快照（保留 `document_id` 与 `sha256` 供后续 Agent Memory 溯源）；支持单页分段读取、`links`/`headings` 查看，以及多 URL 单步入库即检索（`queries`）。
+  - `baka_tsuki`（`www.baka-tsuki.org` MediaWiki 专源）：提供 `search`（`srwhat=title` + `opensearch`，明确限定仅查作品/页面标题，消除搜正文台词的无效调用）、`index`（列章节大纲、正文内链与 `allpages` 子页面，无需中途调用 `google_search`）与 `read`（接收 1–24 个页面标题/URL，单步完成透明快照缓存、单篇区间精读或跨章多关键词检索，二次精读同章零网络请求）。
+- **两级匹配上限与续轮预算收紧**：在 `reader.ts` 增加单篇上限 `MAX_MATCHES_PER_DOC = 8`（多篇检索时某章高频词打满后标记 `more_in_document: true` 并继续扫描后续篇章，防止前序章节饿死后文）与单次总上限 `MAX_TOTAL_MATCHES = 48`；`runtime-gemini` 单轮本地工具最大续轮数由 16 收紧为 `10`（调用数上限 `40`），保留触顶后的单次 `tool_budget_exceeded` 软着陆续轮。
+- **无状态请求级文学阅读器 Prompt 与跟进指令修正**：鉴于 OpenAI `store:false` 与 Gemini 无 `previous_interaction_id` 的请求级 `instructions`/`system_instruction` 不会写入历史重放数组，`buildSessionInstructions` 改为**每轮保留 `developerPrompt`**，仅在存在历史（`hasHistory === true`）时追加 `sessionFollowingInstruction`（修正先前第 2 轮起丢失基础角色指令、且旧跟进词 `"carry forward its concepts"` 强行锁死首轮比喻框架的问题）。内置版本化文学阅读器 Prompt 明确三项准则：① 紧贴用户当轮焦点与情绪，不机械套用前文比喻；② 按叙事主线定界，核心证据充分即停止调用工具；③ 标明篇章与行号，放心摘引经工具核实的短句级关键台词（避免整页照搬）。
 
 ### 2026-11-19：产品转型为轻量级文学阅读器 Agent 与记忆演进边界
 

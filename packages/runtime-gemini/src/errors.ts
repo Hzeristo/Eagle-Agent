@@ -22,7 +22,9 @@ export class GeminiIdleTimeoutError extends Error {
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-  return isJsonObject(value) ? value : {};
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 const KNOWN_CODES = new Set([
@@ -45,11 +47,41 @@ const KNOWN_CODES = new Set([
   "ENOTFOUND",
   "ETIMEDOUT",
   "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "EPIPE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
   "UND_ERR_SOCKET",
 ]);
+
+const TIMEOUT_CODES = new Set([
+  "DEADLINE_EXCEEDED",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+const TIMEOUT_ERROR_NAMES = new Set([
+  "RequestTimeoutError",
+  "APIConnectionTimeoutError",
+  "TimeoutError",
+  "HeadersTimeoutError",
+  "ConnectTimeoutError",
+]);
+
+const SAFE_SYSCALLS = new Set([
+  "connect",
+  "read",
+  "write",
+  "getaddrinfo",
+  "send",
+  "recv",
+]);
+
+const SAFE_FIELD_PATH = /^[a-zA-Z0-9_.\[\]-]{1,120}$/;
 
 const CODE_ALIASES: Record<string, string> = {
   INVALID_REQUEST: "INVALID_ARGUMENT",
@@ -69,9 +101,51 @@ function normalizeCode(value: unknown): string | undefined {
   return KNOWN_CODES.has(mapped) ? mapped : undefined;
 }
 
-/** Extract only known codes; provider messages can echo credentials and payloads. */
-function providerFields(error: unknown): { status?: number; code?: string } {
-  const root = asRecord(error);
+function collectCauseChain(error: unknown, maxDepth = 6): Record<string, unknown>[] {
+  const chain: Record<string, unknown>[] = [];
+  let cursor: unknown = error;
+  for (let depth = 0; depth < maxDepth && cursor != null; depth++) {
+    const rec = asRecord(cursor);
+    if (!Object.keys(rec).length && !(cursor instanceof Error)) break;
+    chain.push(rec);
+    cursor = rec.cause;
+  }
+  return chain;
+}
+
+function extractInvalidFields(body: Record<string, unknown>): string[] {
+  if (!Array.isArray(body.details)) return [];
+  const fields: string[] = [];
+  for (const detail of body.details) {
+    const rec = asRecord(detail);
+    if (!Array.isArray(rec.fieldViolations)) continue;
+    for (const violation of rec.fieldViolations) {
+      const field = asRecord(violation).field;
+      if (
+        typeof field === "string" &&
+        SAFE_FIELD_PATH.test(field) &&
+        !fields.includes(field)
+      ) {
+        fields.push(field);
+        if (fields.length >= 8) return fields;
+      }
+    }
+  }
+  return fields;
+}
+
+export interface ExtractedProviderFields {
+  status?: number;
+  code?: string;
+  syscall?: string;
+  invalidFields?: string[];
+  timedOut?: boolean;
+}
+
+/** Extract safe transport/RPC codes and schema field paths across nested causes without echoing secrets. */
+function providerFields(error: unknown): ExtractedProviderFields {
+  const chain = collectCauseChain(error);
+  const root = chain[0] ?? {};
   let body = asRecord(root.error);
   if (asRecord(body.error).status !== undefined) body = asRecord(body.error);
   if (
@@ -103,33 +177,61 @@ function providerFields(error: unknown): { status?: number; code?: string } {
     }
   }
   if (!Object.keys(body).length) body = root;
-  const cause = asRecord(root.cause);
-  const status = [root.status, root.statusCode, body.code].find(
+
+  const statusCandidates = [
+    ...chain.flatMap((node) => [node.status, node.statusCode]),
+    body.code,
+  ];
+  const status = statusCandidates.find(
     (value) =>
       typeof value === "number" &&
       Number.isInteger(value) &&
       value >= 100 &&
       value <= 599,
   ) as number | undefined;
+
   let code: string | undefined;
-  for (const candidate of [
+  const codeCandidates = [
     root.code,
     root.status,
     body.code,
     body.status,
-    cause.code,
-  ]) {
+    ...chain.slice(1).flatMap((node) => [node.code, node.status]),
+  ];
+  for (const candidate of codeCandidates) {
     code = normalizeCode(candidate);
     if (code) break;
   }
+
+  let syscall: string | undefined;
+  let timedOut = code !== undefined && TIMEOUT_CODES.has(code);
+  for (const node of chain) {
+    if (
+      !syscall &&
+      typeof node.syscall === "string" &&
+      SAFE_SYSCALLS.has(node.syscall)
+    ) {
+      syscall = node.syscall;
+    }
+    if (typeof node.name === "string" && TIMEOUT_ERROR_NAMES.has(node.name)) {
+      timedOut = true;
+    }
+  }
+  if (timedOut && !code) code = "DEADLINE_EXCEEDED";
+
+  const invalidFields = extractInvalidFields(body);
+
   return {
     ...(status === undefined ? {} : { status }),
     ...(code ? { code } : {}),
+    ...(syscall ? { syscall } : {}),
+    ...(invalidFields.length > 0 ? { invalidFields } : {}),
+    ...(timedOut ? { timedOut: true } : {}),
   };
 }
 
 export class GeminiProviderError extends Error {
-  readonly fields: { status?: number; code?: string };
+  readonly fields: ExtractedProviderFields;
 
   constructor(error: unknown) {
     super("Gemini returned an error event");
@@ -150,7 +252,7 @@ export function geminiFailure(
   stage: GeminiFailureStage,
 ): JsonObject {
   if (error instanceof GeminiRunError) return error.diagnostic;
-  const fields =
+  const { timedOut, ...fields } =
     error instanceof GeminiProviderError ? error.fields : providerFields(error);
   let category = "provider";
   let description = "Gemini request failed";
@@ -183,6 +285,9 @@ export function geminiFailure(
   } else if (fields.status === 400 || fields.code === "INVALID_ARGUMENT") {
     category = "request";
     description = "Gemini rejected the request parameters";
+  } else if (timedOut && !fields.status && stage !== "task") {
+    category = "timeout";
+    description = "Gemini connection timed out waiting for response";
   } else if (
     !fields.status &&
     !(error instanceof GeminiProviderError) &&
@@ -194,6 +299,10 @@ export function geminiFailure(
   const details = [
     fields.status ? `HTTP ${fields.status}` : undefined,
     fields.code,
+    fields.syscall ? `syscall=${fields.syscall}` : undefined,
+    fields.invalidFields?.length
+      ? `fields=${fields.invalidFields.join(",")}`
+      : undefined,
   ]
     .filter(Boolean)
     .join(", ");
@@ -214,7 +323,10 @@ export function geminiTaskFailure(
   if (response.status !== "failed") return undefined;
   const errors = Array.isArray(response.errors) ? response.errors : [];
   const error = errors.find(isJsonObject);
-  const diagnostic = geminiFailure(new GeminiProviderError(error ?? {}), "task");
+  const diagnostic = geminiFailure(
+    new GeminiProviderError(error ?? {}),
+    "task",
+  );
   const code = String(diagnostic.code ?? "");
   return {
     ...diagnostic,

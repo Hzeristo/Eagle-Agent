@@ -9,7 +9,10 @@
     "start": "node --use-env-proxy dist/server.js"
   },
   "dependencies": {
+    "@fontsource/libertinus-sans": "^5.3.0",
+    "@fontsource/libertinus-serif": "^5.3.0",
     "@mas-chat/application": "workspace:*",
+    "@mas-chat/backends": "workspace:*",
     "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/storage": "workspace:*",
@@ -19,8 +22,7 @@
     "@tiptap/markdown": "^3.31.3",
     "@tiptap/starter-kit": "^3.31.3",
     "katex": "^0.16.47",
-    "marked": "^15.0.12",
-    "@mas-chat/backends": "workspace:*"
+    "marked": "^15.0.12"
   },
   "devDependencies": {
     "esbuild": "^0.25.12"

@@ -4,10 +4,13 @@ import {
   classifyActiveTurn,
   resolveTurns,
   RunInterruptedError,
+  sanitizeGeneratedTitle,
   toErrorRecord,
   turnPathFromTurns,
+  type BackendProvider,
   type BackendRunPolicy as RunPolicy,
   type HistoricalJournalRecord,
+  type JournalRecord,
   type NormalizedEvent,
   type ResolvedTurn,
   type RunBackend,
@@ -33,7 +36,26 @@ export interface ForkedSessionRun {
   sessionId: string;
 }
 
+export interface SessionTitleContext {
+  assistantText: string;
+  provider: BackendProvider;
+  userText: string;
+}
+
+export interface SessionAutoTitler {
+  extractTurnText(
+    turn: ResolvedTurn,
+    records: JournalRecord[],
+    provider: BackendProvider,
+  ): { assistantText: string; userText: string };
+  generateTitle(
+    context: SessionTitleContext,
+    signal?: AbortSignal,
+  ): Promise<string | undefined>;
+}
+
 export class SessionService {
+  readonly #autoTitler: SessionAutoTitler | undefined;
   readonly #resolveBackend: (binding: SessionBinding) => RunBackend;
   readonly #ids: () => string;
   readonly #registry: RunRegistry;
@@ -46,12 +68,14 @@ export class SessionService {
     runPolicy: RunPolicy,
     registry = new RunRegistry(),
     ids: () => string = () => randomUUID(),
+    autoTitler?: SessionAutoTitler,
   ) {
     this.#store = store;
     this.#resolveBackend = resolveBackend;
     this.#runPolicy = runPolicy;
     this.#registry = registry;
     this.#ids = ids;
+    this.#autoTitler = autoTitler;
   }
 
   async createSession(binding: SessionBinding): Promise<string> {
@@ -85,6 +109,19 @@ export class SessionService {
     return this.#store.archiveSession(sessionId);
   }
 
+  async renameSession(
+    sessionId: string,
+    title: string,
+  ): Promise<SessionMetadata> {
+    const clean = title.replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 120) {
+      throw new SessionCommandConflictError(
+        "Session title must be 1 to 120 characters",
+      );
+    }
+    return this.#store.setSessionTitle(sessionId, clean, "user");
+  }
+
   async reconcileInterruptedSessions(): Promise<void> {
     for (const snapshot of await this.#store.listSessionSnapshots()) {
       const activeTurnId = snapshot.metadata.activeTurnId;
@@ -96,10 +133,7 @@ export class SessionService {
       }
       const turns = resolveTurns(snapshot.records);
       const disposition = classifyActiveTurn(snapshot.metadata, turns);
-      if (
-        disposition === "attachable" ||
-        disposition === "unknown_continuation"
-      ) {
+      if (disposition === "attachable") {
         continue;
       }
       const active = turns.find((turn) => turn.input.turnId === activeTurnId)!;
@@ -206,7 +240,9 @@ export class SessionService {
       );
       const history = snapshot.records.filter(
         (record): record is HistoricalJournalRecord =>
-          record.kind !== "session.created" && pathTurnIds.has(record.turnId),
+          record.kind !== "session.created" &&
+          record.kind !== "session.titled" &&
+          pathTurnIds.has(record.turnId),
       );
       sessionId = this.#ids();
       binding = snapshot.metadata.binding;
@@ -363,11 +399,6 @@ export class SessionService {
       await this.#resolveBackend(snapshot.metadata.binding).cancel(snapshot);
       return;
     }
-    if (disposition === "unknown_continuation") {
-      throw new SessionCommandConflictError(
-        "The unfinished continuation has an unknown remote outcome; stop it locally before retrying",
-      );
-    }
     await this.#store.failTurnIfActive(snapshot.metadata.sessionId, activeTurnId, {
       name: "TurnSuperseded",
       message: `The unfinished response was superseded by user ${reason}`,
@@ -385,7 +416,7 @@ export class SessionService {
     const handle = this.#registry.claim(sessionId);
     try {
       const events = await create(handle.signal);
-      return this.#releaseAfter(events, handle.release);
+      return this.#releaseAfter(sessionId, events, handle.release);
     } catch (error) {
       handle.release();
       throw error;
@@ -393,13 +424,69 @@ export class SessionService {
   }
 
   async *#releaseAfter(
+    sessionId: string,
     events: AsyncIterable<NormalizedEvent>,
     release: () => void,
   ): AsyncGenerator<NormalizedEvent> {
+    let completed = false;
     try {
-      yield* events;
+      for await (const event of events) {
+        if (event.kind === "terminal" && event.status === "completed") {
+          completed = true;
+        }
+        yield event;
+      }
     } finally {
       release();
+      if (completed && this.#autoTitler) {
+        void this.#maybeAutoTitleSession(sessionId);
+      }
+    }
+  }
+
+  async #maybeAutoTitleSession(sessionId: string): Promise<void> {
+    const autoTitler = this.#autoTitler;
+    if (!autoTitler) return;
+    try {
+      const snapshot = await this.#store.inspectSession(sessionId);
+      if (
+        snapshot.archived ||
+        snapshot.metadata.title !== undefined ||
+        snapshot.metadata.titleSource === "user"
+      ) {
+        return;
+      }
+      const turns = resolveTurns(snapshot.records);
+      const targetTurn = snapshot.metadata.fork
+        ? turns.findLast(
+            (turn) =>
+              turn.status === "completed" &&
+              turn.parentTurnId === snapshot.metadata.fork!.sourceTurnId,
+          ) ?? turns.findLast((turn) => turn.status === "completed")
+        : turns.findLast((turn) => turn.status === "completed");
+      if (!targetTurn) return;
+
+      const provider = snapshot.metadata.binding.provider;
+      const { userText, assistantText } = autoTitler.extractTurnText(
+        targetTurn,
+        snapshot.records,
+        provider,
+      );
+      if (!userText.trim() || !assistantText.trim()) return;
+
+      const generated = await autoTitler.generateTitle({
+        provider,
+        userText,
+        assistantText,
+      });
+      const clean = sanitizeGeneratedTitle(generated ?? "");
+      if (!clean) return;
+
+      await this.#store.setSessionTitle(sessionId, clean, "auto", {
+        onlyIfNotUserTitled: true,
+      });
+    } catch {
+      // Sidecar title summarization is best-effort and must never fail or disrupt the session.
     }
   }
 }

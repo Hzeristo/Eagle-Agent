@@ -1,5 +1,8 @@
 import type { Interactions } from "@google/genai";
-import { webToolDefinitions } from "@mas-chat/web-tools";
+import {
+  webToolDefinitions,
+  type WebToolDefinition,
+} from "@mas-chat/web-tools";
 import {
   buildSessionInstructions,
   type BackendRunPolicy,
@@ -12,6 +15,7 @@ export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export interface GeminiRequestSettings {
   codeExecution?: boolean;
   idleTimeoutMs?: number;
+  localToolDefinitions?: readonly WebToolDefinition[];
   localWebToolsEnabled?: boolean;
   maxOutputTokens?: number;
   model?: string;
@@ -31,6 +35,9 @@ export function buildGeminiRequest(
   options: GeminiRequestOptions = {},
 ) {
   const instructions = buildSessionInstructions(history.length > 0, options);
+  const localDefs =
+    options.localToolDefinitions ??
+    (options.localWebToolsEnabled ? webToolDefinitions : []);
   return {
     model: options.model ?? "gemini-4-argon",
     input: [...history, ...input] as unknown as Interactions.Step[],
@@ -44,12 +51,10 @@ export function buildGeminiRequest(
       max_output_tokens: options.maxOutputTokens ?? 65536,
     },
     tools: [
-      ...(options.localWebToolsEnabled
-        ? webToolDefinitions.map((definition) => ({
-            ...definition,
-            type: "function" as const,
-          }))
-        : []),
+      ...localDefs.map((definition) => ({
+        ...definition,
+        type: "function" as const,
+      })),
       ...(options.webSearch === false
         ? []
         : [{ type: "google_search" as const }]),

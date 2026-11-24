@@ -44,6 +44,12 @@ importers:
 
   apps/web:
     dependencies:
+      '@fontsource/libertinus-sans':
+        specifier: ^5.3.0
+        version: 5.3.0
+      '@fontsource/libertinus-serif':
+        specifier: ^5.3.0
+        version: 5.3.0
       '@mas-chat/application':
         specifier: workspace:*
         version: link:../../packages/application
@@ -338,6 +344,12 @@ packages:
     engines: {node: '>=18'}
     cpu: [x64]
     os: [win32]
+
+  '@fontsource/libertinus-sans@5.3.0':
+    resolution: {integrity: sha512-DePvNVfVYTFW+Z2gAd6xB5WE25bmPpS7gPauLSPbiBGsTmcXKAIWymxgCh790OdMrDObpi8j8SY/fraip+L+QQ==}
+
+  '@fontsource/libertinus-serif@5.3.0':
+    resolution: {integrity: sha512-re9MYtKfLFxZxlcfV127IqG87wM7kYF9o//xfZufzsr2z22+tfKu5xRJwS9oMksI1fuyh5H9OWQFtVYM8ypiDg==}
 
   '@google/genai@2.31.0':
     resolution: {integrity: sha512-u1fw0qEiuWwNcjZixJFRfQF0awQnHb/rBBQUeiYGF+nmTXQCvcgpR2UMhKU9KNdnZdYhahY5jwS6nJ2V2tGtDA==}
@@ -1332,6 +1344,10 @@ snapshots:
 
   '@esbuild/win32-x64@0.25.12':
     optional: true
+
+  '@fontsource/libertinus-sans@5.3.0': {}
+
+  '@fontsource/libertinus-serif@5.3.0': {}
 
   '@google/genai@2.31.0':
     dependencies:

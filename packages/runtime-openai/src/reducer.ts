@@ -1,4 +1,5 @@
 import {
+  describeToolCall,
   isJsonObject,
   type AssistantMessagePhase,
   type JsonObject,
@@ -393,7 +394,7 @@ function applyResponseEvent(
             ? reasoningSummary(item)
             : (next.reasoning[itemId]?.summary ?? ""),
       };
-      normalized.push({ ...base, kind: "reasoning", itemId });
+      normalized.push({ ...base, kind: "reasoning", itemId, expandable: false });
     } else if (
       item !== undefined &&
       itemId !== undefined &&
@@ -409,12 +410,28 @@ function applyResponseEvent(
         ...(action === undefined ? {} : { action }),
       };
       next.tools[itemId] = projection;
+      const desc = describeToolCall({
+        toolType: itemType,
+        ...(typeof item.name === "string" ? { name: item.name } : {}),
+        ...(action ? { arguments: action } : {}),
+        phase:
+          projection.status === "failed"
+            ? "failed"
+            : projection.status === "completed"
+              ? "done"
+              : "active",
+      });
       normalized.push({
         ...base,
         kind: "tool",
         itemId,
+        callId: itemId,
         toolType: itemType,
         status: projection.status,
+        icon: desc.icon,
+        title: desc.title,
+        ...(desc.detail ? { detail: desc.detail } : {}),
+        ...(desc.errorText ? { errorText: desc.errorText } : {}),
       });
     } else {
       normalized.push({ ...base, kind: "unknown", raw: event });
@@ -429,10 +446,16 @@ function applyResponseEvent(
       outputIndex,
       summary: `${existing?.summary ?? ""}${delta}`,
     };
-    normalized.push({ ...base, kind: "reasoning", itemId, delta });
+    normalized.push({
+      ...base,
+      kind: "reasoning",
+      itemId,
+      delta,
+      expandable: false,
+    });
   } else if (type === "response.reasoning_summary_text.done") {
     const itemId = stringValue(event.item_id) ?? "unknown";
-    normalized.push({ ...base, kind: "reasoning", itemId });
+    normalized.push({ ...base, kind: "reasoning", itemId, expandable: false });
   } else if (type === "response.output_text.delta") {
     const itemId = stringValue(event.item_id) ?? "unknown";
     const outputIndex = numberValue(event.output_index) ?? -1;
@@ -471,19 +494,30 @@ function applyResponseEvent(
         ? "searching"
         : "in_progress";
     const existing = next.tools[itemId];
+    const action = existing?.action;
     next.tools[itemId] = {
       id: itemId,
       outputIndex,
       toolType: existing?.toolType ?? "web_search_call",
       status,
-      ...(existing?.action === undefined ? {} : { action: existing.action }),
+      ...(action === undefined ? {} : { action }),
     };
+    const desc = describeToolCall({
+      toolType: "web_search_call",
+      ...(action ? { arguments: action } : {}),
+      phase: status === "completed" ? "done" : "active",
+    });
     normalized.push({
       ...base,
       kind: "tool",
       itemId,
+      callId: itemId,
       toolType: "web_search_call",
       status,
+      icon: desc.icon,
+      title: desc.title,
+      ...(desc.detail ? { detail: desc.detail } : {}),
+      ...(desc.errorText ? { errorText: desc.errorText } : {}),
     });
   } else {
     const terminalStatus = statusFromTerminalType(type);

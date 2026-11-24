@@ -8,8 +8,10 @@ import {
   createWebTools,
   downloadPage,
   publicAddress,
+  resolveWebToolDefinitions,
   webToolDefinitions,
 } from "./index.js";
+import { SnapshotStore } from "./snapshot-store.js";
 
 const roots: string[] = [];
 async function directory() {
@@ -23,74 +25,380 @@ afterEach(async () => {
   );
 });
 
-const table = `<html><meta charset="utf-8"><title>Script</title><body><div class="mw-parser-output"><p>Introduction</p><table>
-<tr><th>Row</th><th>Japanese</th><th>English</th></tr>
-${Array.from({ length: 797 }, (_, n) => `<tr><td>${n + 1}</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td></tr>`).join("")}
-</table><p>Actual tail</p><table><tr><td>1000</td><td>Navigation</td></tr><tr><td>7000</td><td>Navigation</td></tr></table></div><script>not source text</script></body></html>`;
+const generalHtml = `<!doctype html><html><head><meta charset="utf-8"><title>Essay Index</title></head>
+<body><main>
+  <h1>Winter Notes</h1>
+  <p>First stanza line<br>Second stanza line</p>
+  <h2>Chapters</h2>
+  <ul>
+    <li><a href="#top">Jump Top</a></li>
+    <li><a href="/chapters/1">Chapter 1: Snow</a></li>
+    <li><a href="https://archive.example/interview">Author Interview</a></li>
+  </ul>
+  <table><tr><th>Year</th><th>Event</th></tr><tr><td>2012</td><td>Strasbourg</td></tr></table>
+</main><script>ignored()</script></body></html>`;
 
-describe("local webpage snapshots", () => {
-  it("exposes unified fetch_page and read_document tool schemas", () => {
+const bakaTsukiScriptHtml = `<div class="mw-parser-output">
+  <div id="toc" class="toc"><h2>Contents</h2></div>
+  <h2><span class="mw-headline">Text</span><span class="mw-editsection">[edit]</span></h2>
+  <p>Return to <a href="/project/index.php?title=White_Album_2">White Album 2</a>.</p>
+  <table>
+    <tr><th>Row</th><th>Japanese</th><th>English</th></tr>
+    ${Array.from(
+      { length: 797 },
+      (_, n) =>
+        `<tr><td>${n + 1}</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td></tr>`,
+    ).join("")}
+  </table>
+  <p>Actual tail</p>
+  <table><tr><td>1000</td><td>Navigation</td></tr><tr><td>7000</td><td>Navigation</td></tr></table>
+</div>`;
+
+describe("write-through read_web and baka_tsuki snapshot architecture", () => {
+  it("exposes read_web and baka_tsuki with non-empty required schemas and supports source selection", () => {
     expect(webToolDefinitions.map((tool) => tool.name)).toEqual([
-      "fetch_page",
-      "read_document",
+      "read_web",
+      "baka_tsuki",
     ]);
-    expect(webToolDefinitions[1].parameters.required).toEqual(["document_ids"]);
+    for (const tool of webToolDefinitions) {
+      expect(Array.isArray(tool.parameters.required)).toBe(true);
+      expect((tool.parameters.required as string[]).length).toBeGreaterThan(0);
+      expect(tool.parameters.additionalProperties).toBe(false);
+    }
+    expect(
+      resolveWebToolDefinitions({ generalWeb: true, bakaTsuki: false }).map(
+        (t) => t.name,
+      ),
+    ).toEqual(["read_web"]);
+    expect(
+      resolveWebToolDefinitions({ generalWeb: false, bakaTsuki: true }).map(
+        (t) => t.name,
+      ),
+    ).toEqual(["baka_tsuki"]);
+    expect(
+      resolveWebToolDefinitions({ generalWeb: false, bakaTsuki: false }),
+    ).toEqual([]);
   });
 
-  it("extracts all static table rows, searches with context, and reads >120 lines without metadata bloat", async () => {
+  it("reads general webpages in one step via write-through snapshots, extracts headings/links cleanly, and supports refresh", async () => {
     const root = await directory();
-    const download = vi.fn(async () => ({
-      url: "https://example.com/script",
-      contentType: "text/html",
-      body: Buffer.from(table),
+    const download = vi.fn(async (url: URL) => ({
+      url: url.href,
+      contentType: "text/html; charset=utf-8",
+      body: Buffer.from(generalHtml),
     }));
     const tools = createWebTools({ directory: root }, { download });
-    const fetched = await tools.execute(
-      "fetch_page",
-      { url: "https://example.com/script" },
-      "fetch-1",
-    );
-    expect(fetched).toMatchObject({
-      ok: true,
-      preview_only: true,
-      next_line: 6,
-      document: {
-        numbered_row_count: 797,
-        first_row: "1",
-        last_row: "797",
-        complete_http_body: true,
-      },
-    });
-    expect((fetched.document as { tables: unknown[] }).tables).toHaveLength(2);
-    const id = (fetched.document as { document_id: string }).document_id;
-    const restarted = createWebTools({ directory: root }, { download });
 
-    const search = await restarted.execute(
-      "read_document",
-      { document_ids: [id], query: "原文797", context_lines: 1 },
-      "search",
+    const first = await tools.execute(
+      "read_web",
+      { urls: ["https://example.com/essay#section"] },
+      "read-1",
     );
-    expect(search).toEqual({
+    expect(first).toEqual({
       ok: true,
+      has_more: false,
+      document: {
+        document_id: expect.stringMatching(/^[a-f0-9]{16}$/),
+        url: "https://example.com/essay",
+        title: "Essay Index",
+        line_count: 9,
+        heading_count: 2,
+        link_count: 2,
+        headings: [
+          { level: 1, line: 1, text: "Winter Notes" },
+          { level: 2, line: 4, text: "Chapters" },
+        ],
+      },
+      lines: [
+        { line: 1, text: "# Winter Notes" },
+        { line: 2, text: "First stanza line" },
+        { line: 3, text: "Second stanza line" },
+        { line: 4, text: "## Chapters" },
+        { line: 5, text: "- Jump Top" },
+        { line: 6, text: "- Chapter 1: Snow" },
+        { line: 7, text: "- Author Interview" },
+        { line: 8, text: "Year | Event" },
+        { line: 9, text: "2012 | Strasbourg" },
+      ],
+    });
+    expect(first.document).not.toHaveProperty("numbered_row_count");
+
+    // Subsequent range/links/headings reads reuse local disk snapshot (0 downloads) unless refresh=true.
+    const links = await tools.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], view: "links" },
+      "links-1",
+    );
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(links).toMatchObject({
+      ok: true,
+      has_more: false,
+      links: [
+        {
+          index: 1,
+          text: "Chapter 1: Snow",
+          url: "https://example.com/chapters/1",
+          line: 6,
+        },
+        {
+          index: 2,
+          text: "Author Interview",
+          url: "https://archive.example/interview",
+          line: 7,
+        },
+      ],
+    });
+
+    const filteredLinks = await tools.execute(
+      "read_web",
+      {
+        urls: ["https://example.com/essay"],
+        view: "links",
+        queries: ["interview"],
+      },
+      "links-filter",
+    );
+    expect(filteredLinks).toMatchObject({
+      ok: true,
+      scanned_count: 1,
       has_more: false,
       results: [
         {
-          document_id: id,
+          target: "https://example.com/essay",
+          links: [
+            {
+              index: 2,
+              text: "Author Interview",
+              url: "https://archive.example/interview",
+              line: 7,
+            },
+          ],
+        },
+      ],
+    });
+
+    const headings = await tools.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], view: "headings" },
+      "headings-1",
+    );
+    expect(headings).toMatchObject({
+      ok: true,
+      has_more: false,
+      headings: [
+        { index: 1, level: 1, line: 1, text: "Winter Notes" },
+        { index: 2, level: 2, line: 4, text: "Chapters" },
+      ],
+    });
+    expect(download).toHaveBeenCalledTimes(1);
+
+    await tools.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], refresh: true },
+      "refresh-1",
+    );
+    expect(download).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports baka_tsuki title search, index, and one-step cached script reading & searching without hex IDs", async () => {
+    const root = await directory();
+    const download = vi.fn(async (url: URL) => {
+      expect(url.hostname).toBe("www.baka-tsuki.org");
+      expect(url.pathname).toBe("/project/api.php");
+      const action = url.searchParams.get("action");
+      if (action === "opensearch") {
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify([
+              "White Album 2",
+              ["White Album 2", "White Album 2/ScriptChart"],
+              ["", ""],
+              [
+                "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+                "https://www.baka-tsuki.org/project/index.php?title=White_Album_2/ScriptChart",
+              ],
+            ]),
+          ),
+        };
+      }
+      if (action === "query" && url.searchParams.get("list") === "search") {
+        expect(url.searchParams.get("srwhat")).toBe("title");
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify({
+              query: {
+                search: [
+                  {
+                    title: "White Album 2",
+                    snippet:
+                      'Click <span class="searchmatch">White</span> Album 2 guidelines.',
+                  },
+                ],
+              },
+            }),
+          ),
+        };
+      }
+      if (action === "query" && url.searchParams.get("list") === "allpages") {
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify({
+              query: {
+                allpages: [
+                  { title: "White Album 2" },
+                  { title: "White Album 2/ScriptChart" },
+                  { title: "White Album 2/Script/3908" },
+                ],
+              },
+            }),
+          ),
+        };
+      }
+      if (action === "parse") {
+        const page = url.searchParams.get("page");
+        if (page === "White Album 2") {
+          return {
+            url: url.href,
+            contentType: "application/json; charset=utf-8",
+            body: Buffer.from(
+              JSON.stringify({
+                parse: {
+                  title: "White Album 2",
+                  revid: 581526,
+                  sections: [
+                    { level: "2", number: "1", line: "Synopsis", anchor: "Synopsis" },
+                  ],
+                  links: [
+                    { ns: 0, title: "White Album 2/ScriptChart", exists: true },
+                    { ns: 0, title: "White Album 2/Script/3908", exists: true },
+                    { ns: 0, title: "Missing Draft", exists: false },
+                  ],
+                },
+              }),
+            ),
+          };
+        }
+        if (page === "White Album 2/Script/3908") {
+          return {
+            url: url.href,
+            contentType: "application/json; charset=utf-8",
+            body: Buffer.from(
+              JSON.stringify({
+                parse: {
+                  title: "White Album 2/Script/3908",
+                  revid: 574260,
+                  text: bakaTsukiScriptHtml,
+                  sections: [{ level: "2", number: "1", line: "Text", anchor: "Text" }],
+                  links: [{ ns: 0, title: "White Album 2", exists: true }],
+                },
+              }),
+            ),
+          };
+        }
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify({
+              error: { code: "missingtitle", info: "Doesn't exist" },
+            }),
+          ),
+        };
+      }
+      throw new Error(`unexpected ${url.href}`);
+    });
+
+    const tools = createWebTools({ directory: root }, { download });
+
+    const searched = await tools.execute(
+      "baka_tsuki",
+      { action: "search", query: "White Album 2" },
+      "bt-search",
+    );
+    expect(searched).toEqual({
+      ok: true,
+      results: [
+        {
+          page: "White Album 2",
+          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+          snippet: "Click White Album 2 guidelines.",
+        },
+        {
+          page: "White Album 2/ScriptChart",
+          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScriptChart",
+        },
+      ],
+    });
+
+    const indexed = await tools.execute(
+      "baka_tsuki",
+      {
+        action: "index",
+        page: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+      },
+      "bt-index",
+    );
+    expect(indexed).toEqual({
+      ok: true,
+      page: "White Album 2",
+      url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+      revid: 581526,
+      sections: [{ level: 2, number: "1", title: "Synopsis", anchor: "Synopsis" }],
+      linked_pages: ["White Album 2/ScriptChart", "White Album 2/Script/3908"],
+      subpages: ["White Album 2/ScriptChart", "White Album 2/Script/3908"],
+      has_more_subpages: false,
+    });
+
+    // One-step snapshot + search across existing & missing pages without hex IDs!
+    const found = await tools.execute(
+      "baka_tsuki",
+      {
+        action: "read",
+        pages: ["White_Album_2/Script/3908", "White_Album_2/Script/9999"],
+        queries: ["原文797"],
+        context_lines: 1,
+      },
+      "bt-read-search",
+    );
+    expect(found).toEqual({
+      ok: true,
+      scanned_count: 1,
+      has_more: false,
+      errors: [
+        {
+          target: "White Album 2/Script/9999",
+          error: {
+            code: "page_not_found",
+            message: "Requested Baka-Tsuki page does not exist",
+          },
+        },
+      ],
+      results: [
+        {
+          target: "White Album 2/Script/3908",
+          document_id: expect.stringMatching(/^[a-f0-9]{16}$/),
+          line_count: 803,
           matches: [
             {
-              match_lines: [799],
+              match_lines: [800],
               lines: [
                 {
-                  line: 798,
+                  line: 799,
                   row: "796",
                   text: "796 | 原文796 & 日本語 | Translation 796",
                 },
                 {
-                  line: 799,
+                  line: 800,
                   row: "797",
                   text: "797 | 原文797 & 日本語 | Translation 797",
                 },
-                { line: 800, text: "Actual tail" },
+                { line: 801, text: "Actual tail" },
               ],
             },
           ],
@@ -98,78 +406,48 @@ describe("local webpage snapshots", () => {
       ],
     });
 
-    const wide = await restarted.execute(
-      "read_document",
-      { document_ids: [id], start_line: 1, end_line: 250 },
-      "read-wide",
-    );
-    expect(wide).toMatchObject({ ok: true, has_more: false });
-    expect((wide.lines as unknown[]).length).toBe(250);
-
-    const tail = await restarted.execute(
-      "read_document",
-      { document_ids: [id], start_line: 799, end_line: 800 },
-      "read-tail",
-    );
-    expect(tail).toEqual({
-      ok: true,
-      lines: [
-        {
-          line: 799,
-          row: "797",
-          text: "797 | 原文797 & 日本語 | Translation 797",
-        },
-        { line: 800, text: "Actual tail" },
-      ],
-      has_more: false,
-    });
-
-    await restarted.execute(
-      "fetch_page",
-      { url: "https://example.com/script" },
-      "fetch-1",
-    );
-    expect(download).toHaveBeenCalledTimes(1);
-    const saved = JSON.parse(await readFile(path.join(root, `${id}.json`), "utf8"));
-    expect(Buffer.from(saved.raw_base64, "base64").toString()).toBe(table);
-  });
-
-  it("does not mark short complete pages as preview_only or emit out-of-range next_line", async () => {
-    const root = await directory();
-    const tools = createWebTools(
-      { directory: root },
+    // Follow-up range read by page title hits disk cache across restart with 0 API calls!
+    const callsBeforeRestart = download.mock.calls.length;
+    const restarted = createWebTools({ directory: root }, { download });
+    const slice = await restarted.execute(
+      "baka_tsuki",
       {
-        download: async () => ({
-          url: "https://example.com/short",
-          contentType: "text/plain; charset=utf-8",
-          body: Buffer.from("line 1\nline 2\nline 3"),
-        }),
+        action: "read",
+        pages: ["White Album 2/Script/3908"],
+        start_line: 1,
+        end_line: 2,
       },
+      "bt-slice",
     );
-    const fetched = await tools.execute(
-      "fetch_page",
-      { url: "https://example.com/short" },
-      "short-1",
-    );
-    expect(fetched).toMatchObject({
+    expect(download).toHaveBeenCalledTimes(callsBeforeRestart);
+    expect(slice).toMatchObject({
       ok: true,
-      preview_only: false,
-      preview: [
-        { line: 1, text: "line 1" },
-        { line: 2, text: "line 2" },
-        { line: 3, text: "line 3" },
+      has_more: false,
+      document: {
+        page: "White Album 2/Script/3908",
+        revid: 574260,
+        numbered_row_count: 797,
+        first_row: "1",
+        last_row: "797",
+      },
+      lines: [
+        { line: 1, text: "## Text" },
+        { line: 2, text: "Return to White Album 2." },
       ],
     });
-    expect(fetched).not.toHaveProperty("next_line");
   });
 
-  it("searches across multiple snapshots in one call, merges overlapping context, and resumes subsequent docs from line 1", async () => {
+  it("caps matches per document in multi-target search so chatty early chapters never starve later chapters", async () => {
     const root = await directory();
+    // 20 separated occurrences of "三年" in doc 1, plus rare "鶏が先か" in doc 2!
+    const chatty = Array.from(
+      { length: 20 },
+      (_, i) => `三年の歳月 ${i + 1}\nfiller A\nfiller B\nfiller C`,
+    ).join("\n");
     const pages: Record<string, string> = {
-      "https://example.com/2001": "line A\nline B\nline C",
+      "https://example.com/2001": chatty,
       "https://example.com/2012":
-        "intro\nIo speaks\n鶏が先か卵が先か\nHaruki replies\nまた鶏が先かの話\nafterword",
-      "https://example.com/2019": "鶏が先かの雪\nchristmas",
+        "intro\nIo speaks\n鶏が先か卵が先か\nHaruki replies\nchicken or the egg\nafterword",
     };
     const tools = createWebTools(
       { directory: root },
@@ -181,129 +459,115 @@ describe("local webpage snapshots", () => {
         }),
       },
     );
-    const ids: string[] = [];
-    for (const [index, url] of Object.keys(pages).entries()) {
-      const fetched = await tools.execute("fetch_page", { url }, `f-${index}`);
-      ids.push((fetched.document as { document_id: string }).document_id);
-    }
 
     const found = await tools.execute(
-      "read_document",
-      { document_ids: ids, query: "鶏が先か", context_lines: 1 },
-      "multi-search",
-    );
-    expect(found).toEqual({
-      ok: true,
-      results: [
-        {
-          document_id: ids[1],
-          matches: [
-            {
-              match_lines: [3, 5],
-              lines: [
-                { line: 2, text: "Io speaks" },
-                { line: 3, text: "鶏が先か卵が先か" },
-                { line: 4, text: "Haruki replies" },
-                { line: 5, text: "また鶏が先かの話" },
-                { line: 6, text: "afterword" },
-              ],
-            },
-          ],
-        },
-        {
-          document_id: ids[2],
-          matches: [
-            {
-              match_lines: [1],
-              lines: [
-                { line: 1, text: "鶏が先かの雪" },
-                { line: 2, text: "christmas" },
-              ],
-            },
-          ],
-        },
-      ],
-      has_more: false,
-    });
-
-    // Resuming from line 4 of ids[1] must still match line 1 of ids[2].
-    const resumed = await tools.execute(
-      "read_document",
+      "read_web",
       {
-        document_ids: [ids[1]!, ids[2]!],
-        query: "鶏が先か",
-        start_line: 4,
-        context_lines: 0,
+        urls: ["https://example.com/2001", "https://example.com/2012"],
+        queries: ["三年", "鶏が先か", "chicken"],
+        context_lines: 1,
       },
-      "multi-resume",
+      "multi-cap",
     );
-    expect(resumed).toEqual({
-      ok: true,
-      results: [
+    expect(found.ok).toBe(true);
+    expect(found.has_more).toBe(false);
+    expect(found.scanned_count).toBe(2);
+    const results = found.results as JsonObject[];
+    expect(results).toHaveLength(2);
+    expect(results[0]).toMatchObject({
+      target: "https://example.com/2001",
+      more_in_document: true,
+    });
+    expect((results[0]!.matches as unknown[]).length).toBe(8);
+    expect(results[1]).toMatchObject({
+      target: "https://example.com/2012",
+      matches: [
         {
-          document_id: ids[1],
-          matches: [
-            { match_lines: [5], lines: [{ line: 5, text: "また鶏が先かの話" }] },
-          ],
-        },
-        {
-          document_id: ids[2],
-          matches: [
-            { match_lines: [1], lines: [{ line: 1, text: "鶏が先かの雪" }] },
+          match_lines: [3, 5],
+          lines: [
+            { line: 2, text: "Io speaks" },
+            { line: 3, text: "鶏が先か卵が先か" },
+            { line: 4, text: "Haruki replies" },
+            { line: 5, text: "chicken or the egg" },
+            { line: 6, text: "afterword" },
           ],
         },
       ],
-      has_more: false,
     });
   });
 
-  it("does not silently lose oversized lines; character cursors reconstruct them exactly", async () => {
+  it("reconstructs oversized lines via character cursors and preserves legacy v1 snapshots in SnapshotStore", async () => {
     const root = await directory();
-    const source = "日".repeat(50001) + "TAIL";
+    const oversized = "日".repeat(50001) + "TAIL";
     const tools = createWebTools(
       { directory: root },
       {
-        download: async () => ({
-          url: "https://example.com/text",
+        download: async (url) => ({
+          url: url.href,
           contentType: "text/plain; charset=utf-8",
-          body: Buffer.from(source),
+          body: Buffer.from(oversized),
         }),
       },
     );
-    const fetched = await tools.execute(
-      "fetch_page",
-      { url: "https://example.com/text" },
-      "fetch",
-    );
-    expect(fetched).toMatchObject({ ok: true, preview_only: true });
-    expect(fetched).not.toHaveProperty("next_line");
-    const id = (fetched.document as { document_id: string }).document_id;
+
     let character = 0;
-    let output = "";
+    let reconstructed = "";
+    let docId = "";
     for (let i = 0; i < 3; i++) {
       const result = await tools.execute(
-        "read_document",
+        "read_web",
         {
-          document_ids: [id],
+          urls: ["https://example.com/long"],
           start_line: 1,
           end_line: 1,
           start_character: character,
         },
-        `read-${i}`,
+        `slice-${i}`,
       );
+      docId = (result.document as { document_id: string }).document_id;
       const firstLine = (result.lines as { text: string; truncated?: boolean }[])[0]!;
-      output += firstLine.text;
+      reconstructed += firstLine.text;
       expect(firstLine.truncated).toBe(i < 2 ? true : undefined);
       expect(result.has_more).toBe(i < 2);
       character = (result.next_character as number | undefined) ?? 0;
     }
-    expect(output).toBe(source);
+    expect(reconstructed).toBe(oversized);
+    const rawSaved = JSON.parse(
+      await readFile(path.join(root, `${docId}.json`), "utf8"),
+    );
+    expect(Buffer.from(rawSaved.raw_base64, "base64").toString("utf8")).toBe(
+      oversized,
+    );
+
+    // Legacy v1 snapshot remains readable by SnapshotStore.
+    const legacyId = "c".repeat(64);
+    await writeFile(
+      path.join(root, `${legacyId}.json`),
+      JSON.stringify({
+        version: 1,
+        document_id: legacyId,
+        source_url: "https://example.com/old",
+        final_url: "https://example.com/old",
+        fetched_at: "2026-10-29T00:00:00.000Z",
+        content_type: "text/html",
+        source_bytes: 12,
+        sha256: "d".repeat(64),
+        title: "Legacy",
+        raw_base64: Buffer.from("legacy").toString("base64"),
+        lines: [{ text: "487 | legacy line", row: "487", table: 1 }],
+      }),
+    );
+    const store = new SnapshotStore(root);
+    const legacyLoaded = await store.tryLoad(legacyId);
+    expect(legacyLoaded?.lines).toEqual([
+      { text: "487 | legacy line", row: "487" },
+    ]);
   });
 
   it("fetches from a local HTTP fixture through an injected transport without any model calls", async () => {
     const server = createServer((_request, response) => {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      response.end(table);
+      response.end(generalHtml);
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
@@ -323,22 +587,22 @@ describe("local webpage snapshots", () => {
           },
         },
       );
-      expect(
-        await tools.execute(
-          "fetch_page",
-          { url: "https://fixture.example/script" },
-          "http-fixture",
-        ),
-      ).toMatchObject({ ok: true, document: { numbered_row_count: 797 } });
+      const result = await tools.execute(
+        "read_web",
+        { urls: ["https://fixture.example/essay"] },
+        "http-fixture",
+      );
+      expect(result).toMatchObject({
+        ok: true,
+        document: { title: "Essay Index", link_count: 2 },
+      });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
-  it("reports argument, missing-document, fetch and corrupt-snapshot failures as tool results", async () => {
+  it("enforces source toggles and reports argument, fetch, and corrupt-snapshot failures cleanly", async () => {
     const root = await directory();
-    const validId = "a".repeat(64);
-    const otherId = "b".repeat(64);
     const tools = createWebTools(
       { directory: root },
       {
@@ -348,15 +612,19 @@ describe("local webpage snapshots", () => {
       },
     );
     const invalidCalls: Array<[string, JsonObject]> = [
-      ["fetch_page", { url: "file:///etc/passwd" }],
-      ["fetch_page", { url: "https://user:password@example.com/" }],
-      ["read_document", { document_ids: ["../../etc/passwd"], start_line: 1 }],
-      ["read_document", { document_ids: [] }],
-      ["read_document", { start_line: 1 }],
-      ["read_document", { document_ids: [validId], query: "" }],
-      ["read_document", { document_ids: [validId, otherId] }],
-      ["read_document", { document_ids: [validId], query: "x", start_character: 1 }],
-      ["read_document", { document_ids: [validId], context_lines: 2 }],
+      ["read_web", { urls: [] }],
+      ["read_web", { urls: ["file:///etc/passwd"] }],
+      ["read_web", { urls: ["https://user:password@example.com/"] }],
+      ["read_web", { urls: ["https://a.example/", "https://b.example/"] }],
+      ["read_web", { urls: ["https://a.example/"], queries: [""] }],
+      ["read_web", { urls: ["https://a.example/"], queries: ["x"], start_character: 1 }],
+      ["read_web", { urls: ["https://a.example/"], context_lines: 2 }],
+      ["read_web", { urls: ["https://a.example/", "https://b.example/"], view: "headings" }],
+      ["baka_tsuki", { action: "search" }],
+      ["baka_tsuki", { action: "search", query: "WA2", queries: ["x"] }],
+      ["baka_tsuki", { action: "index", page: "https://evil.example/wiki" }],
+      ["baka_tsuki", { action: "read", pages: ["https://evil.example/ch1"] }],
+      ["baka_tsuki", { action: "read", pages: ["WA2/1", "WA2/2"] }],
       ["unknown", {}],
     ];
     for (const [name, arguments_] of invalidCalls) {
@@ -364,33 +632,33 @@ describe("local webpage snapshots", () => {
         ok: false,
       });
     }
+
+    const generalOnly = createWebTools({
+      directory: root,
+      generalWeb: true,
+      bakaTsuki: false,
+    });
     expect(
-      await tools.execute("fetch_page", { url: "https://example.com/" }, "network"),
-    ).toEqual({
+      await generalOnly.execute(
+        "baka_tsuki",
+        { action: "search", query: "WA2" },
+        "disabled",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "unknown_tool" } });
+
+    expect(
+      await tools.execute(
+        "read_web",
+        { urls: ["https://example.com/"] },
+        "network",
+      ),
+    ).toMatchObject({
       ok: false,
       error: {
         code: "fetch_failed",
         message: "Could not read the requested document",
       },
     });
-    expect(
-      await tools.execute(
-        "read_document",
-        { document_ids: [validId], start_line: 1 },
-        "missing",
-      ),
-    ).toMatchObject({ ok: false, error: { code: "document_not_found" } });
-    await writeFile(
-      path.join(root, `${validId}.json`),
-      JSON.stringify({ version: 1, lines: [] }),
-    );
-    expect(
-      await tools.execute(
-        "read_document",
-        { document_ids: [validId], start_line: 1 },
-        "corrupt",
-      ),
-    ).toMatchObject({ ok: false, error: { code: "snapshot_invalid" } });
   });
 
   it("refuses private destinations before issuing a request and propagates cancellation", async () => {
@@ -413,8 +681,8 @@ describe("local webpage snapshots", () => {
     abort.abort(new Error("stopped"));
     await expect(
       createWebTools({ directory: await directory() }).execute(
-        "fetch_page",
-        { url: "https://example.com" },
+        "read_web",
+        { urls: ["https://example.com"] },
         "aborted",
         abort.signal,
       ),

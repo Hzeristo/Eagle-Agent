@@ -18,6 +18,8 @@ import {
   type SessionCreatedRecord,
   type SessionForkMetadata,
   type SessionMetadata,
+  type SessionTitledRecord,
+  type SessionTitleSource,
   type StoredSessionSnapshot,
   type TerminalStatus,
   type ToolResultRecord,
@@ -117,6 +119,12 @@ function applyRecordToMetadata(
   switch (record.kind) {
     case "session.created":
       return metadata;
+    case "session.titled":
+      return {
+        ...metadata,
+        title: record.title,
+        titleSource: record.source,
+      };
     case "turn.input": {
       const {
         responseId: _previousResponseId,
@@ -314,6 +322,36 @@ export class SessionStore {
       await rename(source, target);
       this.#archivedIds.add(sessionId);
       return current;
+    });
+  }
+
+  async setSessionTitle(
+    sessionId: string,
+    title: string,
+    source: SessionTitleSource = "user",
+    options: { now?: Date; onlyIfNotUserTitled?: boolean } = {},
+  ): Promise<SessionMetadata> {
+    const clean = title.replace(/\s+/g, " ").trim();
+    if (!clean || clean.length > 120) {
+      throw new SessionStateError("Session title must be 1 to 120 characters");
+    }
+    return this.withLock(sessionId, async () => {
+      const current = await this.readMetadataUnlocked(sessionId);
+      if (options.onlyIfNotUserTitled && current.titleSource === "user") {
+        return current;
+      }
+      if (current.title === clean && current.titleSource === source) {
+        return current;
+      }
+      const record: SessionTitledRecord = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.titled",
+        sessionId,
+        at: (options.now ?? new Date()).toISOString(),
+        title: clean,
+        source,
+      };
+      return this.appendRecord(sessionId, current, record);
     });
   }
 

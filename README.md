@@ -13,8 +13,8 @@
 - 没有隐式默认后端。OpenAI profile 的默认模型为 `gpt-6-astra`、effort 为 `max`；Gemini profile 的默认模型为 `gemini-4-argon`、thinking level 为 `medium`。
 - OpenAI 长任务优先使用 `background: true` 与 `stream: true`；端点明确拒绝 `background` 时可按全局策略重试一次 foreground。OpenAI background 通过 `starting_after` 恢复，Gemini 通过原生任务 ID 与事件游标恢复。
 - OpenAI 强制 `store:false`，Gemini 后台任务使用 `store:true`；两家跨轮会话均由本地完整原生历史延续，不使用 `previous_response_id` 或 `previous_interaction_id`。
-- 托管工具支持搜索、代码运行与 URL Context；本地工具通过 `GEMINI_LOCAL_WEB_TOOLS=true` 显式开启受限公网静态网页快照抓取（`fetch_page`）与无元数据范围读/跨快照检索（`read_document`）；不提供本地 shell、任意文件系统或仓库读取。
-- 面向 LLM 的 prompt 保持精炼（数百字量级）、版本化、可见、可编辑：首轮 `instructions` 为 base prompt 加 following cue，后续每轮只发送 following cue。
+- 托管工具支持搜索、代码运行与 URL Context；Gemini 默认开启基于透明本地快照仓的通用网页阅读/多页检索（`read_web`）与 Baka-Tsuki MediaWiki 专源检索/精读（`baka_tsuki`）（可通过 `GEMINI_LOCAL_WEB_TOOLS=false` 或 `GEMINI_BAKA_TSUKI_TOOLS=false` 关闭）；不提供本地 shell、任意文件系统或仓库读取。
+- 面向 LLM 的文学阅读器 prompt 保持精炼（数百字量级）、版本化、可见、可编辑：每轮作为请求级 `instructions`/`system_instruction` 发送而不混入重放历史，多轮对话追加轻量跟进提示，不强行锁定前文比喻框架。
 
 正式决策见 [docs/technical-route.md](docs/technical-route.md)，开源项目审计见 [docs/open-source-audit.md](docs/open-source-audit.md)。
 
@@ -90,7 +90,7 @@ pnpm web
 # 可用 MAS_CHAT_WEB_HOST / MAS_CHAT_WEB_PORT 覆盖监听地址和端口
 ```
 
-当前 Web API 覆盖建会话、列出及读取脱敏会话投影、发送 turn、attach、cancel、retry、edit 和显式 fork。消息与输入预览支持 Markdown 和 inline LaTeX；重新生成与原位编辑在同一 session 内形成 sibling turn，显式 fork 则复制所选祖先路径并创建具有唯一 ID 的独立 session。失败或截断回答不会进入新分支的 replay history。远端错误按执行模式处理：Gemini 已有 ID 的后台任务在断流后尝试取回，读取失败时保留 attach/cancel，收到远端明确终态后结束任务；Web composer 提供停止生成入口。设置页、主题系统与更复杂的视觉设计仍等实际使用反馈后再决定。
+当前 Web API 覆盖建会话、列出及读取脱敏会话投影、会话重命名（`POST /api/sessions/:id/title`）、发送 turn、attach、cancel、retry、edit 和显式 fork。前端采用居中阅读画布（用户信息靠右气泡、Agent 输出无边框居中排版），将工具调用与推理轨迹作为二层无边框过程流直接纳入消息流（运行中展开文人化进度并按 `callId` 就地归并，回答生成后收起为单行摘要；Gemini 思维链支持二次点击展开完整正文，OpenAI 加密推理仅保留单层摘要）；首轮或分支首轮回答完成后会异步调用 `GEMINI_TITLE_MODEL`（默认 `gemini-4-hydrogen`）总结会话标题写入本地日志，且不会覆盖用户手动重命名。消息与输入预览支持 Markdown 和 inline LaTeX；重新生成与原位编辑在同一 session 内形成 sibling turn，显式 fork 则复制所选祖先路径并创建具有唯一 ID 的独立 session。失败或截断回答不会进入新分支的 replay history。远端错误按执行模式处理：Gemini 已有 ID 的后台任务在断流后尝试取回，读取失败时保留 attach/cancel，收到远端明确终态后结束任务；Web composer 提供停止生成入口。
 
 CLI、Web 和测试入口对同一 data directory 使用进程级单写者租约。Web 在取得租约后、开始监听前统一处理上一实例遗留的不可恢复 turn；读取和列出 session 只从 journal 投影，不改变 journal 或 metadata。因而 Web 运行期间不能再用 CLI 写入同一 data directory。
 
@@ -143,7 +143,8 @@ CLI 和 Web 会静态读取当前工作目录的 `.env`，无需 `source .env`�
 | `OPENAI_WEB_SEARCH` | `GEMINI_WEB_SEARCH` | 独立搜索开关，均默认为 true |
 | `OPENAI_CODE_INTERPRETER` | `GEMINI_CODE_EXECUTION` | 各家的服务端代码运行工具，均默认为 false，显式开启后由模型按需使用 |
 | — | `GEMINI_URL_CONTEXT` | 默认 false；显式开启 Google 的指定网址读取工具，可与搜索、代码运行同时使用 |
-| — | `GEMINI_LOCAL_WEB_TOOLS` | 默认 false；开启本地公共网页抓取、快照检索与分段读取，快照保存在数据目录的 `web-documents` |
+| — | `GEMINI_LOCAL_WEB_TOOLS` | 默认 true；启用基于透明本地快照的通用网页阅读器（`read_web`）与 Baka-Tsuki 专源阅读器（`baka_tsuki`），快照保存在数据目录的 `web-documents` |
+| — | `GEMINI_BAKA_TSUKI_TOOLS` | 默认跟随 `GEMINI_LOCAL_WEB_TOOLS`；可单独开启或关闭 `baka_tsuki` MediaWiki 专源工具 |
 
 OpenAI 原生参数使用 `OPENAI_REASONING_EFFORT`、`OPENAI_REASONING_SUMMARY`、`OPENAI_TEXT_VERBOSITY`、`OPENAI_CODE_INTERPRETER` 和 `OPENAI_BACKGROUND_FALLBACK`。Gemini 原生参数使用 `GEMINI_THINKING_LEVEL`、`GEMINI_THINKING_SUMMARIES`、`GEMINI_MAX_OUTPUT_TOKENS`、`GEMINI_CODE_EXECUTION`、`GEMINI_URL_CONTEXT` 和 `GEMINI_IDLE_TIMEOUT_MS`；不将两家的参数互相换算。
 
@@ -177,11 +178,11 @@ Gemini 支持 Google Search，以及显式开启的 `GEMINI_CODE_EXECUTION=true`
 
 `GEMINI_URL_CONTEXT=true` 开启 Google 的 URL Context 工具，让 Argon 按需读取你提供的公共网页地址，也可配合搜索取得更详细内容。原生 `url_context_call/result`、网址列表、每个网址的 `success/error/paywall/unsafe` 状态和签名完整落盘并重放；工具级 `is_error` 继续与整轮结果区分。正文引用复用现有来源展示。网站限制或工具读取失败应按返回状态判断，不能据此断言网页未被 Google 收录；开启工具也不保证所有网页全文均可取得。
 
-`GEMINI_LOCAL_WEB_TOOLS=true` 增加两个显式客户端函数：`fetch_page` 抓取公共静态 HTML/文本、保存完整 HTTP 正文并返回完整文档元数据与短预览；`read_document` 对已保存快照做范围读取或单/多文档带上下文的字面搜索（不重复返回文档元数据，按字符预算分页，长行可用字符游标继续读取）。HTML 表格保留原行号和各列，提取行号与原台本行号分别返回；截断不会伪装成全文。
+`GEMINI_LOCAL_WEB_TOOLS=true` 开启共用透明本地快照仓（Write-Through `SnapshotStore`）的两个客户端阅读函数：`read_web` 面向任意公开静态 HTML/文本 URL（零站点特判），单页直接分段精读或查看 `links`/`headings`，传 `queries` 可一次跨 1–16 个 URL 入库并检索；`baka_tsuki` 对接 `www.baka-tsuki.org` 的 MediaWiki `api.php`，支持标题查询（`search`）、列章节与子页面目录（`index`），以及直接按标题读写/跨 1–24 篇检索章节与 VN 台本表（`read`，已缓存章节二次精读零网络请求，多篇检索设单篇 8 条与全局 48 条双层匹配上限防高频词截断）。每轮最多 10 次本地工具续轮并在触顶时提供一次软着陆收口。亦可用 `GEMINI_BAKA_TSUKI_TOOLS` 独立开关专源。
 
 网页快照、原始字节、来源、时间和 SHA-256 保存在 `MAS_CHAT_DATA_DIR/web-documents`，进程重启后继续复用；支持公共 HTTP(S)、最多 5 次重定向、8 MiB 正文、30 秒等待，拒绝私有地址。当前不执行网页 JavaScript。工具错误作为原生 `function_result/is_error` 回传，由模型决定如何回答。
 
-一次用户问答可以包含多个 Gemini Interaction：等待工具结果时保持问答进行中，工具结果先落盘，再完整重放本地原生 steps 继续生成；不发送 `previous_interaction_id`。每段独立保存任务 ID 与事件游标，恢复不重新执行已落盘工具结果。续轮创建后未收到任务 ID 时保留未知状态，不自动重发；本地停止不表示远端已取消。每轮最多 16 次工具续轮，避免无界调用。
+一次用户问答可以包含多个 Gemini Interaction：等待工具结果时保持问答进行中，工具结果先落盘，再完整重放本地原生 steps 继续生成；不发送 `previous_interaction_id`。每段独立保存任务 ID 与事件游标，恢复不重新执行已落盘工具结果。若续轮 `create` 在取得任务 ID 前遭遇瞬态网络断连、响应头超时或 5xx，会自动使用新鲜连接退避重试最多 2 次；仍失败则干净收敛为 `failed`，不再留下阻塞会话的未知状态。每轮最多 10 次工具续轮并在触顶时提供一次软着陆收口。
 
 Gemini 错误诊断区分请求入口、读取已有任务、已受理任务失败三个阶段。任务执行中的 `UNAUTHENTICATED` 不直接解释为 API key 无效；已确认远端 failed 的任务不会自动创建替代请求。
 

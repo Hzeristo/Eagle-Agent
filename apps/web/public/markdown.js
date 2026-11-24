@@ -1,6 +1,7 @@
 import katex from "katex";
 import splitAtDelimiters from "katex/contrib/auto-render/splitAtDelimiters.ts";
 import { Marked } from "marked";
+import { createIcon } from "./icons.js";
 
 const MATH_DELIMITERS = [
   { left: "$$", right: "$$", display: true },
@@ -93,6 +94,10 @@ function sanitizeFragment(fragment) {
         element.removeAttribute(attribute.name);
       }
     }
+    if (element.tagName === "A" && element.hasAttribute("href")) {
+      element.setAttribute("target", "_blank");
+      element.setAttribute("rel", "noreferrer noopener");
+    }
   }
 }
 
@@ -108,5 +113,24 @@ export function renderRichText(element, source) {
       throwOnError: false,
       trust: false,
     });
+  }
+  if (element.classList?.contains("message-bubble")) {
+    for (const pre of [...element.querySelectorAll("pre")]) {
+      if (pre.parentElement?.classList.contains("code-block-wrap")) continue;
+      const wrap = document.createElement("div");
+      wrap.className = "code-block-wrap";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "message-icon-btn copy-morph-btn code-copy-btn";
+      copyBtn.dataset.action = "copy-code";
+      copyBtn.setAttribute("aria-label", "复制代码");
+      copyBtn.dataset.tooltip = "复制代码";
+      copyBtn.append(
+        createIcon("copy", "ui-icon icon-copy"),
+        createIcon("check", "ui-icon icon-check"),
+      );
+      pre.replaceWith(wrap);
+      wrap.append(copyBtn, pre);
+    }
   }
 }

@@ -204,7 +204,7 @@ describe("SessionService", () => {
     expect(creates).toBe(0);
   });
 
-  it("retains an unknown continuation without a task ID across restart until explicitly stopped", async () => {
+  it("reconciles an interrupted continuation without a task ID as failed so retry works immediately", async () => {
     const store = await temporaryStore();
     await store.createSession("session", { provider: "gemini", api: "interactions", model: "gemini-4-argon" });
     const config: RunConfigurationSnapshot = {
@@ -215,23 +215,14 @@ describe("SessionService", () => {
     const backend: RunBackend = {
       promptInput: () => [],
       start: async function* () {},
-      cancel: async (session) => {
-        const current = await store.stopTurn(session.metadata.sessionId, session.metadata.activeTurnId!);
-        return { kind: "terminal", sourceType: "local.abort", eventIndex: current.lastEventIndex, status: "cancelled" };
-      },
+      cancel: async () => ({ kind: "terminal", sourceType: "local.abort", eventIndex: 0, status: "cancelled" }),
     };
     const service = new SessionService(store, () => backend, {});
 
     await service.reconcileInterruptedSessions();
-    expect((await store.getMetadata("session"))).toMatchObject({
-      activeTurnId: "turn-1",
-      interactionIndex: 1,
-      status: "queued",
+    expect(await store.getMetadata("session")).toMatchObject({
+      status: "failed",
     });
-
-    await expect(service.retryTurn("session", "turn-1")).rejects.toBeInstanceOf(SessionCommandConflictError);
-    const stopped = await service.cancel("session");
-    expect(stopped).toMatchObject({ kind: "terminal", status: "cancelled" });
     expect((await store.getMetadata("session")).activeTurnId).toBeUndefined();
   });
 
@@ -518,6 +509,95 @@ describe("SessionService", () => {
       () => store.ensureFormat(),
     );
     await releaseAgain();
+  });
+
+  it("auto-titles Turn 1 and forked sessions asynchronously without overwriting manual user renames", async () => {
+    const store = await temporaryStore();
+    const transport = new CompletingTransport();
+    const backend = createOpenAIBackend(
+      {
+        apiKey: "test-key",
+        baseURL: "https://api.openai.com/v1",
+        model: "gpt-6-astra",
+        backgroundFallback: "on_unsupported",
+        codeInterpreter: false,
+        reasoningEffort: "max",
+        reasoningSummary: "auto",
+        textVerbosity: "medium",
+        webSearch: false,
+      },
+      { store, transport, ids: (() => { let n = 0; return () => `turn-${++n}`; })() },
+    );
+    const titleCalls: Array<{ userText: string; assistantText: string }> = [];
+    let sessionSeq = 0;
+    const service = new SessionService(
+      store,
+      () => backend,
+      {},
+      undefined,
+      () => `session-${++sessionSeq}`,
+      {
+        extractTurnText(turn) {
+          const user = String((turn.input.items[0] as JsonObject)?.content ?? "");
+          const out = turn.output?.items[0] as JsonObject | undefined;
+          const content = Array.isArray(out?.content) ? (out.content[0] as JsonObject) : undefined;
+          return {
+            userText: user,
+            assistantText: String(content?.text ?? ""),
+          };
+        },
+        async generateTitle({ userText, assistantText }) {
+          titleCalls.push({ userText, assistantText });
+          return `标题：${userText}`;
+        },
+      },
+    );
+
+    const s1 = await service.createSession({
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
+    for await (const _event of await service.continueSession(s1, "春希批判")) {
+      /* consume Turn 1 */
+    }
+    for (let i = 0; i < 20 && !(await store.getMetadata(s1)).title; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(await store.getMetadata(s1)).toMatchObject({
+      title: "春希批判",
+      titleSource: "auto",
+    });
+
+    // Turn 2 must not re-run auto-titling on an already titled session.
+    for await (const _event of await service.continueSession(s1, "第二轮追问")) {
+      /* consume Turn 2 */
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    expect(titleCalls).toHaveLength(1);
+
+    // Forking strips inherited session.titled so the forked branch gets its own topic title!
+    const forked = await service.forkTurn(s1, "turn-1", "冬马曜子支线");
+    for await (const _event of forked.events) {
+      /* consume forked turn */
+    }
+    for (
+      let i = 0;
+      i < 20 && !(await store.getMetadata(forked.sessionId)).title;
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(await store.getMetadata(forked.sessionId)).toMatchObject({
+      title: "冬马曜子支线",
+      titleSource: "auto",
+    });
+
+    await service.renameSession(forked.sessionId, "手动精修标题");
+    expect(await store.getMetadata(forked.sessionId)).toMatchObject({
+      title: "手动精修标题",
+      titleSource: "user",
+    });
   });
 });
 

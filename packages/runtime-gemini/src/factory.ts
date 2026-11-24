@@ -1,6 +1,7 @@
 import type { RunBackend } from "@mas-chat/protocol";
 import {
   createWebTools,
+  resolveWebToolDefinitions,
   type LocalWebTools,
   type WebToolsSettings,
 } from "@mas-chat/web-tools";
@@ -13,7 +14,10 @@ import {
 } from "./transport.js";
 
 export interface GeminiBackendConfig
-  extends Omit<GeminiRequestSettings, "localWebToolsEnabled"> {
+  extends Omit<
+    GeminiRequestSettings,
+    "localToolDefinitions" | "localWebToolsEnabled"
+  > {
   apiKey: string;
   baseURL: string;
   localWebTools?: WebToolsSettings;
@@ -53,13 +57,18 @@ export function createGeminiBackend(
       }
     : nativeTransport;
 
-  const settings: GeminiRequestSettings = {
-    ...requestSettings,
-    ...(localWebTools ? { localWebToolsEnabled: true } : {}),
-  };
   const webTools = localWebTools
     ? (dependencies.webTools ?? createWebTools(localWebTools))
     : undefined;
+  const settings: GeminiRequestSettings = {
+    ...requestSettings,
+    ...(localWebTools && webTools
+      ? {
+          localToolDefinitions:
+            webTools.definitions ?? resolveWebToolDefinitions(localWebTools),
+        }
+      : {}),
+  };
 
   return new GeminiBackend(
     dependencies.store,

@@ -37,11 +37,11 @@ describe("stateless Responses request", () => {
     });
     expect(request.text).toEqual({ verbosity: "medium" });
     expect(request.include).toContain("reasoning.encrypted_content");
-    expect(request.instructions).toBe("Continue this session");
+    expect(request.instructions).toBe("Base behavior\n\nContinue this session");
     expect(snapshotRunConfiguration(request)).toMatchObject({
       model: "gpt-6-astra",
       store: false,
-      instructions: "Continue this session",
+      instructions: "Base behavior\n\nContinue this session",
     });
   });
 
@@ -106,7 +106,7 @@ describe("stateless Responses request", () => {
     );
   });
 
-  it("combines the base prompt and continuation cue on the first request", () => {
+  it("sends only the base prompt on the first request before any history exists", () => {
     const request = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "Question" }] as ResponseInputItem[],
@@ -116,11 +116,9 @@ describe("stateless Responses request", () => {
       },
     );
 
-    expect(request.instructions).toBe(
-      "Base behavior\n\nContinue this session",
-    );
+    expect(request.instructions).toBe("Base behavior");
     expect(snapshotRunConfiguration(request).instructions).toBe(
-      "Base behavior\n\nContinue this session",
+      "Base behavior",
     );
   });
 });

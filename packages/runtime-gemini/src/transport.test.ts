@@ -73,16 +73,19 @@ describe("Gemini SDK transport", () => {
     expect(includeInput).toBe("false");
   });
 
-  it("sends the 1800-second server timeout hint through the official SDK", async () => {
+  it("sends the 1800-second server timeout hint and Connection: close through the official SDK", async () => {
     let serverTimeout: string | string[] | undefined;
+    let connectionHeader: string | string[] | undefined;
     const transport = await endpoint((response, input) => {
       serverTimeout = input.headers["x-server-timeout"];
+      connectionHeader = input.headers.connection;
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       response.end('data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}\n\n');
     });
     const events = [];
     for await (const event of await transport.create(request)) events.push(event);
     expect(serverTimeout).toBe("1800");
+    expect(connectionHeader).toBe("close");
     expect(events).toHaveLength(1);
   });
 

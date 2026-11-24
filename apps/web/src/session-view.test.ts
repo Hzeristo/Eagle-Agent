@@ -357,8 +357,8 @@ describe("web session projection", () => {
     expect(view.canContinue).toBe(false);
   });
 
-  it("exposes an unknown continuation as stoppable without enabling retry or continue", () => {
-    const unknownContinuation: SessionMetadata = {
+  it("does not expose an unowned continuation without a task ID as attachable", () => {
+    const unownedContinuation: SessionMetadata = {
       ...metadata("queued"),
       activeTurnId: "failed",
       interactionIndex: 1,
@@ -366,20 +366,15 @@ describe("web session projection", () => {
 
     const view = createSessionView(
       "session-1",
-      unknownContinuation,
+      unownedContinuation,
       records(false),
       undefined,
       false,
       projectTurn,
     );
 
-    expect(view.recovery).toBe("unknown");
+    expect(view.recovery).toBeUndefined();
     expect(view.canContinue).toBe(false);
-    expect(
-      view.messages.find(
-        (message) => message.turnId === "failed" && message.role === "user",
-      )?.retryable,
-    ).toBe(false);
   });
 
   it("allows a new message after a terminal failed turn", () => {
@@ -394,9 +389,15 @@ describe("web session projection", () => {
 
     expect(view.status).toBe("failed");
     expect(view.canContinue).toBe(true);
+    expect(view.messages.at(-1)).toMatchObject({
+      kind: "status",
+      text: "响应生成失败",
+      detail: "cut off",
+      turnStatus: "failed",
+    });
   });
 
-  it("summarizes sessions for list display from the root user prompt", () => {
+  it("summarizes sessions for list display from the root user prompt and disambiguates forks by post-fork prompt", () => {
     const summary = summarizeSession(
       {
         metadata: metadata("completed"),
@@ -408,10 +409,142 @@ describe("web session projection", () => {
     );
     expect(summary).toMatchObject({
       sessionId: "session-1",
+      provider: "openai",
       archived: false,
       status: "completed",
       preview: "Root",
     });
+
+    const forkedSummary = summarizeSession(
+      {
+        metadata: {
+          ...metadata("in_progress"),
+          activeTurnId: "retry",
+          fork: { sourceSessionId: "origin", sourceTurnId: "root" },
+        },
+        records: records(true),
+        archived: false,
+        locallyActive: true,
+      },
+      projectTurn,
+    );
+    expect(forkedSummary).toMatchObject({
+      sessionId: "session-1",
+      provider: "openai",
+      status: "in_progress",
+      preview: "Question",
+      fork: { sourceSessionId: "origin", sourceTurnId: "root" },
+    });
+
+    const titledSummary = summarizeSession(
+      {
+        metadata: {
+          ...metadata("completed"),
+          title: "冬马曜子论",
+          titleSource: "auto",
+        },
+        records: records(true),
+        archived: false,
+        locallyActive: false,
+      },
+      projectTurn,
+    );
+    expect(titledSummary).toMatchObject({
+      title: "冬马曜子论",
+      titleSource: "auto",
+      preview: "Root",
+    });
+  });
+
+  it("projects Gemini multi-paragraph thoughts as 2-level expandable and merges local tool call + result into 1 step", () => {
+    const geminiBinding = {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+    } as const;
+    const geminiRecords: JournalRecord[] = [
+      { ...base, kind: "session.created", binding: geminiBinding },
+      {
+        ...base,
+        kind: "turn.input",
+        turnId: "g1",
+        items: [{ type: "user_input", content: [{ type: "text", text: "查一下曜子" }] }],
+        configuration: { ...configuration, store: true },
+      },
+      {
+        ...base,
+        kind: "turn.output",
+        turnId: "g1",
+        status: "completed",
+        items: [
+          {
+            type: "thought",
+            summary: [
+              {
+                type: "text",
+                text: "**锁定终章台本**\n\n先在 Script/2012 中寻检曜子的关键对话。",
+              },
+            ],
+          },
+          {
+            type: "function_call",
+            id: "c1",
+            name: "baka_tsuki",
+            arguments: {
+              action: "read",
+              pages: ["White Album 2:Concluding Chapter:Script/2012"],
+              queries: ["曜子"],
+            },
+          },
+          {
+            type: "function_result",
+            call_id: "c1",
+            name: "baka_tsuki",
+            result: {
+              ok: true,
+              results: [{ target: "p1", matches: [{ match_lines: [108, 120] }] }],
+            },
+          },
+          {
+            type: "model_output",
+            content: [{ type: "text", text: "曜子在终章第 108 行登场。" }],
+          },
+        ],
+      },
+    ];
+    const view = createSessionView(
+      "session-1",
+      { ...metadata("completed"), binding: geminiBinding, title: "终章曜子考据" },
+      geminiRecords,
+      undefined,
+      false,
+      projectTurn,
+    );
+    expect(view.title).toBe("终章曜子考据");
+    expect(view.messages.map((m) => m.role)).toEqual([
+      "user",
+      "process",
+      "assistant",
+    ]);
+    const processMsg = view.messages[1]!;
+    expect(processMsg.processSteps).toEqual([
+      {
+        kind: "reasoning",
+        id: "g1:step:0",
+        title: "锁定终章台本",
+        text: "先在 Script/2012 中寻检曜子的关键对话。",
+        expandable: true,
+      },
+      {
+        kind: "tool",
+        id: "g1:step:1",
+        toolType: "function_result",
+        status: "completed",
+        icon: "search",
+        title: "在《Concluding Chapter · Script/2012》中寻检「曜子」",
+        detail: "命中 2 处",
+      },
+    ]);
   });
 
   it("maps HTTP status codes from typed errors without matching message prose", () => {

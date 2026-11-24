@@ -35,9 +35,10 @@ export function toErrorRecord(
 }
 
 /**
- * The base developer prompt applies only on the first turn of a session.
- * The following instruction is request-scoped so it appears once per request
- * without accumulating in native replay history.
+ * Stateless APIs (OpenAI store:false, Gemini without previous_interaction_id)
+ * do not persist request-level instructions across turns, so the concise base
+ * developer prompt is sent on every turn without entering replay items, while
+ * the multi-turn following cue is appended only when prior history exists.
  */
 export function buildSessionInstructions(
   hasHistory: boolean,
@@ -47,19 +48,18 @@ export function buildSessionInstructions(
     return undefined;
   }
 
+  const base = (policy.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT).trim();
+  if (!hasHistory) {
+    return base || undefined;
+  }
+
   const following =
     policy.sessionFollowingInstruction === null
       ? undefined
       : (policy.sessionFollowingInstruction ??
         DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1);
 
-  if (hasHistory) {
-    const trimmed = following?.trim();
-    return trimmed ? trimmed : undefined;
-  }
-
-  const combined = [policy.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT, following]
-    .map((section) => section?.trim())
+  const combined = [base, following?.trim()]
     .filter((section): section is string => Boolean(section))
     .join("\n\n");
   return combined || undefined;

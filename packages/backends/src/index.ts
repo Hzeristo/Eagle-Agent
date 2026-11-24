@@ -15,16 +15,23 @@ import {
 } from "@mas-chat/config";
 import {
   createOpenAIBackend,
+  createOpenAITitleGenerator,
   projectOpenAITurn,
   type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
+  createGeminiTitleGenerator,
   projectGeminiTurn,
   type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
 
 export type BackendRunStore = OpenAIRunStore & GeminiRunStore;
+
+export type TitleGeneratorFn = (
+  slice: { assistantText: string; userText: string },
+  signal?: AbortSignal,
+) => Promise<string | undefined>;
 
 export interface BackendFactories {
   openai(
@@ -35,11 +42,23 @@ export interface BackendFactories {
     config: GeminiConfig & { apiKey: string },
     dependencies: { store: GeminiRunStore },
   ): RunBackend;
+  openaiTitle?(config: {
+    apiKey: string;
+    baseURL: string;
+    model: string;
+  }): TitleGeneratorFn;
+  geminiTitle?(config: {
+    apiKey: string;
+    baseURL: string;
+    model: string;
+  }): TitleGeneratorFn;
 }
 
 const factories: BackendFactories = {
   openai: createOpenAIBackend,
   gemini: createGeminiBackend,
+  openaiTitle: createOpenAITitleGenerator,
+  geminiTitle: createGeminiTitleGenerator,
 };
 
 /** Readonly configuration in; no SDK construction or environment reads here. */
@@ -52,6 +71,9 @@ export function createBackendRegistry(
   const cached = new Map<string, RunBackend>();
   let openai: (OpenAIConfig & { apiKey: string }) | undefined;
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
+  let openaiTitler: TitleGeneratorFn | undefined;
+  let geminiTitler: TitleGeneratorFn | undefined;
+
   return {
     get(binding: SessionBinding): RunBackend {
       const key = JSON.stringify([
@@ -83,6 +105,38 @@ export function createBackendRegistry(
       }
       cached.set(key, backend);
       return backend;
+    },
+
+    async generateTitle(
+      provider: BackendProvider,
+      slice: { assistantText: string; userText: string },
+      signal?: AbortSignal,
+    ): Promise<string | undefined> {
+      if (provider === "openai") {
+        const profile = profiles.openai;
+        if (!profile.titleModel || profile.apiKeySource === "missing") {
+          return undefined;
+        }
+        const build = implementations.openaiTitle ?? createOpenAITitleGenerator;
+        openaiTitler ??= build({
+          apiKey: requireApiKey(profile),
+          baseURL: profile.baseURL,
+          model: profile.titleModel,
+        });
+        return openaiTitler(slice, signal);
+      }
+
+      const profile = profiles.gemini;
+      if (!profile.titleModel || profile.apiKeySource === "missing") {
+        return undefined;
+      }
+      const build = implementations.geminiTitle ?? createGeminiTitleGenerator;
+      geminiTitler ??= build({
+        apiKey: requireApiKey(profile),
+        baseURL: profile.baseURL,
+        model: profile.titleModel,
+      });
+      return geminiTitler(slice, signal);
     },
   };
 }

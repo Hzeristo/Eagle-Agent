@@ -571,21 +571,17 @@ describe("OpenAIBackend", () => {
       }),
     );
 
-    expect(transport.requests[0]?.instructions).toBe(
-      "Base behavior\n\nFollow the established thread",
-    );
+    expect(transport.requests[0]?.instructions).toBe("Base behavior");
     expect(transport.requests[1]?.instructions).toBe(
-      "Follow the established thread",
+      "Base behavior\n\nFollow the established thread",
     );
 
     const records = await store.readJournal("session-1");
     const turnInputs = records.filter((record) => record.kind === "turn.input");
     expect(turnInputs).toHaveLength(2);
-    expect(turnInputs[0]!.configuration.instructions).toBe(
-      "Base behavior\n\nFollow the established thread",
-    );
+    expect(turnInputs[0]!.configuration.instructions).toBe("Base behavior");
     expect(turnInputs[1]!.configuration.instructions).toBe(
-      "Follow the established thread",
+      "Base behavior\n\nFollow the established thread",
     );
     expect(turnInputs[0]!.items).toEqual([{ role: "user", content: "First" }]);
     expect(turnInputs[1]!.items).toEqual([

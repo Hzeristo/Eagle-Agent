@@ -83,6 +83,28 @@ async function main(): Promise<void> {
     store,
     (binding) => backends.get(binding),
     conversationPolicy(config),
+    undefined,
+    undefined,
+    {
+      extractTurnText(turn, records, provider) {
+        const projected = projectTurn(turn, records, provider);
+        const finals = projected.assistantMessages.filter(
+          (msg) => msg.phase !== "commentary",
+        );
+        const chosen = finals.length > 0 ? finals : projected.assistantMessages;
+        return {
+          userText: projected.userText,
+          assistantText: chosen.map((msg) => msg.text).join("\n\n"),
+        };
+      },
+      generateTitle({ provider, userText, assistantText }, signal) {
+        return backends.generateTitle(
+          provider,
+          { userText, assistantText },
+          signal,
+        );
+      },
+    },
   );
   try {
     await service.reconcileInterruptedSessions();
@@ -165,6 +187,28 @@ async function main(): Promise<void> {
         const sessionId = decodeURIComponent(archiveMatch[1]);
         await service.archiveSession(sessionId);
         sendJson(response, 200, { sessionId, archived: true });
+        return;
+      }
+
+      const titleMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/title$/);
+      if (request.method === "POST" && titleMatch?.[1] !== undefined) {
+        const sessionId = decodeURIComponent(titleMatch[1]);
+        const body = await readBody(request);
+        if (!isJsonObject(body) || typeof body.title !== "string") {
+          throw new BadRequestError("Request body must contain a title string");
+        }
+        const trimmed = body.title.trim();
+        if (!trimmed || trimmed.length > 120) {
+          throw new BadRequestError(
+            "Session title must be 1 to 120 characters",
+          );
+        }
+        const metadata = await service.renameSession(sessionId, trimmed);
+        sendJson(response, 200, {
+          sessionId,
+          title: metadata.title,
+          titleSource: metadata.titleSource,
+        });
         return;
       }
 

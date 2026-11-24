@@ -3,6 +3,11 @@ export type {
   GeminiBackendConfig,
   GeminiBackendDependencies,
 } from "./factory.js";
+export { createGeminiTitleGenerator } from "./title.js";
+export type {
+  GeminiTitleGeneratorConfig,
+  TitlePromptSlice as GeminiTitlePromptSlice,
+} from "./title.js";
 export { projectGeminiTurn } from "./projection.js";
 export type {
   GeminiEventCheckpoint,

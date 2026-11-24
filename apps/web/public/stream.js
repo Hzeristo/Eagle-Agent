@@ -1,4 +1,5 @@
 export const SESSION_STORAGE_KEY = "mas-chat.session-id";
+export const BACKEND_STORAGE_KEY = "mas-chat.new-session-backend";
 
 export function headStorageKey(sessionId) {
   return `mas-chat.session-head.${sessionId}`;
@@ -87,6 +88,8 @@ export function createStreamController(deps) {
     getPromptMarkdown,
     clearPrompt,
     focusPrompt,
+    onStreamStart,
+    onTurnCompleted,
   } = deps;
 
   let creatingSession = false;
@@ -122,6 +125,20 @@ export function createStreamController(deps) {
     state.running = false;
     updateComposerState();
     return true;
+  }
+
+  function detachStream() {
+    if (state.pollTimer !== null) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.streamAbortController?.abort();
+    state.streamAbortController = null;
+    state.streamGeneration += 1;
+    state.running = false;
+    state.canStop = false;
+    state.stopRequested = false;
+    updateComposerState();
   }
 
   async function reloadAfterStream(controller, { markFailed = false } = {}) {
@@ -162,11 +179,13 @@ export function createStreamController(deps) {
       });
       if (!ownsStream(abortController)) return;
       if (result.terminal) {
+        const completedSessionId = state.sessionId;
         state.headTurnId = null;
         await loadSession(null, {
           recover: false,
           signal: abortController.signal,
         });
+        onTurnCompleted?.(completedSessionId);
       }
     } catch (error) {
       if (!ownsStream(abortController)) return;
@@ -227,8 +246,9 @@ export function createStreamController(deps) {
   }
 
   async function createSession() {
-    if (creatingSession) return;
+    if (creatingSession || state.stopRequested) return;
     if (!state.newSessionBackend) throw new Error("请先选择新会话后端");
+    detachStream();
     creatingSession = true;
     try {
       const result = await requestJson(
@@ -265,7 +285,8 @@ export function createStreamController(deps) {
     const abortController = beginStream();
     addMessage({ id: `local-user-${Date.now()}`, role: "user", text: prompt });
     clearPrompt();
-    clearActivityLog();
+    clearActivityLog?.();
+    onStreamStart?.();
     try {
       const endpoint = state.forkSourceTurnId
         ? `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(state.forkSourceTurnId)}/fork`
@@ -299,12 +320,14 @@ export function createStreamController(deps) {
         onEvent: handleEvent,
       });
       if (!ownsStream(abortController)) return;
+      const completedSessionId = state.sessionId;
       state.forkSourceTurnId = null;
       state.headTurnId = null;
       await loadSession(null, {
         recover: false,
         signal: abortController.signal,
       });
+      onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
       addActivity("错误", error.message);
@@ -319,10 +342,10 @@ export function createStreamController(deps) {
   async function retryTurn(turnId) {
     if (state.running) return;
     const abortController = beginStream();
-    clearActivityLog();
-    addActivity("重试", "从该用户消息重新生成");
+    clearActivityLog?.();
     const prompt = state.userMessages.get(turnId)?.text;
     if (prompt) prepareForkDisplay(turnId, prompt);
+    onStreamStart?.();
     try {
       const response = await fetchStream(
         `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(turnId)}/retry`,
@@ -335,11 +358,13 @@ export function createStreamController(deps) {
         onEvent: handleEvent,
       });
       if (!ownsStream(abortController)) return;
+      const completedSessionId = state.sessionId;
       state.headTurnId = null;
       await loadSession(null, {
         recover: false,
         signal: abortController.signal,
       });
+      onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
       addActivity("错误", error.message);
@@ -356,8 +381,8 @@ export function createStreamController(deps) {
     const abortController = beginStream();
     prepareForkDisplay(turnId, prompt);
     updateComposerState();
-    clearActivityLog();
-    addActivity("编辑", "从修改后的用户消息重新生成");
+    clearActivityLog?.();
+    onStreamStart?.();
     try {
       const response = await fetchStream(
         `/api/sessions/${state.sessionId}/turns/${encodeURIComponent(turnId)}/edit`,
@@ -374,11 +399,13 @@ export function createStreamController(deps) {
         onEvent: handleEvent,
       });
       if (!ownsStream(abortController)) return;
+      const completedSessionId = state.sessionId;
       state.headTurnId = null;
       await loadSession(null, {
         recover: false,
         signal: abortController.signal,
       });
+      onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
       addActivity("错误", error.message);
@@ -438,6 +465,7 @@ export function createStreamController(deps) {
   return {
     attachIfNeeded,
     createSession,
+    detachStream,
     editTurn,
     loadSession,
     retryTurn,
@@ -460,7 +488,8 @@ export async function bootApp({
 }) {
   try {
     const config = await fetchHealth();
-    state.newSessionBackend = config.selectedBackend ?? null;
+    const storedBackend = storage.getItem?.(BACKEND_STORAGE_KEY) ?? null;
+    state.newSessionBackend = config.selectedBackend ?? storedBackend ?? null;
     backendSelect.value = state.newSessionBackend ?? "";
     await refreshSessionList();
     const savedSessionId = storage.getItem(SESSION_STORAGE_KEY);

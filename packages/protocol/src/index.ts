@@ -21,10 +21,14 @@ export type SessionBinding =
   | { provider: "gemini"; api: "interactions"; model: string };
 
 export const DEFAULT_DATA_DIRECTORY = ".chat-runtime-v2";
-export const DEFAULT_DEVELOPER_PROMPT =
-  "Help the user complete the requested task. Keep progress updates concise and provide a clear final answer.";
+export const DEFAULT_DEVELOPER_PROMPT = [
+  "你是轻量级文学与视觉小说阅读搭档，擅长依托原文做犀利、有体感的人物批评、文本细读与结构分析。",
+  "1. 紧贴当轮意图：优先回应用户当前的问题焦点与情绪温度（无论是理论推演、心理剖析还是角色批判）。前文出现过的概念或比喻仅在自然贴切时点缀，切勿机械沿用成套话或跨学科黑话。",
+  "2. 精准定界，及时收束：需要核对原文时，先通过目录或编号表锁定与问题直接相关的卷章/路线，定位核心场次并精读上下文对位段落。一旦关键证据已足以支撑论点，立即停止调用工具并展开分析；除非用户要求全书普查，不要无差别遍历无关支线。",
+  "3. 锚定短引：分析时请标明具体篇章与行号（如 Script/2012#487），并放心摘引经工具核实的短句级关键台词或独白作为论据（避免大段整页照抄即可）；未核实的细节不要凭记忆编造台词。",
+].join("\n");
 export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1 =
-  "Continue the established conversation naturally: carry forward its tone, concepts, and unfinished threads; treat each turn as a continuation, adding substantive thought when warranted without forcing length or closure.";
+  "多轮跟进时以用户当轮的新问题与语气为准；自然承接上下文，但不必强行复用前文的比喻或术语框架。";
 
 export type RunStatus =
   | "idle"
@@ -44,6 +48,14 @@ export type AssistantMessagePhase = "commentary" | "final_answer" | "unknown";
 
 export type ToolStatus = "in_progress" | "searching" | "completed" | "failed";
 
+export type ToolIconKind =
+  | "search"
+  | "index"
+  | "book"
+  | "globe"
+  | "code"
+  | "tool";
+
 export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
   instructions?: string;
@@ -59,10 +71,18 @@ interface JournalRecordBase {
   sessionId: string;
 }
 
+export type SessionTitleSource = "auto" | "user";
+
 export interface SessionCreatedRecord extends JournalRecordBase {
   binding: SessionBinding;
   fork?: SessionForkMetadata;
   kind: "session.created";
+}
+
+export interface SessionTitledRecord extends JournalRecordBase {
+  kind: "session.titled";
+  source: SessionTitleSource;
+  title: string;
 }
 
 export interface SessionForkMetadata extends JsonObject {
@@ -151,6 +171,7 @@ export interface TurnFailedRecord extends JournalRecordBase {
 
 export type JournalRecord =
   | SessionCreatedRecord
+  | SessionTitledRecord
   | TurnInputRecord
   | InteractionInputRecord
   | ToolResultRecord
@@ -161,7 +182,7 @@ export type JournalRecord =
 
 export type HistoricalJournalRecord = Exclude<
   JournalRecord,
-  { kind: "session.created" }
+  { kind: "session.created" | "session.titled" }
 >;
 
 export interface SessionMetadata {
@@ -176,6 +197,8 @@ export interface SessionMetadata {
   schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
   sessionId: string;
   status: RunStatus;
+  title?: string;
+  titleSource?: SessionTitleSource;
   updatedAt: string;
 }
 
@@ -194,6 +217,7 @@ export interface LifecycleNormalizedEvent extends NormalizedEventBase {
 
 export interface ReasoningNormalizedEvent extends NormalizedEventBase {
   delta?: string;
+  expandable?: boolean;
   itemId: string;
   kind: "reasoning";
 }
@@ -206,9 +230,14 @@ export interface AssistantTextNormalizedEvent extends NormalizedEventBase {
 }
 
 export interface ToolNormalizedEvent extends NormalizedEventBase {
+  callId?: string;
+  detail?: string;
+  errorText?: string;
+  icon?: ToolIconKind;
   itemId: string;
   kind: "tool";
   status: ToolStatus;
+  title?: string;
   toolType: string;
 }
 
@@ -283,8 +312,28 @@ export type BackendRunPolicy = Omit<
   "session" | "signal" | "parentTurnId" | "fork"
 >;
 
+export type TurnProcessStep =
+  | {
+      kind: "reasoning";
+      id: string;
+      title: string;
+      text: string;
+      expandable: boolean;
+    }
+  | {
+      kind: "tool";
+      id: string;
+      toolType: string;
+      status: ToolStatus;
+      title: string;
+      detail?: string;
+      errorText?: string;
+      icon?: ToolIconKind;
+    };
+
 export interface TurnTextProjection {
   userText: string;
+  processSteps?: TurnProcessStep[];
   assistantMessages: Array<{
     id: string;
     text: string;
@@ -317,4 +366,5 @@ export interface ResolvedTurn {
 
 export * from "./turns.js";
 export * from "./citations.js";
+export * from "./process-format.js";
 export * from "./utils.js";
