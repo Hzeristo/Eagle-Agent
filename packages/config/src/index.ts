@@ -3,12 +3,17 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import {
   DEFAULT_DATA_DIRECTORY,
-  DEFAULT_DEVELOPER_PROMPT,
-  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
   type BackendProvider,
   type BackendRunPolicy,
   type SessionBinding,
 } from "@mas-chat/protocol";
+import {
+  createPromptSource,
+  DEFAULT_PROMPT_FILE_PATH,
+  type PromptProfile,
+} from "./prompt-file.js";
+
+export { DEFAULT_PROMPT_FILE_PATH, type PromptProfile } from "./prompt-file.js";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
@@ -63,8 +68,8 @@ export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
   readonly dataDirectory: string;
-  readonly developerPrompt: string;
-  readonly sessionFollowingInstruction: string;
+  readonly promptFilePath: string;
+  readonly readPrompt: () => PromptProfile;
   readonly envFileLoaded: boolean;
   readonly envFilePath: string;
 }
@@ -73,6 +78,7 @@ export interface LoadConfigOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   envFileName?: string;
+  promptFilePath?: string;
 }
 
 export class ConfigError extends Error {
@@ -324,15 +330,19 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       3600000,
     ),
   };
+  const promptFilePath = options.promptFilePath
+    ? path.resolve(cwd, options.promptFilePath)
+    : DEFAULT_PROMPT_FILE_PATH;
+  const readPrompt = createPromptSource(
+    promptFilePath,
+    (message) => new ConfigError(message),
+  );
   return {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
     dataDirectory,
-    developerPrompt:
-      values.MAS_CHAT_DEVELOPER_PROMPT ?? DEFAULT_DEVELOPER_PROMPT,
-    sessionFollowingInstruction:
-      values.MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION ??
-      DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
+    promptFilePath,
+    readPrompt,
     envFileLoaded,
     envFilePath,
   };
@@ -366,9 +376,10 @@ export function sessionBinding(
 }
 
 export function conversationPolicy(config: AppConfig): BackendRunPolicy {
+  const prompt = config.readPrompt();
   return {
-    developerPrompt: config.developerPrompt,
-    sessionFollowingInstruction: config.sessionFollowingInstruction,
+    developerPrompt: prompt.developerPrompt,
+    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
   };
 }
 

@@ -64,10 +64,12 @@ function parseTurnRequest(body: unknown): TurnRequest {
 }
 
 function configView(config: ReturnType<typeof loadConfig>) {
+  const prompt = config.readPrompt();
   return {
     ...publicConfig(config),
-    developerPrompt: config.developerPrompt,
-    sessionFollowingInstruction: config.sessionFollowingInstruction,
+    promptVersion: prompt.version,
+    developerPrompt: prompt.developerPrompt,
+    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
   };
 }
 
@@ -82,7 +84,7 @@ async function main(): Promise<void> {
   const service = new SessionService(
     store,
     (binding) => backends.get(binding),
-    conversationPolicy(config),
+    () => conversationPolicy(config),
     undefined,
     undefined,
     {

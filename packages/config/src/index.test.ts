@@ -184,9 +184,78 @@ describe("peer backend configuration", () => {
     expect(safe.providers.openai.apiKeyConfigured).toBe(true);
     expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
+    const prompt = config.readPrompt();
+    expect(prompt.version).toBe("2026-11-24");
     expect(conversationPolicy(config)).toEqual({
-      developerPrompt: config.developerPrompt,
-      sessionFollowingInstruction: config.sessionFollowingInstruction,
+      developerPrompt: prompt.developerPrompt,
+      sessionFollowingInstruction: prompt.sessionFollowingInstruction,
     });
+  });
+
+  it("loads versioned prompt markdown, ignores legacy env prompt vars, and hot-reloads on file edits", async () => {
+    const dir = await cwd();
+    const promptPath = path.join(dir, "reader.md");
+    await writeFile(
+      promptPath,
+      [
+        "---",
+        'version: "v1"',
+        "---",
+        "",
+        "# System",
+        "Initial literary critic prompt.",
+        "",
+        "# Following",
+        "Initial following cue.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const config = loadConfig({
+      cwd: dir,
+      promptFilePath: promptPath,
+      env: {
+        MAS_CHAT_DEVELOPER_PROMPT: "ignored-env-prompt",
+        MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION: "ignored-env-following",
+      },
+    });
+    expect(config.readPrompt()).toMatchObject({
+      version: "v1",
+      developerPrompt: "Initial literary critic prompt.",
+      sessionFollowingInstruction: "Initial following cue.",
+    });
+
+    // Update prompt file on disk: picked up live without calling loadConfig again.
+    await writeFile(
+      promptPath,
+      [
+        "---",
+        "version: v2",
+        "---",
+        "# System",
+        "Updated literary critic prompt with sharper focus.",
+        "# Following",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    expect(config.readPrompt()).toMatchObject({
+      version: "v2",
+      developerPrompt: "Updated literary critic prompt with sharper focus.",
+      sessionFollowingInstruction: null,
+    });
+    expect(conversationPolicy(config)).toEqual({
+      developerPrompt: "Updated literary critic prompt with sharper focus.",
+      sessionFollowingInstruction: null,
+    });
+
+    // Transient empty file during an editor save retains the last valid cached prompt.
+    await writeFile(promptPath, "", "utf8");
+    expect(config.readPrompt().version).toBe("v2");
+
+    // Startup validation rejects a missing or empty prompt file.
+    await expect(async () =>
+      loadConfig({ cwd: dir, promptFilePath: path.join(dir, "missing.md") }),
+    ).rejects.toThrow(ConfigError);
   });
 });

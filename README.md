@@ -132,8 +132,8 @@ CLI 和 Web 会静态读取当前工作目录的 `.env`，无需 `source .env`�
 | --- | --- | --- |
 | `MAS_CHAT_BACKEND` | 未选择 | `openai/gemini`；也可用 CLI `new --backend`、Web 选择框或创建 session API 的 `backend` 字段显式指定 |
 | `MAS_CHAT_DATA_DIR` | `.chat-runtime-v2` | v2 日志根目录，旧格式目录拒绝写入 |
-| `MAS_CHAT_DEVELOPER_PROMPT` | 内置短 prompt | 会话首轮的公共提示词 |
-| `MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION` | 内置 continuation cue | 每轮发送的接续提示词 |
+
+面向模型的文学阅读器提示词（`# System` 与多轮跟进 `# Following`）独立存放在受版本控制的 `prompts/literature-reader.md` 中，不再通过 `.env` 配置；编辑保存该文件后，下一轮对话会自动按文件元数据热读生效，无需重启服务。
 
 | OpenAI 配置 | Gemini 配置 | 含义 |
 | --- | --- | --- |

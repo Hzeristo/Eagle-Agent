@@ -3,7 +3,13 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-24（Web 居中阅读画布、二层无边框消息内过程流与 `hydrogen` 异步会话标题生成）
+最近更新：2026-11-24（独立版本化 `prompts/literature-reader.md` 免重启热读、「阅读室」排印双主题与消息内二层过程流）
+
+### 2026-11-24：独立版本化 Prompt 文件免重启热读与 `.env` 剥离
+
+将文学阅读器指令从环境变量（`MAS_CHAT_DEVELOPER_PROMPT` / `MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION`）彻底迁出为仓库内可见、受版本控制、用户可直接编辑的 `prompts/literature-reader.md`（含 `version` 头、`# System` 与 `# Following` 分节），不做冗余的 Web 运行时富文本编辑表单：
+
+- **边界单次校验与按需 `mtime` 热读**：`@mas-chat/config` 在启动时校验并缓存 `prompts/literature-reader.md`（不扫描 `process.cwd()` 任意工作目录）；`SessionService` 在每轮新对话（`continue` / `retry` / `edit` / `fork`）入口通过轻量 `statSync`（比对 `ino`/`mtimeMs`/`ctimeMs`/`size`）检查文件变更——未改动时零磁盘读直接复用内存缓存，编辑保存后下一轮自动生效而无需重启 `pnpm web`，若编辑器原子保存瞬间出现空文件则安全保留上一版有效缓存。`backends` 与两家原生 `runtime-*` 保持纯参数消费，不触碰文件系统。
 
 ### 2026-11-24：Web 居中阅读画布、消息内二层无边框过程流与异步会话标题
 

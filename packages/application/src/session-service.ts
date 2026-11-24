@@ -54,18 +54,20 @@ export interface SessionAutoTitler {
   ): Promise<string | undefined>;
 }
 
+export type RunPolicySource = RunPolicy | (() => RunPolicy);
+
 export class SessionService {
   readonly #autoTitler: SessionAutoTitler | undefined;
   readonly #resolveBackend: (binding: SessionBinding) => RunBackend;
   readonly #ids: () => string;
   readonly #registry: RunRegistry;
-  readonly #runPolicy: RunPolicy;
+  readonly #runPolicy: RunPolicySource;
   readonly #store: SessionRepository;
 
   constructor(
     store: SessionRepository,
     resolveBackend: (binding: SessionBinding) => RunBackend,
-    runPolicy: RunPolicy,
+    runPolicy: RunPolicySource,
     registry = new RunRegistry(),
     ids: () => string = () => randomUUID(),
     autoTitler?: SessionAutoTitler,
@@ -76,6 +78,12 @@ export class SessionService {
     this.#registry = registry;
     this.#ids = ids;
     this.#autoTitler = autoTitler;
+  }
+
+  #resolveRunPolicy(): RunPolicy {
+    return typeof this.#runPolicy === "function"
+      ? this.#runPolicy()
+      : this.#runPolicy;
   }
 
   async createSession(binding: SessionBinding): Promise<string> {
@@ -185,7 +193,7 @@ export class SessionService {
       const backend = this.#resolveBackend(snapshot.metadata.binding);
       return backend.start(backend.promptInput(prompt), {
         session: snapshot,
-        ...this.#runPolicy,
+        ...this.#resolveRunPolicy(),
         signal,
         ...(options.parentTurnId === undefined
           ? {}
@@ -258,7 +266,7 @@ export class SessionService {
     const backend = this.#resolveBackend(binding!);
     const events = await this.#ownedStream(sessionId, async (signal) =>
       backend.start(backend.promptInput(prompt), {
-        ...this.#runPolicy,
+        ...this.#resolveRunPolicy(),
         session: await this.#store.inspectSession(sessionId),
         signal,
         parentTurnId: sourceTurnId,
@@ -312,7 +320,7 @@ export class SessionService {
           : backend.promptInput(editedPrompt);
       return backend.start(input, {
         session: snapshot,
-        ...this.#runPolicy,
+        ...this.#resolveRunPolicy(),
         signal,
         parentTurnId: source.parentTurnId,
         fork: { kind, sourceTurnId },

@@ -53,21 +53,24 @@ function sessionService(
   return new SessionService(
     store,
     (binding) => backends.get(binding),
-    conversationPolicy(config),
+    () => conversationPolicy(config),
     undefined,
     undefined,
   );
 }
 
 function printableConfig(config: AppConfig) {
+  const prompt = config.readPrompt();
   return {
     ...publicConfig(config),
     envFile: config.envFilePath,
     envFileLoaded: config.envFileLoaded,
     precedence: [".env", "process/system environment", "defaults"],
     dataDirectory: config.dataDirectory,
-    developerPrompt: config.developerPrompt,
-    sessionFollowingInstruction: config.sessionFollowingInstruction,
+    promptFile: config.promptFilePath,
+    promptVersion: prompt.version,
+    developerPrompt: prompt.developerPrompt,
+    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
     locked: {
       stream: true,
       openai: { store: false },
