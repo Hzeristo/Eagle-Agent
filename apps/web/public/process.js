@@ -183,7 +183,7 @@ export function createProcessTimeline({
     const bodyInner = doc.createElement("div");
     bodyInner.className = "process-collapse-inner";
     const body = doc.createElement("div");
-    body.className = "process-thought-body activity-content";
+    body.className = "process-thought-body process-markdown";
     if (entry.bodyOpen && entry.text && renderRichText) {
       renderRichText(body, entry.text);
       entry.renderedText = entry.text;

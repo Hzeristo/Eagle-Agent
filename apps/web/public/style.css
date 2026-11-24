@@ -185,7 +185,7 @@ button { cursor: pointer; }
 .markdown-editor-host .tiptap-editor,
 .message-bubble pre,
 .message-bubble table,
-.activity-content {
+.process-markdown {
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
@@ -1431,7 +1431,7 @@ button { cursor: pointer; }
   color: var(--fg-emphasis);
 }
 .message-bubble a,
-.activity-content a {
+.process-markdown a {
   color: var(--accent-fg);
   text-decoration-line: underline;
   text-decoration-color: color-mix(in srgb, var(--accent-fg) 42%, transparent);
@@ -1442,7 +1442,7 @@ button { cursor: pointer; }
     text-decoration-color var(--dur-fast) var(--ease-standard);
 }
 .message-bubble a:hover,
-.activity-content a:hover {
+.process-markdown a:hover {
   color: var(--fg-strong);
   text-decoration-color: var(--fg-strong);
 }
@@ -1469,13 +1469,13 @@ button { cursor: pointer; }
   opacity: 1;
 }
 
-.activity-content { min-width: 0; max-width: 100%; overflow-x: auto; white-space: normal; }
-.activity-content p { margin: 0 0 0.5em; }
-.activity-content > :last-child { margin-bottom: 0; }
-.activity-content ul, .activity-content ol { margin: 0.4em 0; padding-left: 1.4em; }
-.activity-content pre { margin: 6px 0 0; overflow-x: auto; padding: 8px; border-radius: var(--r-sm); background: var(--surface-code); font-family: var(--font-mono); font-size: var(--text-xs); }
-.activity-content code { padding: 1px 4px; border-radius: var(--r-sm); background: var(--surface-inline-code); font-family: var(--font-mono); font-size: 0.92em; }
-.activity-content pre code { padding: 0; background: transparent; }
+.process-markdown { min-width: 0; max-width: 100%; overflow-x: auto; white-space: normal; }
+.process-markdown p { margin: 0 0 0.5em; }
+.process-markdown > :last-child { margin-bottom: 0; }
+.process-markdown ul, .process-markdown ol { margin: 0.4em 0; padding-left: 1.4em; }
+.process-markdown pre { margin: 6px 0 0; overflow-x: auto; padding: 8px; border-radius: var(--r-sm); background: var(--surface-code); font-family: var(--font-mono); font-size: var(--text-xs); }
+.process-markdown code { padding: 1px 4px; border-radius: var(--r-sm); background: var(--surface-inline-code); font-family: var(--font-mono); font-size: 0.92em; }
+.process-markdown pre code { padding: 0; background: transparent; }
 
 .rendered-math[data-display="true"] { display: block; max-width: 100%; overflow-x: auto; overflow-y: hidden; }
 .rendered-math .katex-display { margin: 0.5em 0; }

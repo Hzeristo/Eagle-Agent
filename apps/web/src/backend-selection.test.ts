@@ -10,7 +10,7 @@ const { bootApp, SESSION_STORAGE_KEY } = (await import(
       sessionId: string | null;
       headTurnId?: string | null;
     };
-    backendSelect: { value: string };
+    syncSelectedBackend(backendId: string | null): void;
     storage: {
       getItem(key: string): string | null;
       removeItem?(key: string): void;
@@ -21,7 +21,7 @@ const { bootApp, SESSION_STORAGE_KEY } = (await import(
     createSession(): Promise<void>;
     updateComposerState(): void;
     focusPrompt(): void;
-    addActivity(label: string, message: string): void;
+    reportError(message: string): void;
   }): Promise<void>;
 };
 
@@ -32,15 +32,15 @@ describe("explicit browser backend selection", () => {
       const createSession = vi.fn(async () => {});
       const refreshSessionList = vi.fn(async () => {});
       const loadSession = vi.fn(async () => {});
+      const syncSelectedBackend = vi.fn();
       const state: {
         newSessionBackend: string | null;
         sessionId: string | null;
       } = { newSessionBackend: null, sessionId: null };
-      const backendSelect = { value: "" };
 
       await bootApp({
         state,
-        backendSelect,
+        syncSelectedBackend,
         storage: { getItem: () => null },
         fetchHealth: async () => ({ selectedBackend }),
         refreshSessionList,
@@ -48,11 +48,11 @@ describe("explicit browser backend selection", () => {
         createSession,
         updateComposerState() {},
         focusPrompt() {},
-        addActivity: vi.fn(),
+        reportError: vi.fn(),
       });
 
       expect(state.newSessionBackend).toBe(selectedBackend);
-      expect(backendSelect.value).toBe(selectedBackend ?? "");
+      expect(syncSelectedBackend).toHaveBeenCalledWith(selectedBackend);
       expect(refreshSessionList).toHaveBeenCalledTimes(1);
       expect(createSession).toHaveBeenCalledTimes(selectedBackend ? 1 : 0);
     },
@@ -69,7 +69,7 @@ describe("explicit browser backend selection", () => {
 
     await bootApp({
       state,
-      backendSelect: { value: "" },
+      syncSelectedBackend() {},
       storage: {
         getItem: (key: string) =>
           key === SESSION_STORAGE_KEY ? "saved-session" : null,
@@ -80,7 +80,7 @@ describe("explicit browser backend selection", () => {
       createSession,
       updateComposerState() {},
       focusPrompt() {},
-      addActivity: vi.fn(),
+      reportError: vi.fn(),
     });
 
     expect(state.sessionId).toBe("saved-session");

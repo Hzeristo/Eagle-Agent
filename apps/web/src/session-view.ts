@@ -35,7 +35,6 @@ export interface SessionMessageView {
   detail?: string;
   id: string;
   kind?: "status" | "process";
-  partial?: boolean;
   phase?: AssistantMessagePhase;
   processSteps?: TurnProcessStep[];
   role: "user" | "assistant" | "process";
@@ -228,7 +227,6 @@ export function createSessionView(
       });
     }
 
-    const partial = turn.status !== "completed";
     for (const assistant of projected.assistantMessages) {
       messages.push({
         id: assistant.id,
@@ -239,7 +237,6 @@ export function createSessionView(
           ? { citations: assistant.citations }
           : {}),
         turnId: turn.input.turnId,
-        ...(partial ? { partial: true } : {}),
       });
     }
 

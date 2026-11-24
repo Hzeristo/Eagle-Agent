@@ -45,7 +45,7 @@ function harness() {
     pollTimer: null as ReturnType<typeof setTimeout> | null,
     userMessages: new Map([["failed-turn", { text: "Question" }]]),
   };
-  const addActivity = vi.fn();
+  const reportError = vi.fn();
   const clearPrompt = vi.fn();
   const renderSession = vi.fn();
   const handleEvent = vi.fn();
@@ -59,8 +59,8 @@ function harness() {
     storage: { setItem: vi.fn(), removeItem: vi.fn(), getItem: vi.fn() },
     setStatus: vi.fn(),
     updateComposerState: vi.fn(),
-    clearActivityLog: vi.fn(),
-    addActivity,
+    resetLiveProcess: vi.fn(),
+    reportError,
     addMessage: vi.fn(),
     renderSession,
     refreshSessionList,
@@ -74,7 +74,7 @@ function harness() {
   return {
     state,
     fetch: fetchImpl,
-    addActivity,
+    reportError,
     clearPrompt,
     handleEvent,
     renderSession,
@@ -125,7 +125,7 @@ describe("browser stream ownership", () => {
       await h.stopGeneration();
       const next = h.retryTurn("failed-turn");
       const newController = h.state.streamAbortController!;
-      const activityCount = h.addActivity.mock.calls.length;
+      const errorCount = h.reportError.mock.calls.length;
       const renderCount = h.renderSession.mock.calls.length;
       const fetchCount = h.fetch.mock.calls.length;
       oldResponse.reject(new TypeError("Failed to fetch"));
@@ -134,7 +134,7 @@ describe("browser stream ownership", () => {
       expect(h.state.streamAbortController).toBe(newController);
       expect(h.state.running).toBe(true);
       expect(newController.signal.aborted).toBe(false);
-      expect(h.addActivity).toHaveBeenCalledTimes(activityCount);
+      expect(h.reportError).toHaveBeenCalledTimes(errorCount);
       expect(h.renderSession).toHaveBeenCalledTimes(renderCount);
       expect(h.fetch).toHaveBeenCalledTimes(fetchCount);
       newResponse.resolve(
@@ -217,7 +217,7 @@ describe("browser stream ownership", () => {
       await polling;
       expect(h.renderSession).toHaveBeenCalledTimes(rendered);
       expect(
-        h.addActivity.mock.calls.some(([, message]) =>
+        h.reportError.mock.calls.some(([message]) =>
           String(message).includes("Failed to fetch"),
         ),
       ).toBe(false);
@@ -233,8 +233,7 @@ describe("browser stream ownership", () => {
     expect(
       h.fetch.mock.calls.filter(([, options]) => options?.method === "POST"),
     ).toHaveLength(1);
-    expect(h.addActivity).toHaveBeenCalledWith(
-      "错误",
+    expect(h.reportError).toHaveBeenCalledWith(
       "无法建立本地服务的生成连接：Failed to fetch",
     );
     expect(h.state.running).toBe(false);
@@ -282,7 +281,7 @@ describe("browser stream ownership", () => {
     old.reject(new TypeError("Failed to fetch"));
     await previous;
     expect(
-      h.addActivity.mock.calls.some(([, message]) =>
+      h.reportError.mock.calls.some(([message]) =>
         String(message).includes("Failed to fetch"),
       ),
     ).toBe(false);
@@ -311,7 +310,7 @@ describe("browser stream ownership", () => {
     await polling;
     expect(h.state.running).toBe(true);
     expect(
-      h.addActivity.mock.calls.some(([, message]) =>
+      h.reportError.mock.calls.some(([message]) =>
         String(message).includes("Failed to fetch"),
       ),
     ).toBe(false);
@@ -383,7 +382,7 @@ describe("browser stream ownership", () => {
     expect(h.fetch).toHaveBeenCalledTimes(1);
     expect(h.fetch.mock.calls[0]?.[0]).toBe("/api/sessions");
     expect(h.clearPrompt).not.toHaveBeenCalled();
-    expect(h.addActivity).toHaveBeenCalledWith("错误", "Backend unavailable");
+    expect(h.reportError).toHaveBeenCalledWith("Backend unavailable");
     expect(h.state.sessionId).toBeNull();
     expect(h.state.running).toBe(false);
     expect(h.state.canStop).toBe(false);
@@ -433,10 +432,10 @@ describe("browser stream ownership", () => {
     expect(h.state.canStop).toBe(false);
 
     // Late rejection from the detached stream must not pollute the new session.
-    const activityBefore = h.addActivity.mock.calls.length;
+    const errorBefore = h.reportError.mock.calls.length;
     inFlightTurn.reject(new TypeError("aborted"));
     await oldSend;
     expect(h.state.sessionId).toBe("fresh-session");
-    expect(h.addActivity).toHaveBeenCalledTimes(activityBefore);
+    expect(h.reportError).toHaveBeenCalledTimes(errorBefore);
   });
 });

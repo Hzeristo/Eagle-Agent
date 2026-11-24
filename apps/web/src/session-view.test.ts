@@ -236,7 +236,6 @@ describe("web session projection", () => {
         expect.objectContaining({
           role: "assistant",
           text: "Partial answer",
-          partial: true,
         }),
         expect.objectContaining({ text: "响应尚未完成" }),
       ]),

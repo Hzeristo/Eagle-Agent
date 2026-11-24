@@ -78,8 +78,8 @@ export function createStreamController(deps) {
     storage = localStorage,
     setStatus,
     updateComposerState,
-    clearActivityLog,
-    addActivity,
+    resetLiveProcess,
+    reportError,
     addMessage,
     renderSession,
     refreshSessionList,
@@ -148,7 +148,7 @@ export function createStreamController(deps) {
     } catch (reloadError) {
       if (!ownsStream(controller)) return;
       if (markFailed) setStatus("failed");
-      addActivity("恢复", reloadError.message);
+      reportError?.(reloadError.message);
     }
   }
 
@@ -157,7 +157,7 @@ export function createStreamController(deps) {
       state.pollTimer = setTimeout(() => {
         if (!state.running) {
           loadSession(state.headTurnId).catch((error) =>
-            addActivity("错误", error.message),
+            reportError?.(error.message),
           );
         }
       }, 1500);
@@ -166,7 +166,6 @@ export function createStreamController(deps) {
     if (view.recovery !== "attachable") return;
     const abortController = beginStream();
     try {
-      addActivity("连接", "尝试恢复运行中的响应");
       const response = await fetchStream(
         `/api/sessions/${state.sessionId}/attach`,
         {},
@@ -189,7 +188,7 @@ export function createStreamController(deps) {
       }
     } catch (error) {
       if (!ownsStream(abortController)) return;
-      addActivity("连接", error.message);
+      reportError?.(error.message);
       await reloadAfterStream(abortController);
     } finally {
       finishStream(abortController);
@@ -278,14 +277,14 @@ export function createStreamController(deps) {
       try {
         await createSession();
       } catch (error) {
-        addActivity("错误", error.message);
+        reportError?.(error.message);
         return;
       }
     }
     const abortController = beginStream();
     addMessage({ id: `local-user-${Date.now()}`, role: "user", text: prompt });
     clearPrompt();
-    clearActivityLog?.();
+    resetLiveProcess?.();
     onStreamStart?.();
     try {
       const endpoint = state.forkSourceTurnId
@@ -330,7 +329,7 @@ export function createStreamController(deps) {
       onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
-      addActivity("错误", error.message);
+      reportError?.(error.message);
       await reloadAfterStream(abortController, { markFailed: true });
     } finally {
       if (finishStream(abortController) && !abortController.signal.aborted) {
@@ -342,7 +341,7 @@ export function createStreamController(deps) {
   async function retryTurn(turnId) {
     if (state.running) return;
     const abortController = beginStream();
-    clearActivityLog?.();
+    resetLiveProcess?.();
     const prompt = state.userMessages.get(turnId)?.text;
     if (prompt) prepareForkDisplay(turnId, prompt);
     onStreamStart?.();
@@ -367,7 +366,7 @@ export function createStreamController(deps) {
       onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
-      addActivity("错误", error.message);
+      reportError?.(error.message);
       await reloadAfterStream(abortController);
     } finally {
       if (finishStream(abortController) && !abortController.signal.aborted) {
@@ -381,7 +380,7 @@ export function createStreamController(deps) {
     const abortController = beginStream();
     prepareForkDisplay(turnId, prompt);
     updateComposerState();
-    clearActivityLog?.();
+    resetLiveProcess?.();
     onStreamStart?.();
     try {
       const response = await fetchStream(
@@ -408,7 +407,7 @@ export function createStreamController(deps) {
       onTurnCompleted?.(completedSessionId);
     } catch (error) {
       if (!ownsStream(abortController)) return;
-      addActivity("错误", error.message);
+      reportError?.(error.message);
       await reloadAfterStream(abortController);
     } finally {
       if (finishStream(abortController) && !abortController.signal.aborted) {
@@ -429,19 +428,14 @@ export function createStreamController(deps) {
     state.running = true;
     state.stopRequested = true;
     updateComposerState();
-    addActivity("停止", "正在停止生成");
-    let remoteStopped = false;
     try {
-      const result = await requestJson(
+      await requestJson(
         `/api/sessions/${state.sessionId}/cancel`,
         { method: "POST" },
         fetchImpl,
       );
-      remoteStopped =
-        result.kind === "terminal" || result.status === "cancelled";
-      addActivity("停止", "生成已停止");
     } catch (error) {
-      addActivity("停止", error.message);
+      reportError?.(error.message);
     } finally {
       abortController?.abort();
       if (state.streamAbortController === abortController) {
@@ -451,10 +445,7 @@ export function createStreamController(deps) {
       try {
         await loadSession(null, { recover: false });
       } catch (reloadError) {
-        addActivity("恢复", reloadError.message);
-      }
-      if (!remoteStopped) {
-        addActivity("停止", "已断开当前生成连接");
+        reportError?.(reloadError.message);
       }
       state.running = false;
       state.stopRequested = false;
@@ -476,7 +467,7 @@ export function createStreamController(deps) {
 
 export async function bootApp({
   state,
-  backendSelect,
+  syncSelectedBackend,
   storage = localStorage,
   fetchHealth,
   refreshSessionList,
@@ -484,13 +475,13 @@ export async function bootApp({
   createSession,
   updateComposerState,
   focusPrompt,
-  addActivity,
+  reportError,
 }) {
   try {
     const config = await fetchHealth();
     const storedBackend = storage.getItem?.(BACKEND_STORAGE_KEY) ?? null;
     state.newSessionBackend = config.selectedBackend ?? storedBackend ?? null;
-    backendSelect.value = state.newSessionBackend ?? "";
+    syncSelectedBackend?.(state.newSessionBackend);
     await refreshSessionList();
     const savedSessionId = storage.getItem(SESSION_STORAGE_KEY);
     if (savedSessionId) {
@@ -509,6 +500,6 @@ export async function bootApp({
     updateComposerState();
     focusPrompt();
   } catch (error) {
-    addActivity("错误", error.message);
+    reportError?.(error.message);
   }
 }
