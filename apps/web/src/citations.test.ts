@@ -1,18 +1,18 @@
-import { readFile } from "node:fs/promises";
-import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
-import { citationFromAnnotation } from "@mas-chat/protocol";
 
-// Execute the actual browser citation handlers with a minimal DOM. No browser
-// automation or model API is needed to check safe links and snapshot updates.
-const app = await readFile(
-  new URL("../public/app.js", import.meta.url),
-  "utf8",
-);
-const handlers = app.slice(
-  app.indexOf("function renderSources("),
-  app.indexOf("function handleEvent("),
-);
+const { updateCitations } = (await import(
+  new URL("../public/citations.js", import.meta.url).href
+)) as {
+  updateCitations(
+    event: object,
+    deps: {
+      getAssistantNode(itemId: string): unknown;
+      ensureAssistantNode(itemId: string): unknown;
+      doc: { createElement(tag: string): Link };
+    },
+  ): void;
+};
+
 type Link = {
   href?: string;
   textContent?: string;
@@ -20,6 +20,7 @@ type Link = {
   rel?: string;
   innerHTML?: string;
 };
+
 function harness() {
   const links: Link[] = [];
   const node = {
@@ -32,20 +33,18 @@ function harness() {
         links.push(link);
       },
     },
-    citations: new Map(),
+    citations: new Map<string, { url: string; title: string }>(),
   };
-  const state = { assistantNodes: new Map([["message", node]]) };
-  const context = {
-    citationFromAnnotation,
-    state,
-    document: { createElement: () => ({}) },
-    updateAssistant: () => {
-      state.assistantNodes.set("message", node);
-    },
-  };
-  const update = runInNewContext(handlers + "\nupdateCitations", context) as (
-    event: object,
-  ) => void;
+  const nodes = new Map([["message", node]]);
+  const update = (event: object) =>
+    updateCitations(event, {
+      getAssistantNode: (itemId) => nodes.get(itemId),
+      ensureAssistantNode: (itemId) => {
+        nodes.set(itemId, node);
+        return node;
+      },
+      doc: { createElement: () => ({}) },
+    });
   return { update, links, node };
 }
 

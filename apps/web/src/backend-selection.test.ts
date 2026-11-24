@@ -1,63 +1,89 @@
-import { readFile } from "node:fs/promises";
-import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 
-const source = await readFile(
-  new URL("../public/app.js", import.meta.url),
-  "utf8",
-);
-const boot = source.slice(
-  source.indexOf("async function boot()"),
-  source.lastIndexOf("boot();"),
-);
+const { bootApp, SESSION_STORAGE_KEY } = (await import(
+  new URL("../public/stream.js", import.meta.url).href
+)) as {
+  SESSION_STORAGE_KEY: string;
+  bootApp(deps: {
+    state: {
+      newSessionBackend: string | null;
+      sessionId: string | null;
+      headTurnId?: string | null;
+    };
+    backendSelect: { value: string };
+    storage: {
+      getItem(key: string): string | null;
+      removeItem?(key: string): void;
+    };
+    fetchHealth(): Promise<{ selectedBackend: string | null }>;
+    refreshSessionList(): Promise<void>;
+    loadSession(): Promise<void>;
+    createSession(): Promise<void>;
+    updateComposerState(): void;
+    focusPrompt(): void;
+    addActivity(label: string, message: string): void;
+  }): Promise<void>;
+};
+
 describe("explicit browser backend selection", () => {
   it.each([null, "openai", "gemini"])(
     "boots with selection %s without inferring a backend",
     async (selectedBackend) => {
       const createSession = vi.fn(async () => {});
       const refreshSessionList = vi.fn(async () => {});
+      const loadSession = vi.fn(async () => {});
       const state: {
         newSessionBackend: string | null;
         sessionId: string | null;
       } = { newSessionBackend: null, sessionId: null };
-      const selector = { value: "" };
-      await runInNewContext(boot + "\nboot()", {
-        requestJson: async () => ({ selectedBackend }),
+      const backendSelect = { value: "" };
+
+      await bootApp({
         state,
-        elements: { backendSelect: selector },
+        backendSelect,
+        storage: { getItem: () => null },
+        fetchHealth: async () => ({ selectedBackend }),
         refreshSessionList,
+        loadSession,
         createSession,
-        localStorage: { getItem: () => null },
-        SESSION_STORAGE_KEY: "session",
-        promptEditor: { commands: { focus() {} } },
         updateComposerState() {},
+        focusPrompt() {},
         addActivity: vi.fn(),
       });
+
       expect(state.newSessionBackend).toBe(selectedBackend);
-      expect(selector.value).toBe(selectedBackend ?? "");
+      expect(backendSelect.value).toBe(selectedBackend ?? "");
       expect(refreshSessionList).toHaveBeenCalledTimes(1);
       expect(createSession).toHaveBeenCalledTimes(selectedBackend ? 1 : 0);
     },
   );
+
   it("can load an existing session even when no new-session backend is selected", async () => {
-    const createSession = vi.fn();
+    const createSession = vi.fn(async () => {});
     const loadSession = vi.fn(async () => {});
-    await runInNewContext(boot + "\nboot()", {
-      requestJson: async () => ({ selectedBackend: null }),
-      state: {},
-      elements: { backendSelect: {} },
-      refreshSessionList: async () => {},
-      createSession,
-      loadSession,
-      localStorage: {
-        getItem: (key: string) => (key === "session" ? "saved-session" : null),
+    const state = {
+      newSessionBackend: null as string | null,
+      sessionId: null as string | null,
+      headTurnId: null as string | null,
+    };
+
+    await bootApp({
+      state,
+      backendSelect: { value: "" },
+      storage: {
+        getItem: (key: string) =>
+          key === SESSION_STORAGE_KEY ? "saved-session" : null,
       },
-      SESSION_STORAGE_KEY: "session",
-      headStorageKey: () => "head",
-      promptEditor: { commands: { focus() {} } },
+      fetchHealth: async () => ({ selectedBackend: null }),
+      refreshSessionList: async () => {},
+      loadSession,
+      createSession,
       updateComposerState() {},
+      focusPrompt() {},
       addActivity: vi.fn(),
     });
+
+    expect(state.sessionId).toBe("saved-session");
     expect(loadSession).toHaveBeenCalledTimes(1);
     expect(createSession).not.toHaveBeenCalled();
   });
