@@ -16,13 +16,23 @@ for (const [address, prefix] of [
 ] as const) blocked6.addSubnet(address, prefix, "ipv6");
 
 export class WebToolError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
+  constructor(readonly code: string, message: string) {
+    super(message);
+  }
 }
+
+export function assertPublicHttpUrl(url: URL, code: string): void {
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+    throw new WebToolError(code, "Use a public HTTP(S) URL without credentials");
+  }
+}
+
 export function publicAddress(address: string): boolean {
   const family = isIP(address);
   return family === 4 ? !blocked4.check(address, "ipv4")
     : family === 6 && !blocked6.check(address, "ipv6");
 }
+
 export interface Download { url: string; contentType: string; body: Buffer }
 export type Downloader = (url: URL, signal: AbortSignal) => Promise<Download>;
 
@@ -33,46 +43,61 @@ async function resolve(hostname: string, signal: AbortSignal) {
     onAbort = () => reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
   });
-  try { return await Promise.race([lookup(hostname, { all: true }), aborted]); }
-  finally { signal.removeEventListener("abort", onAbort!); }
+  try {
+    return await Promise.race([lookup(hostname, { all: true }), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort!);
+  }
 }
 
 /** GET only, bounded body, explicit redirects; pin checked DNS on direct connections. */
 export const downloadPage: Downloader = async (initial, signal) => {
   let url = initial;
   for (let redirect = 0; redirect <= 5; redirect++) {
-    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password)
-      throw new WebToolError("invalid_url", "Use an HTTP(S) URL without embedded credentials");
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const addresses = isIP(hostname)
       ? [{ address: hostname, family: isIP(hostname) }]
       : await resolve(hostname, signal);
-    if (!addresses.length || addresses.some(({ address }) => !publicAddress(address)))
+    if (!addresses.length || addresses.some(({ address }) => !publicAddress(address))) {
       throw new WebToolError("private_address", "Only public internet addresses are allowed");
+    }
     signal.throwIfAborted();
     // Undici honors HTTP(S)_PROXY/NO_PROXY and avoids node:https CONNECT-agent hangs.
     // A configured proxy is trusted to enforce routing for its CONNECT destination.
-    const dispatcher = new EnvHttpProxyAgent({ connect: {
-      lookup: (_host, options, callback) => {
-        if (_host === hostname) {
-          if (options.all) callback(null, addresses);
-          else callback(null, addresses[0]!.address, addresses[0]!.family);
-        } else {
-          void resolve(_host, signal).then((found) => {
-            if (options.all) callback(null, found);
-            else callback(null, found[0]!.address, found[0]!.family);
-          }, (error: Error) => callback(error, "", 4));
-        }
+    const dispatcher = new EnvHttpProxyAgent({
+      connect: {
+        lookup: (_host, options, callback) => {
+          if (_host === hostname) {
+            if (options.all) callback(null, addresses);
+            else callback(null, addresses[0]!.address, addresses[0]!.family);
+          } else {
+            void resolve(_host, signal).then((found) => {
+              if (options.all) callback(null, found);
+              else callback(null, found[0]!.address, found[0]!.family);
+            }, (error: Error) => callback(error, "", 4));
+          }
+        },
       },
-    } });
+    });
     try {
-      const response = await fetch(url, { signal, redirect: "manual", dispatcher,
-        headers: { "User-Agent": "Chatter-WebReader/1.0", Accept: "text/html, text/plain;q=0.9", "Accept-Encoding": "identity" } });
+      const response = await fetch(url, {
+        signal,
+        redirect: "manual",
+        dispatcher,
+        headers: {
+          "User-Agent": "Chatter-WebReader/1.0",
+          Accept: "text/html, text/plain;q=0.9",
+          "Accept-Encoding": "identity",
+        },
+      });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
         await response.body?.cancel();
-        if (!location || redirect === 5) throw new WebToolError("redirect", "Redirect limit or missing destination");
+        if (!location || redirect === 5) {
+          throw new WebToolError("redirect", "Redirect limit or missing destination");
+        }
         url = new URL(location, url);
+        assertPublicHttpUrl(url, "invalid_url");
         continue;
       }
       const contentType = response.headers.get("content-type") ?? "";
@@ -90,16 +115,21 @@ export const downloadPage: Downloader = async (initial, signal) => {
       }
       const chunks: Buffer[] = [];
       let bytes = 0;
-      if (!response.body) throw new WebToolError("incomplete_body", "Page has no HTTP body");
+      if (!response.body) {
+        throw new WebToolError("incomplete_body", "Page has no HTTP body");
+      }
       for await (const chunk of response.body) {
         const buffer = Buffer.from(chunk);
         bytes += buffer.length;
-        if (bytes > 8 * 1024 * 1024)
+        if (bytes > 8 * 1024 * 1024) {
           throw new WebToolError("page_too_large", "Page exceeds the 8 MiB limit; no complete snapshot was created");
+        }
         chunks.push(buffer);
       }
       return { url: url.href, contentType, body: Buffer.concat(chunks) };
-    } finally { await dispatcher.destroy(); }
+    } finally {
+      await dispatcher.destroy();
+    }
   }
   throw new WebToolError("redirect", "Redirect limit reached");
 };
