@@ -2,24 +2,24 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createBackendRegistry } from "@mas-chat/backends";
-
 import {
   acquireDataDirectoryLease,
   SessionService,
-  type SessionSnapshot,
 } from "@mas-chat/application";
+import { createBackendRegistry, projectTurn } from "@mas-chat/backends";
 import {
-  loadConfig,
-  sessionBinding,
   conversationPolicy,
-  publicConfig,
+  loadConfig,
   parseBackend,
+  publicConfig,
+  sessionBinding,
 } from "@mas-chat/config";
+import { isJsonObject } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-import type { SessionForkMetadata } from "@mas-chat/protocol";
 
 import {
+  BadRequestError,
+  NotFoundError,
   readBody,
   sendError,
   sendJson,
@@ -27,39 +27,27 @@ import {
   statusForError,
   streamEvents,
 } from "./http.js";
-import { createSessionView, type SessionView } from "./session-view.js";
+import {
+  createSessionView,
+  summarizeSession,
+  type SessionView,
+} from "./session-view.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
-
-type SessionListItem = {
-  archived: boolean;
-  fork?: SessionForkMetadata;
-  sessionId: string;
-  status: string;
-  createdAt: string;
-  updatedAt: string;
-  lastSequenceNumber: number;
-  preview?: string;
-  messageCount: number;
-};
 
 type TurnRequest = {
   parentTurnId?: string | null;
   prompt: string;
 };
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function parseTurnRequest(body: unknown): TurnRequest {
-  if (!isObject(body) || typeof body.prompt !== "string") {
-    throw new Error("Request body must contain a prompt string");
+  if (!isJsonObject(body) || typeof body.prompt !== "string") {
+    throw new BadRequestError("Request body must contain a prompt string");
   }
   const prompt = body.prompt.trim();
   if (prompt === "") {
-    throw new Error("Prompt must not be empty");
+    throw new BadRequestError("Prompt must not be empty");
   }
   const rawParent = body.parentTurnId;
   if (
@@ -67,7 +55,7 @@ function parseTurnRequest(body: unknown): TurnRequest {
     rawParent !== null &&
     typeof rawParent !== "string"
   ) {
-    throw new Error("parentTurnId must be a string or null");
+    throw new BadRequestError("parentTurnId must be a string or null");
   }
   return {
     prompt,
@@ -86,7 +74,10 @@ function configView(config: ReturnType<typeof loadConfig>) {
 async function main(): Promise<void> {
   const config = loadConfig();
   const store = new SessionStore(config.dataDirectory);
-  const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
+  const releaseLease = await acquireDataDirectoryLease(
+    config.dataDirectory,
+    () => store.ensureFormat(),
+  );
   const backends = createBackendRegistry(store, config);
   const service = new SessionService(
     store,
@@ -112,38 +103,8 @@ async function main(): Promise<void> {
       records,
       selectedHeadTurnId,
       locallyActive,
+      projectTurn,
     );
-  }
-
-  async function sessionListItem(
-    snapshot: SessionSnapshot,
-  ): Promise<SessionListItem> {
-    const { metadata, records, locallyActive } = snapshot;
-    const view = createSessionView(
-      metadata.sessionId,
-      metadata,
-      records,
-      undefined,
-      locallyActive,
-    );
-    const firstUserMessage = view.messages.find(
-      (message) => message.role === "user",
-    );
-    const preview = firstUserMessage?.text.trim().replace(/\s+/g, " ");
-    return {
-      archived: snapshot.archived,
-      ...(metadata.fork === undefined ? {} : { fork: metadata.fork }),
-      sessionId: metadata.sessionId,
-      status: view.status,
-      createdAt: metadata.createdAt,
-      updatedAt: metadata.updatedAt,
-      lastSequenceNumber: metadata.lastSequenceNumber,
-      ...(preview === undefined || preview === ""
-        ? {}
-        : { preview: preview.slice(0, 96) }),
-      messageCount: view.messages.filter((message) => message.kind !== "status")
-        .length,
-    };
   }
 
   const publicDirectory = path.resolve(
@@ -174,13 +135,11 @@ async function main(): Promise<void> {
 
       if (request.method === "POST" && pathname === "/api/sessions") {
         const body = await readBody(request);
-        const backend = isObject(body) ? body.backend : undefined;
-        if (backend !== undefined && typeof backend !== "string")
-          throw new Error("backend must be openai or gemini");
+        const rawBackend = isJsonObject(body) ? body.backend : undefined;
         const sessionId = await service.createSession(
           sessionBinding(
             config,
-            backend === undefined ? undefined : parseBackend(backend),
+            rawBackend === undefined ? undefined : parseBackend(rawBackend),
           ),
         );
         sendJson(response, 201, { sessionId });
@@ -189,7 +148,9 @@ async function main(): Promise<void> {
 
       if (request.method === "GET" && pathname === "/api/sessions") {
         const snapshots = await service.listSessions();
-        const sessions = await Promise.all(snapshots.map(sessionListItem));
+        const sessions = snapshots.map((snapshot) =>
+          summarizeSession(snapshot, projectTurn),
+        );
         sendJson(response, 200, {
           sessions: sessions.filter((session) => !session.archived),
           archivedSessions: sessions.filter((session) => session.archived),
@@ -294,7 +255,7 @@ async function main(): Promise<void> {
         return;
       }
 
-      sendError(response, 404, new Error("Route not found"));
+      sendError(response, 404, new NotFoundError("Route not found"));
     } catch (error) {
       if (!response.headersSent) {
         sendError(response, statusForError(error), error);
@@ -307,9 +268,7 @@ async function main(): Promise<void> {
   server.requestTimeout = 0;
   let leaseReleased = false;
   async function releaseLeaseOnce(): Promise<void> {
-    if (leaseReleased) {
-      return;
-    }
+    if (leaseReleased) return;
     leaseReleased = true;
     await releaseLease();
   }

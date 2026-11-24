@@ -1,4 +1,4 @@
-import type { JsonObject } from "./index.js";
+import { isJsonObject } from "./utils.js";
 
 export interface SourceCitation {
   url: string;
@@ -9,39 +9,36 @@ export interface SourceCitation {
 export function citationFromAnnotation(
   value: unknown,
 ): SourceCitation | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return;
-  const annotation = value as JsonObject;
-  if (annotation.type !== "url_citation" || typeof annotation.url !== "string")
-    return;
+  if (!isJsonObject(value)) return;
+  if (value.type !== "url_citation" || typeof value.url !== "string") return;
   let url: URL;
   try {
-    url = new URL(annotation.url);
+    url = new URL(value.url);
   } catch {
     return;
   }
   if (
-    !["http:", "https:"].includes(url.protocol) ||
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
     url.username ||
     url.password
-  )
+  ) {
     return;
+  }
   return {
     url: url.href,
     title:
-      typeof annotation.title === "string" && annotation.title.trim()
-        ? annotation.title.slice(0, 1000)
+      typeof value.title === "string" && value.title.trim()
+        ? value.title.slice(0, 1000)
         : url.hostname,
   };
 }
 
 export function collectCitations(parts: unknown): SourceCitation[] {
-  const sources = new Map<string, SourceCitation>();
   if (!Array.isArray(parts)) return [];
+  const sources = new Map<string, SourceCitation>();
   for (const value of parts) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-    const annotations = (value as JsonObject).annotations;
-    if (!Array.isArray(annotations)) continue;
-    for (const annotation of annotations) {
+    if (!isJsonObject(value) || !Array.isArray(value.annotations)) continue;
+    for (const annotation of value.annotations) {
       const citation = citationFromAnnotation(annotation);
       if (citation) sources.set(citation.url, citation);
     }

@@ -1,11 +1,21 @@
 import { GoogleGenAI } from "@google/genai";
-import { DEFAULT_GEMINI_IDLE_TIMEOUT_MS, type JsonObject } from "@mas-chat/protocol";
-import type { buildGeminiRequest } from "./request.js";
+import type { JsonObject } from "@mas-chat/protocol";
 import { GeminiIdleTimeoutError } from "./errors.js";
+import {
+  DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
+  type buildGeminiRequest,
+} from "./request.js";
 
 export interface GeminiTransport {
-  create(request: ReturnType<typeof buildGeminiRequest>, signal?: AbortSignal): Promise<AsyncIterable<JsonObject>>;
-  resume(id: string, cursor: string | undefined, signal?: AbortSignal): Promise<AsyncIterable<JsonObject>>;
+  create(
+    request: ReturnType<typeof buildGeminiRequest>,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<JsonObject>>;
+  resume(
+    id: string,
+    cursor: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<JsonObject>>;
   retrieve(id: string, signal?: AbortSignal): Promise<JsonObject>;
   cancel(id: string, signal?: AbortSignal): Promise<JsonObject>;
 }
@@ -15,10 +25,13 @@ export function createGoogleInteractionsTransport(
   baseURL: string,
   idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
 ): GoogleInteractionsTransport {
-  return new GoogleInteractionsTransport(new GoogleGenAI({
-    apiKey,
-    httpOptions: { apiVersion: "v1beta", baseUrl: baseURL },
-  }), idleTimeoutMs);
+  return new GoogleInteractionsTransport(
+    new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: "v1beta", baseUrl: baseURL },
+    }),
+    idleTimeoutMs,
+  );
 }
 
 const requestOptions = (signal: AbortSignal) => ({
@@ -29,28 +42,48 @@ const requestOptions = (signal: AbortSignal) => ({
 
 export class GoogleInteractionsTransport implements GeminiTransport {
   readonly #client: GoogleGenAI;
+
   constructor(
     client: GoogleGenAI,
     readonly idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
-  ) { this.#client = client; }
+  ) {
+    this.#client = client;
+  }
 
-  create(request: ReturnType<typeof buildGeminiRequest>, signal?: AbortSignal) {
-    return this.#stream((combined) => this.#client.interactions.create(request, requestOptions(combined)), signal);
+  create(
+    request: ReturnType<typeof buildGeminiRequest>,
+    signal?: AbortSignal,
+  ) {
+    return this.#stream(
+      (combined) =>
+        this.#client.interactions.create(request, requestOptions(combined)),
+      signal,
+    );
   }
 
   resume(id: string, cursor: string | undefined, signal?: AbortSignal) {
-    return this.#stream((combined) => this.#client.interactions.get(id, {
-      stream: true,
-      include_input: false,
-      ...(cursor === undefined ? {} : { last_event_id: cursor }),
-    }, requestOptions(combined)), signal);
+    return this.#stream(
+      (combined) =>
+        this.#client.interactions.get(
+          id,
+          {
+            stream: true,
+            include_input: false,
+            ...(cursor === undefined ? {} : { last_event_id: cursor }),
+          },
+          requestOptions(combined),
+        ),
+      signal,
+    );
   }
 
   retrieve(id: string, signal?: AbortSignal): Promise<JsonObject> {
     return this.#call(async (combined) => {
-      const response = await this.#client.interactions.get(id, {
-        include_input: false,
-      }, requestOptions(combined));
+      const response = await this.#client.interactions.get(
+        id,
+        { include_input: false },
+        requestOptions(combined),
+      );
       // Keep the native payload; the SDK's public wrapper also carries HTTP
       // headers, a Response object and computed output convenience properties.
       return response.sdkHttpResponse!.json() as Promise<JsonObject>;
@@ -60,14 +93,23 @@ export class GoogleInteractionsTransport implements GeminiTransport {
   cancel(id: string, signal?: AbortSignal): Promise<JsonObject> {
     return this.#call(async (combined) => {
       await this.#client.interactions.cancel(id, {}, requestOptions(combined));
-      const response = await this.#client.interactions.get(id, { include_input: false }, requestOptions(combined));
+      const response = await this.#client.interactions.get(
+        id,
+        { include_input: false },
+        requestOptions(combined),
+      );
       return response.sdkHttpResponse!.json() as Promise<JsonObject>;
     }, signal);
   }
 
-  async #call<T>(operation: (signal: AbortSignal) => PromiseLike<T>, signal?: AbortSignal): Promise<T> {
+  async #call<T>(
+    operation: (signal: AbortSignal) => PromiseLike<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const abort = new AbortController();
-    const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
+    const combined = signal
+      ? AbortSignal.any([signal, abort.signal])
+      : abort.signal;
     try {
       return await this.#wait(() => operation(combined), combined, abort);
     } finally {
@@ -80,8 +122,10 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>> {
     const abort = new AbortController();
-    const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-    const wait = <T>(operation: () => PromiseLike<T>) => this.#wait(operation, combined, abort);
+    const combined = signal
+      ? AbortSignal.any([signal, abort.signal])
+      : abort.signal;
+    const wait = <T>(fn: () => PromiseLike<T>) => this.#wait(fn, combined, abort);
     let events: AsyncIterable<unknown>;
     try {
       events = await wait(() => operation(combined));
@@ -104,25 +148,41 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     })();
   }
 
-  #wait<T>(operation: () => PromiseLike<T>, combined: AbortSignal, abort: AbortController): Promise<T> {
+  #wait<T>(
+    operation: () => PromiseLike<T>,
+    combined: AbortSignal,
+    abort: AbortController,
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       if (combined.aborted) {
         reject(combined.reason);
         return;
       }
-      const onAbort = () => { finish(); reject(combined.reason); };
+      const onAbort = () => {
+        finish();
+        reject(combined.reason);
+      };
       const timeout = setTimeout(
-        () => abort.abort(new GeminiIdleTimeoutError(this.idleTimeoutMs)), this.idleTimeoutMs,
+        () => abort.abort(new GeminiIdleTimeoutError(this.idleTimeoutMs)),
+        this.idleTimeoutMs,
       );
       const finish = () => {
         clearTimeout(timeout);
         combined.removeEventListener("abort", onAbort);
       };
       combined.addEventListener("abort", onAbort, { once: true });
-      Promise.resolve().then(operation).then(
-        (value) => { finish(); resolve(value); },
-        (error) => { finish(); reject(error); },
-      );
+      Promise.resolve()
+        .then(operation)
+        .then(
+          (value) => {
+            finish();
+            resolve(value);
+          },
+          (error) => {
+            finish();
+            reject(error);
+          },
+        );
     });
   }
 }

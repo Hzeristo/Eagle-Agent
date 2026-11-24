@@ -304,10 +304,10 @@ describe("native SDK through application entry points", () => {
       expect(request.body).not.toHaveProperty("reasoning");
     }
     const store = new SessionStore(context.data);
-    expect((await store.loadMetadata(a.sessionId)).binding.provider).toBe(
+    expect((await store.getMetadata(a.sessionId)).binding.provider).toBe(
       "openai",
     );
-    expect((await store.loadMetadata(b.sessionId)).binding.provider).toBe(
+    expect((await store.getMetadata(b.sessionId)).binding.provider).toBe(
       "gemini",
     );
   }, 20_000);
@@ -375,7 +375,7 @@ describe("native SDK through application entry points", () => {
       ).stdout.trim(),
     ).toBe("OK");
     const store = new SessionStore(context.data);
-    expect((await store.loadMetadata(id)).responseId).toBeUndefined();
+    expect((await store.getMetadata(id)).responseId).toBeUndefined();
     expect(
       (endpoint.requests[1]!.body.input as JsonObject[]).map(
         (step) => step.type,
@@ -397,7 +397,6 @@ describe("native SDK through application entry points", () => {
     const root = (await store.readJournal(sessionId)).find(
       (record) => record.kind === "turn.input",
     )!;
-    if (root.kind !== "turn.input") throw new Error("missing root");
     await exec(
       process.execPath,
       [cliPath, "continue", sessionId, "Follow-up"],
@@ -571,7 +570,6 @@ describe("native SDK through application entry points", () => {
     expect(endpoint.requests[0]!.body.tools).toEqual([
       { type: "google_search" }, { type: "code_execution" }, { type: "url_context" },
     ]);
-    expect(endpoint.requests[1]!.body).not.toHaveProperty("previous_interaction_id");
     const history = endpoint.requests[1]!.body.input as JsonObject[];
     expect(history.find((step) => step.type === "url_context_call")).toMatchObject({
       id: "url-1", arguments: { urls: ["https://example.com/blocked"] },

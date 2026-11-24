@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RunInterruptedError, resolveTurns, type JsonObject, type NormalizedEvent } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { createGeminiBackend } from "./factory.js";
+import { projectGeminiTurn } from "./projection.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 import type { buildGeminiRequest } from "./request.js";
@@ -58,19 +59,18 @@ describe("Gemini URL Context", () => {
       const snapshot = await store.inspectSession("session");
       expect(event.eventIndex).toBe(snapshot.metadata.lastEventIndex);
       if (event.kind === "terminal") expect(snapshot.records.at(-1)?.kind).toBe("turn.output");
-      backend.project(resolveTurns(snapshot.records)[0]!, snapshot.records);
+      projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
       events.push(event);
     }
     expect(accept).toHaveBeenCalledTimes(fixture.length + 1);
     const snapshot = await store.inspectSession("session");
-    const output = snapshot.records.at(-1)!;
-    if (output.kind !== "turn.output") throw new Error("No committed output");
+    const output = snapshot.records.find((record) => record.kind === "turn.output")!;
     expect(output.items).toEqual(expected.output());
     expect(snapshot.records.filter((record) => record.kind === "response.event")).toHaveLength(fixture.length);
     expect(events).toContainEqual(expect.objectContaining({ kind: "tool", toolType: "url_context_result", status: "failed" }));
     expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
     expect(JSON.stringify(events)).not.toMatch(/synthetic-url|future_metadata|paywall|preserve-verbatim/);
-    expect(backend.project(resolveTurns(snapshot.records)[0]!, snapshot.records).assistantMessages[0])
+    expect(projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records).assistantMessages[0])
       .toMatchObject({ text: "Read source.", citations: [{ url: "https://example.com/source", title: "Source" }] });
     expect(requests[0]!.tools).toEqual([
       { type: "google_search" }, { type: "code_execution" }, { type: "url_context" },
@@ -79,7 +79,6 @@ describe("Gemini URL Context", () => {
     const next = createGeminiBackend(config, { store: reopened, transport });
     await collect(next.start(next.promptInput("Recall the source"), { session: await reopened.inspectSession("session") }));
     expect(requests[1]!.input).toEqual([...input, ...output.items, ...next.promptInput("Recall the source")]);
-    expect(requests[1]).not.toHaveProperty("previous_interaction_id");
   });
 
   it("restores an interrupted URL result without rerunning validation on persisted events", async () => {

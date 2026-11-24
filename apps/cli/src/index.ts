@@ -68,7 +68,11 @@ function printableConfig(config: AppConfig) {
     dataDirectory: config.dataDirectory,
     developerPrompt: config.developerPrompt,
     sessionFollowingInstruction: config.sessionFollowingInstruction,
-    locked: { stream: true, store: false },
+    locked: {
+      stream: true,
+      openai: { store: false },
+      gemini: { store: true, background: true },
+    },
   };
 }
 
@@ -96,7 +100,10 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const store = new SessionStore(config.dataDirectory);
-  const releaseLease = await acquireDataDirectoryLease(config.dataDirectory);
+  const releaseLease = await acquireDataDirectoryLease(
+    config.dataDirectory,
+    () => store.ensureFormat(),
+  );
   const service = sessionService(store, config);
   let activeSessionId: string | undefined;
   const stop = () => {

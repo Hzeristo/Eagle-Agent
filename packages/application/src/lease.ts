@@ -1,8 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 
-import { SessionStore } from "@mas-chat/storage";
-
 import { lock } from "proper-lockfile";
 
 const STALE_AFTER_MS = 15_000;
@@ -10,6 +8,7 @@ const UPDATE_EVERY_MS = 5_000;
 
 export async function acquireDataDirectoryLease(
   dataDirectory: string,
+  verifyFormat?: () => Promise<void>,
 ): Promise<() => Promise<void>> {
   await mkdir(dataDirectory, { recursive: true });
   const release = await lock(dataDirectory, {
@@ -19,11 +18,13 @@ export async function acquireDataDirectoryLease(
     retries: 0,
     realpath: true,
   });
-  try {
-    await new SessionStore(dataDirectory).ensureFormat();
-  } catch (error) {
-    await release();
-    throw error;
+  if (verifyFormat) {
+    try {
+      await verifyFormat();
+    } catch (error) {
+      await release();
+      throw error;
+    }
   }
   return release;
 }

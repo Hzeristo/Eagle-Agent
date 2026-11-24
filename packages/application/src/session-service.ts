@@ -1,25 +1,24 @@
 import { randomUUID } from "node:crypto";
 
-import type {
-  BackendRunPolicy as RunPolicy,
-  RunBackend,
-  SessionBinding,
-} from "@mas-chat/protocol";
-import type {
-  JournalRecord,
-  JsonObject,
-  NormalizedEvent,
-  SessionMetadata,
-} from "@mas-chat/protocol";
-import { buildTurnPath, resolveTurns, RunInterruptedError } from "@mas-chat/protocol";
 import {
-  SessionStore,
+  classifyActiveTurn,
+  resolveTurns,
+  RunInterruptedError,
+  toErrorRecord,
+  turnPathFromTurns,
+  type BackendRunPolicy as RunPolicy,
   type HistoricalJournalRecord,
+  type NormalizedEvent,
+  type ResolvedTurn,
+  type RunBackend,
+  type SessionBinding,
+  type SessionMetadata,
   type StoredSessionSnapshot,
-} from "@mas-chat/storage";
+} from "@mas-chat/protocol";
 
 import { SessionCommandConflictError } from "./errors.js";
 import { RunRegistry } from "./run-registry.js";
+import type { SessionRepository } from "./session-repository.js";
 
 export interface SessionSnapshot extends StoredSessionSnapshot {
   locallyActive: boolean;
@@ -34,28 +33,15 @@ export interface ForkedSessionRun {
   sessionId: string;
 }
 
-function errorRecord(error: unknown): JsonObject {
-  if (!(error instanceof Error)) {
-    return { name: "UnknownError", message: String(error) };
-  }
-  const details = error as Error & { status?: unknown; code?: unknown };
-  return {
-    name: error.name,
-    message: error.message,
-    ...(typeof details.status === "number" ? { status: details.status } : {}),
-    ...(typeof details.code === "string" ? { code: details.code } : {}),
-  };
-}
-
 export class SessionService {
   readonly #resolveBackend: (binding: SessionBinding) => RunBackend;
   readonly #ids: () => string;
   readonly #registry: RunRegistry;
   readonly #runPolicy: RunPolicy;
-  readonly #store: SessionStore;
+  readonly #store: SessionRepository;
 
   constructor(
-    store: SessionStore,
+    store: SessionRepository,
     resolveBackend: (binding: SessionBinding) => RunBackend,
     runPolicy: RunPolicy,
     registry = new RunRegistry(),
@@ -91,10 +77,11 @@ export class SessionService {
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
-    if (this.#registry.has(sessionId))
+    if (this.#registry.has(sessionId)) {
       throw new SessionCommandConflictError(
         `Session ${sessionId} is still running and cannot be archived`,
       );
+    }
     return this.#store.archiveSession(sessionId);
   }
 
@@ -107,23 +94,27 @@ export class SessionService {
       ) {
         continue;
       }
-      const active = resolveTurns(snapshot.records).find(
-        (turn) => turn.input.turnId === activeTurnId,
-      )!;
+      const turns = resolveTurns(snapshot.records);
+      const disposition = classifyActiveTurn(snapshot.metadata, turns);
       if (
-        active.input.configuration.background &&
-        snapshot.metadata.responseId !== undefined
+        disposition === "attachable" ||
+        disposition === "unknown_continuation"
       ) {
         continue;
       }
-      await this.#store.failTurn(snapshot.metadata.sessionId, activeTurnId, {
-        name: active.input.configuration.background
-          ? "ResponseIdUnavailable"
-          : "ForegroundRunOwnerLost",
-        message: active.input.configuration.background
-          ? "The interrupted background response has no persisted response ID"
-          : "The foreground response lost its owning service process",
-      });
+      const active = turns.find((turn) => turn.input.turnId === activeTurnId)!;
+      await this.#store.failTurnIfActive(
+        snapshot.metadata.sessionId,
+        activeTurnId,
+        {
+          name: active.input.configuration.background
+            ? "ResponseIdUnavailable"
+            : "ForegroundRunOwnerLost",
+          message: active.input.configuration.background
+            ? "The interrupted background response has no persisted response ID"
+            : "The foreground response lost its owning service process",
+        },
+      );
     }
   }
 
@@ -134,14 +125,14 @@ export class SessionService {
   ): Promise<AsyncIterable<NormalizedEvent>> {
     return this.#ownedStream(sessionId, async (signal) => {
       let snapshot = await this.#store.inspectSession(sessionId);
+      const turns = resolveTurns(snapshot.records);
       if (
         options.parentTurnId != null &&
-        !snapshot.records.some(
-          (record) =>
-            record.kind === "turn.input" && record.turnId === options.parentTurnId,
-        )
+        !turns.some((turn) => turn.input.turnId === options.parentTurnId)
       ) {
-        throw new SessionCommandConflictError(`Unknown turn ${options.parentTurnId}`);
+        throw new SessionCommandConflictError(
+          `Unknown turn ${options.parentTurnId}`,
+        );
       }
       if (snapshot.metadata.activeTurnId !== undefined) {
         if (options.parentTurnId !== snapshot.metadata.activeTurnId) {
@@ -150,7 +141,10 @@ export class SessionService {
           );
         }
         await this.#supersedeActiveTurn(
-          snapshot, snapshot.metadata.activeTurnId, "continuation",
+          snapshot,
+          turns,
+          snapshot.metadata.activeTurnId,
+          "continuation",
         );
         snapshot = await this.#store.inspectSession(sessionId);
       }
@@ -196,9 +190,8 @@ export class SessionService {
           `Session ${sourceSessionId} has an active turn and cannot fork`,
         );
       }
-      const source = resolveTurns(snapshot.records).find(
-        (turn) => turn.input.turnId === sourceTurnId,
-      );
+      const turns = resolveTurns(snapshot.records);
+      const source = turns.find((turn) => turn.input.turnId === sourceTurnId);
       if (source === undefined) {
         throw new SessionCommandConflictError(`Unknown turn ${sourceTurnId}`);
       }
@@ -209,9 +202,7 @@ export class SessionService {
       }
 
       const pathTurnIds = new Set(
-        buildTurnPath(snapshot.records, sourceTurnId).map(
-          (turn) => turn.input.turnId,
-        ),
+        turnPathFromTurns(turns, sourceTurnId).map((turn) => turn.input.turnId),
       );
       const history = snapshot.records.filter(
         (record): record is HistoricalJournalRecord =>
@@ -222,10 +213,7 @@ export class SessionService {
       await this.#store.createSessionFromHistory(
         sessionId,
         history,
-        {
-          sourceSessionId,
-          sourceTurnId,
-        },
+        { sourceSessionId, sourceTurnId },
         binding,
       );
     } finally {
@@ -261,9 +249,8 @@ export class SessionService {
   ): Promise<AsyncIterable<NormalizedEvent>> {
     return this.#ownedStream(sessionId, async (signal) => {
       let snapshot = await this.#store.inspectSession(sessionId);
-      const source = resolveTurns(snapshot.records).find(
-        (turn) => turn.input.turnId === sourceTurnId,
-      );
+      const turns = resolveTurns(snapshot.records);
+      const source = turns.find((turn) => turn.input.turnId === sourceTurnId);
       if (source === undefined) {
         throw new SessionCommandConflictError(`Unknown turn ${sourceTurnId}`);
       }
@@ -273,7 +260,12 @@ export class SessionService {
             `Session ${sessionId} has a different active turn`,
           );
         }
-        await this.#supersedeActiveTurn(snapshot, snapshot.metadata.activeTurnId, kind);
+        await this.#supersedeActiveTurn(
+          snapshot,
+          turns,
+          snapshot.metadata.activeTurnId,
+          kind,
+        );
         snapshot = await this.#store.inspectSession(sessionId);
       }
 
@@ -297,21 +289,22 @@ export class SessionService {
     signal: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
     const snapshot = await this.#store.inspectSession(sessionId);
+    const activeTurnId = snapshot.metadata.activeTurnId;
     try {
       const backend = this.#resolveBackend(snapshot.metadata.binding);
-      if (!backend.attach)
+      if (!backend.attach) {
         throw new SessionCommandConflictError(
           "This backend does not support attach",
         );
+      }
       yield* backend.attach(snapshot, signal);
     } catch (error) {
       if (error instanceof RunInterruptedError) throw error;
-      const activeTurnId = (await this.#store.loadMetadata(sessionId)).activeTurnId;
       if (activeTurnId !== undefined) {
-        await this.#store.failTurn(sessionId, activeTurnId, {
+        await this.#store.failTurnIfActive(sessionId, activeTurnId, {
           name: "RemoteResponseError",
           message: "The remote response cannot be attached",
-          cause: errorRecord(error),
+          cause: toErrorRecord(error),
         });
       }
       throw error;
@@ -327,7 +320,7 @@ export class SessionService {
         return {
           kind: "terminal",
           sourceType: "local.abort",
-          sequenceNumber: snapshot.metadata.lastEventIndex,
+          eventIndex: snapshot.metadata.lastEventIndex,
           status: "cancelled",
         };
       }
@@ -344,51 +337,38 @@ export class SessionService {
       return terminal;
     } catch (error) {
       if (error instanceof RunInterruptedError) throw error;
-      await this.#failStoppedTurn(snapshot, activeTurnId, error);
+      await this.#store.failTurnIfActive(sessionId, activeTurnId, {
+        name: "TurnStoppedByUser",
+        message: "The active response was stopped by the user",
+        cause: toErrorRecord(error),
+      });
       this.#registry.abort(sessionId);
       return {
         kind: "terminal",
         sourceType: "user.stop",
-        sequenceNumber: snapshot.metadata.lastSequenceNumber,
+        eventIndex: snapshot.metadata.lastEventIndex,
         status: "failed",
       };
     }
   }
 
-  async #failStoppedTurn(
-    snapshot: StoredSessionSnapshot,
-    activeTurnId: string,
-    cause?: unknown,
-  ): Promise<void> {
-    const current = await this.#store.loadMetadata(snapshot.metadata.sessionId);
-    if (current.activeTurnId !== activeTurnId) {
-      return;
-    }
-    await this.#store.failTurn(snapshot.metadata.sessionId, activeTurnId, {
-      name: "TurnStoppedByUser",
-      message: "The active response was stopped by the user",
-      ...(cause === undefined ? {} : { cause: errorRecord(cause) }),
-    });
-  }
-
   async #supersedeActiveTurn(
     snapshot: StoredSessionSnapshot,
+    turns: readonly ResolvedTurn[],
     activeTurnId: string,
     reason: "continuation" | "edit" | "retry",
   ): Promise<void> {
-    const active = resolveTurns(snapshot.records).find(
-      (turn) => turn.input.turnId === activeTurnId,
-    )!;
-    if (
-      active.input.configuration.background &&
-      snapshot.metadata.responseId !== undefined
-    ) {
-      await this.#resolveBackend(snapshot.metadata.binding).cancel(
-        snapshot,
-      );
+    const disposition = classifyActiveTurn(snapshot.metadata, turns);
+    if (disposition === "attachable") {
+      await this.#resolveBackend(snapshot.metadata.binding).cancel(snapshot);
       return;
     }
-    await this.#store.failTurn(snapshot.metadata.sessionId, activeTurnId, {
+    if (disposition === "unknown_continuation") {
+      throw new SessionCommandConflictError(
+        "The unfinished continuation has an unknown remote outcome; stop it locally before retrying",
+      );
+    }
+    await this.#store.failTurnIfActive(snapshot.metadata.sessionId, activeTurnId, {
       name: "TurnSuperseded",
       message: `The unfinished response was superseded by user ${reason}`,
     });

@@ -6,10 +6,10 @@ import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
-import type {
-  JsonObject,
-  JsonValue,
-  OpenAINativeItem,
+import {
+  isJsonObject,
+  toErrorRecord,
+  type NativeItem,
 } from "@mas-chat/protocol";
 import {
   loadConfig,
@@ -45,22 +45,15 @@ function selectedVariants(): readonly (typeof VARIANTS)[number][] {
   return selected;
 }
 
-function objectValue(value: JsonValue | undefined): JsonObject | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value
-    : undefined;
-}
-
-function assistantText(items: OpenAINativeItem[]): string {
+function assistantText(items: NativeItem[]): string {
   const fragments: string[] = [];
   for (const item of items) {
     if (item.type !== "message" || !Array.isArray(item.content)) {
       continue;
     }
     for (const part of item.content) {
-      const content = objectValue(part);
-      if (content?.type === "output_text" && typeof content.text === "string") {
-        fragments.push(content.text);
+      if (isJsonObject(part) && part.type === "output_text" && typeof part.text === "string") {
+        fragments.push(part.text);
       }
     }
   }
@@ -71,19 +64,6 @@ function promptHash(instructions: string | null): string | null {
   return instructions === null
     ? null
     : createHash("sha256").update(instructions).digest("hex");
-}
-
-function safeError(error: unknown): JsonObject {
-  if (!(error instanceof Error)) {
-    return { name: "UnknownError", message: String(error) };
-  }
-  const extended = error as Error & { code?: unknown; status?: unknown };
-  return {
-    name: error.name,
-    message: error.message,
-    ...(typeof extended.status === "number" ? { status: extended.status } : {}),
-    ...(typeof extended.code === "string" ? { code: extended.code } : {}),
-  };
 }
 
 async function main(): Promise<void> {
@@ -114,7 +94,10 @@ async function main(): Promise<void> {
     })}\n`,
   );
 
-  const releaseLease = await acquireDataDirectoryLease(app.dataDirectory);
+  const releaseLease = await acquireDataDirectoryLease(
+    app.dataDirectory,
+    () => store.ensureFormat(),
+  );
   try {
     for (const variant of selectedVariants()) {
       const service = new SessionService(
@@ -153,8 +136,10 @@ async function main(): Promise<void> {
         const items = output?.kind === "turn.output" ? output.items : [];
         const response =
           output?.kind === "turn.output" ? output.response : undefined;
-        const usage = objectValue(response?.usage);
-        const outputTokenDetails = objectValue(usage?.output_tokens_details);
+        const usage = isJsonObject(response?.usage) ? response.usage : undefined;
+        const outputTokenDetails = isJsonObject(usage?.output_tokens_details)
+          ? usage.output_tokens_details
+          : undefined;
         const executionModes = records
           .filter((record) => record.kind === "turn.input")
           .map((record) =>
@@ -187,7 +172,7 @@ async function main(): Promise<void> {
             stage: "variant.failure",
             variant: variant.id,
             sessionId,
-            error: safeError(error),
+            error: toErrorRecord(error),
           })}\n`,
         );
       }
@@ -203,7 +188,7 @@ async function main(): Promise<void> {
 
 main().catch((error: unknown) => {
   process.stdout.write(
-    `${JSON.stringify({ stage: "failure", error: safeError(error) })}\n`,
+    `${JSON.stringify({ stage: "failure", error: toErrorRecord(error) })}\n`,
   );
   process.exitCode = 1;
 });

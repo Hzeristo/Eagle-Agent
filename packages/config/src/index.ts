@@ -3,7 +3,6 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import {
   DEFAULT_DATA_DIRECTORY,
-  DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
   DEFAULT_DEVELOPER_PROMPT,
   DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
   type BackendProvider,
@@ -11,7 +10,10 @@ import {
   type SessionBinding,
 } from "@mas-chat/protocol";
 
+export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
 export type ApiKeySource = ".env" | "environment" | "missing";
+
 interface ConnectionConfig {
   readonly apiKey?: string;
   readonly apiKeySource: ApiKeySource;
@@ -19,6 +21,7 @@ interface ConnectionConfig {
   readonly model: string;
   readonly webSearch: boolean;
 }
+
 export interface OpenAIConfig extends ConnectionConfig {
   readonly provider: "openai";
   readonly api: "responses";
@@ -34,11 +37,11 @@ export interface OpenAIConfig extends ConnectionConfig {
   readonly reasoningSummary: "auto" | "concise" | "detailed";
   readonly textVerbosity: "low" | "medium" | "high";
 }
+
 export interface GeminiConfig extends ConnectionConfig {
   readonly localWebTools?: Readonly<{ directory: string }>;
   readonly provider: "gemini";
   readonly api: "interactions";
-  readonly apiVersion: "v1beta";
   readonly thinkingLevel: "low" | "medium" | "high";
   readonly thinkingSummaries: "auto" | "none";
   readonly maxOutputTokens: number;
@@ -46,7 +49,9 @@ export interface GeminiConfig extends ConnectionConfig {
   readonly codeExecution: boolean;
   readonly urlContext: boolean;
 }
+
 export type ProviderConfig = OpenAIConfig | GeminiConfig;
+
 export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
@@ -56,17 +61,20 @@ export interface AppConfig {
   readonly envFileLoaded: boolean;
   readonly envFilePath: string;
 }
+
 export interface LoadConfigOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   envFileName?: string;
 }
+
 export class ConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ConfigError";
   }
 }
+
 function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(
     Object.entries(env).filter(
@@ -74,6 +82,7 @@ function definedEnvironment(env: NodeJS.ProcessEnv): Record<string, string> {
     ),
   );
 }
+
 function stringValue(
   values: Record<string, string>,
   name: string,
@@ -83,6 +92,7 @@ function stringValue(
   if (!value) throw new ConfigError(`${name} must not be empty`);
   return value;
 }
+
 function enumValue<const T extends readonly string[]>(
   values: Record<string, string>,
   name: string,
@@ -90,10 +100,12 @@ function enumValue<const T extends readonly string[]>(
   fallback: T[number],
 ): T[number] {
   const value = values[name]?.trim().toLowerCase() ?? fallback;
-  if (!allowed.includes(value))
+  if (!allowed.includes(value)) {
     throw new ConfigError(`${name} must be one of: ${allowed.join(", ")}`);
+  }
   return value;
 }
+
 function booleanValue(
   values: Record<string, string>,
   name: string,
@@ -105,6 +117,7 @@ function booleanValue(
   if (["0", "false", "no", "off"].includes(value)) return false;
   throw new ConfigError(`${name} must be true/false, yes/no, on/off, or 1/0`);
 }
+
 function integerValue(
   values: Record<string, string>,
   name: string,
@@ -112,10 +125,12 @@ function integerValue(
   max: number,
 ): number {
   const value = Number(values[name] ?? fallback);
-  if (!Number.isSafeInteger(value) || value < 1 || value > max)
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
     throw new ConfigError(`${name} must be an integer from 1 to ${max}`);
+  }
   return value;
 }
+
 function baseUrlValue(
   values: Record<string, string>,
   name: string,
@@ -128,21 +143,26 @@ function baseUrlValue(
   } catch {
     throw new ConfigError(`${name} must be an absolute URL`);
   }
-  if (!["http:", "https:"].includes(url.protocol))
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new ConfigError(`${name} must use http or https`);
-  if (url.username || url.password || url.search || url.hash)
+  }
+  if (url.username || url.password || url.search || url.hash) {
     throw new ConfigError(
       `${name} must not contain credentials, a query, or a fragment`,
     );
+  }
   return value.replace(/\/+$/, "");
 }
-export function parseBackend(value: string): BackendProvider {
-  if (value !== "openai" && value !== "gemini")
+
+export function parseBackend(value: unknown): BackendProvider {
+  if (value !== "openai" && value !== "gemini") {
     throw new ConfigError(
       "Backend must be explicitly selected as openai or gemini",
     );
+  }
   return value;
 }
+
 function credentials(
   values: Record<string, string>,
   dotEnv: Record<string, string>,
@@ -151,12 +171,13 @@ function credentials(
   const name = `${provider.toUpperCase()}_API_KEY`;
   const apiKey = values[name]?.trim();
   if (!apiKey) return { apiKeySource: "missing" as const };
-  const apiKeySource: ApiKeySource =
-    Object.hasOwn(dotEnv, name) ? ".env" : "environment";
+  const apiKeySource: ApiKeySource = Object.hasOwn(dotEnv, name)
+    ? ".env"
+    : "environment";
   return { apiKey, apiKeySource };
 }
 
-/** Read once, validate both peers, and return an readonly application configuration. */
+/** Read once, validate both peers, and return a readonly application configuration. */
 export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const envFilePath = path.resolve(cwd, options.envFileName ?? ".env");
@@ -173,7 +194,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ...definedEnvironment(options.env ?? process.env),
     ...dotEnv,
   };
-  const dataDirectory = path.resolve(cwd, stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY));
+  const dataDirectory = path.resolve(
+    cwd,
+    stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY),
+  );
   const selected = values.MAS_CHAT_BACKEND?.trim();
   const selectedBackend = selected ? parseBackend(selected) : undefined;
   const openai: OpenAIConfig = {
@@ -215,10 +239,14 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   };
   const gemini: GeminiConfig = {
     ...(booleanValue(values, "GEMINI_LOCAL_WEB_TOOLS", false)
-      ? { localWebTools: { directory: path.join(dataDirectory, "web-documents") } } : {}),
+      ? {
+          localWebTools: {
+            directory: path.join(dataDirectory, "web-documents"),
+          },
+        }
+      : {}),
     provider: "gemini",
     api: "interactions",
-    apiVersion: "v1beta",
     ...credentials(values, dotEnv, "gemini"),
     baseURL: baseUrlValue(
       values,
@@ -267,22 +295,26 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     envFilePath,
   };
 }
+
 /** Consume the readiness computed by loadConfig; never validate the key again. */
 export function requireApiKey(config: ProviderConfig): string {
-  if (config.apiKeySource === "missing")
+  if (config.apiKeySource === "missing") {
     throw new ConfigError(
       `${config.provider.toUpperCase()}_API_KEY is not configured`,
     );
+  }
   return config.apiKey!;
 }
+
 export function sessionBinding(
   config: AppConfig,
   provider: BackendProvider | undefined = config.selectedBackend,
 ): SessionBinding {
-  if (provider === undefined)
+  if (provider === undefined) {
     throw new ConfigError(
       "Select openai or gemini explicitly with --backend, the session API, or MAS_CHAT_BACKEND",
     );
+  }
   const profile = config.providers[provider];
   return {
     provider: profile.provider,
@@ -290,15 +322,17 @@ export function sessionBinding(
     model: profile.model,
   } as SessionBinding;
 }
+
 export function conversationPolicy(config: AppConfig): BackendRunPolicy {
   return {
     developerPrompt: config.developerPrompt,
     sessionFollowingInstruction: config.sessionFollowingInstruction,
   };
 }
+
 export function publicConfig(config: AppConfig) {
   const redact = <T extends ProviderConfig>(profile: T) => {
-    const { apiKey, ...safe } = profile;
+    const { apiKey: _secret, ...safe } = profile;
     return { ...safe, apiKeyConfigured: profile.apiKeySource !== "missing" };
   };
   return {

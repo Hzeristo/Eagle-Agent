@@ -172,10 +172,10 @@ describe("response event reducer", () => {
     expect(result.normalized).toContainEqual(
       expect.objectContaining({
         kind: "terminal",
-        sequenceNumber: 1,
         status: "failed",
       }),
     );
+    expect(result.normalized.at(-1)?.sequenceNumber).toBeUndefined();
   });
 
   it("preserves a failed hosted-tool item separately from run failure", () => {

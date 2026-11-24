@@ -1,6 +1,11 @@
-import type { JsonObject } from "@mas-chat/protocol";
+import { isJsonObject, type JsonObject } from "@mas-chat/protocol";
 
-export type GeminiFailureStage = "request" | "stream" | "task" | "persist" | "tool";
+export type GeminiFailureStage =
+  | "request"
+  | "stream"
+  | "task"
+  | "persist"
+  | "tool";
 
 export class GeminiProtocolError extends Error {
   constructor(message: string) {
@@ -16,13 +21,11 @@ export class GeminiIdleTimeoutError extends Error {
   }
 }
 
-function object(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
+function asRecord(value: unknown): Record<string, unknown> {
+  return isJsonObject(value) ? value : {};
 }
 
-const codes = new Set([
+const KNOWN_CODES = new Set([
   "INVALID_ARGUMENT",
   "FAILED_PRECONDITION",
   "OUT_OF_RANGE",
@@ -48,33 +51,59 @@ const codes = new Set([
   "UND_ERR_SOCKET",
 ]);
 
+const CODE_ALIASES: Record<string, string> = {
+  INVALID_REQUEST: "INVALID_ARGUMENT",
+  INTERNAL_ERROR: "INTERNAL",
+  UNAUTHORIZED: "UNAUTHENTICATED",
+  FORBIDDEN: "PERMISSION_DENIED",
+  TOO_MANY_REQUESTS: "RESOURCE_EXHAUSTED",
+  RATE_LIMIT_EXCEEDED: "RESOURCE_EXHAUSTED",
+  SERVICE_UNAVAILABLE: "UNAVAILABLE",
+  TIMEOUT: "DEADLINE_EXCEEDED",
+};
+
+function normalizeCode(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const upper = value.trim().toUpperCase();
+  const mapped = CODE_ALIASES[upper] ?? upper;
+  return KNOWN_CODES.has(mapped) ? mapped : undefined;
+}
+
 /** Extract only known codes; provider messages can echo credentials and payloads. */
 function providerFields(error: unknown): { status?: number; code?: string } {
-  const root = object(error);
-  let body = object(root.error);
-  if (object(body.error).status !== undefined) body = object(body.error);
+  const root = asRecord(error);
+  let body = asRecord(root.error);
+  if (asRecord(body.error).status !== undefined) body = asRecord(body.error);
   if (
     !Object.keys(body).length &&
     typeof root.body === "string" &&
     root.body.length <= 65536
   ) {
     try {
-      const parsed = object(JSON.parse(root.body));
-      body = object(parsed.error);
-      if (!Object.keys(body).length) body = parsed;
+      const rawBody = root.body.trim().startsWith("{")
+        ? root.body
+        : root.body
+            .split(/\r?\n/)
+            .find((line) => line.startsWith("data: "))
+            ?.slice(6);
+      if (rawBody) {
+        const parsed = asRecord(JSON.parse(rawBody));
+        body = asRecord(parsed.error);
+        if (!Object.keys(body).length) body = parsed;
+      }
     } catch {
       /* Provider returned a non-JSON body. */
     }
   }
   if (!Object.keys(body).length && typeof root.message === "string") {
     try {
-      body = object(object(JSON.parse(root.message)).error);
+      body = asRecord(asRecord(JSON.parse(root.message)).error);
     } catch {
       /* Not JSON. */
     }
   }
   if (!Object.keys(body).length) body = root;
-  const cause = object(root.cause);
+  const cause = asRecord(root.cause);
   const status = [root.status, root.statusCode, body.code].find(
     (value) =>
       typeof value === "number" &&
@@ -82,9 +111,17 @@ function providerFields(error: unknown): { status?: number; code?: string } {
       value >= 100 &&
       value <= 599,
   ) as number | undefined;
-  const code = [root.code, root.status, body.code, body.status, cause.code].find(
-    (value) => typeof value === "string" && codes.has(value),
-  ) as string | undefined;
+  let code: string | undefined;
+  for (const candidate of [
+    root.code,
+    root.status,
+    body.code,
+    body.status,
+    cause.code,
+  ]) {
+    code = normalizeCode(candidate);
+    if (code) break;
+  }
   return {
     ...(status === undefined ? {} : { status }),
     ...(code ? { code } : {}),
@@ -93,6 +130,7 @@ function providerFields(error: unknown): { status?: number; code?: string } {
 
 export class GeminiProviderError extends Error {
   readonly fields: { status?: number; code?: string };
+
   constructor(error: unknown) {
     super("Gemini returned an error event");
     this.name = "GeminiProviderError";
@@ -111,7 +149,7 @@ export function geminiFailure(
   error: unknown,
   stage: GeminiFailureStage,
 ): JsonObject {
-  if (error instanceof GeminiRunError) return structuredClone(error.diagnostic);
+  if (error instanceof GeminiRunError) return error.diagnostic;
   const fields =
     error instanceof GeminiProviderError ? error.fields : providerFields(error);
   let category = "provider";
@@ -127,11 +165,12 @@ export function geminiFailure(
     description = "Could not persist the Gemini turn";
   } else if (fields.status === 401 || fields.code === "UNAUTHENTICATED") {
     category = "authentication";
-    description = stage === "request"
-      ? "Gemini request authentication failed"
-      : stage === "task"
-        ? "Gemini task failed authentication after it was accepted; this does not establish an invalid API key"
-        : "Gemini authentication failed while reading an existing task; this does not establish an invalid API key";
+    description =
+      stage === "request"
+        ? "Gemini request authentication failed"
+        : stage === "task"
+          ? "Gemini task failed authentication after it was accepted; this does not establish an invalid API key"
+          : "Gemini authentication failed while reading an existing task; this does not establish an invalid API key";
   } else if (fields.status === 403 || fields.code === "PERMISSION_DENIED") {
     category = "permission";
     description = "Gemini project or model access was denied";
@@ -144,7 +183,11 @@ export function geminiFailure(
   } else if (fields.status === 400 || fields.code === "INVALID_ARGUMENT") {
     category = "request";
     description = "Gemini rejected the request parameters";
-  } else if (!fields.status && !(error instanceof GeminiProviderError) && stage !== "task") {
+  } else if (
+    !fields.status &&
+    !(error instanceof GeminiProviderError) &&
+    stage !== "task"
+  ) {
     category = "network";
     description = "Gemini connection failed";
   }
@@ -164,14 +207,19 @@ export function geminiFailure(
 }
 
 /** Native task errors are distinct from HTTP authentication of create/get. */
-export function geminiTaskFailure(response: JsonObject, taskId?: string): JsonObject | undefined {
+export function geminiTaskFailure(
+  response: JsonObject,
+  taskId?: string,
+): JsonObject | undefined {
   if (response.status !== "failed") return undefined;
   const errors = Array.isArray(response.errors) ? response.errors : [];
-  const error = errors.find((entry) => typeof entry === "object" && entry !== null);
+  const error = errors.find(isJsonObject);
   const diagnostic = geminiFailure(new GeminiProviderError(error ?? {}), "task");
   const code = String(diagnostic.code ?? "");
-  return { ...diagnostic,
-    source: "remote_task", taskAccepted: true,
+  return {
+    ...diagnostic,
+    source: "remote_task",
+    taskAccepted: true,
     ...(taskId ? { taskId } : {}),
     ...(code === "UNAUTHENTICATED" ? { credentialValidity: "unknown" } : {}),
     remoteStatus: "failed",

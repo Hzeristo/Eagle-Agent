@@ -80,6 +80,44 @@ describe("safe Gemini diagnostics", () => {
     );
   });
 
+  it("normalizes lowercase Interactions SSE error aliases and SSE-framed HTTP bodies without leaking text", () => {
+    for (const [wireCode, expectedCode, expectedCategory] of [
+      ["invalid_request", "INVALID_ARGUMENT", "request"],
+      ["internal_error", "INTERNAL", "provider"],
+      ["too_many_requests", "RESOURCE_EXHAUSTED", "rate_limit"],
+      ["unauthorized", "UNAUTHENTICATED", "authentication"],
+      ["forbidden", "PERMISSION_DENIED", "permission"],
+      ["not_found", "NOT_FOUND", "model_or_endpoint"],
+    ] as const) {
+      const diagnostic = geminiFailure(
+        new GeminiProviderError({
+          code: wireCode,
+          message: "secret-upstream-detail",
+        }),
+        "stream",
+      );
+      expect(diagnostic).toMatchObject({
+        code: expectedCode,
+        category: expectedCategory,
+        stage: "stream",
+      });
+      expect(JSON.stringify(diagnostic)).not.toContain("secret-upstream-detail");
+    }
+
+    const sseHttpError = Object.assign(new Error("400 API error"), {
+      status: 400,
+      body: 'event: error\ndata: {"error":{"message":"secret-body-detail","code":"invalid_request"},"event_type":"error"}\n\n',
+    });
+    const diagnostic = geminiFailure(sseHttpError, "request");
+    expect(diagnostic).toMatchObject({
+      status: 400,
+      code: "INVALID_ARGUMENT",
+      category: "request",
+      stage: "request",
+    });
+    expect(JSON.stringify(diagnostic)).not.toContain("secret-body-detail");
+  });
+
   it("does not expose arbitrary values disguised as error codes", () => {
     const diagnostic = geminiFailure(
       { code: "UPPERCASESECRET", message: "other-secret" },
@@ -87,5 +125,11 @@ describe("safe Gemini diagnostics", () => {
     );
     expect(diagnostic.code).toBeUndefined();
     expect(JSON.stringify(diagnostic)).not.toContain("SECRET");
+    const lowerDiagnostic = geminiFailure(
+      { code: "secret_custom_code", message: "other-secret" },
+      "stream",
+    );
+    expect(lowerDiagnostic.code).toBeUndefined();
+    expect(JSON.stringify(lowerDiagnostic)).not.toContain("secret_custom_code");
   });
 });

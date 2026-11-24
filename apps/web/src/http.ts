@@ -2,21 +2,33 @@ import { readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 
-import type { NormalizedEvent } from "@mas-chat/protocol";
+import {
+  SessionCommandConflictError,
+  SessionRunOwnedError,
+} from "@mas-chat/application";
+import { ConfigError } from "@mas-chat/config";
+import {
+  isJsonObject,
+  RunInterruptedError,
+  toErrorRecord,
+  type NormalizedEvent,
+} from "@mas-chat/protocol";
+import { InvalidSessionIdError, SessionStateError } from "@mas-chat/storage";
 
 const MAX_BODY_BYTES = 64 * 1024;
 
-export function safeError(error: unknown): Record<string, unknown> {
-  if (!(error instanceof Error)) {
-    return { name: "UnknownError", message: String(error) };
+export class BadRequestError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "BadRequestError";
   }
-  const details = error as Error & { code?: unknown; status?: unknown };
-  return {
-    name: error.name,
-    message: error.message,
-    ...(typeof details.code === "string" ? { code: details.code } : {}),
-    ...(typeof details.status === "number" ? { status: details.status } : {}),
-  };
+}
+
+export class NotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NotFoundError";
+  }
 }
 
 function jsonHeaders(contentType = "application/json; charset=utf-8") {
@@ -40,7 +52,7 @@ export function sendError(
   statusCode: number,
   error: unknown,
 ): void {
-  sendJson(response, statusCode, { error: safeError(error) });
+  sendJson(response, statusCode, { error: toErrorRecord(error) });
 }
 
 export async function readBody(
@@ -48,7 +60,7 @@ export async function readBody(
 ): Promise<unknown> {
   const declaredLength = Number(request.headers["content-length"] ?? 0);
   if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
-    throw new Error("Request body is too large");
+    throw new BadRequestError("Request body is too large");
   }
 
   const chunks: Buffer[] = [];
@@ -57,7 +69,7 @@ export async function readBody(
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
     if (size > MAX_BODY_BYTES) {
-      throw new Error("Request body is too large");
+      throw new BadRequestError("Request body is too large");
     }
     chunks.push(buffer);
   }
@@ -69,7 +81,9 @@ export async function readBody(
   try {
     return JSON.parse(text) as unknown;
   } catch (error) {
-    throw new Error("Request body must be valid JSON", { cause: error });
+    throw new BadRequestError("Request body must be valid JSON", {
+      cause: error,
+    });
   }
 }
 
@@ -92,7 +106,6 @@ export async function streamEvents(
   headers: Record<string, string> = {},
 ): Promise<void> {
   let connected = true;
-  let lastSequenceNumber = 0;
   response.on("close", () => {
     connected = false;
   });
@@ -103,9 +116,6 @@ export async function streamEvents(
     for await (const event of events) {
       if (connected && !response.destroyed) {
         writeSse(response, event);
-        if (Number.isSafeInteger(event.sequenceNumber) && event.sequenceNumber >= 0) {
-          lastSequenceNumber = Math.max(lastSequenceNumber, event.sequenceNumber);
-        }
       }
     }
   } catch (error) {
@@ -113,8 +123,7 @@ export async function streamEvents(
       writeSse(response, {
         kind: "error",
         sourceType: "server.error",
-        sequenceNumber: lastSequenceNumber,
-        error: safeError(error),
+        error: toErrorRecord(error),
       });
     }
   } finally {
@@ -125,19 +134,23 @@ export async function streamEvents(
 }
 
 export function statusForError(error: unknown): number {
-  const message = error instanceof Error ? error.message : String(error);
-  if (/not found|no such file|invalid session|unknown (?:visible )?turn/i.test(message)) {
+  if (error instanceof BadRequestError || error instanceof ConfigError) {
+    return 400;
+  }
+  if (
+    error instanceof NotFoundError ||
+    error instanceof InvalidSessionIdError ||
+    (isJsonObject(error) && error.code === "ENOENT")
+  ) {
     return 404;
   }
   if (
-    /already has (?:an? )?(?:active|run owned)|different active|no resumable|no cancellable|still running|cannot fork/i.test(
-      message,
-    )
+    error instanceof SessionRunOwnedError ||
+    error instanceof SessionCommandConflictError ||
+    error instanceof SessionStateError ||
+    error instanceof RunInterruptedError
   ) {
     return 409;
-  }
-  if (/request body|prompt|parentTurnId|too large|backend|select openai or gemini/i.test(message)) {
-    return 400;
   }
   return 500;
 }
@@ -168,7 +181,7 @@ export async function serveStatic(
   const filePath = path.resolve(publicDirectory, decodeURIComponent(relative));
   const root = `${path.resolve(publicDirectory)}${path.sep}`;
   if (!filePath.startsWith(root)) {
-    sendError(response, 400, new Error("Invalid asset path"));
+    sendError(response, 400, new BadRequestError("Invalid asset path"));
     return;
   }
 
@@ -182,6 +195,6 @@ export async function serveStatic(
     });
     response.end(body);
   } catch {
-    sendError(response, 404, new Error("Asset not found"));
+    sendError(response, 404, new NotFoundError("Asset not found"));
   }
 }

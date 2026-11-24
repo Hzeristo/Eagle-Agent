@@ -74,14 +74,14 @@ describe("session journal", () => {
     const store = new SessionStore(original.rootDirectory);
     const initial = await store.inspectSession("once");
     await store.readJournal("once");
-    await store.loadMetadata("once");
+    await store.getMetadata("once");
     await store.listSessionSnapshots();
     await store.beginTurn("once", "turn", [{ role: "user", content: "Hello" }], configuration);
     await recordOpenAIEvent(store, "once", "turn", "response", {
       type: "response.completed", sequence_number: 0,
       response: { id: "response", status: "completed", output: [] },
     });
-    await store.recordTurnOutput("once", "turn", "response", "completed", []);
+    await store.recordTurnOutput("once", "turn", { responseId: "response", status: "completed", items: [] });
     const final = await store.inspectSession("once");
     expect(parse).toHaveBeenCalledTimes(1);
     expect(initial.records).toHaveLength(1);
@@ -101,10 +101,14 @@ describe("session journal", () => {
     await expect(store.recordEvent("session", "old", "response", {}, {
       status: "completed", sequenceNumber: 1,
     })).rejects.toThrow("not active");
-    await expect(store.recordTurnOutput("session", "old", "response", "completed", []))
+    await expect(store.recordTurnOutput("session", "old", { responseId: "response", status: "completed", items: [] }))
       .rejects.toThrow("not active");
+    expect(await store.failTurnIfActive("session", "old", { name: "Stale", message: "stale" }))
+      .toBeUndefined();
+    expect(await store.abortTurnIfActive("session", "old", { name: "Stale", message: "stale" }))
+      .toBeUndefined();
     expect(await store.readJournal("session")).toBe(before);
-    expect((await store.loadMetadata("session")).activeTurnId).toBe("new");
+    expect((await store.getMetadata("session")).activeTurnId).toBe("new");
   });
 
   it("rejects broken record references at the disk boundary", async () => {
@@ -148,7 +152,12 @@ describe("session journal", () => {
     });
   });
 
-  it("lists sessions in most recently updated order", async () => {
+  it("lists sessions in most recently updated order without creating missing directories", async () => {
+    const empty = await temporaryStore();
+    expect(await empty.listSessionSnapshots()).toEqual([]);
+    await expect(stat(empty.sessionsDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(empty.archivedDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+
     const store = await temporaryStore();
     await store.createSession(
       "older",
@@ -173,7 +182,7 @@ describe("session journal", () => {
     });
   });
 
-  it("inspects journal-derived state without repairing metadata", async () => {
+  it("inspects and reads journal-derived state without repairing metadata", async () => {
     const store = await temporaryStore();
     await store.createSession("session-read", {
       provider: "openai",
@@ -189,9 +198,11 @@ describe("session journal", () => {
     await writeFile(metadataPath, staleText, "utf8");
 
     const snapshot = await store.inspectSession("session-read");
+    const metadata = await store.getMetadata("session-read");
     const listed = await store.listSessionSnapshots();
 
     expect(snapshot.metadata.status).toBe("idle");
+    expect(metadata.status).toBe("idle");
     expect(listed[0]?.metadata.status).toBe("idle");
     expect(await readFile(metadataPath, "utf8")).toBe(staleText);
   });
@@ -243,11 +254,13 @@ describe("session journal", () => {
       sequence_number: 5,
       response: { id: "resp-1", status: "completed", output: [] },
     });
-    await store.recordTurnOutput("session-1", "turn-1", "resp-1", "completed", [
-      { id: "msg", type: "message", role: "assistant", content: [] },
-    ]);
+    await store.recordTurnOutput("session-1", "turn-1", {
+      responseId: "resp-1",
+      status: "completed",
+      items: [{ id: "msg", type: "message", role: "assistant", content: [] }],
+    });
 
-    const metadata = await store.loadMetadata("session-1");
+    const metadata = await store.getMetadata("session-1");
     expect(metadata).toMatchObject({
       status: "completed",
       responseId: "resp-1",
@@ -303,13 +316,13 @@ describe("session journal", () => {
       lastSequenceNumber: -1,
       status: "queued",
     });
-    expect(await store.readJournal("session-1")).toContainEqual(
-      expect.objectContaining({
-        kind: "response.event",
-        sequenceNumber: 0,
-        unsequenced: true,
-      }),
-    );
+    const eventRecord = (await store.readJournal("session-1")).find(
+      (record) => record.kind === "response.event",
+    )!;
+    expect(eventRecord.kind).toBe("response.event");
+    if (eventRecord.kind === "response.event") {
+      expect(eventRecord.sequenceNumber).toBeUndefined();
+    }
   });
 
   it("preserves sequence zero after rebuilding an unsequenced bootstrap", async () => {
@@ -334,7 +347,7 @@ describe("session journal", () => {
     expect(
       (await reopened.inspectSession("session-1")).metadata.lastSequenceNumber,
     ).toBe(-1);
-    expect((await reopened.loadMetadata("session-1")).lastSequenceNumber).toBe(
+    expect((await reopened.getMetadata("session-1")).lastSequenceNumber).toBe(
       -1,
     );
 
@@ -347,7 +360,7 @@ describe("session journal", () => {
       delta: "Hello",
     };
     await recordOpenAIEvent(reopened, "session-1", "turn-1", "resp-1", event);
-    expect((await reopened.loadMetadata("session-1")).lastSequenceNumber).toBe(
+    expect((await reopened.getMetadata("session-1")).lastSequenceNumber).toBe(
       0,
     );
     const persisted = (await reopened.readJournal("session-1")).filter(
@@ -359,7 +372,7 @@ describe("session journal", () => {
     ]);
   });
 
-  it("uses the acknowledged cursor for an unsequenced terminal event", async () => {
+  it("keeps the acknowledged cursor for an unsequenced terminal event", async () => {
     const store = await temporaryStore();
     await store.createSession("session-1", {
       provider: "openai",
@@ -390,13 +403,10 @@ describe("session journal", () => {
     );
 
     expect(result.lastSequenceNumber).toBe(0);
-    expect(await store.readJournal("session-1")).toContainEqual(
-      expect.objectContaining({
-        kind: "response.event",
-        sequenceNumber: 0,
-        unsequenced: true,
-      }),
-    );
+    const last = (await store.readJournal("session-1"))
+      .filter((record) => record.kind === "response.event")
+      .at(-1)!;
+    expect(last.sequenceNumber).toBeUndefined();
   });
 
   it("creates an independent session from completed native history", async () => {
@@ -418,9 +428,11 @@ describe("session journal", () => {
       sequence_number: 2,
       response: { id: "resp-1", status: "completed", output: [] },
     });
-    await store.recordTurnOutput("source", "turn-1", "resp-1", "completed", [
-      { id: "message-1", type: "message", role: "assistant", content: [] },
-    ]);
+    await store.recordTurnOutput("source", "turn-1", {
+      responseId: "resp-1",
+      status: "completed",
+      items: [{ id: "message-1", type: "message", role: "assistant", content: [] }],
+    });
     const sourceRecords = await store.readJournal("source");
     const history = sourceRecords.filter(
       (record): record is HistoricalJournalRecord =>
@@ -457,7 +469,7 @@ describe("session journal", () => {
     });
   });
 
-  it("repairs a stale metadata cursor from the durable journal", async () => {
+  it("repairs a stale metadata cursor from the durable journal explicitly", async () => {
     const store = await temporaryStore();
     await store.createSession("session-repair", {
       provider: "openai",
@@ -484,9 +496,13 @@ describe("session journal", () => {
     stale.responseId = null;
     await writeFile(metadataPath, JSON.stringify(stale), "utf8");
 
-    const repaired = await store.loadMetadata("session-repair");
+    const repaired = await store.repairMetadata("session-repair");
     expect(repaired.lastSequenceNumber).toBe(0);
     expect(repaired.responseId).toBe("resp-1");
+    expect(JSON.parse(await readFile(metadataPath, "utf8"))).toMatchObject({
+      lastSequenceNumber: 0,
+      responseId: "resp-1",
+    });
   });
 
   it("ignores only a torn final JSONL line", async () => {

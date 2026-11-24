@@ -35,8 +35,6 @@ export class ResponseIdentityError extends Error {
   }
 }
 
-export { TurnHistoryError as ReplayHistoryError } from "@mas-chat/protocol";
-
 export class StreamEndedWithoutTerminalError extends Error {
   readonly lastSequenceNumber: number;
   readonly responseId?: string;

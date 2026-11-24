@@ -6,12 +6,6 @@
   "bin": {
     "mas-chat": "./dist/index.js"
   },
-  "exports": {
-    "./config": {
-      "types": "./dist/config.d.ts",
-      "default": "./dist/config.js"
-    }
-  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "smoke:api": "node --use-env-proxy dist/api-smoke.js",
@@ -19,11 +13,11 @@
   },
   "dependencies": {
     "@mas-chat/application": "workspace:*",
+    "@mas-chat/backends": "workspace:*",
     "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
+    "@mas-chat/runtime-gemini": "workspace:*",
     "@mas-chat/runtime-openai": "workspace:*",
-    "@mas-chat/storage": "workspace:*",
-    "@mas-chat/backends": "workspace:*",
-    "@mas-chat/runtime-gemini": "workspace:*"
+    "@mas-chat/storage": "workspace:*"
   }
 }

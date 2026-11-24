@@ -1,3 +1,5 @@
+import type { SourceCitation } from "./citations.js";
+
 export type JsonPrimitive = boolean | number | string | null;
 
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
@@ -11,8 +13,6 @@ export interface NativeItem extends JsonObject {
   type?: string;
 }
 
-export type OpenAINativeItem = NativeItem;
-
 export const JOURNAL_SCHEMA_VERSION = 2 as const;
 
 export type BackendProvider = "openai" | "gemini";
@@ -21,7 +21,6 @@ export type SessionBinding =
   | { provider: "gemini"; api: "interactions"; model: string };
 
 export const DEFAULT_DATA_DIRECTORY = ".chat-runtime-v2";
-export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_DEVELOPER_PROMPT =
   "Help the user complete the requested task. Keep progress updates concise and provide a clear final answer.";
 export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1 =
@@ -40,6 +39,10 @@ export type TerminalStatus = Extract<
   RunStatus,
   "completed" | "failed" | "incomplete" | "cancelled"
 >;
+
+export type AssistantMessagePhase = "commentary" | "final_answer" | "unknown";
+
+export type ToolStatus = "in_progress" | "searching" | "completed" | "failed";
 
 export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
@@ -115,9 +118,9 @@ export interface ResponseEventRecord extends JournalRecordBase {
   event: JsonObject;
   kind: "response.event";
   responseId?: string;
-  sequenceNumber: number;
+  /** Provider sequence cursor (OpenAI Responses). Omitted when unsequenced or opaque-cursor provider. */
+  sequenceNumber?: number;
   turnId: string;
-  unsequenced?: boolean;
   eventIndex: number;
   status: RunStatus;
   providerEventId?: string;
@@ -156,6 +159,11 @@ export type JournalRecord =
   | TurnAbortedRecord
   | TurnFailedRecord;
 
+export type HistoricalJournalRecord = Exclude<
+  JournalRecord,
+  { kind: "session.created" }
+>;
+
 export interface SessionMetadata {
   binding: SessionBinding;
   lastEventIndex: number;
@@ -171,44 +179,11 @@ export interface SessionMetadata {
   updatedAt: string;
 }
 
-export interface AssistantMessageProjection {
-  annotations: JsonObject[];
-  id: string;
-  outputIndex: number;
-  phase: "commentary" | "final_answer" | "unknown";
-  status: "in_progress" | "completed" | "incomplete";
-  text: string;
-}
-
-export interface ReasoningProjection {
-  id: string;
-  outputIndex: number;
-  summary: string;
-}
-
-export interface ToolProjection {
-  action?: JsonObject;
-  id: string;
-  outputIndex: number;
-  status: "in_progress" | "searching" | "completed" | "failed";
-  toolType: string;
-}
-
-export interface ResponseProjection {
-  assistantMessages: Record<string, AssistantMessageProjection>;
-  lastSequenceNumber: number;
-  reasoning: Record<string, ReasoningProjection>;
-  responseId?: string;
-  status: RunStatus;
-  tools: Record<string, ToolProjection>;
-  usage?: JsonObject;
-}
-
 interface NormalizedEventBase {
-  provider?: BackendProvider;
   eventIndex?: number;
   responseId?: string;
-  sequenceNumber: number;
+  /** Provider sequence cursor when emitted by a sequenced provider (OpenAI). */
+  sequenceNumber?: number;
   sourceType: string;
 }
 
@@ -221,22 +196,19 @@ export interface ReasoningNormalizedEvent extends NormalizedEventBase {
   delta?: string;
   itemId: string;
   kind: "reasoning";
-  outputIndex: number;
 }
 
 export interface AssistantTextNormalizedEvent extends NormalizedEventBase {
   delta?: string;
   itemId: string;
   kind: "assistant_text";
-  outputIndex: number;
-  phase: "commentary" | "final_answer" | "unknown";
+  phase: AssistantMessagePhase;
 }
 
 export interface ToolNormalizedEvent extends NormalizedEventBase {
   itemId: string;
   kind: "tool";
-  outputIndex: number;
-  status: ToolProjection["status"];
+  status: ToolStatus;
   toolType: string;
 }
 
@@ -244,14 +216,12 @@ export interface AnnotationNormalizedEvent extends NormalizedEventBase {
   annotation: JsonObject;
   itemId: string;
   kind: "annotation";
-  outputIndex: number;
 }
 
 export interface CitationsNormalizedEvent extends NormalizedEventBase {
   kind: "citations";
   itemId: string;
-  outputIndex: number;
-  citations: import("./citations.js").SourceCitation[];
+  citations: SourceCitation[];
 }
 
 export interface TerminalNormalizedEvent extends NormalizedEventBase {
@@ -287,6 +257,10 @@ export interface RunSession {
   records: JournalRecord[];
 }
 
+export interface StoredSessionSnapshot extends RunSession {
+  archived: boolean;
+}
+
 /** Reading stopped, but the remote task still owns this turn and may be attached. */
 export class RunInterruptedError extends Error {
   constructor(readonly diagnostic: JsonObject) {
@@ -314,14 +288,13 @@ export interface TurnTextProjection {
   assistantMessages: Array<{
     id: string;
     text: string;
-    phase: AssistantMessageProjection["phase"];
-    citations?: import("./citations.js").SourceCitation[];
+    phase: AssistantMessagePhase;
+    citations?: SourceCitation[];
   }>;
 }
 
 /** Only native protocol implementations depend on vendor SDKs. */
 export interface RunBackend {
-  readonly provider: BackendProvider;
   promptInput(prompt: string): NativeItem[];
   start(
     items: NativeItem[],
@@ -332,7 +305,6 @@ export interface RunBackend {
     signal?: AbortSignal,
   ): AsyncIterable<NormalizedEvent>;
   cancel(session: RunSession): Promise<NormalizedEvent>;
-  project(turn: ResolvedTurn, records: JournalRecord[]): TurnTextProjection;
 }
 
 export interface ResolvedTurn {
@@ -345,68 +317,4 @@ export interface ResolvedTurn {
 
 export * from "./turns.js";
 export * from "./citations.js";
-
-export interface EventCheckpoint {
-  diagnostic?: JsonObject;
-  interactionIndex?: number;
-  reducedItems?: NativeItem[];
-  status: RunStatus;
-  sequenceNumber?: number;
-  providerEventId?: string;
-  rejected?: true;
-}
-
-/** Trusts reduced provider data; only turn ownership is checked when writing. */
-export interface RunStore {
-  beginInteraction(
-    sessionId: string,
-    turnId: string,
-    interactionIndex: number,
-    outputOffset: number,
-    items: NativeItem[],
-    configuration: RunConfigurationSnapshot,
-  ): Promise<SessionMetadata>;
-  recordToolResult(
-    sessionId: string,
-    turnId: string,
-    interactionIndex: number,
-    callId: string,
-    item: NativeItem,
-  ): Promise<SessionMetadata>;
-  abortTurn(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata>;
-  beginTurn(
-    sessionId: string,
-    turnId: string,
-    items: NativeItem[],
-    configuration: RunConfigurationSnapshot,
-    lineage?: TurnLineage,
-  ): Promise<SessionMetadata>;
-  failTurn(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata>;
-  stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata>;
-  loadMetadata(sessionId: string): Promise<SessionMetadata>;
-  recordEvent(
-    sessionId: string,
-    turnId: string,
-    responseId: string | undefined,
-    event: JsonObject,
-    checkpoint: EventCheckpoint,
-  ): Promise<SessionMetadata>;
-  recordTurnOutput(
-    sessionId: string,
-    turnId: string,
-    responseId: string | undefined,
-    status: TerminalStatus,
-    items: NativeItem[],
-    response?: JsonObject,
-    now?: Date,
-    interactionIndex?: number,
-  ): Promise<SessionMetadata>;
-}
+export * from "./utils.js";

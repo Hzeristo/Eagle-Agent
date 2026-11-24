@@ -12,7 +12,7 @@ import {
 } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 
-import { SessionRunOwnedError } from "./errors.js";
+import { SessionCommandConflictError, SessionRunOwnedError } from "./errors.js";
 import { acquireDataDirectoryLease } from "./lease.js";
 import { SessionService } from "./session-service.js";
 
@@ -187,11 +187,10 @@ describe("SessionService", () => {
     }, { status: "in_progress", providerEventId: "opaque:cursor" });
     let creates = 0;
     const backend: RunBackend = {
-      provider: "gemini", promptInput: () => [],
+      promptInput: () => [],
       start: async function* () { creates++; },
       attach: async function* () { throw new RunInterruptedError({ message: "read unavailable" }); },
       cancel: async () => { throw new RunInterruptedError({ message: "cancel unconfirmed" }); },
-      project: () => ({ userText: "", assistantMessages: [] }),
     };
     const service = new SessionService(store, () => backend, {});
     await service.reconcileInterruptedSessions();
@@ -203,6 +202,37 @@ describe("SessionService", () => {
     expect(snapshot.metadata).toMatchObject({ activeTurnId: "remote", responseId: "task", status: "in_progress" });
     expect(snapshot.records).toHaveLength(3);
     expect(creates).toBe(0);
+  });
+
+  it("retains an unknown continuation without a task ID across restart until explicitly stopped", async () => {
+    const store = await temporaryStore();
+    await store.createSession("session", { provider: "gemini", api: "interactions", model: "gemini-4-argon" });
+    const config: RunConfigurationSnapshot = {
+      model: "gemini-4-argon", background: true, store: true, stream: true, tools: [],
+    };
+    await store.beginTurn("session", "turn-1", [], config);
+    await store.beginInteraction("session", "turn-1", 1, 2, [], config);
+    const backend: RunBackend = {
+      promptInput: () => [],
+      start: async function* () {},
+      cancel: async (session) => {
+        const current = await store.stopTurn(session.metadata.sessionId, session.metadata.activeTurnId!);
+        return { kind: "terminal", sourceType: "local.abort", eventIndex: current.lastEventIndex, status: "cancelled" };
+      },
+    };
+    const service = new SessionService(store, () => backend, {});
+
+    await service.reconcileInterruptedSessions();
+    expect((await store.getMetadata("session"))).toMatchObject({
+      activeTurnId: "turn-1",
+      interactionIndex: 1,
+      status: "queued",
+    });
+
+    await expect(service.retryTurn("session", "turn-1")).rejects.toBeInstanceOf(SessionCommandConflictError);
+    const stopped = await service.cancel("session");
+    expect(stopped).toMatchObject({ kind: "terminal", status: "cancelled" });
+    expect((await store.getMetadata("session")).activeTurnId).toBeUndefined();
   });
 
   it.each(["retry", "edit"] as const)(
@@ -327,8 +357,8 @@ describe("SessionService", () => {
     await expect(consume(await service.attach("session-1"))).rejects.toThrow(
       error.message,
     );
-    expect((await store.loadMetadata("session-1")).status).toBe("failed");
-    expect((await store.loadMetadata("session-1")).activeTurnId).toBeUndefined();
+    expect((await store.getMetadata("session-1")).status).toBe("failed");
+    expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
   });
 
   it("stops locally when remote cancellation fails", async () => {
@@ -369,7 +399,7 @@ describe("SessionService", () => {
       sourceType: "user.stop",
       status: "failed",
     });
-    expect((await store.loadMetadata("session-1")).activeTurnId).toBeUndefined();
+    expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
       kind: "turn.failed",
       error: { name: "TurnStoppedByUser" },
@@ -396,7 +426,7 @@ describe("SessionService", () => {
     });
     expect(transport.signal?.aborted).toBe(true);
     await expect(consuming).rejects.toThrow("aborted");
-    expect((await store.loadMetadata("session-1")).activeTurnId).toBeUndefined();
+    expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
   });
 
   it("uses remote cancellation, then aborts the local consumer", async () => {
@@ -411,7 +441,7 @@ describe("SessionService", () => {
 
     await transport.createStarted;
     for (let attempt = 0; attempt < 20; attempt += 1) {
-      if ((await store.loadMetadata("session-1")).responseId !== undefined) {
+      if ((await store.getMetadata("session-1")).responseId !== undefined) {
         break;
       }
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -427,8 +457,8 @@ describe("SessionService", () => {
     expect(transport.cancelCalls).toBe(1);
     expect(transport.signal?.aborted).toBe(true);
     await expect(consuming).rejects.toThrow("aborted");
-    expect((await store.loadMetadata("session-1")).status).toBe("cancelled");
-    expect((await store.loadMetadata("session-1")).activeTurnId).toBeUndefined();
+    expect((await store.getMetadata("session-1")).status).toBe("cancelled");
+    expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
   });
 
   it("keeps retry and edit in place but creates a new session for explicit fork", async () => {
@@ -473,14 +503,20 @@ describe("SessionService", () => {
 
   it("holds one cross-process lease for a data directory", async () => {
     const store = await temporaryStore();
-    const release = await acquireDataDirectoryLease(store.rootDirectory);
+    const release = await acquireDataDirectoryLease(
+      store.rootDirectory,
+      () => store.ensureFormat(),
+    );
 
     await expect(
-      acquireDataDirectoryLease(store.rootDirectory),
+      acquireDataDirectoryLease(store.rootDirectory, () => store.ensureFormat()),
     ).rejects.toMatchObject({ code: "ELOCKED" });
 
     await release();
-    const releaseAgain = await acquireDataDirectoryLease(store.rootDirectory);
+    const releaseAgain = await acquireDataDirectoryLease(
+      store.rootDirectory,
+      () => store.ensureFormat(),
+    );
     await releaseAgain();
   });
 });

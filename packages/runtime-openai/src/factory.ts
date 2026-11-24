@@ -1,30 +1,21 @@
 import OpenAI from "openai";
-import type { RunBackend, RunStore } from "@mas-chat/protocol";
+import type { RunBackend } from "@mas-chat/protocol";
 import { OpenAIBackend } from "./backend.js";
-import { RunController, type BackgroundFallbackPolicy } from "./controller.js";
+import type { OpenAIRequestSettings } from "./request.js";
+import type { OpenAIRunStore } from "./store.js";
 import {
   OpenAIResponsesTransport,
   type ResponsesTransport,
 } from "./transport.js";
-import type {
-  RuntimeReasoningEffort,
-  RuntimeReasoningSummary,
-  RuntimeTextVerbosity,
-} from "./request.js";
 
-export interface OpenAIBackendConfig {
+export interface OpenAIBackendConfig extends OpenAIRequestSettings {
   apiKey: string;
   baseURL: string;
   model: string;
-  reasoningEffort?: RuntimeReasoningEffort;
-  reasoningSummary?: RuntimeReasoningSummary;
-  textVerbosity?: RuntimeTextVerbosity;
-  backgroundFallback?: BackgroundFallbackPolicy;
-  webSearch?: boolean;
-  codeInterpreter?: boolean;
 }
+
 export interface OpenAIBackendDependencies {
-  store: RunStore;
+  store: OpenAIRunStore;
   transport?: ResponsesTransport;
   ids?: () => string;
 }
@@ -52,29 +43,14 @@ export function createOpenAIBackend(
   config: OpenAIBackendConfig,
   dependencies: OpenAIBackendDependencies,
 ): RunBackend {
-  const { store, ids } = dependencies;
+  const { apiKey, baseURL, ...settings } = config;
   const transport =
     dependencies.transport ??
-    new OpenAIResponsesTransport(createClient(config));
-  return new OpenAIBackend(new RunController(store, transport, ids), {
-    model: config.model,
-    ...(config.reasoningEffort === undefined
-      ? {}
-      : { reasoningEffort: config.reasoningEffort }),
-    ...(config.reasoningSummary === undefined
-      ? {}
-      : { reasoningSummary: config.reasoningSummary }),
-    ...(config.textVerbosity === undefined
-      ? {}
-      : { textVerbosity: config.textVerbosity }),
-    ...(config.backgroundFallback === undefined
-      ? {}
-      : { backgroundFallback: config.backgroundFallback }),
-    ...(config.webSearch === undefined
-      ? {}
-      : { enableWebSearch: config.webSearch }),
-    ...(config.codeInterpreter === undefined
-      ? {}
-      : { enableCodeInterpreter: config.codeInterpreter }),
-  });
+    new OpenAIResponsesTransport(createClient({ apiKey, baseURL }));
+  return new OpenAIBackend(
+    dependencies.store,
+    transport,
+    settings,
+    dependencies.ids,
+  );
 }

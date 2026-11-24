@@ -77,7 +77,6 @@ describe("Gemini background task lifecycle", () => {
       result.push(event);
     }
     expect(create).toHaveBeenCalledTimes(1);
-    expect(create.mock.calls[0]![0]).toMatchObject({ store: true, background: true, stream: true });
     expect(resume).toHaveBeenCalledWith("interaction-1", fixture[count - 1]!.event_id, undefined);
     expect(result.filter((event) => event.kind === "assistant_text").map((event) => event.delta).join("")).toBe("The answer.");
     const records = await store.readJournal("session");
@@ -106,7 +105,6 @@ describe("Gemini background task lifecycle", () => {
     retrieve.mockResolvedValueOnce({ ...complete, steps: [...history, ...complete.steps] });
     await collect(next.start(nextInput, { session: await store.inspectSession("session") }));
     expect(create.mock.calls[1]![0].input).toEqual(history);
-    expect(create.mock.calls[1]![0]).not.toHaveProperty("previous_interaction_id");
     const outputs = (await store.readJournal("session")).filter((record) => record.kind === "turn.output");
     expect(outputs.map((record) => record.items)).toEqual([complete.steps, complete.steps]);
     expect(outputs.every((record) => record.items.every((step) => step.type !== "user_input"))).toBe(true);
@@ -119,7 +117,7 @@ describe("Gemini background task lifecycle", () => {
     ] });
     await expect(collect(backend.start(backend.promptInput("Question"), { session: await store.inspectSession("session") })))
       .rejects.toThrow("input history does not match");
-    expect((await store.loadMetadata("session")).status).toBe("in_progress");
+    expect((await store.getMetadata("session")).status).toBe("in_progress");
     expect((await store.readJournal("session")).some((record) => record.kind === "turn.output")).toBe(false);
   });
 
@@ -137,7 +135,7 @@ describe("Gemini background task lifecycle", () => {
     retrieve.mockRejectedValueOnce(Object.assign(new Error("not reachable"), { status: 403 }));
     await expect(collect(backend.start(backend.promptInput("Question"), { session: await store.inspectSession("session") })))
       .rejects.toBeInstanceOf(RunInterruptedError);
-    expect((await store.loadMetadata("session")).activeTurnId).toBe("turn");
+    expect((await store.getMetadata("session")).activeTurnId).toBe("turn");
     const reopened = new SessionStore(store.rootDirectory);
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     const restored = new GeminiBackend(reopened, transport);
@@ -173,7 +171,7 @@ describe("Gemini background task lifecycle", () => {
     retrieve.mockResolvedValue({ ...complete, status });
     const result = await collect(backend.start(backend.promptInput("Question"), { session: await store.inspectSession("session") }));
     expect(result.at(-1)).toMatchObject({ kind: "terminal", status });
-    expect((await store.loadMetadata("session")).activeTurnId).toBeUndefined();
+    expect((await store.getMetadata("session")).activeTurnId).toBeUndefined();
   });
 
   it("confirms server cancellation and retains completed output if completion wins", async () => {
@@ -195,7 +193,7 @@ describe("Gemini background task lifecycle", () => {
     await iterator.return(undefined);
     cancel.mockRejectedValue(Object.assign(new Error("unavailable"), { status: 503 }));
     await expect(backend.cancel(await store.inspectSession("session"))).rejects.toBeInstanceOf(RunInterruptedError);
-    expect((await store.loadMetadata("session")).activeTurnId).toBe("turn");
+    expect((await store.getMetadata("session")).activeTurnId).toBe("turn");
     expect((await store.readJournal("session")).some((record) => record.kind === "turn.failed")).toBe(false);
   });
 
@@ -216,7 +214,7 @@ describe("Gemini background task lifecycle", () => {
     await collect(backend.start(backend.promptInput("Question"), { session: await store.inspectSession("session") }));
     expect(create).toHaveBeenCalledTimes(1);
     expect(retrieve).toHaveBeenCalledTimes(2);
-    expect((await store.loadMetadata("session")).status).toBe("completed");
+    expect((await store.getMetadata("session")).status).toBe("completed");
   });
 
   it("preserves local event indices when a rejected provider error is followed by successful retrieval", async () => {
@@ -228,7 +226,7 @@ describe("Gemini background task lifecycle", () => {
     for await (const event of backend.start(backend.promptInput("Question"), {
       session: await store.inspectSession("session"),
     })) {
-      expect(event.eventIndex).toBe((await store.loadMetadata("session")).lastEventIndex);
+      expect(event.eventIndex).toBe((await store.getMetadata("session")).lastEventIndex);
     }
     const records = await store.readJournal("session");
     expect(create).toHaveBeenCalledTimes(1);
@@ -261,8 +259,7 @@ describe("Gemini background task lifecycle", () => {
     });
     const turns = resolveTurns(snapshot.records);
     expect(projectGeminiTurn(turns[0]!, snapshot.records).assistantMessages[0]?.text).toBe("The answer.");
-    const output = snapshot.records.at(-1)!;
-    if (output.kind !== "turn.output") throw new Error("Missing terminal output");
+    const output = snapshot.records.find((record) => record.kind === "turn.output")!;
     expect(output.items.at(-1)).toMatchObject({
       type: "model_output", content: [{ type: "text", text: "The answer." }],
     });

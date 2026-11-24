@@ -212,7 +212,6 @@ describe("Gemini native background backend", () => {
     const snapshot = await store.inspectSession("session");
     expect(snapshot.metadata.status).toBe("completed");
     expect(snapshot.metadata.responseId).toBeUndefined();
-    expect(snapshot.metadata.lastSequenceNumber).toBe(-1);
     expect(first.every((event) => event.responseId === undefined)).toBe(true);
     const answer = first.find((event) => event.kind === "assistant_text")!;
     expect(answer).toMatchObject({ itemId: "turn-1:step:1", delta: "OK" });
@@ -246,8 +245,6 @@ describe("Gemini native background backend", () => {
     }
     const records = await store.readJournal("session");
     const output = records.find((record) => record.kind === "turn.output")!;
-    expect(output.kind).toBe("turn.output");
-    if (output.kind !== "turn.output") throw new Error("missing output");
     expect(output.items.map((step) => step.type)).toEqual([
       "thought",
       "google_search_call",
@@ -277,7 +274,6 @@ describe("Gemini native background backend", () => {
     expect(JSON.stringify(emitted)).not.toContain(
       "synthetic-thought-signature",
     );
-    expect((await store.loadMetadata("session")).lastSequenceNumber).toBe(-1);
     await collect(backend.start(backend.promptInput("Follow-up"), { ...options, session: await store.inspectSession("session") }));
     expect(requests[1]?.input).toEqual([
       ...input,
@@ -334,7 +330,7 @@ describe("Gemini native background backend", () => {
       const { backend, store } = await setup(events);
       await collect(backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }));
       const records = await store.readJournal("session");
-      expect((await store.loadMetadata("session")).status).toBe(
+      expect((await store.getMetadata("session")).status).toBe(
         terminal === "budget_exceeded" ? "incomplete" : terminal,
       );
       expect(buildNativeHistory(records, "turn-1")).toEqual(
@@ -437,7 +433,7 @@ describe("Gemini native background backend", () => {
       status: "cancelled",
       sourceType: "local.abort",
     });
-    const metadata = await store.loadMetadata("session");
+    const metadata = await store.getMetadata("session");
     expect(metadata.responseId).toBeUndefined();
     expect(metadata.status).toBe("cancelled");
     expect(metadata.activeTurnId).toBeUndefined();
@@ -544,8 +540,7 @@ describe("Gemini native background backend", () => {
     expect(
       events.some((event) => event.sourceType === "provider.metadata"),
     ).toBe(false);
-    expect((await store.loadMetadata("session")).status).toBe("completed");
-    expect((await store.loadMetadata("session")).lastSequenceNumber).toBe(-1);
+    expect((await store.getMetadata("session")).status).toBe("completed");
   });
 
   it("commits the terminal native snapshot despite different summary segmentation or added native fields", async () => {
@@ -614,7 +609,6 @@ describe("Gemini native background backend", () => {
     const output = (await store.readJournal("session")).find(
       (record) => record.kind === "turn.output",
     )!;
-    if (output.kind !== "turn.output") throw new Error("missing output");
     expect(output.items).toEqual(complete);
     await collect(backend.start(backend.promptInput("Again"), { ...options, session: await store.inspectSession("session") }));
     expect((requests[1]!.input as unknown[]).slice(1, 5)).toEqual(complete);

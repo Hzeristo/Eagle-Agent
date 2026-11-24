@@ -1,84 +1,66 @@
-import type {
-  AssistantMessageProjection,
-  JsonObject,
-  JsonValue,
-  NormalizedEvent,
-  NativeItem,
-  ResponseEventRecord,
-  ReasoningProjection,
-  ResponseProjection,
-  RunStatus,
-  TerminalStatus,
-  ToolProjection,
+import {
+  isJsonObject,
+  type AssistantMessagePhase,
+  type JsonObject,
+  type JsonValue,
+  type NativeItem,
+  type NormalizedEvent,
+  type ResponseEventRecord,
+  type RunStatus,
+  type TerminalStatus,
+  type ToolStatus,
 } from "@mas-chat/protocol";
 
 import { ResponseIdentityError, ResponseSequenceError } from "./errors.js";
 
+export interface AssistantMessageProjection {
+  annotations: JsonObject[];
+  id: string;
+  outputIndex: number;
+  phase: AssistantMessagePhase;
+  status: "in_progress" | "completed" | "incomplete";
+  text: string;
+}
+
+export interface ReasoningProjection {
+  id: string;
+  outputIndex: number;
+  summary: string;
+}
+
+export interface ToolProjection {
+  action?: JsonObject;
+  id: string;
+  outputIndex: number;
+  status: ToolStatus;
+  toolType: string;
+}
+
+export interface ResponseProjection {
+  assistantMessages: Record<string, AssistantMessageProjection>;
+  lastSequenceNumber: number;
+  reasoning: Record<string, ReasoningProjection>;
+  responseId?: string;
+  status: RunStatus;
+  tools: Record<string, ToolProjection>;
+  usage?: JsonObject;
+}
+
 export interface ReduceResult {
   duplicate: boolean;
-  ignored?: boolean;
   error?: Error;
-  terminal?: TerminalResponse;
+  ignored?: boolean;
   normalized: NormalizedEvent[];
   state: ResponseProjection;
+  terminal?: TerminalResponse;
   /** True when the provider event was handled without advancing its cursor. */
   unsequenced?: boolean;
 }
 
 export interface TerminalResponse {
-  status: TerminalStatus;
   items: NativeItem[];
   response?: JsonObject;
-}
-
-function terminalResponse(
-  status: TerminalStatus,
-  response?: JsonObject,
-): TerminalResponse {
-  const output = response?.output ?? [];
-  if (
-    !Array.isArray(output) ||
-    output.some((item) => objectValue(item) === undefined)
-  ) {
-    throw new Error("Response terminal output must contain native objects");
-  }
-  return {
-    status,
-    items: output as NativeItem[],
-    ...(response === undefined ? {} : { response }),
-  };
-}
-
-/** Cancellation is a separate external response, accepted here just like SSE. */
-export function acceptCancellation(
-  response: JsonObject,
-  responseId: string,
-): TerminalResponse {
-  if (typeof response.id === "string" && response.id !== responseId)
-    throw new ResponseIdentityError(responseId, response.id);
-  const status = response.status;
-  if (
-    status !== "completed" && status !== "failed" &&
-    status !== "incomplete" && status !== "cancelled"
-  ) {
-    throw new Error(`Cancel did not return a terminal response: ${String(status)}`);
-  }
-  return terminalResponse(status, response);
-}
-
-function streamError(event: JsonObject): Error {
-  const message = typeof event.message === "string"
-    ? event.message
-    : "The response stream emitted an error event";
-  const error = new Error(`Response stream error: ${message}`);
-  error.name = "ResponseStreamError";
-  return error;
-}
-
-function objectValue(value: JsonValue | undefined): JsonObject | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value
-    : undefined;
+  status: TerminalStatus;
 }
 
 function arrayValue(value: JsonValue | undefined): JsonValue[] {
@@ -95,21 +77,63 @@ function numberValue(value: JsonValue | undefined): number | undefined {
     : undefined;
 }
 
-function responseIdFromEvent(event: JsonObject): string | undefined {
-  const direct = stringValue(event.response_id);
-  if (direct !== undefined) {
-    return direct;
+function terminalResponse(
+  status: TerminalStatus,
+  response?: JsonObject,
+): TerminalResponse {
+  const output = response?.output ?? [];
+  if (!Array.isArray(output) || output.some((item) => !isJsonObject(item))) {
+    throw new Error("Response terminal output must contain native objects");
   }
-  return stringValue(objectValue(event.response)?.id);
+  return {
+    status,
+    items: output as NativeItem[],
+    ...(response === undefined ? {} : { response }),
+  };
 }
 
-function phaseFromItem(
-  item: JsonObject,
-): AssistantMessageProjection["phase"] {
+/** Cancellation is a separate external response, accepted here just like SSE. */
+export function acceptCancellation(
+  response: JsonObject,
+  responseId: string,
+): TerminalResponse {
+  if (typeof response.id === "string" && response.id !== responseId) {
+    throw new ResponseIdentityError(responseId, response.id);
+  }
+  const status = response.status;
+  if (
+    status !== "completed" &&
+    status !== "failed" &&
+    status !== "incomplete" &&
+    status !== "cancelled"
+  ) {
+    throw new Error(
+      `Cancel did not return a terminal response: ${String(status)}`,
+    );
+  }
+  return terminalResponse(status, response);
+}
+
+function streamError(event: JsonObject): Error {
+  const message =
+    typeof event.message === "string"
+      ? event.message
+      : "The response stream emitted an error event";
+  const error = new Error(`Response stream error: ${message}`);
+  error.name = "ResponseStreamError";
+  return error;
+}
+
+function responseIdFromEvent(event: JsonObject): string | undefined {
+  const direct = stringValue(event.response_id);
+  if (direct !== undefined) return direct;
+  const response = isJsonObject(event.response) ? event.response : undefined;
+  return stringValue(response?.id);
+}
+
+function phaseFromItem(item: JsonObject): AssistantMessagePhase {
   const phase = stringValue(item.phase);
-  return phase === "commentary" || phase === "final_answer"
-    ? phase
-    : "unknown";
+  return phase === "commentary" || phase === "final_answer" ? phase : "unknown";
 }
 
 function messageStatusFromItem(
@@ -123,30 +147,26 @@ function messageStatusFromItem(
 
 function itemText(item: JsonObject): string {
   return arrayValue(item.content)
-    .map(objectValue)
-    .filter((part): part is JsonObject => part !== undefined)
+    .filter(isJsonObject)
     .map((part) => stringValue(part.text) ?? "")
     .join("");
 }
 
 function itemAnnotations(item: JsonObject): JsonObject[] {
   return arrayValue(item.content)
-    .map(objectValue)
-    .filter((part): part is JsonObject => part !== undefined)
+    .filter(isJsonObject)
     .flatMap((part) => arrayValue(part.annotations))
-    .map(objectValue)
-    .filter((annotation): annotation is JsonObject => annotation !== undefined);
+    .filter(isJsonObject);
 }
 
 function reasoningSummary(item: JsonObject): string {
   return arrayValue(item.summary)
-    .map(objectValue)
-    .filter((part): part is JsonObject => part !== undefined)
+    .filter(isJsonObject)
     .map((part) => stringValue(part.text) ?? "")
     .join("");
 }
 
-function toolStatus(value: JsonValue | undefined): ToolProjection["status"] {
+function toolStatus(value: JsonValue | undefined): ToolStatus {
   const status = stringValue(value);
   if (
     status === "searching" ||
@@ -159,11 +179,7 @@ function toolStatus(value: JsonValue | undefined): ToolProjection["status"] {
 }
 
 function isToolItemType(type: string): boolean {
-  return (
-    type.endsWith("_call") ||
-    type === "mcp_call" ||
-    type === "image_generation_call"
-  );
+  return type.endsWith("_call");
 }
 
 function statusFromTerminalType(type: string): TerminalStatus | undefined {
@@ -191,20 +207,15 @@ function canHandleWithoutCursor(type: string): boolean {
 }
 
 function cloneProjection(state: ResponseProjection): ResponseProjection {
-  const clone: ResponseProjection = {
+  return {
     status: state.status,
     lastSequenceNumber: state.lastSequenceNumber,
     assistantMessages: { ...state.assistantMessages },
     reasoning: { ...state.reasoning },
     tools: { ...state.tools },
+    ...(state.responseId === undefined ? {} : { responseId: state.responseId }),
+    ...(state.usage === undefined ? {} : { usage: state.usage }),
   };
-  if (state.responseId !== undefined) {
-    clone.responseId = state.responseId;
-  }
-  if (state.usage !== undefined) {
-    clone.usage = state.usage;
-  }
-  return clone;
 }
 
 export function createResponseProjection(): ResponseProjection {
@@ -222,10 +233,12 @@ export function reduceResponseEvent(
   event: JsonObject,
 ): ReduceResult {
   const type = stringValue(event.type) ?? "unknown";
-  if (type !== "unknown" && type !== "error" && !type.startsWith("response."))
+  if (type !== "unknown" && type !== "error" && !type.startsWith("response.")) {
     return { state, normalized: [], duplicate: false, ignored: true };
-  if (type === "error" && event.sequence_number === undefined)
+  }
+  if (type === "error" && event.sequence_number === undefined) {
     throw streamError(event);
+  }
   const sequenceNumber = numberValue(event.sequence_number);
   const unsequenced =
     sequenceNumber === undefined && canHandleWithoutCursor(type);
@@ -233,12 +246,19 @@ export function reduceResponseEvent(
     (sequenceNumber === undefined && !unsequenced) ||
     (sequenceNumber !== undefined && sequenceNumber < 0)
   ) {
-    throw new ResponseSequenceError(state.lastSequenceNumber + 1, sequenceNumber, {
-      eventType: type,
-      eventKeys: Object.keys(event).sort(),
-    });
+    throw new ResponseSequenceError(
+      state.lastSequenceNumber + 1,
+      sequenceNumber,
+      {
+        eventType: type,
+        eventKeys: Object.keys(event).sort(),
+      },
+    );
   }
-  if (sequenceNumber !== undefined && sequenceNumber <= state.lastSequenceNumber) {
+  if (
+    sequenceNumber !== undefined &&
+    sequenceNumber <= state.lastSequenceNumber
+  ) {
     return { state, normalized: [], duplicate: true };
   }
 
@@ -252,13 +272,27 @@ export function reduceResponseEvent(
   }
 
   const responseId = incomingResponseId ?? state.responseId;
-  if (responseId === undefined)
-    throw new Error("Response stream emitted an event before response ID was known");
+  if (responseId === undefined) {
+    throw new Error(
+      "Response stream emitted an event before response ID was known",
+    );
+  }
   const terminalStatus = statusFromTerminalType(type);
-  const terminal = terminalStatus === undefined
-    ? undefined
-    : terminalResponse(terminalStatus, objectValue(event.response));
-  return applyResponseEvent(state, event, type, sequenceNumber, responseId, terminal);
+  const terminal =
+    terminalStatus === undefined
+      ? undefined
+      : terminalResponse(
+          terminalStatus,
+          isJsonObject(event.response) ? event.response : undefined,
+        );
+  return applyResponseEvent(
+    state,
+    event,
+    type,
+    sequenceNumber,
+    responseId,
+    terminal,
+  );
 }
 
 /** Rebuild projections from accepted journal events without validating them again. */
@@ -268,18 +302,25 @@ export function replayResponseEvent(
 ): ReduceResult {
   const event = record.event;
   const type = stringValue(event.type) ?? "unknown";
-  const sequenceNumber = record.unsequenced ? undefined : record.sequenceNumber;
   const responseId = record.responseId ?? state.responseId;
   const status = statusFromTerminalType(type);
-  const response = objectValue(event.response);
-  const terminal: TerminalResponse | undefined = status === undefined
-    ? undefined
-    : {
-        status,
-        items: (response?.output ?? []) as NativeItem[],
-        ...(response === undefined ? {} : { response }),
-      };
-  return applyResponseEvent(state, event, type, sequenceNumber, responseId, terminal);
+  const response = isJsonObject(event.response) ? event.response : undefined;
+  const terminal: TerminalResponse | undefined =
+    status === undefined
+      ? undefined
+      : {
+          status,
+          items: (response?.output ?? []) as NativeItem[],
+          ...(response === undefined ? {} : { response }),
+        };
+  return applyResponseEvent(
+    state,
+    event,
+    type,
+    record.sequenceNumber,
+    responseId,
+    terminal,
+  );
 }
 
 function applyResponseEvent(
@@ -295,8 +336,8 @@ function applyResponseEvent(
   if (sequenceNumber !== undefined) next.lastSequenceNumber = sequenceNumber;
   if (responseId !== undefined) next.responseId = responseId;
   const base = {
-    sequenceNumber: sequenceNumber ?? Math.max(state.lastSequenceNumber, 0),
     sourceType: type,
+    ...(sequenceNumber === undefined ? {} : { sequenceNumber }),
     ...(next.responseId === undefined ? {} : { responseId: next.responseId }),
   };
   const normalized: NormalizedEvent[] = [];
@@ -307,8 +348,11 @@ function applyResponseEvent(
   } else if (type === "response.in_progress") {
     next.status = "in_progress";
     normalized.push({ ...base, kind: "lifecycle", status: "in_progress" });
-  } else if (type === "response.output_item.added" || type === "response.output_item.done") {
-    const item = objectValue(event.item);
+  } else if (
+    type === "response.output_item.added" ||
+    type === "response.output_item.done"
+  ) {
+    const item = isJsonObject(event.item) ? event.item : undefined;
     const outputIndex = numberValue(event.output_index) ?? -1;
     const itemId = item === undefined ? undefined : stringValue(item.id);
     const itemType = item === undefined ? undefined : stringValue(item.type);
@@ -334,7 +378,6 @@ function applyResponseEvent(
         ...base,
         kind: "assistant_text",
         itemId,
-        outputIndex,
         phase: projection.phase,
       });
     } else if (
@@ -342,7 +385,7 @@ function applyResponseEvent(
       itemId !== undefined &&
       itemType === "reasoning"
     ) {
-      const projection: ReasoningProjection = {
+      next.reasoning[itemId] = {
         id: itemId,
         outputIndex,
         summary:
@@ -350,30 +393,26 @@ function applyResponseEvent(
             ? reasoningSummary(item)
             : (next.reasoning[itemId]?.summary ?? ""),
       };
-      next.reasoning[itemId] = projection;
-      normalized.push({ ...base, kind: "reasoning", itemId, outputIndex });
+      normalized.push({ ...base, kind: "reasoning", itemId });
     } else if (
       item !== undefined &&
       itemId !== undefined &&
       itemType !== undefined &&
       isToolItemType(itemType)
     ) {
+      const action = isJsonObject(item.action) ? item.action : undefined;
       const projection: ToolProjection = {
         id: itemId,
         outputIndex,
         toolType: itemType,
         status: toolStatus(item.status),
+        ...(action === undefined ? {} : { action }),
       };
-      const action = objectValue(item.action);
-      if (action !== undefined) {
-        projection.action = action;
-      }
       next.tools[itemId] = projection;
       normalized.push({
         ...base,
         kind: "tool",
         itemId,
-        outputIndex,
         toolType: itemType,
         status: projection.status,
       });
@@ -390,17 +429,10 @@ function applyResponseEvent(
       outputIndex,
       summary: `${existing?.summary ?? ""}${delta}`,
     };
-    normalized.push({
-      ...base,
-      kind: "reasoning",
-      itemId,
-      outputIndex,
-      delta,
-    });
+    normalized.push({ ...base, kind: "reasoning", itemId, delta });
   } else if (type === "response.reasoning_summary_text.done") {
     const itemId = stringValue(event.item_id) ?? "unknown";
-    const outputIndex = numberValue(event.output_index) ?? -1;
-    normalized.push({ ...base, kind: "reasoning", itemId, outputIndex });
+    normalized.push({ ...base, kind: "reasoning", itemId });
   } else if (type === "response.output_text.delta") {
     const itemId = stringValue(event.item_id) ?? "unknown";
     const outputIndex = numberValue(event.output_index) ?? -1;
@@ -415,18 +447,11 @@ function applyResponseEvent(
       text: `${existing?.text ?? ""}${delta}`,
       annotations: existing?.annotations ?? [],
     };
-    normalized.push({
-      ...base,
-      kind: "assistant_text",
-      itemId,
-      outputIndex,
-      phase,
-      delta,
-    });
+    normalized.push({ ...base, kind: "assistant_text", itemId, phase, delta });
   } else if (type === "response.output_text.annotation.added") {
     const itemId = stringValue(event.item_id) ?? "unknown";
     const outputIndex = numberValue(event.output_index) ?? -1;
-    const annotation = objectValue(event.annotation) ?? {};
+    const annotation = isJsonObject(event.annotation) ? event.annotation : {};
     const existing = next.assistantMessages[itemId];
     next.assistantMessages[itemId] = {
       id: itemId,
@@ -436,13 +461,7 @@ function applyResponseEvent(
       text: existing?.text ?? "",
       annotations: [...(existing?.annotations ?? []), annotation],
     };
-    normalized.push({
-      ...base,
-      kind: "annotation",
-      itemId,
-      outputIndex,
-      annotation,
-    });
+    normalized.push({ ...base, kind: "annotation", itemId, annotation });
   } else if (type.startsWith("response.web_search_call.")) {
     const itemId = stringValue(event.item_id) ?? "unknown";
     const outputIndex = numberValue(event.output_index) ?? -1;
@@ -463,7 +482,6 @@ function applyResponseEvent(
       ...base,
       kind: "tool",
       itemId,
-      outputIndex,
       toolType: "web_search_call",
       status,
     });
@@ -471,8 +489,13 @@ function applyResponseEvent(
     const terminalStatus = statusFromTerminalType(type);
     if (terminalStatus !== undefined) {
       next.status = terminalStatus;
-      const response = objectValue(event.response);
-      const usage = response === undefined ? undefined : objectValue(response.usage);
+      const response = isJsonObject(event.response)
+        ? event.response
+        : undefined;
+      const usage =
+        response !== undefined && isJsonObject(response.usage)
+          ? response.usage
+          : undefined;
       if (usage !== undefined) {
         next.usage = usage;
       }
@@ -486,7 +509,7 @@ function applyResponseEvent(
       normalized.push({
         ...base,
         kind: "error",
-        error: objectValue(event.error) ?? event,
+        error: isJsonObject(event.error) ? event.error : event,
       });
     } else {
       normalized.push({ ...base, kind: "unknown", raw: event });
@@ -501,15 +524,4 @@ function applyResponseEvent(
     ...(type === "error" ? { error: streamError(event) } : {}),
     ...(unsequenced ? { unsequenced: true } : {}),
   };
-}
-
-export function statusFromResponseEvent(event: JsonObject): RunStatus | undefined {
-  const type = stringValue(event.type);
-  if (type === "response.created" || type === "response.queued") {
-    return "queued";
-  }
-  if (type === "response.in_progress") {
-    return "in_progress";
-  }
-  return type === undefined ? undefined : statusFromTerminalType(type);
 }

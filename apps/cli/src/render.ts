@@ -17,13 +17,11 @@ export const consoleWriter: OutputWriter = {
 export function renderEvent(event: NormalizedEvent, writer: OutputWriter): void {
   switch (event.kind) {
     case "assistant_text":
-      if (event.delta === undefined) {
-        return;
-      }
-      if (event.phase === "final_answer" || (event.provider === "gemini" && event.phase === "unknown")) {
-        writer.write(event.delta);
-      } else {
+      if (event.delta === undefined) return;
+      if (event.phase === "commentary") {
         writer.error(event.delta);
+      } else {
+        writer.write(event.delta);
       }
       return;
     case "reasoning":

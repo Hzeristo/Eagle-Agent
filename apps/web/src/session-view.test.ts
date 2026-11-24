@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 
+import { SessionCommandConflictError, SessionRunOwnedError } from "@mas-chat/application";
+import { projectTurn } from "@mas-chat/backends";
+import { ConfigError } from "@mas-chat/config";
 import {
   JOURNAL_SCHEMA_VERSION,
   type JournalRecord,
   type RunConfigurationSnapshot,
   type SessionMetadata,
 } from "@mas-chat/protocol";
+import { InvalidSessionIdError } from "@mas-chat/storage";
 
-import { createSessionView } from "./session-view.js";
+import { BadRequestError, NotFoundError, statusForError } from "./http.js";
+import { createSessionView, summarizeSession } from "./session-view.js";
 
 const at = "2026-09-21T00:00:00.000Z";
 const base = {
@@ -195,7 +200,7 @@ describe("web session projection", () => {
       );
 
       const latest = createSessionView(
-        "session-1", metadata("completed"), rootRecords, undefined, false,
+        "session-1", metadata("completed"), rootRecords, undefined, false, projectTurn,
       );
       expect(latest.messages.map((message) => message.text)).toEqual([
         kind === "edit" ? "Edited root" : "Root",
@@ -206,7 +211,7 @@ describe("web session projection", () => {
       expect(latest.messages[0]?.versionIndex).toBe(1);
 
       const original = createSessionView(
-        "session-1", metadata("completed"), rootRecords, "root", false,
+        "session-1", metadata("completed"), rootRecords, "root", false, projectTurn,
       );
       expect(original.messages.map((message) => message.text)).toEqual(["Root", "Root answer"]);
       expect(original.messages[0]?.versions).toHaveLength(2);
@@ -221,6 +226,7 @@ describe("web session projection", () => {
       records(false),
       undefined,
       false,
+      projectTurn,
     );
 
     expect(view.recovery).toBe("attachable");
@@ -244,6 +250,7 @@ describe("web session projection", () => {
       records(true),
       "retry",
       false,
+      projectTurn,
     );
 
     expect(view.messages.map((message) => message.text)).toEqual([
@@ -298,6 +305,7 @@ describe("web session projection", () => {
       editedRecords,
       "edit",
       false,
+      projectTurn,
     );
 
     expect(view.messages.map((message) => message.text)).toEqual([
@@ -320,6 +328,7 @@ describe("web session projection", () => {
       records(false),
       "root",
       false,
+      projectTurn,
     );
 
     expect(view.headTurnId).toBe("root");
@@ -341,10 +350,36 @@ describe("web session projection", () => {
       records(false),
       undefined,
       false,
+      projectTurn,
     );
 
     expect(view.recovery).toBeUndefined();
     expect(view.canContinue).toBe(false);
+  });
+
+  it("exposes an unknown continuation as stoppable without enabling retry or continue", () => {
+    const unknownContinuation: SessionMetadata = {
+      ...metadata("queued"),
+      activeTurnId: "failed",
+      interactionIndex: 1,
+    };
+
+    const view = createSessionView(
+      "session-1",
+      unknownContinuation,
+      records(false),
+      undefined,
+      false,
+      projectTurn,
+    );
+
+    expect(view.recovery).toBe("unknown");
+    expect(view.canContinue).toBe(false);
+    expect(
+      view.messages.find(
+        (message) => message.turnId === "failed" && message.role === "user",
+      )?.retryable,
+    ).toBe(false);
   });
 
   it("allows a new message after a terminal failed turn", () => {
@@ -354,9 +389,39 @@ describe("web session projection", () => {
       records(true),
       "failed",
       false,
+      projectTurn,
     );
 
     expect(view.status).toBe("failed");
     expect(view.canContinue).toBe(true);
+  });
+
+  it("summarizes sessions for list display from the root user prompt", () => {
+    const summary = summarizeSession(
+      {
+        metadata: metadata("completed"),
+        records: records(true),
+        archived: false,
+        locallyActive: false,
+      },
+      projectTurn,
+    );
+    expect(summary).toMatchObject({
+      sessionId: "session-1",
+      archived: false,
+      status: "completed",
+      preview: "Root",
+    });
+  });
+
+  it("maps HTTP status codes from typed errors without matching message prose", () => {
+    expect(statusForError(new BadRequestError("invalid"))).toBe(400);
+    expect(statusForError(new ConfigError("missing backend"))).toBe(400);
+    expect(statusForError(new NotFoundError("missing"))).toBe(404);
+    expect(statusForError(new InvalidSessionIdError("../bad"))).toBe(404);
+    expect(statusForError(Object.assign(new Error("missing"), { code: "ENOENT" }))).toBe(404);
+    expect(statusForError(new SessionRunOwnedError("s1"))).toBe(409);
+    expect(statusForError(new SessionCommandConflictError("conflict"))).toBe(409);
+    expect(statusForError(new Error("upstream backend prompt failure"))).toBe(500);
   });
 });

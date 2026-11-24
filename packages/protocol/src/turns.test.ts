@@ -1,18 +1,18 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  JOURNAL_SCHEMA_VERSION,
-  type JournalRecord,
-  type RunConfigurationSnapshot,
-} from "@mas-chat/protocol";
-
-import { ReplayHistoryError } from "./errors.js";
-import {
-  buildReplayHistory,
+  buildNativeHistory,
+  buildSessionInstructions,
   buildTurnPath,
+  classifyActiveTurn,
+  JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnId,
   resolveTurns,
-} from "./history.js";
+  TurnHistoryError,
+  type JournalRecord,
+  type RunConfigurationSnapshot,
+  type SessionMetadata,
+} from "./index.js";
 
 const base = {
   schemaVersion: JOURNAL_SCHEMA_VERSION,
@@ -20,21 +20,28 @@ const base = {
   at: "2026-09-20T00:00:00.000Z",
 } as const;
 
-describe("stateless history replay", () => {
+const configuration: RunConfigurationSnapshot = {
+  model: "gpt-6-astra",
+  background: true,
+  stream: true,
+  store: false,
+  reasoning: {},
+  text: {},
+  tools: [],
+  include: [],
+};
+
+describe("stateless history replay and turn classification", () => {
   it.each(["retry", "edit"] as const)(
     "keeps a completed root %s independent of earlier completed turns",
     (kind) => {
-      const configuration: RunConfigurationSnapshot = {
-        model: "test-model",
-        background: true,
-        stream: true,
-        store: false,
-        reasoning: {},
-        text: {},
-        tools: [],
-        include: [],
-      };
-      const records: JournalRecord[] = [{ ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" }];
+      const records: JournalRecord[] = [
+        {
+          ...base,
+          binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+          kind: "session.created",
+        },
+      ];
       for (const turnId of ["root", "old-followup", "replacement"]) {
         records.push(
           {
@@ -62,9 +69,10 @@ describe("stateless history replay", () => {
       }
 
       expect(resolveTurns(records).at(-1)?.parentTurnId).toBeNull();
-      expect(buildTurnPath(records, "replacement").map((turn) => turn.input.turnId))
-        .toEqual(["replacement"]);
-      expect(buildReplayHistory(records, "replacement")).toEqual([
+      expect(
+        buildTurnPath(records, "replacement").map((turn) => turn.input.turnId),
+      ).toEqual(["replacement"]);
+      expect(buildNativeHistory(records, "replacement")).toEqual([
         { role: "user", content: "replacement question" },
         { type: "message", role: "assistant", content: "replacement answer" },
       ]);
@@ -72,17 +80,13 @@ describe("stateless history replay", () => {
   );
 
   it("defaults an omitted parent to the latest completed turn", () => {
-    const configuration: RunConfigurationSnapshot = {
-      model: "test-model",
-      background: true,
-      stream: true,
-      store: false,
-      reasoning: {},
-      text: {},
-      tools: [],
-      include: [],
-    };
-    const records: JournalRecord[] = [{ ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" }];
+    const records: JournalRecord[] = [
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
+    ];
     for (const turnId of ["first", "second"]) {
       records.push(
         {
@@ -103,8 +107,11 @@ describe("stateless history replay", () => {
       );
     }
 
-    expect(resolveTurns(records).map((turn) => turn.parentTurnId)).toEqual([null, "first"]);
-    expect(buildReplayHistory(records)).toHaveLength(4);
+    expect(resolveTurns(records).map((turn) => turn.parentTurnId)).toEqual([
+      null,
+      "first",
+    ]);
+    expect(buildNativeHistory(records)).toHaveLength(4);
   });
 
   it("replays every native output item in order without flattening", () => {
@@ -133,26 +140,17 @@ describe("stateless history replay", () => {
       content: [{ type: "output_text", text: "Answer", annotations: [] }],
     };
     const records: JournalRecord[] = [
-      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
       {
         ...base,
         kind: "turn.input",
         turnId: "turn-1",
         items: [{ type: "message", role: "user", content: "Question" }],
-        configuration: {
-          model: "gpt-6-astra",
-          background: true,
-          stream: true,
-          store: false,
-          instructions: "test",
-          reasoning: { effort: "max", summary: "auto", context: "all_turns" },
-          text: { verbosity: "medium" },
-          tools: [{ type: "web_search" }],
-          include: [
-            "reasoning.encrypted_content",
-            "web_search_call.action.sources",
-          ],
-        },
+        configuration,
       },
       {
         ...base,
@@ -164,7 +162,7 @@ describe("stateless history replay", () => {
       },
     ];
 
-    expect(buildReplayHistory(records)).toEqual([
+    expect(buildNativeHistory(records)).toEqual([
       { type: "message", role: "user", content: "Question" },
       reasoning,
       search,
@@ -174,53 +172,43 @@ describe("stateless history replay", () => {
 
   it("refuses to build the next turn while the current turn is incomplete", () => {
     const records: JournalRecord[] = [
-      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
       {
         ...base,
         kind: "turn.input",
         turnId: "turn-open",
         items: [{ type: "message", role: "user", content: "Question" }],
-        configuration: {
-          model: "gpt-6-astra",
-          background: true,
-          stream: true,
-          store: false,
-          instructions: "test",
-          reasoning: {},
-          text: {},
-          tools: [],
-          include: [],
-        },
+        configuration,
       },
     ];
 
-    expect(() => buildReplayHistory(records)).toThrow(ReplayHistoryError);
+    expect(() => buildNativeHistory(records)).toThrow(TurnHistoryError);
   });
 
   it("does not treat a terminal event as replayable before output is committed", () => {
     const records: JournalRecord[] = [
-      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
       {
         ...base,
         kind: "turn.input",
         turnId: "turn-terminal-event",
         lineage: { parentTurnId: null },
         items: [{ type: "message", role: "user", content: "Question" }],
-        configuration: {
-          model: "gpt-6-astra",
-          background: true,
-          stream: true,
-          store: false,
-          reasoning: {},
-          text: {},
-          tools: [],
-          include: [],
-        },
+        configuration,
       },
       {
         ...base,
         kind: "response.event",
-      eventIndex: 0, status: "in_progress",
+        eventIndex: 0,
+        status: "in_progress",
         turnId: "turn-terminal-event",
         responseId: "resp-terminal-event",
         sequenceNumber: 0,
@@ -241,23 +229,17 @@ describe("stateless history replay", () => {
 
   it("does not replay input from a turn aborted before response creation", () => {
     const records: JournalRecord[] = [
-      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
       {
         ...base,
         kind: "turn.input",
         turnId: "turn-aborted",
         items: [{ type: "message", role: "user", content: "Not delivered" }],
-        configuration: {
-          model: "gpt-6-astra",
-          background: true,
-          stream: true,
-          store: false,
-          instructions: "test",
-          reasoning: {},
-          text: {},
-          tools: [],
-          include: [],
-        },
+        configuration,
       },
       {
         ...base,
@@ -267,23 +249,16 @@ describe("stateless history replay", () => {
       },
     ];
 
-    expect(buildReplayHistory(records)).toEqual([]);
+    expect(buildNativeHistory(records)).toEqual([]);
   });
 
   it("replays only the selected completed branch", () => {
-    const configuration: RunConfigurationSnapshot = {
-      model: "gpt-6-astra",
-      background: true,
-      stream: true,
-      store: false,
-      instructions: "test",
-      reasoning: {},
-      text: {},
-      tools: [],
-      include: [],
-    };
     const records: JournalRecord[] = [
-      { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
+      {
+        ...base,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        kind: "session.created",
+      },
       {
         ...base,
         kind: "turn.input",
@@ -354,22 +329,63 @@ describe("stateless history replay", () => {
       },
     ];
 
-    expect(buildReplayHistory(records, "retry")).toEqual([
+    expect(buildNativeHistory(records, "retry")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Try this" },
       { type: "message", role: "assistant", content: "Retry answer" },
     ]);
-    expect(buildReplayHistory(records, "failed")).toEqual([
+    expect(buildNativeHistory(records, "failed")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Try this" },
     ]);
-    expect(buildReplayHistory(records, "edit")).toEqual([
+    expect(buildNativeHistory(records, "edit")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Edited question" },
       { type: "message", role: "assistant", content: "Edited answer" },
     ]);
+  });
+
+  it("classifies attachable, unknown continuation, and unrecoverable active turns", () => {
+    const metaBase: SessionMetadata = {
+      schemaVersion: JOURNAL_SCHEMA_VERSION,
+      sessionId: "session-1",
+      binding: { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
+      status: "queued",
+      lastEventIndex: 0,
+      lastSequenceNumber: -1,
+      createdAt: base.at,
+      updatedAt: base.at,
+      activeTurnId: "t1",
+    };
+    const bgTurn = resolveTurns([
+      { ...base, kind: "session.created", binding: metaBase.binding },
+      { ...base, kind: "turn.input", turnId: "t1", items: [], configuration: { ...configuration, store: true } },
+    ]);
+    const fgTurn = resolveTurns([
+      { ...base, kind: "session.created", binding: metaBase.binding },
+      { ...base, kind: "turn.input", turnId: "t1", items: [], configuration: { ...configuration, background: false } },
+    ]);
+
+    expect(classifyActiveTurn({ ...metaBase, responseId: "task-1" }, bgTurn)).toBe("attachable");
+    expect(classifyActiveTurn({ ...metaBase, interactionIndex: 1 }, bgTurn)).toBe("unknown_continuation");
+    expect(classifyActiveTurn(metaBase, bgTurn)).toBe("unrecoverable");
+    expect(classifyActiveTurn({ ...metaBase, responseId: "resp-1" }, fgTurn)).toBe("unrecoverable");
+    const { activeTurnId: _none, ...idle } = metaBase;
+    expect(classifyActiveTurn(idle, bgTurn)).toBeUndefined();
+  });
+
+  it("builds first-turn and continuation instructions consistently", () => {
+    const policy = {
+      developerPrompt: "Base behavior",
+      sessionFollowingInstruction: "Continue this session",
+    };
+    expect(buildSessionInstructions(false, policy)).toBe("Base behavior\n\nContinue this session");
+    expect(buildSessionInstructions(true, policy)).toBe("Continue this session");
+    expect(buildSessionInstructions(false, { developerPrompt: null })).toBeUndefined();
+    expect(buildSessionInstructions(true, { developerPrompt: "Base", sessionFollowingInstruction: null })).toBeUndefined();
+    expect(buildSessionInstructions(false, { developerPrompt: "Base", sessionFollowingInstruction: null })).toBe("Base");
   });
 });

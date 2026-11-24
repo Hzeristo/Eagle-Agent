@@ -5,21 +5,12 @@ import type {
   Tool,
 } from "openai/resources/responses/responses";
 
-import type { JsonObject, RunConfigurationSnapshot } from "@mas-chat/protocol";
-
-export interface StatelessRequestOptions {
-  /** `null` deliberately omits both request-level prompt layers. */
-  developerPrompt?: string | null;
-  /** A short request-level cue used on every turn to carry the session forward. */
-  sessionFollowingInstruction?: string | null;
-  enableCodeInterpreter?: boolean;
-  enableWebSearch?: boolean;
-  model?: string;
-  reasoningEffort?: RuntimeReasoningEffort;
-  reasoningSummary?: RuntimeReasoningSummary;
-  textVerbosity?: RuntimeTextVerbosity;
-  tools?: Tool[];
-}
+import {
+  buildSessionInstructions,
+  type BackendRunPolicy,
+  type JsonObject,
+  type RunConfigurationSnapshot,
+} from "@mas-chat/protocol";
 
 export type RuntimeReasoningEffort =
   | "minimal"
@@ -30,57 +21,28 @@ export type RuntimeReasoningEffort =
   | "max";
 export type RuntimeReasoningSummary = "auto" | "concise" | "detailed";
 export type RuntimeTextVerbosity = "low" | "medium" | "high";
+export type BackgroundFallbackPolicy = "never" | "on_unsupported";
 
-import {
-  DEFAULT_DEVELOPER_PROMPT,
-  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
-} from "@mas-chat/protocol";
-export {
-  DEFAULT_DEVELOPER_PROMPT,
-  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
-} from "@mas-chat/protocol";
-export const DEFAULT_SESSION_FOLLOWING_INSTRUCTION =
-  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1;
-
-/**
- * The base prompt participates only in the first request. The continuation cue
- * is request-scoped and therefore appears exactly once on every request rather
- * than accumulating in replay history.
- */
-export function buildSessionInstructions(
-  history: ResponseInputItem[],
-  options: StatelessRequestOptions = {},
-): string | undefined {
-  if (options.developerPrompt === null) {
-    return undefined;
-  }
-
-  const following =
-    options.sessionFollowingInstruction === null
-      ? undefined
-      : (options.sessionFollowingInstruction ??
-        DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1);
-  if (history.length > 0) {
-    return following;
-  }
-
-  return [options.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT, following]
-    .map((section) => section?.trim())
-    .filter(
-      (section): section is string => section !== undefined && section !== "",
-    )
-    .join("\n\n");
+export interface OpenAIRequestSettings {
+  backgroundFallback?: BackgroundFallbackPolicy;
+  codeInterpreter?: boolean;
+  model?: string;
+  reasoningEffort?: RuntimeReasoningEffort;
+  reasoningSummary?: RuntimeReasoningSummary;
+  textVerbosity?: RuntimeTextVerbosity;
+  webSearch?: boolean;
 }
 
-function defaultTools(
-  enableWebSearch: boolean,
-  enableCodeInterpreter: boolean,
-): Tool[] {
+export interface StatelessRequestOptions
+  extends OpenAIRequestSettings,
+    BackendRunPolicy {}
+
+function buildTools(webSearch: boolean, codeInterpreter: boolean): Tool[] {
   const tools: Tool[] = [];
-  if (enableWebSearch) {
+  if (webSearch) {
     tools.push({ type: "web_search" });
   }
-  if (enableCodeInterpreter) {
+  if (codeInterpreter) {
     tools.push({ type: "code_interpreter", container: { type: "auto" } });
   }
   return tools;
@@ -92,14 +54,11 @@ export function buildStatelessResponseRequest(
   options: StatelessRequestOptions = {},
   background = true,
 ): ResponseCreateParamsStreaming {
-  const instructions = buildSessionInstructions(history, options);
-
-  const tools =
-    options.tools ??
-    defaultTools(
-      options.enableWebSearch ?? true,
-      options.enableCodeInterpreter ?? false,
-    );
+  const instructions = buildSessionInstructions(history.length > 0, options);
+  const tools = buildTools(
+    options.webSearch ?? true,
+    options.codeInterpreter ?? false,
+  );
   const include: ResponseIncludable[] = ["reasoning.encrypted_content"];
   if (
     tools.some(
@@ -118,9 +77,7 @@ export function buildStatelessResponseRequest(
     stream: true,
     store: false,
     input: [...history, ...newItems],
-    ...(instructions === undefined || instructions === ""
-      ? {}
-      : { instructions }),
+    ...(instructions === undefined ? {} : { instructions }),
     reasoning: {
       effort: options.reasoningEffort ?? "max",
       summary: options.reasoningSummary ?? "auto",

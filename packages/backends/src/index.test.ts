@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as configBoundary from "@mas-chat/config";
 import { loadConfig, sessionBinding } from "@mas-chat/config";
-import type { BackendProvider, RunBackend } from "@mas-chat/protocol";
+import type { RunBackend } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { createBackendRegistry, type BackendFactories } from "./index.js";
 
@@ -17,24 +17,24 @@ afterEach(async () => {
       .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
+
 async function directory() {
   const root = await mkdtemp(path.join(tmpdir(), "chatter-registry-"));
   directories.push(root);
   return root;
 }
-function stub(provider: BackendProvider): RunBackend {
-  return Object.freeze({
-    provider,
+
+function stub(): RunBackend {
+  return {
     promptInput: () => [],
     start: async function* () {},
     cancel: async () => ({
       kind: "terminal" as const,
       sourceType: "local.abort",
-      sequenceNumber: 0,
+      eventIndex: 0,
       status: "cancelled" as const,
     }),
-    project: () => ({ userText: "", assistantMessages: [] }),
-  });
+  };
 }
 
 describe("backend registry", () => {
@@ -46,16 +46,16 @@ describe("backend registry", () => {
       cwd,
       env: { OPENAI_API_KEY: "fixture-a", GEMINI_API_KEY: "fixture-b" },
     });
-    const openai = vi.fn<BackendFactories["openai"]>(() => stub("openai"));
-    const gemini = vi.fn<BackendFactories["gemini"]>(() => stub("gemini"));
+    const openai = vi.fn<BackendFactories["openai"]>(() => stub());
+    const gemini = vi.fn<BackendFactories["gemini"]>(() => stub());
     const registry = createBackendRegistry(new SessionStore(cwd), config, {
       openai,
       gemini,
     });
     expect(openai).not.toHaveBeenCalled();
     expect(gemini).not.toHaveBeenCalled();
-    const a = sessionBinding(config, "openai"),
-      b = sessionBinding(config, "gemini");
+    const a = sessionBinding(config, "openai");
+    const b = sessionBinding(config, "gemini");
     expect(registry.get(a)).toBe(registry.get(a));
     expect(registry.get(b)).toBe(registry.get(b));
     registry.get({ ...a, model: "second-openai-model" });
@@ -67,7 +67,9 @@ describe("backend registry", () => {
     });
     registry.get({ ...b, model: "second-gemini-model" });
     expect(load).toHaveBeenCalledTimes(1);
-    expect(credentials.mock.calls.map(([profile]) => profile.provider)).toEqual(["openai", "gemini"]);
+    expect(credentials.mock.calls.map(([profile]) => profile.provider)).toEqual(
+      ["openai", "gemini"],
+    );
     expect(gemini.mock.calls[0]?.[0]).toMatchObject({
       model: "gemini-4-argon",
       apiKey: "fixture-b",

@@ -46,8 +46,11 @@ async function main() {
     path.join(tmpdir(), "chatter-gemini-live-"),
   );
   evidenceDirectory = dataDirectory;
-  const release = await acquireDataDirectoryLease(dataDirectory);
   const store = new SessionStore(dataDirectory);
+  const release = await acquireDataDirectoryLease(
+    dataDirectory,
+    () => store.ensureFormat(),
+  );
   const requests: ReturnType<typeof buildGeminiRequest>[] = [];
   const backend = createGeminiBackend(
     {
@@ -92,7 +95,7 @@ async function main() {
         const iterator = stream[Symbol.asyncIterator]();
         await iterator.next();
         await iterator.return?.();
-        const pending = await store.loadMetadata(session);
+        const pending = await store.getMetadata(session);
         if (!pending.responseId || !pending.activeTurnId)
           throw new Error("No persisted background task available after disconnect");
         stream = await service.attach(session);
@@ -101,7 +104,7 @@ async function main() {
       for await (const _event of stream) {
         /* Consume without printing native payloads. */
       }
-      if ((await store.loadMetadata(session)).status !== "completed")
+      if ((await store.getMetadata(session)).status !== "completed")
         throw new Error("Gemini smoke did not complete");
     }
     const records = await store.readJournal(session);

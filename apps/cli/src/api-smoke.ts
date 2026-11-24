@@ -2,7 +2,12 @@ import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
-import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
+import {
+  isJsonObject,
+  toErrorRecord,
+  type JsonObject,
+  type NormalizedEvent,
+} from "@mas-chat/protocol";
 import { createOpenAIBackend, inspectOpenAIModels } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 import {
@@ -13,35 +18,6 @@ import {
 
 const DEFAULT_PROMPT =
   "Search the official OpenAI documentation and answer in one sentence: which parameter resumes a background Responses stream after a known sequence number? Include the official source citation.";
-
-function safeError(error: unknown, depth = 0): JsonObject {
-  if (!(error instanceof Error)) {
-    return { name: "UnknownError", message: String(error) };
-  }
-  const extended = error as Error & {
-    cause?: unknown;
-    code?: unknown;
-    status?: unknown;
-    type?: unknown;
-  };
-  const result: JsonObject = {
-    name: error.name,
-    message: error.message,
-  };
-  if (typeof extended.status === "number") {
-    result.status = extended.status;
-  }
-  if (typeof extended.code === "string") {
-    result.code = extended.code;
-  }
-  if (typeof extended.type === "string") {
-    result.errorType = extended.type;
-  }
-  if (extended.cause !== undefined && depth < 2) {
-    result.cause = safeError(extended.cause, depth + 1);
-  }
-  return result;
-}
 
 function writeStage(stage: string, details: JsonObject): void {
   process.stdout.write(`${JSON.stringify({ stage, ...details })}\n`);
@@ -56,7 +32,9 @@ function countEvent(
     writeStage("tool", {
       toolType: event.toolType,
       status: event.status,
-      sequenceNumber: event.sequenceNumber,
+      ...(event.sequenceNumber === undefined
+        ? {}
+        : { sequenceNumber: event.sequenceNumber }),
     });
   }
   if (
@@ -103,11 +81,14 @@ async function main(): Promise<void> {
       ...(await inspectOpenAIModels({ ...config, apiKey })),
     });
   } catch (error) {
-    writeStage("models", { status: "warning", error: safeError(error) });
+    writeStage("models", { status: "warning", error: toErrorRecord(error, 2) });
   }
 
-  const releaseLease = await acquireDataDirectoryLease(app.dataDirectory);
   const store = new SessionStore(app.dataDirectory);
+  const releaseLease = await acquireDataDirectoryLease(
+    app.dataDirectory,
+    () => store.ensureFormat(),
+  );
   try {
     const backend = createOpenAIBackend({ ...config, apiKey }, { store });
     const service = new SessionService(
@@ -129,7 +110,7 @@ async function main(): Promise<void> {
     }
     process.stdout.write("\n");
 
-    const metadata = await store.loadMetadata(sessionId);
+    const metadata = await store.getMetadata(sessionId);
     const records = await store.readJournal(sessionId);
     const rawEventTypes = records
       .filter((record) => record.kind === "response.event")
@@ -172,12 +153,7 @@ async function main(): Promise<void> {
       ).length,
       searchCallCount: searchItems.length,
       searchSourceCount: searchItems.reduce((sum, item) => {
-        const action =
-          typeof item.action === "object" &&
-          item.action !== null &&
-          !Array.isArray(item.action)
-            ? item.action
-            : undefined;
+        const action = isJsonObject(item.action) ? item.action : undefined;
         return (
           sum + (Array.isArray(action?.sources) ? action.sources.length : 0)
         );
@@ -197,6 +173,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  writeStage("failure", { error: safeError(error) });
+  writeStage("failure", { error: toErrorRecord(error, 2) });
   process.exitCode = 1;
 });

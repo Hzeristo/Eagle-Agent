@@ -5,7 +5,7 @@ import type { NormalizedEvent } from "@mas-chat/protocol";
 import { renderEvent, type OutputWriter } from "./render.js";
 
 describe("CLI event renderer", () => {
-  it("keeps commentary and final-answer channels separate", () => {
+  it("keeps commentary and answer channels separate without inspecting provider", () => {
     let output = "";
     let progress = "";
     const writer: OutputWriter = {
@@ -20,20 +20,26 @@ describe("CLI event renderer", () => {
       {
         kind: "assistant_text",
         sourceType: "response.output_text.delta",
-        sequenceNumber: 0,
+        eventIndex: 0,
         itemId: "commentary",
-        outputIndex: 0,
         phase: "commentary",
         delta: "Checking...",
       },
       {
         kind: "assistant_text",
         sourceType: "response.output_text.delta",
-        sequenceNumber: 1,
+        eventIndex: 1,
         itemId: "final",
-        outputIndex: 1,
         phase: "final_answer",
         delta: "Done.",
+      },
+      {
+        kind: "assistant_text",
+        sourceType: "step.delta",
+        eventIndex: 2,
+        itemId: "step",
+        phase: "unknown",
+        delta: " Also done.",
       },
     ];
 
@@ -42,6 +48,6 @@ describe("CLI event renderer", () => {
     }
 
     expect(progress).toBe("Checking...");
-    expect(output).toBe("Done.");
+    expect(output).toBe("Done. Also done.");
   });
 });

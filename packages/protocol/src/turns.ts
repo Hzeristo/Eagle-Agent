@@ -1,26 +1,37 @@
-import type { JournalRecord, ResolvedTurn, NativeItem } from "./index.js";
+import type {
+  JournalRecord,
+  NativeItem,
+  ResolvedTurn,
+  SessionMetadata,
+} from "./index.js";
 
 export class TurnHistoryError extends Error {
   constructor(message: string) {
     super(message);
-    this.name = "ReplayHistoryError";
+    this.name = "TurnHistoryError";
   }
 }
 
+export type ActiveTurnDisposition =
+  | "attachable"
+  | "unknown_continuation"
+  | "unrecoverable";
+
 /** Projects a validated journal; this function does not validate records. */
-export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
+export function resolveTurns(records: readonly JournalRecord[]): ResolvedTurn[] {
   const turns: ResolvedTurn[] = [];
   const byId = new Map<string, ResolvedTurn>();
-  let latestCompletedTurnId: string | null = null;
+  let latestCompleted: string | null = null;
 
   for (const record of records) {
     switch (record.kind) {
       case "session.created":
+      case "tool.result":
         break;
       case "turn.input": {
         const parentTurnId =
           record.lineage === undefined
-            ? latestCompletedTurnId
+            ? latestCompleted
             : record.lineage.parentTurnId;
         const turn: ResolvedTurn = {
           input: record,
@@ -31,22 +42,19 @@ export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
         byId.set(record.turnId, turn);
         break;
       }
-      case "response.event": {
-        const turn = byId.get(record.turnId)!;
-        turn.status = record.status;
-        break;
-      }
       case "interaction.input":
         byId.get(record.turnId)!.status = "queued";
         break;
-      case "tool.result":
+      case "response.event": {
+        byId.get(record.turnId)!.status = record.status;
         break;
+      }
       case "turn.output": {
         const turn = byId.get(record.turnId)!;
         turn.output = record;
         turn.status = record.status;
         if (record.status === "completed") {
-          latestCompletedTurnId = record.turnId;
+          latestCompleted = record.turnId;
         }
         break;
       }
@@ -63,22 +71,25 @@ export function resolveTurns(records: JournalRecord[]): ResolvedTurn[] {
   return turns;
 }
 
-export function latestCompletedTurnId(records: JournalRecord[]): string | null {
+export function latestCompletedTurnIdFromTurns(
+  turns: readonly ResolvedTurn[],
+): string | null {
   return (
-    resolveTurns(records).findLast(
-      (turn) => turn.output?.status === "completed",
-    )?.input.turnId ?? null
+    turns.findLast((turn) => turn.output?.status === "completed")?.input
+      .turnId ?? null
   );
 }
 
-export function buildTurnPath(
-  records: JournalRecord[],
-  headTurnId: string,
-): ResolvedTurn[] {
-  return turnPath(resolveTurns(records), headTurnId);
+export function latestCompletedTurnId(
+  records: readonly JournalRecord[],
+): string | null {
+  return latestCompletedTurnIdFromTurns(resolveTurns(records));
 }
 
-function turnPath(turns: ResolvedTurn[], headTurnId: string): ResolvedTurn[] {
+export function turnPathFromTurns(
+  turns: readonly ResolvedTurn[],
+  headTurnId: string,
+): ResolvedTurn[] {
   const byId = new Map(turns.map((turn) => [turn.input.turnId, turn]));
   const reversePath: ResolvedTurn[] = [];
   let turnId: string | null = headTurnId;
@@ -93,33 +104,76 @@ function turnPath(turns: ResolvedTurn[], headTurnId: string): ResolvedTurn[] {
   return reversePath.reverse();
 }
 
+export function buildTurnPath(
+  records: readonly JournalRecord[],
+  headTurnId: string,
+): ResolvedTurn[] {
+  return turnPathFromTurns(resolveTurns(records), headTurnId);
+}
+
 /** Both APIs replay native objects from the selected committed ancestry. */
-export function buildNativeHistory(
-  records: JournalRecord[],
+export function buildNativeHistoryFromTurns(
+  turns: readonly ResolvedTurn[],
   headTurnId?: string | null,
 ): NativeItem[] {
-  const turns = resolveTurns(records);
   let head = headTurnId;
   if (head === undefined) {
     const latest = turns.at(-1);
     head =
-      latest?.status === "completed" || latest?.status === "queued" || latest?.status === "in_progress"
+      latest?.status === "completed" ||
+      latest?.status === "queued" ||
+      latest?.status === "in_progress"
         ? latest.input.turnId
         : (latest?.parentTurnId ?? null);
   }
   if (head === null) return [];
-  return turnPath(turns, head).flatMap((turn) => {
-    if (turn.status === "queued" || turn.status === "in_progress")
+  return turnPathFromTurns(turns, head).flatMap((turn) => {
+    if (turn.status === "queued" || turn.status === "in_progress") {
       throw new TurnHistoryError(
         `Turn ${turn.input.turnId} is still active and cannot be replayed`,
       );
-    if (turn.status === "completed" && !turn.output)
+    }
+    if (turn.status === "completed" && !turn.output) {
       throw new TurnHistoryError(
         `Turn ${turn.input.turnId} has no committed completed output`,
       );
+    }
     return [
       ...turn.input.items,
       ...(turn.status === "completed" ? turn.output!.items : []),
     ];
   });
+}
+
+export function buildNativeHistory(
+  records: readonly JournalRecord[],
+  headTurnId?: string | null,
+): NativeItem[] {
+  return buildNativeHistoryFromTurns(resolveTurns(records), headTurnId);
+}
+
+/**
+ * Classifies a persisted active turn that is not currently owned in-process:
+ * - `attachable`: background task has a persisted provider ID and can be attached/cancelled.
+ * - `unknown_continuation`: a continuation recorded intent without a provider ID; retain for explicit local stop.
+ * - `unrecoverable`: foreground turn or initial background turn without a provider ID.
+ */
+export function classifyActiveTurn(
+  metadata: SessionMetadata,
+  turns: readonly ResolvedTurn[],
+): ActiveTurnDisposition | undefined {
+  if (metadata.activeTurnId === undefined) return undefined;
+  const active = turns.find(
+    (turn) => turn.input.turnId === metadata.activeTurnId,
+  );
+  if (!active || !active.input.configuration.background) {
+    return "unrecoverable";
+  }
+  if (metadata.responseId !== undefined) {
+    return "attachable";
+  }
+  if ((metadata.interactionIndex ?? 0) > 0) {
+    return "unknown_continuation";
+  }
+  return "unrecoverable";
 }

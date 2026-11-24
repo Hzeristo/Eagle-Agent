@@ -90,9 +90,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../storage
       proper-lockfile:
         specifier: ^4.1.2
         version: 4.1.2
@@ -100,6 +97,9 @@ importers:
       '@mas-chat/runtime-openai':
         specifier: workspace:*
         version: link:../runtime-openai
+      '@mas-chat/storage':
+        specifier: workspace:*
+        version: link:../storage
       '@types/proper-lockfile':
         specifier: ^4.1.4
         version: 4.1.4
@@ -121,6 +121,7 @@ importers:
       '@mas-chat/runtime-openai':
         specifier: workspace:*
         version: link:../runtime-openai
+    devDependencies:
       '@mas-chat/storage':
         specifier: workspace:*
         version: link:../storage

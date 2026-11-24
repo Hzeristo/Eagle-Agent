@@ -1,35 +1,42 @@
 import type {
+  BackendProvider,
   JournalRecord,
   ResolvedTurn,
   RunBackend,
-  RunStore,
   SessionBinding,
+  SessionCreatedRecord,
+  TurnTextProjection,
 } from "@mas-chat/protocol";
 import {
   requireApiKey,
   type AppConfig,
-  type OpenAIConfig,
   type GeminiConfig,
+  type OpenAIConfig,
 } from "@mas-chat/config";
 import {
   createOpenAIBackend,
   projectOpenAITurn,
+  type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
   projectGeminiTurn,
+  type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
+
+export type BackendRunStore = OpenAIRunStore & GeminiRunStore;
 
 export interface BackendFactories {
   openai(
     config: OpenAIConfig & { apiKey: string },
-    dependencies: { store: RunStore },
+    dependencies: { store: OpenAIRunStore },
   ): RunBackend;
   gemini(
     config: GeminiConfig & { apiKey: string },
-    dependencies: { store: RunStore },
+    dependencies: { store: GeminiRunStore },
   ): RunBackend;
 }
+
 const factories: BackendFactories = {
   openai: createOpenAIBackend,
   gemini: createGeminiBackend,
@@ -37,7 +44,7 @@ const factories: BackendFactories = {
 
 /** Readonly configuration in; no SDK construction or environment reads here. */
 export function createBackendRegistry(
-  store: RunStore,
+  store: BackendRunStore,
   config: AppConfig,
   implementations: BackendFactories = factories,
 ) {
@@ -56,13 +63,19 @@ export function createBackendRegistry(
       if (existing) return existing;
       let backend: RunBackend;
       if (binding.provider === "openai") {
-        openai ??= { ...profiles.openai, apiKey: requireApiKey(profiles.openai) };
+        openai ??= {
+          ...profiles.openai,
+          apiKey: requireApiKey(profiles.openai),
+        };
         backend = implementations.openai(
           { ...openai, model: binding.model },
           { store },
         );
       } else {
-        gemini ??= { ...profiles.gemini, apiKey: requireApiKey(profiles.gemini) };
+        gemini ??= {
+          ...profiles.gemini,
+          apiKey: requireApiKey(profiles.gemini),
+        };
         backend = implementations.gemini(
           { ...gemini, model: binding.model },
           { store },
@@ -75,9 +88,13 @@ export function createBackendRegistry(
 }
 
 const projections = { openai: projectOpenAITurn, gemini: projectGeminiTurn };
+
 /** Reading native history never requires credentials or an SDK client. */
-export function projectTurn(turn: ResolvedTurn, records: JournalRecord[]) {
-  const created = records.find((record) => record.kind === "session.created");
-  const project = projections[created!.binding.provider];
-  return project(turn, records);
+export function projectTurn(
+  turn: ResolvedTurn,
+  records: JournalRecord[],
+  provider: BackendProvider = (records[0] as SessionCreatedRecord).binding
+    .provider,
+): TurnTextProjection {
+  return projections[provider](turn, records);
 }
