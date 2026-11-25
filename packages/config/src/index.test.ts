@@ -185,7 +185,7 @@ describe("peer backend configuration", () => {
     expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
-    expect(prompt.version).toBe("2026-11-24");
+    expect(prompt.version).toBe("2026-11-24.13");
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: prompt.developerPrompt,
       sessionFollowingInstruction: prompt.sessionFollowingInstruction,
