@@ -8,7 +8,7 @@ import {
 } from "./model.js";
 import { WebToolError } from "./network.js";
 
-const READ_CHAR_BUDGET = 24000;
+const READ_CHAR_BUDGET = 32000;
 export const MAX_MATCHES_PER_DOC = 8;
 export const MAX_TOTAL_MATCHES = 48;
 const SEARCH_LINE_CLIP = 500;

@@ -11,7 +11,8 @@ import {
   type WebToolSelection,
 } from "./commands.js";
 import { loadGeneralUrls } from "./general-source.js";
-import { downloadPage, WebToolError, type Downloader } from "./network.js";
+import { formatToolError } from "./html.js";
+import { downloadPage, type Downloader } from "./network.js";
 import { executeReadBatch } from "./reader.js";
 import { SnapshotStore } from "./snapshot-store.js";
 
@@ -88,24 +89,13 @@ export function createWebTools(
         return executeReadBatch(batch, command.options);
       } catch (error) {
         if (parentSignal?.aborted) throw parentSignal.reason;
-        const known = error instanceof WebToolError;
-        const code = known
-          ? error.code
-          : signal.aborted
-            ? "timeout"
-            : (error as NodeJS.ErrnoException).code === "ENOENT"
-              ? "document_not_found"
-              : "fetch_failed";
         return {
           ok: false,
-          error: {
-            code,
-            message: known
-              ? error.message
-              : code === "timeout"
-                ? "Web tool exceeded 30 seconds"
-                : "Could not read the requested document",
-          },
+          error: formatToolError(
+            error,
+            signal,
+            "Could not read the requested document",
+          ),
         };
       }
     },

@@ -43,15 +43,19 @@ const bakaTsukiScriptHtml = `<div class="mw-parser-output">
   <h2><span class="mw-headline">Text</span><span class="mw-editsection">[edit]</span></h2>
   <p>Return to <a href="/project/index.php?title=White_Album_2">White Album 2</a>.</p>
   <table>
-    <tr><th>Row</th><th>Japanese</th><th>English</th></tr>
+    <tr><th></th><th colspan="2">Speaker</th><th>Text</th><th>Comment</th></tr>
+    <tr><th>Row</th><th>Japanese</th><th>English</th><th></th></tr>
     ${Array.from(
       { length: 797 },
       (_, n) =>
-        `<tr><td>${n + 1}</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td></tr>`,
+        n === 112
+          ? `<tr><td>113</td><td></td><td>そうやって<ruby><rb>共犯者</rb><rt>かずさ</rt></ruby>は、<br>必死で弁護する。</td><td>Like that,<br>Kazusa defends me.</td><td></td></tr>`
+          : `<tr><td>${n + 1}</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td><td></td></tr>`,
     ).join("")}
   </table>
   <p>Actual tail</p>
-  <table><tr><td>1000</td><td>Navigation</td></tr><tr><td>7000</td><td>Navigation</td></tr></table>
+  <h2><span class="mw-headline" id="Script_Chart">Script Chart</span></h2>
+  <table><tr><td><a href="/project/index.php?title=White_Album_2/Script/1001">1001</a></td><td>Navigation</td></tr><tr><td><a href="/project/index.php?title=White_Album_2/Script/7000">7000</a></td><td>Navigation</td></tr></table>
 </div>`;
 
 describe("write-through read_web and baka_tsuki snapshot architecture", () => {
@@ -295,7 +299,11 @@ describe("write-through read_web and baka_tsuki snapshot architecture", () => {
                   revid: 574260,
                   text: bakaTsukiScriptHtml,
                   sections: [{ level: "2", number: "1", line: "Text", anchor: "Text" }],
-                  links: [{ ns: 0, title: "White Album 2", exists: true }],
+                  links: [
+                    { ns: 0, title: "White Album 2", exists: true },
+                    { ns: 0, title: "White Album 2/Script/1001", exists: true },
+                    { ns: 0, title: "White Album 2/Script/7000", exists: true },
+                  ],
                 },
               }),
             ),
@@ -383,22 +391,22 @@ describe("write-through read_web and baka_tsuki snapshot architecture", () => {
         {
           target: "White Album 2/Script/3908",
           document_id: expect.stringMatching(/^[a-f0-9]{16}$/),
-          line_count: 803,
+          line_count: 802,
           matches: [
             {
-              match_lines: [800],
+              match_lines: [801],
               lines: [
                 {
-                  line: 799,
+                  line: 800,
                   row: "796",
                   text: "796 | 原文796 & 日本語 | Translation 796",
                 },
                 {
-                  line: 800,
+                  line: 801,
                   row: "797",
                   text: "797 | 原文797 & 日本語 | Translation 797",
                 },
-                { line: 801, text: "Actual tail" },
+                { line: 802, text: "Actual tail" },
               ],
             },
           ],
@@ -426,6 +434,7 @@ describe("write-through read_web and baka_tsuki snapshot architecture", () => {
       document: {
         page: "White Album 2/Script/3908",
         revid: 574260,
+        link_count: 1,
         numbered_row_count: 797,
         first_row: "1",
         last_row: "797",
@@ -433,6 +442,27 @@ describe("write-through read_web and baka_tsuki snapshot architecture", () => {
       lines: [
         { line: 1, text: "## Text" },
         { line: 2, text: "Return to White Album 2." },
+      ],
+    });
+
+    const rubyAndBr = await restarted.execute(
+      "baka_tsuki",
+      {
+        action: "read",
+        pages: ["White Album 2/Script/3908"],
+        start_line: 117,
+        end_line: 117,
+      },
+      "bt-ruby-br",
+    );
+    expect(rubyAndBr).toMatchObject({
+      ok: true,
+      lines: [
+        {
+          line: 117,
+          row: "113",
+          text: "113 | そうやって共犯者(かずさ)は、 必死で弁護する。 | Like that, Kazusa defends me.",
+        },
       ],
     });
   });
@@ -498,7 +528,7 @@ describe("write-through read_web and baka_tsuki snapshot architecture", () => {
 
   it("reconstructs oversized lines via character cursors and preserves legacy v1 snapshots in SnapshotStore", async () => {
     const root = await directory();
-    const oversized = "日".repeat(50001) + "TAIL";
+    const oversized = "日".repeat(65001) + "TAIL";
     const tools = createWebTools(
       { directory: root },
       {

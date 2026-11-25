@@ -1,19 +1,19 @@
-import { load } from "cheerio";
+import { load, type CheerioAPI } from "cheerio";
 import { isJsonObject, type JsonObject } from "@mas-chat/protocol";
+import {
+  clampLinkLines,
+  collectLoadBatch,
+  walkHtmlDocument,
+} from "./html.js";
 import {
   compactText,
   sha256Hex,
   snapshotId,
-  type CachedDocument,
   type Document,
-  type Heading,
-  type Line,
   type PageLink,
 } from "./model.js";
 import {
   assertPublicHttpUrl,
-  mapConcurrent,
-  MAX_FETCH_CONCURRENCY,
   WebToolError,
   type Downloader,
 } from "./network.js";
@@ -24,7 +24,6 @@ const BAKA_TSUKI_API = "https://www.baka-tsuki.org/project/api.php";
 const BAKA_TSUKI_INDEX = "https://www.baka-tsuki.org/project/index.php";
 const MAX_SEARCH_RESULTS = 20;
 const MAX_INDEX_LINKS = 300;
-const SCRIPT_ROW_PATTERN = /^\d+(?:[a-z]|[-.]\d+)?$/i;
 
 export function bakaTsukiPageUrl(title: string): string {
   const url = new URL(BAKA_TSUKI_INDEX);
@@ -335,10 +334,23 @@ export async function indexBakaTsukiPage(
   };
 }
 
-interface ScriptTableStats {
-  numberedRowCount: number;
-  firstRow: string | null;
-  lastRow: string | null;
+function removeSectionByAnchor($: CheerioAPI, anchorId: string): void {
+  const heading = $(`[id="${anchorId}"]`)
+    .closest("h1,h2,h3,h4,h5,h6")
+    .first()
+    .get(0);
+  if (!heading || heading.type !== "tag") return;
+  const level = Number(heading.name[1]);
+  let cursor = heading.nextSibling;
+  $(heading).remove();
+  while (cursor) {
+    const next = cursor.nextSibling;
+    if (cursor.type === "tag" && /^h[1-6]$/i.test(cursor.name)) {
+      if (Number(cursor.name[1]) <= level) break;
+    }
+    $(cursor).remove();
+    cursor = next;
+  }
 }
 
 export function extractBakaTsukiDocument(
@@ -352,211 +364,65 @@ export function extractBakaTsukiDocument(
     "script,style,noscript,template,svg,iframe,#toc,.toc,.mw-editsection,.navbox,.printfooter,.mw-empty-elt",
   ).remove();
 
-  const lines: Line[] = [];
-  const headings: Heading[] = [];
+  if (parsed.title.includes("/") && !/\/scriptchart$/i.test(parsed.title)) {
+    removeSectionByAnchor($, "Script_Chart");
+  }
+
   const links: PageLink[] = [];
   const seenLinkUrls = new Set<string>();
   const existingSet = new Set(parsed.wikiLinks);
 
-  const recordWikiOrExternalLink = (
-    href: string | undefined,
-    label: string,
-    lineHint: number,
-  ) => {
-    if (!href) return;
-    let resolved: URL;
-    try {
-      resolved = new URL(href, canonicalUrl);
-      assertPublicHttpUrl(resolved, "invalid_url");
-    } catch {
-      return;
-    }
-    resolved.hash = "";
-    if (resolved.href === canonicalUrl || seenLinkUrls.has(resolved.href)) {
-      return;
-    }
-    const host = resolved.hostname.toLowerCase();
-    if (host === "www.baka-tsuki.org" || host === "baka-tsuki.org") {
-      if (resolved.searchParams.get("action") === "edit") return;
-      let wikiPage: string | undefined;
+  const walked = walkHtmlDocument({
+    $,
+    rootSelector: ".mw-parser-output",
+    trackScriptRows: true,
+    onLink: (href, label, lineHint) => {
+      if (!href) return;
+      let resolved: URL;
       try {
-        wikiPage = normalizeBakaTsukiPage(resolved.href);
+        resolved = new URL(href, canonicalUrl);
+        assertPublicHttpUrl(resolved, "invalid_url");
       } catch {
         return;
       }
-      if (parsed.wikiLinks.length > 0 && !existingSet.has(wikiPage)) return;
-      const canonicalLinkUrl = bakaTsukiPageUrl(wikiPage);
-      if (seenLinkUrls.has(canonicalLinkUrl)) return;
-      seenLinkUrls.add(canonicalLinkUrl);
+      resolved.hash = "";
+      if (resolved.href === canonicalUrl || seenLinkUrls.has(resolved.href)) {
+        return;
+      }
+      const host = resolved.hostname.toLowerCase();
+      if (host === "www.baka-tsuki.org" || host === "baka-tsuki.org") {
+        if (resolved.searchParams.get("action") === "edit") return;
+        let wikiPage: string;
+        try {
+          wikiPage = normalizeBakaTsukiPage(resolved.href);
+        } catch {
+          return;
+        }
+        if (parsed.wikiLinks.length > 0 && !existingSet.has(wikiPage)) return;
+        const canonicalLinkUrl = bakaTsukiPageUrl(wikiPage);
+        if (seenLinkUrls.has(canonicalLinkUrl)) return;
+        seenLinkUrls.add(canonicalLinkUrl);
+        links.push({
+          text: label || wikiPage,
+          url: canonicalLinkUrl,
+          page: wikiPage,
+          line: Math.max(1, lineHint),
+        });
+        return;
+      }
+      seenLinkUrls.add(resolved.href);
       links.push({
-        text: label || wikiPage,
-        url: canonicalLinkUrl,
-        page: wikiPage,
+        text: label || resolved.href,
+        url: resolved.href,
         line: Math.max(1, lineHint),
       });
-      return;
-    }
-    seenLinkUrls.add(resolved.href);
-    links.push({
-      text: label || resolved.href,
-      url: resolved.href,
-      line: Math.max(1, lineHint),
-    });
-  };
+    },
+  });
 
-  const tableStats: ScriptTableStats[] = [];
-  let pending = "";
-  let listPrefix = "";
-  const flush = () => {
-    const text = compactText(pending);
-    if (text) {
-      lines.push({ text: `${listPrefix}${text}` });
-      listPrefix = "";
-    }
-    pending = "";
-  };
+  clampLinkLines(links, walked.lines.length);
 
-  const docRoot = $.root().get(0);
-  type DomNode =
-    | NonNullable<typeof docRoot>
-    | NonNullable<typeof docRoot>["children"][number];
-  const root: DomNode | undefined =
-    $(".mw-parser-output").first().get(0) ?? docRoot;
-
-  if (root) {
-    const walk = (node: DomNode): void => {
-      if (node.type === "text") {
-        pending += node.data;
-        return;
-      }
-      if (node.type !== "tag" || !("children" in node)) return;
-      const tag = node.name.toLowerCase();
-
-      if (tag === "br" || tag === "hr") {
-        flush();
-        return;
-      }
-      if (/^h[1-6]$/.test(tag)) {
-        flush();
-        const level = Number(tag[1]);
-        const headingText = compactText($(node).text());
-        const targetLine = lines.length + 1;
-        $(node)
-          .find("a[href]")
-          .each((_idx, a) =>
-            recordWikiOrExternalLink(
-              $(a).attr("href"),
-              compactText($(a).text()),
-              targetLine,
-            ),
-          );
-        if (headingText) {
-          lines.push({ text: `${"#".repeat(level)} ${headingText}` });
-          headings.push({ level, line: lines.length, text: headingText });
-        }
-        return;
-      }
-      if (tag === "pre") {
-        flush();
-        for (const rawLine of $(node)
-          .text()
-          .replace(/\r\n?/g, "\n")
-          .split("\n")) {
-          lines.push({ text: rawLine.trimEnd() });
-        }
-        return;
-      }
-      if (tag === "table") {
-        flush();
-        const stats: ScriptTableStats = {
-          numberedRowCount: 0,
-          firstRow: null,
-          lastRow: null,
-        };
-        $(node)
-          .find("tr")
-          .each((_idx, tr) => {
-            if ($(tr).closest("table").get(0) !== node) return;
-            const cells = $(tr)
-              .children("th,td")
-              .toArray()
-              .map((cell) => compactText($(cell).text()));
-            if (!cells.some(Boolean)) return;
-            const rowLine = lines.length + 1;
-            $(tr)
-              .find("a[href]")
-              .each((_aIdx, a) =>
-                recordWikiOrExternalLink(
-                  $(a).attr("href"),
-                  compactText($(a).text()),
-                  rowLine,
-                ),
-              );
-            const label = cells[0];
-            const isNumbered = Boolean(label && SCRIPT_ROW_PATTERN.test(label));
-            if (isNumbered && label) {
-              stats.numberedRowCount += 1;
-              stats.firstRow ??= label;
-              stats.lastRow = label;
-            }
-            lines.push({
-              text: cells.join(" | "),
-              ...(isNumbered && label ? { row: label } : {}),
-            });
-          });
-        if (stats.numberedRowCount > 0) tableStats.push(stats);
-        return;
-      }
-      if (tag === "a") {
-        recordWikiOrExternalLink(
-          $(node).attr("href"),
-          compactText($(node).text()),
-          lines.length + 1,
-        );
-        for (const child of node.children) walk(child);
-        return;
-      }
-      if (tag === "li") {
-        flush();
-        listPrefix = "- ";
-        for (const child of node.children) walk(child);
-        flush();
-        listPrefix = "";
-        return;
-      }
-
-      const isBlock =
-        /^(?:p|div|section|article|ul|ol|dl|dt|dd|blockquote|figure|figcaption)$/.test(
-          tag,
-        );
-      if (isBlock) flush();
-      for (const child of node.children) walk(child);
-      if (isBlock) flush();
-    };
-    walk(root);
-    flush();
-  }
-
-  for (const wikiTitle of parsed.wikiLinks) {
-    const linkUrl = bakaTsukiPageUrl(wikiTitle);
-    if (!seenLinkUrls.has(linkUrl)) {
-      seenLinkUrls.add(linkUrl);
-      links.push({ text: wikiTitle, url: linkUrl, page: wikiTitle });
-    }
-  }
-
-  if (lines.length > 0) {
-    for (const link of links) {
-      if (link.line !== undefined && link.line > lines.length) {
-        link.line = lines.length;
-      }
-    }
-  }
-
-  const primaryScriptTable = [...tableStats].sort(
-    (left, right) => right.numberedRowCount - left.numberedRowCount,
-  )[0];
   const rawBuffer = Buffer.from(html, "utf8");
+  const primaryScriptTable = walked.primaryScriptTable;
   const sourceMeta: JsonObject = {
     page: parsed.title,
     revid: parsed.revid,
@@ -580,24 +446,11 @@ export function extractBakaTsukiDocument(
     source_bytes: rawBuffer.length,
     sha256: sha256Hex(rawBuffer),
     title: parsed.title,
-    headings,
+    headings: walked.headings,
     links,
     source_meta: sourceMeta,
     raw_base64: rawBuffer.toString("base64"),
-    lines,
-  };
-}
-
-function formatBakaTsukiError(error: unknown, signal: AbortSignal): JsonObject {
-  if (error instanceof WebToolError) {
-    return { code: error.code, message: error.message };
-  }
-  if (signal.aborted) {
-    return { code: "timeout", message: "Web tool exceeded 30 seconds" };
-  }
-  return {
-    code: "fetch_failed",
-    message: "Could not read the requested Baka-Tsuki page",
+    lines: walked.lines,
   };
 }
 
@@ -609,60 +462,36 @@ export async function loadBakaTsukiPages(
   signal: AbortSignal,
   parentSignal?: AbortSignal,
 ): Promise<TargetLoadBatch> {
-  const outcomes = await mapConcurrent(
+  return collectLoadBatch(
     targets,
-    MAX_FETCH_CONCURRENCY,
-    async (
-      target,
-    ): Promise<
-      { ok: true; doc: CachedDocument } | { ok: false; entry: JsonObject }
-    > => {
-      try {
-        signal.throwIfAborted();
-        if (!refresh) {
-          const cached = await store.tryLoad(snapshotId(`bt:${target}`));
-          if (cached) return { ok: true, doc: cached };
-        }
-        const parsed = parseWikiResponse(
-          await callMediaWikiApi(
-            {
-              action: "parse",
-              page: target,
-              prop: "text|sections|links|displaytitle|revid",
-              redirects: "1",
-              formatversion: "2",
-            },
-            download,
-            signal,
-          ),
-        );
-        const canonicalId = snapshotId(`bt:${parsed.title}`);
-        if (!refresh && parsed.title !== target) {
-          const existingCanonical = await store.tryLoad(canonicalId);
-          if (existingCanonical) return { ok: true, doc: existingCanonical };
-        }
-        const saved = await store.save(
-          extractBakaTsukiDocument(parsed, canonicalId),
-        );
-        return { ok: true, doc: saved };
-      } catch (error) {
-        if (parentSignal?.aborted) throw parentSignal.reason;
-        return {
-          ok: false,
-          entry: {
-            target,
-            error: formatBakaTsukiError(error, signal),
-          },
-        };
+    (target) => target,
+    async (target) => {
+      if (!refresh) {
+        const cached = await store.tryLoad(snapshotId(`bt:${target}`));
+        if (cached) return cached;
       }
+      const parsed = parseWikiResponse(
+        await callMediaWikiApi(
+          {
+            action: "parse",
+            page: target,
+            prop: "text|sections|links|displaytitle|revid",
+            redirects: "1",
+            formatversion: "2",
+          },
+          download,
+          signal,
+        ),
+      );
+      const canonicalId = snapshotId(`bt:${parsed.title}`);
+      if (!refresh && parsed.title !== target) {
+        const existingCanonical = await store.tryLoad(canonicalId);
+        if (existingCanonical) return existingCanonical;
+      }
+      return store.save(extractBakaTsukiDocument(parsed, canonicalId));
     },
+    "Could not read the requested Baka-Tsuki page",
+    signal,
+    parentSignal,
   );
-
-  const documents: CachedDocument[] = [];
-  const errors: JsonObject[] = [];
-  for (const outcome of outcomes) {
-    if (outcome.ok) documents.push(outcome.doc);
-    else errors.push(outcome.entry);
-  }
-  return { documents, errors };
 }
