@@ -1,9 +1,14 @@
 import type {
+  FunctionTool,
   ResponseCreateParamsStreaming,
   ResponseIncludable,
   ResponseInputItem,
   Tool,
 } from "openai/resources/responses/responses";
+import {
+  webToolDefinitions,
+  type WebToolDefinition,
+} from "@mas-chat/web-tools";
 
 import {
   buildSessionInstructions,
@@ -26,6 +31,10 @@ export type BackgroundFallbackPolicy = "never" | "on_unsupported";
 export interface OpenAIRequestSettings {
   backgroundFallback?: BackgroundFallbackPolicy;
   codeInterpreter?: boolean;
+  localToolDefinitions?: readonly WebToolDefinition[];
+  localWebToolsEnabled?: boolean;
+  maxOutputTokens?: number;
+  maxToolRounds?: number;
   model?: string;
   reasoningEffort?: RuntimeReasoningEffort;
   reasoningSummary?: RuntimeReasoningSummary;
@@ -37,8 +46,22 @@ export interface StatelessRequestOptions
   extends OpenAIRequestSettings,
     BackendRunPolicy {}
 
-function buildTools(webSearch: boolean, codeInterpreter: boolean): Tool[] {
-  const tools: Tool[] = [];
+function toFunctionTool(definition: WebToolDefinition): FunctionTool {
+  return {
+    type: "function",
+    name: definition.name,
+    description: definition.description,
+    parameters: definition.parameters,
+    strict: false,
+  };
+}
+
+function buildTools(
+  localDefs: readonly WebToolDefinition[],
+  webSearch: boolean,
+  codeInterpreter: boolean,
+): Tool[] {
+  const tools: Tool[] = localDefs.map(toFunctionTool);
   if (webSearch) {
     tools.push({ type: "web_search" });
   }
@@ -55,7 +78,11 @@ export function buildStatelessResponseRequest(
   background = true,
 ): ResponseCreateParamsStreaming {
   const instructions = buildSessionInstructions(history.length > 0, options);
+  const localDefs =
+    options.localToolDefinitions ??
+    (options.localWebToolsEnabled ? webToolDefinitions : []);
   const tools = buildTools(
+    localDefs,
     options.webSearch ?? true,
     options.codeInterpreter ?? false,
   );
@@ -78,6 +105,9 @@ export function buildStatelessResponseRequest(
     store: false,
     input: [...history, ...newItems],
     ...(instructions === undefined ? {} : { instructions }),
+    ...(options.maxOutputTokens === undefined
+      ? {}
+      : { max_output_tokens: options.maxOutputTokens }),
     reasoning: {
       effort: options.reasoningEffort ?? "max",
       summary: options.reasoningSummary ?? "auto",
@@ -101,6 +131,9 @@ export function snapshotRunConfiguration(
     store: false,
     ...(typeof request.instructions === "string"
       ? { instructions: request.instructions }
+      : {}),
+    ...(typeof request.max_output_tokens === "number"
+      ? { max_output_tokens: request.max_output_tokens }
       : {}),
     reasoning: (request.reasoning ?? {}) as JsonObject,
     text: (request.text ?? {}) as JsonObject,

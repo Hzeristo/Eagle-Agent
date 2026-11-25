@@ -145,6 +145,7 @@ function applyRecordToMetadata(
       return {
         ...stable,
         interactionIndex: record.interactionIndex,
+        lastSequenceNumber: -1,
         lastEventIndex: record.eventIndex,
         status: "queued",
         updatedAt: record.at,

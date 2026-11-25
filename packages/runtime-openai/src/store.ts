@@ -9,11 +9,14 @@ import type {
 } from "@mas-chat/protocol";
 
 export interface OpenAIEventCheckpoint {
+  interactionIndex?: number;
+  reducedItems?: NativeItem[];
   sequenceNumber?: number;
   status: RunStatus;
 }
 
 export interface OpenAITurnOutputCommit {
+  interactionIndex?: number;
   items: NativeItem[];
   response?: JsonObject;
   responseId?: string;
@@ -27,6 +30,14 @@ export interface OpenAIRunStore {
     turnId: string,
     error: JsonObject,
   ): Promise<SessionMetadata | undefined>;
+  beginInteraction(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    outputOffset: number,
+    items: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata>;
   beginTurn(
     sessionId: string,
     turnId: string,
@@ -39,6 +50,7 @@ export interface OpenAIRunStore {
     turnId: string,
     error: JsonObject,
   ): Promise<SessionMetadata | undefined>;
+  getMetadata(sessionId: string): Promise<SessionMetadata>;
   recordEvent(
     sessionId: string,
     turnId: string,
@@ -46,9 +58,17 @@ export interface OpenAIRunStore {
     event: JsonObject,
     checkpoint: OpenAIEventCheckpoint,
   ): Promise<SessionMetadata>;
+  recordToolResult(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    callId: string,
+    item: NativeItem,
+  ): Promise<SessionMetadata>;
   recordTurnOutput(
     sessionId: string,
     turnId: string,
     output: OpenAITurnOutputCommit,
   ): Promise<SessionMetadata>;
+  stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata>;
 }

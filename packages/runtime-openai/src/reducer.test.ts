@@ -5,7 +5,11 @@ import { describe, expect, it } from "vitest";
 import type { JsonObject } from "@mas-chat/protocol";
 
 import { ResponseSequenceError } from "./errors.js";
-import { createResponseProjection, reduceResponseEvent } from "./reducer.js";
+import {
+  createResponseProjection,
+  extractFunctionCalls,
+  reduceResponseEvent,
+} from "./reducer.js";
 
 async function loadFixture(): Promise<JsonObject[]> {
   const text = await readFile(
@@ -201,5 +205,105 @@ describe("response event reducer", () => {
       toolType: "code_interpreter_call",
       status: "failed",
     });
+  });
+
+  it("reduces streaming function_call arguments and keeps status in_progress until local execution", () => {
+    const argsJson = JSON.stringify({
+      action: "read",
+      pages: ["White Album 2/Script/3907"],
+      start_line: 677,
+      end_line: 792,
+    });
+    let state = createResponseProjection();
+    for (const ev of [
+      {
+        type: "response.created",
+        sequence_number: 0,
+        response: { id: "resp_fc", status: "queued", output: [] },
+      },
+      {
+        type: "response.output_item.added",
+        sequence_number: 1,
+        output_index: 0,
+        item: {
+          id: "fc_1",
+          type: "function_call",
+          call_id: "call_1",
+          name: "baka_tsuki",
+          arguments: "",
+          status: "in_progress",
+        },
+      },
+      {
+        type: "response.function_call_arguments.delta",
+        sequence_number: 2,
+        output_index: 0,
+        item_id: "fc_1",
+        delta: argsJson.slice(0, 24),
+      },
+      {
+        type: "response.function_call_arguments.done",
+        sequence_number: 3,
+        output_index: 0,
+        item_id: "fc_1",
+        arguments: argsJson,
+      },
+      {
+        type: "response.output_item.done",
+        sequence_number: 4,
+        output_index: 0,
+        item: {
+          id: "fc_1",
+          type: "function_call",
+          call_id: "call_1",
+          name: "baka_tsuki",
+          arguments: argsJson,
+          status: "completed",
+        },
+      },
+    ] as JsonObject[]) {
+      state = reduceResponseEvent(state, ev).state;
+    }
+
+    expect(state.tools.fc_1).toMatchObject({
+      id: "fc_1",
+      callId: "call_1",
+      name: "baka_tsuki",
+      toolType: "function_call",
+      status: "in_progress",
+      action: {
+        action: "read",
+        pages: ["White Album 2/Script/3907"],
+        start_line: 677,
+        end_line: 792,
+      },
+    });
+
+    const completed = reduceResponseEvent(state, {
+      type: "response.completed",
+      sequence_number: 5,
+      response: {
+        id: "resp_fc",
+        status: "completed",
+        output: [
+          {
+            id: "fc_1",
+            type: "function_call",
+            call_id: "call_1",
+            name: "baka_tsuki",
+            arguments: argsJson,
+            status: "completed",
+          },
+        ],
+      },
+    });
+    expect(extractFunctionCalls(completed.terminal!.items)).toEqual([
+      {
+        callId: "call_1",
+        itemId: "fc_1",
+        name: "baka_tsuki",
+        rawArguments: argsJson,
+      },
+    ]);
   });
 });

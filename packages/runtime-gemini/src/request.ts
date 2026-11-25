@@ -18,6 +18,7 @@ export interface GeminiRequestSettings {
   localToolDefinitions?: readonly WebToolDefinition[];
   localWebToolsEnabled?: boolean;
   maxOutputTokens?: number;
+  maxToolRounds?: number;
   model?: string;
   thinkingLevel?: "low" | "medium" | "high";
   thinkingSummaries?: "auto" | "none";
@@ -48,7 +49,9 @@ export function buildGeminiRequest(
     generation_config: {
       thinking_level: options.thinkingLevel ?? "medium",
       thinking_summaries: options.thinkingSummaries ?? "auto",
-      max_output_tokens: options.maxOutputTokens ?? 65536,
+      ...(options.maxOutputTokens === undefined
+        ? {}
+        : { max_output_tokens: options.maxOutputTokens }),
     },
     tools: [
       ...localDefs.map((definition) => ({

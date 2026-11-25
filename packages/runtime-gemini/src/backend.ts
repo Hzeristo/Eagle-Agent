@@ -38,8 +38,8 @@ import type { GeminiTransport } from "./transport.js";
 
 export { projectGeminiTurn } from "./projection.js";
 
-const MAX_LOCAL_TOOL_ROUNDS = 10;
-const MAX_LOCAL_TOOL_CALLS = 40;
+export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
+const TOOL_CALLS_PER_ROUND = 4;
 const TOOL_BUDGET_EXCEEDED_CODE = "tool_budget_exceeded";
 
 function isToolBudgetExceeded(step: NativeItem): boolean {
@@ -428,9 +428,11 @@ export class GeminiBackend implements RunBackend {
       return "terminated";
     }
 
+    const maxToolRounds =
+      this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
     const budgetExceeded =
-      run.interactionIndex >= MAX_LOCAL_TOOL_ROUNDS ||
-      priorResults.length + calls.length > MAX_LOCAL_TOOL_CALLS;
+      run.interactionIndex >= maxToolRounds ||
+      priorResults.length + calls.length > maxToolRounds * TOOL_CALLS_PER_ROUND;
 
     for (const call of calls) {
       const callId = call.id as string;

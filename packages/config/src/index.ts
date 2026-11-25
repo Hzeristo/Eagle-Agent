@@ -16,6 +16,9 @@ import {
 export { DEFAULT_PROMPT_FILE_PATH, type PromptProfile } from "./prompt-file.js";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+export const DEFAULT_MAX_TOOL_ROUNDS = 24;
+export const DEFAULT_GEMINI_MAX_TOOL_ROUNDS = DEFAULT_MAX_TOOL_ROUNDS;
+const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 
 export type ApiKeySource = ".env" | "environment" | "missing";
 
@@ -28,11 +31,22 @@ interface ConnectionConfig {
   readonly webSearch: boolean;
 }
 
+export interface LocalWebToolsConfig {
+  readonly directory: string;
+  readonly generalWeb: boolean;
+  readonly bakaTsuki: boolean;
+}
+
+export type GeminiLocalWebToolsConfig = LocalWebToolsConfig;
+
 export interface OpenAIConfig extends ConnectionConfig {
+  readonly localWebTools?: LocalWebToolsConfig;
   readonly provider: "openai";
   readonly api: "responses";
   readonly backgroundFallback: "never" | "on_unsupported";
   readonly codeInterpreter: boolean;
+  readonly maxOutputTokens?: number;
+  readonly maxToolRounds: number;
   readonly reasoningEffort:
     | "minimal"
     | "low"
@@ -44,19 +58,14 @@ export interface OpenAIConfig extends ConnectionConfig {
   readonly textVerbosity: "low" | "medium" | "high";
 }
 
-export interface GeminiLocalWebToolsConfig {
-  readonly directory: string;
-  readonly generalWeb: boolean;
-  readonly bakaTsuki: boolean;
-}
-
 export interface GeminiConfig extends ConnectionConfig {
-  readonly localWebTools?: GeminiLocalWebToolsConfig;
+  readonly localWebTools?: LocalWebToolsConfig;
   readonly provider: "gemini";
   readonly api: "interactions";
   readonly thinkingLevel: "low" | "medium" | "high";
   readonly thinkingSummaries: "auto" | "none";
-  readonly maxOutputTokens: number;
+  readonly maxOutputTokens?: number;
+  readonly maxToolRounds: number;
   readonly idleTimeoutMs: number;
   readonly codeExecution: boolean;
   readonly urlContext: boolean;
@@ -159,6 +168,25 @@ function integerValue(
   return value;
 }
 
+function optionalIntegerValue(
+  values: Record<string, string>,
+  name: string,
+  max: number,
+): number | undefined {
+  const raw = values[name]?.trim();
+  if (
+    !raw ||
+    ["auto", "default", "none", "off"].includes(raw.toLowerCase())
+  ) {
+    return undefined;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new ConfigError(`${name} must be an integer from 1 to ${max}`);
+  }
+  return value;
+}
+
 function baseUrlValue(
   values: Record<string, string>,
   name: string,
@@ -228,8 +256,33 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   );
   const selected = values.MAS_CHAT_BACKEND?.trim();
   const selectedBackend = selected ? parseBackend(selected) : undefined;
+  const webDocumentsDirectory = path.join(dataDirectory, "web-documents");
+  const openaiGeneralWebTools = booleanValue(
+    values,
+    "OPENAI_LOCAL_WEB_TOOLS",
+    true,
+  );
+  const openaiBakaTsukiTools = booleanValue(
+    values,
+    "OPENAI_BAKA_TSUKI_TOOLS",
+    openaiGeneralWebTools,
+  );
   const openaiTitleModel = optionalModelValue(values, "OPENAI_TITLE_MODEL", "");
+  const openaiMaxOutputTokens = optionalIntegerValue(
+    values,
+    "OPENAI_MAX_OUTPUT_TOKENS",
+    MAX_CONFIGURABLE_OUTPUT_TOKENS,
+  );
   const openai: OpenAIConfig = {
+    ...(openaiGeneralWebTools || openaiBakaTsukiTools
+      ? {
+          localWebTools: {
+            directory: webDocumentsDirectory,
+            generalWeb: openaiGeneralWebTools,
+            bakaTsuki: openaiBakaTsukiTools,
+          },
+        }
+      : {}),
     provider: "openai",
     api: "responses",
     ...credentials(values, dotEnv, "openai"),
@@ -240,6 +293,15 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ),
     model: stringValue(values, "OPENAI_MODEL", "gpt-6-astra"),
     ...(openaiTitleModel === undefined ? {} : { titleModel: openaiTitleModel }),
+    ...(openaiMaxOutputTokens === undefined
+      ? {}
+      : { maxOutputTokens: openaiMaxOutputTokens }),
+    maxToolRounds: integerValue(
+      values,
+      "OPENAI_MAX_TOOL_ROUNDS",
+      DEFAULT_MAX_TOOL_ROUNDS,
+      100,
+    ),
     webSearch: booleanValue(values, "OPENAI_WEB_SEARCH", true),
     backgroundFallback: enumValue(
       values,
@@ -282,11 +344,16 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     "GEMINI_TITLE_MODEL",
     "gemini-4-hydrogen",
   );
+  const geminiMaxOutputTokens = optionalIntegerValue(
+    values,
+    "GEMINI_MAX_OUTPUT_TOKENS",
+    MAX_CONFIGURABLE_OUTPUT_TOKENS,
+  );
   const gemini: GeminiConfig = {
     ...(generalWebTools || bakaTsukiTools
       ? {
           localWebTools: {
-            directory: path.join(dataDirectory, "web-documents"),
+            directory: webDocumentsDirectory,
             generalWeb: generalWebTools,
             bakaTsuki: bakaTsukiTools,
           },
@@ -302,6 +369,9 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ),
     model: stringValue(values, "GEMINI_MODEL", "gemini-4-argon"),
     ...(geminiTitleModel === undefined ? {} : { titleModel: geminiTitleModel }),
+    ...(geminiMaxOutputTokens === undefined
+      ? {}
+      : { maxOutputTokens: geminiMaxOutputTokens }),
     webSearch: booleanValue(values, "GEMINI_WEB_SEARCH", true),
     codeExecution: booleanValue(values, "GEMINI_CODE_EXECUTION", false),
     urlContext: booleanValue(values, "GEMINI_URL_CONTEXT", false),
@@ -317,11 +387,11 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       ["auto", "none"] as const,
       "auto",
     ),
-    maxOutputTokens: integerValue(
+    maxToolRounds: integerValue(
       values,
-      "GEMINI_MAX_OUTPUT_TOKENS",
-      65536,
-      65536,
+      "GEMINI_MAX_TOOL_ROUNDS",
+      DEFAULT_GEMINI_MAX_TOOL_ROUNDS,
+      100,
     ),
     idleTimeoutMs: integerValue(
       values,

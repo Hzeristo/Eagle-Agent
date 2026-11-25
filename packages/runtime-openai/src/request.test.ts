@@ -121,4 +121,34 @@ describe("stateless Responses request", () => {
       "Base behavior",
     );
   });
+
+  it("serializes local reading tools with strict: false and optional maxOutputTokens", () => {
+    const request = buildStatelessResponseRequest(
+      [],
+      [{ role: "user", content: "Read 3907" }] as ResponseInputItem[],
+      {
+        localWebToolsEnabled: true,
+        webSearch: false,
+        maxOutputTokens: 131_072,
+      },
+    );
+
+    expect(request.max_output_tokens).toBe(131_072);
+    expect(request.tools).toEqual([
+      expect.objectContaining({
+        type: "function",
+        name: "read_web",
+        strict: false,
+      }),
+      expect.objectContaining({
+        type: "function",
+        name: "baka_tsuki",
+        strict: false,
+      }),
+    ]);
+    expect(snapshotRunConfiguration(request)).toMatchObject({
+      max_output_tokens: 131_072,
+      store: false,
+    });
+  });
 });

@@ -154,18 +154,22 @@ export function parseJournal(
           );
         }
         const config = value.configuration;
+        const validProviderConfig =
+          isJsonObject(config) &&
+          config.stream === true &&
+          typeof config.model === "string" &&
+          (provider === "openai"
+            ? config.store === false && typeof config.background === "boolean"
+            : provider === "gemini" &&
+              config.background === true &&
+              config.store === true);
         if (
-          provider !== "gemini" ||
+          !validProviderConfig ||
           !isCursor(value.interactionIndex) ||
           value.interactionIndex !== interactionIndices.get(value.turnId)! + 1 ||
           !isCursor(value.outputOffset) ||
           !isCursor(value.eventIndex) ||
-          !isObjectArray(value.items) ||
-          !isJsonObject(config) ||
-          config.background !== true ||
-          config.store !== true ||
-          config.stream !== true ||
-          typeof config.model !== "string"
+          !isObjectArray(value.items)
         ) {
           throw new SessionStateError("Invalid persisted interaction continuation");
         }
@@ -181,7 +185,7 @@ export function parseJournal(
         }
         const key = `${value.turnId}:${value.interactionIndex}:${value.callId}`;
         if (
-          provider !== "gemini" ||
+          (provider !== "gemini" && provider !== "openai") ||
           value.interactionIndex !== interactionIndices.get(value.turnId) ||
           typeof value.callId !== "string" ||
           !value.callId ||

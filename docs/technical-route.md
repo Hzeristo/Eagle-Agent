@@ -3,7 +3,14 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-24（通用全流程阅读写作 Prompt `2026-11-24.13`、`@mas-chat/web-tools` 台本提取校准、「阅读室」排印双主题与消息内二层过程流）
+最近更新：2026-11-25（OpenAI Responses 对等本地阅读工具续写协议、解除单次输出长度硬锁、文学阅读 Prompt `2026-11-24.13`）
+
+### 2026-11-25：OpenAI Responses 对等接入本地阅读工具（`read_web` / `baka_tsuki`）与输出配额解锁
+
+将 `@mas-chat/web-tools`（公网 SSRF 安全网页阅读 `read_web` 与 Baka-Tsuki MediaWiki 台本/轻小说阅读器 `baka_tsuki`）对等接入 `@mas-chat/runtime-openai`，与 Gemini 共享同一写穿式 `SnapshotStore`（`MAS_CHAT_DATA_DIR/web-documents`），同时解除配置层单次输出 token 硬锁：
+
+- **OpenAI Responses 无状态多轮本地函数调用续写（`store: false`）**：`OPENAI_LOCAL_WEB_TOOLS` 默认开启（支持 `OPENAI_BAKA_TSUKI_TOOLS` 独立覆盖与 `OPENAI_MAX_TOOL_ROUNDS=24` 轮次预算）。本地阅读工具以原生 `FunctionTool`（`type: "function", strict: false`）注入请求；`reducer` 归约 `response.function_call_arguments.delta/done` 流式参数并在本地执行完成前保持过程项 `in_progress`。当 `response.completed` 携带 `function_call` 输出项时，不提前提交终态 `turn.output`，而是持久化 `reducedItems`、执行本地工具并写入 `tool.result`（原生 `{ type: "function_call_output", call_id, output }`），随后写入 `interaction.input`（重置 `lastSequenceNumber = -1` 作用域游标，保持单轮单调递增 `eventIndex`）并在无 `previous_response_id`、`store: false` 下重放完整本轮及历史原生项（含 `reasoning.encrypted_content` 与 `commentary` `phase`）；支持断点 `attach` 跨续轮恢复、本地工具执行间隙取消、续轮建连瞬态退避重试及前台降级模式继承。
+- **解除 `max_output_tokens` 本地 `65536` 硬锁**：`OPENAI_MAX_OUTPUT_TOKENS` 与 `GEMINI_MAX_OUTPUT_TOKENS` 均改为可选配置，未设置时不向请求硬塞固定上限，直接交由上游模型原生输出上限处理；两家后端的本地工具轮次预算默认统一上调至 `24` 轮（`96` 次调用）。
 
 ### 2026-11-24：通用全流程阅读写作 Prompt（`2026-11-24.13`）与台本 DOM 提取校准
 

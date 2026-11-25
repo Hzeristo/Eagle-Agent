@@ -35,7 +35,7 @@ function finalEvents(id: string): JsonObject[] { return [
   { event_type: "step.stop", event_id: "stop", index: 0 },
   { event_type: "interaction.completed", event_id: "boundary", interaction: { id, status: "completed", steps: [finalStep] } },
 ]; }
-async function setup(sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")]) {
+async function setup(sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")], maxToolRounds = 10) {
   const root = await mkdtemp(path.join(tmpdir(), "chatter-local-tools-")); roots.push(root);
   const store = new SessionStore(root); await store.createSession("session", binding);
   let index = 0;
@@ -44,7 +44,7 @@ async function setup(sequence: JsonObject[][] = [callEvents("task-0"), finalEven
     resume: vi.fn(async () => stream([])), cancel: vi.fn(async () => ({ id: `task-${index - 1}`, status: "cancelled" })) };
   const execute = vi.fn(async (): Promise<JsonObject> => ({ ok: true, document: { document_id: "d".repeat(64), numbered_row_count: 797 } }));
   const tools: LocalWebTools = { execute };
-  const backend = new GeminiBackend(store, transport, () => "turn", { localWebToolsEnabled: true, model: binding.model }, tools);
+  const backend = new GeminiBackend(store, transport, () => "turn", { localWebToolsEnabled: true, maxToolRounds, model: binding.model }, tools);
   return { store, backend, transport, create, execute, tools };
 }
 
@@ -66,6 +66,7 @@ describe("Gemini local tool continuations", () => {
         model: binding.model, localWebTools: { directory: path.join(store.rootDirectory, "documents") } }, { store, webTools: tools });
       await collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }));
       expect(requests).toHaveLength(2);
+      expect(requests[0]!.generation_config).not.toHaveProperty("max_output_tokens");
       expect(requests[0]!.tools).toContainEqual(expect.objectContaining({ type: "function", name: "read_web" }));
       expect(requests[0]!.tools).toContainEqual(expect.objectContaining({ type: "function", name: "baka_tsuki" }));
       expect(requests[1]!.input).toContainEqual(expect.objectContaining({ type: "function_result", call_id: "call-1" }));

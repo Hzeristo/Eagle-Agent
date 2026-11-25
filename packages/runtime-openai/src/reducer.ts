@@ -31,7 +31,10 @@ export interface ReasoningProjection {
 
 export interface ToolProjection {
   action?: JsonObject;
+  argumentText?: string;
+  callId?: string;
   id: string;
+  name?: string;
   outputIndex: number;
   status: ToolStatus;
   toolType: string;
@@ -64,6 +67,13 @@ export interface TerminalResponse {
   status: TerminalStatus;
 }
 
+export interface ExtractedFunctionCall {
+  readonly callId: string;
+  readonly itemId: string;
+  readonly name: string;
+  readonly rawArguments: unknown;
+}
+
 function arrayValue(value: JsonValue | undefined): JsonValue[] {
   return Array.isArray(value) ? value : [];
 }
@@ -78,6 +88,47 @@ function numberValue(value: JsonValue | undefined): number | undefined {
     : undefined;
 }
 
+export function parseToolArguments(raw: unknown): JsonObject | undefined {
+  if (isJsonObject(raw)) return raw;
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isJsonObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function extractFunctionCalls(
+  items: readonly NativeItem[],
+): ExtractedFunctionCall[] {
+  const calls: ExtractedFunctionCall[] = [];
+  const seenCallIds = new Set<string>();
+  for (const item of items) {
+    if (item.type !== "function_call") continue;
+    const callId = stringValue(item.call_id) ?? stringValue(item.id);
+    const name = stringValue(item.name);
+    if (!callId || !name) {
+      throw new Error(
+        "OpenAI terminal function_call item must include non-empty call_id and name",
+      );
+    }
+    if (seenCallIds.has(callId)) {
+      throw new Error(`Duplicate OpenAI function_call ID: ${callId}`);
+    }
+    seenCallIds.add(callId);
+    calls.push({
+      callId,
+      itemId: stringValue(item.id) ?? callId,
+      name,
+      rawArguments: item.arguments,
+    });
+  }
+  return calls;
+}
+
 function terminalResponse(
   status: TerminalStatus,
   response?: JsonObject,
@@ -86,9 +137,13 @@ function terminalResponse(
   if (!Array.isArray(output) || output.some((item) => !isJsonObject(item))) {
     throw new Error("Response terminal output must contain native objects");
   }
+  const items = output as NativeItem[];
+  if (status === "completed") {
+    extractFunctionCalls(items);
+  }
   return {
     status,
-    items: output as NativeItem[],
+    items,
     ...(response === undefined ? {} : { response }),
   };
 }
@@ -401,23 +456,44 @@ function applyResponseEvent(
       itemType !== undefined &&
       isToolItemType(itemType)
     ) {
-      const action = isJsonObject(item.action) ? item.action : undefined;
+      const existing = next.tools[itemId];
+      const rawArgs = item.arguments;
+      const argumentText =
+        typeof rawArgs === "string" ? rawArgs : existing?.argumentText;
+      const action =
+        (isJsonObject(item.action) ? item.action : undefined) ??
+        parseToolArguments(rawArgs) ??
+        existing?.action;
+      const name = stringValue(item.name) ?? existing?.name;
+      const callId =
+        stringValue(item.call_id) ?? existing?.callId ?? itemId;
+      // Client function_call items only finish generating arguments at output_item.done;
+      // actual local execution runs after response.completed and emits local.tool.result.
+      const status: ToolStatus =
+        itemType === "function_call"
+          ? stringValue(item.status) === "failed"
+            ? "failed"
+            : "in_progress"
+          : toolStatus(item.status);
       const projection: ToolProjection = {
         id: itemId,
+        callId,
         outputIndex,
         toolType: itemType,
-        status: toolStatus(item.status),
+        status,
+        ...(name === undefined ? {} : { name }),
+        ...(argumentText === undefined ? {} : { argumentText }),
         ...(action === undefined ? {} : { action }),
       };
       next.tools[itemId] = projection;
       const desc = describeToolCall({
         toolType: itemType,
-        ...(typeof item.name === "string" ? { name: item.name } : {}),
+        ...(name ? { name } : {}),
         ...(action ? { arguments: action } : {}),
         phase:
-          projection.status === "failed"
+          status === "failed"
             ? "failed"
-            : projection.status === "completed"
+            : status === "completed"
               ? "done"
               : "active",
       });
@@ -425,9 +501,9 @@ function applyResponseEvent(
         ...base,
         kind: "tool",
         itemId,
-        callId: itemId,
+        callId,
         toolType: itemType,
-        status: projection.status,
+        status,
         icon: desc.icon,
         title: desc.title,
         ...(desc.detail ? { detail: desc.detail } : {}),
@@ -436,6 +512,58 @@ function applyResponseEvent(
     } else {
       normalized.push({ ...base, kind: "unknown", raw: event });
     }
+  } else if (type === "response.function_call_arguments.delta") {
+    const itemId = stringValue(event.item_id) ?? "unknown";
+    const outputIndex = numberValue(event.output_index) ?? -1;
+    const delta = stringValue(event.delta) ?? "";
+    const existing = next.tools[itemId];
+    const argumentText = `${existing?.argumentText ?? ""}${delta}`;
+    next.tools[itemId] = {
+      id: itemId,
+      callId: existing?.callId ?? itemId,
+      outputIndex: existing?.outputIndex ?? outputIndex,
+      toolType: existing?.toolType ?? "function_call",
+      status: "in_progress",
+      argumentText,
+      ...(existing?.name === undefined ? {} : { name: existing.name }),
+      ...(existing?.action === undefined ? {} : { action: existing.action }),
+    };
+  } else if (type === "response.function_call_arguments.done") {
+    const itemId = stringValue(event.item_id) ?? "unknown";
+    const outputIndex = numberValue(event.output_index) ?? -1;
+    const argumentText = stringValue(event.arguments) ?? "";
+    const existing = next.tools[itemId];
+    const action = parseToolArguments(argumentText) ?? existing?.action;
+    const name = existing?.name;
+    const callId = existing?.callId ?? itemId;
+    next.tools[itemId] = {
+      id: itemId,
+      callId,
+      outputIndex: existing?.outputIndex ?? outputIndex,
+      toolType: existing?.toolType ?? "function_call",
+      status: "in_progress",
+      argumentText,
+      ...(name === undefined ? {} : { name }),
+      ...(action === undefined ? {} : { action }),
+    };
+    const desc = describeToolCall({
+      toolType: "function_call",
+      ...(name ? { name } : {}),
+      ...(action ? { arguments: action } : {}),
+      phase: "active",
+    });
+    normalized.push({
+      ...base,
+      kind: "tool",
+      itemId,
+      callId,
+      toolType: "function_call",
+      status: "in_progress",
+      icon: desc.icon,
+      title: desc.title,
+      ...(desc.detail ? { detail: desc.detail } : {}),
+      ...(desc.errorText ? { errorText: desc.errorText } : {}),
+    });
   } else if (type === "response.reasoning_summary_text.delta") {
     const itemId = stringValue(event.item_id) ?? "unknown";
     const outputIndex = numberValue(event.output_index) ?? -1;
@@ -497,6 +625,7 @@ function applyResponseEvent(
     const action = existing?.action;
     next.tools[itemId] = {
       id: itemId,
+      callId: existing?.callId ?? itemId,
       outputIndex,
       toolType: existing?.toolType ?? "web_search_call",
       status,
@@ -511,7 +640,7 @@ function applyResponseEvent(
       ...base,
       kind: "tool",
       itemId,
-      callId: itemId,
+      callId: existing?.callId ?? itemId,
       toolType: "web_search_call",
       status,
       icon: desc.icon,

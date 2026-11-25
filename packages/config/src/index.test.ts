@@ -25,13 +25,37 @@ afterEach(async () => {
 });
 
 describe("peer backend configuration", () => {
-  it("enables local web and Baka-Tsuki tools by default and allows explicit overrides", async () => {
+  it("enables local web and Baka-Tsuki tools by default for both peers and allows explicit overrides", async () => {
     const dir = await cwd();
-    expect(
-      loadConfig({ cwd: dir, env: {} }).providers.gemini.localWebTools,
-    ).toEqual({
+    const defaults = loadConfig({ cwd: dir, env: {} }).providers;
+    expect(defaults.gemini.localWebTools).toEqual({
       directory: path.join(dir, ".chat-runtime-v2", "web-documents"),
       generalWeb: true,
+      bakaTsuki: true,
+    });
+    expect(defaults.openai.localWebTools).toEqual({
+      directory: path.join(dir, ".chat-runtime-v2", "web-documents"),
+      generalWeb: true,
+      bakaTsuki: true,
+    });
+    expect(
+      loadConfig({
+        cwd: dir,
+        env: { GEMINI_LOCAL_WEB_TOOLS: "false", OPENAI_LOCAL_WEB_TOOLS: "false" },
+      }).providers.openai.localWebTools,
+    ).toBeUndefined();
+    expect(
+      loadConfig({
+        cwd: dir,
+        env: {
+          OPENAI_LOCAL_WEB_TOOLS: "false",
+          OPENAI_BAKA_TSUKI_TOOLS: "true",
+          MAS_CHAT_DATA_DIR: "state",
+        },
+      }).providers.openai.localWebTools,
+    ).toEqual({
+      directory: path.join(dir, "state", "web-documents"),
+      generalWeb: false,
       bakaTsuki: true,
     });
     expect(
@@ -67,8 +91,10 @@ describe("peer backend configuration", () => {
       generalWeb: false,
       bakaTsuki: true,
     });
-    expect(() => loadConfig({ cwd: dir, env: { GEMINI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
+      expect(() => loadConfig({ cwd: dir, env: { GEMINI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
     expect(() => loadConfig({ cwd: dir, env: { GEMINI_BAKA_TSUKI_TOOLS: "sometimes" } })).toThrow(ConfigError);
+    expect(() => loadConfig({ cwd: dir, env: { OPENAI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
+    expect(() => loadConfig({ cwd: dir, env: { OPENAI_BAKA_TSUKI_TOOLS: "sometimes" } })).toThrow(ConfigError);
   });
   it("loads both providers without choosing a default or requiring credentials", async () => {
     const config = loadConfig({ cwd: await cwd(), env: {} });
@@ -85,17 +111,29 @@ describe("peer backend configuration", () => {
       model: "gemini-4-argon",
       titleModel: "gemini-4-hydrogen",
       thinkingLevel: "medium",
+      maxToolRounds: 24,
       codeExecution: false,
       urlContext: false,
       idleTimeoutMs: 1_800_000,
     });
     expect(config.providers.openai.titleModel).toBeUndefined();
+    expect(config.providers.openai.maxOutputTokens).toBeUndefined();
+    expect(config.providers.gemini.maxOutputTokens).toBeUndefined();
     const overridden = loadConfig({
       cwd: await cwd(),
-      env: { GEMINI_TITLE_MODEL: "off", OPENAI_TITLE_MODEL: "gpt-title-mini" },
+      env: {
+        GEMINI_TITLE_MODEL: "off",
+        OPENAI_TITLE_MODEL: "gpt-title-mini",
+        GEMINI_MAX_OUTPUT_TOKENS: "131072",
+        OPENAI_MAX_OUTPUT_TOKENS: "128000",
+        GEMINI_MAX_TOOL_ROUNDS: "32",
+      },
     }).providers;
     expect(overridden.gemini.titleModel).toBeUndefined();
     expect(overridden.openai.titleModel).toBe("gpt-title-mini");
+    expect(overridden.gemini.maxOutputTokens).toBe(131_072);
+    expect(overridden.openai.maxOutputTokens).toBe(128_000);
+    expect(overridden.gemini.maxToolRounds).toBe(32);
     expect(config.providers.openai.apiKeySource).toBe("missing");
     expect(config.providers.gemini.apiKeySource).toBe("missing");
     expect(() => sessionBinding(config)).toThrow("explicitly");
@@ -160,7 +198,11 @@ describe("peer backend configuration", () => {
       { MAS_CHAT_BACKEND: "openai", GEMINI_THINKING_LEVEL: "max" },
       { MAS_CHAT_BACKEND: "gemini", OPENAI_REASONING_EFFORT: "infinite" },
       { MAS_CHAT_BACKEND: "gemini", OPENAI_BASE_URL: "not-a-url" },
-      { GEMINI_MAX_OUTPUT_TOKENS: "65537" },
+      { GEMINI_MAX_OUTPUT_TOKENS: "0" },
+      { GEMINI_MAX_OUTPUT_TOKENS: "1048577" },
+      { OPENAI_MAX_OUTPUT_TOKENS: "0" },
+      { GEMINI_MAX_TOOL_ROUNDS: "0" },
+      { GEMINI_MAX_TOOL_ROUNDS: "101" },
       { GEMINI_IDLE_TIMEOUT_MS: "0" },
       { GEMINI_THINKING_SUMMARIES: "detailed" },
       { GEMINI_CODE_EXECUTION: "sometimes" },
