@@ -14,7 +14,7 @@ import {
 import { WebToolError } from "./network.js";
 
 export interface LegacySnapshot {
-  readonly version: 1 | 2;
+  readonly version: 1 | 2 | 3;
   readonly source: DocumentSource;
   readonly document_id: string;
   readonly source_url: string;
@@ -100,7 +100,7 @@ type ParsedSnapshot =
   | { kind: "current"; document: Document }
   | { kind: "legacy"; snapshot: LegacySnapshot };
 
-/** Sole validation boundary for snapshots loaded from disk (supports v1, v2 & v3). */
+/** Sole validation boundary for snapshots loaded from disk (supports v1..v4). */
 function parseSnapshot(text: string, expectedId: string): ParsedSnapshot {
   let value: unknown;
   try {
@@ -115,6 +115,7 @@ function parseSnapshot(text: string, expectedId: string): ParsedSnapshot {
     !isJsonObject(value) ||
     (value.version !== 1 &&
       value.version !== 2 &&
+      value.version !== 3 &&
       value.version !== DOCUMENT_SCHEMA_VERSION) ||
     ![
       "source_url",
@@ -156,11 +157,12 @@ function parseSnapshot(text: string, expectedId: string): ParsedSnapshot {
     };
   }
 
-  if (value.version === 2) {
+  if (value.version === 2 || value.version === 3) {
     if (
       (value.source !== "web" && value.source !== "baka_tsuki") ||
       !isHeadingArray(value.headings) ||
       !isPageLinkArray(value.links) ||
+      (value.notes !== undefined && !isStringArray(value.notes)) ||
       (value.source_meta !== undefined && !isJsonObject(value.source_meta))
     ) {
       throw new WebToolError("snapshot_invalid", "Saved document is invalid");
@@ -168,7 +170,7 @@ function parseSnapshot(text: string, expectedId: string): ParsedSnapshot {
     return {
       kind: "legacy",
       snapshot: {
-        version: 2,
+        version: value.version,
         source: value.source,
         document_id: expectedId,
         source_url: value.source_url as string,

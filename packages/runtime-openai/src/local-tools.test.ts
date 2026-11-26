@@ -248,15 +248,14 @@ async function setup(
   const execute = vi.fn(
     async (): Promise<JsonObject> => ({
       ok: true,
-      document: { title: "White Album 2/Script/3907", line_count: 800 },
-      lines: [
-        { line: 1, text: "春希 | 「……」" },
-        { line: 189, text: "春希 | 「白い、雪だ…」" },
-      ],
+      document: { page: "White Album 2/Script/3907", line_count: 792 },
+      start_line: 1,
+      end_line: 189,
       has_more: true,
       next_line: 190,
       continuation:
-        "Returned lines 1–189 of 800. Call with start_line: 190 to read further.",
+        "Returned lines 1–189 of 792. Call with start_line: 190 to read further.",
+      content: "1: 春希 | 「……」\n189: 春希 | 「白い、雪だ…」",
     }),
   );
   const tools: LocalWebTools = { execute };
@@ -452,7 +451,13 @@ describe("OpenAI Responses local tool continuations", () => {
       cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
     const tools: LocalWebTools = {
-      execute: vi.fn(async () => ({ ok: true, lines: [{ line: 1, text: "ok" }] })),
+      execute: vi.fn(async () => ({
+        ok: true,
+        start_line: 1,
+        end_line: 1,
+        has_more: false,
+        content: "1: ok",
+      })),
     };
 
     // Write events up to r1 seq 2 without failing turn (as when process restarts mid-stream):

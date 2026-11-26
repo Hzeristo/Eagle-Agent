@@ -197,6 +197,15 @@ function formatLineSpan(
   args: JsonObject | undefined,
   result: JsonObject | undefined,
 ): string {
+  if (
+    result &&
+    typeof result.start_line === "number" &&
+    typeof result.end_line === "number"
+  ) {
+    return result.start_line === result.end_line
+      ? `第 ${result.start_line} 行`
+      : `第 ${result.start_line}–${result.end_line} 行`;
+  }
   if (result && Array.isArray(result.lines) && result.lines.length > 0) {
     const first = result.lines[0];
     const last = result.lines.at(-1);

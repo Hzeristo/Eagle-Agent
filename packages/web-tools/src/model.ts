@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { JsonObject } from "@mas-chat/protocol";
 
-export const DOCUMENT_SCHEMA_VERSION = 3;
+export const DOCUMENT_SCHEMA_VERSION = 4;
 export const MAX_HEADING_OUTLINE = 40;
 
 export type DocumentSource = "web" | "baka_tsuki";

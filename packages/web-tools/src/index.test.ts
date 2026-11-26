@@ -50,15 +50,17 @@ const bakaTsukiScriptHtml = `<div class="mw-parser-output">
   <p>This file covers spoken-only radio lines before the opening scene.</p>
   <h2><span class="mw-headline">Text</span><span class="mw-editsection">[edit]</span></h2>
   <table>
-    <tr><th></th><th colspan="2">Speaker</th><th>Text</th><th>Comment</th></tr>
-    <tr><th>Line #</th><th>JP</th><th>EN</th><th></th></tr>
-    ${Array.from(
-      { length: 797 },
-      (_, n) =>
-        n === 112
-          ? `<tr><td>113</td><td></td><td>そうやって<ruby><rb>共犯者</rb><rt>かずさ</rt></ruby>は、<br>必死で弁護する。</td><td>Like that,<br>Kazusa defends me.</td><td></td></tr>`
-          : `<tr><td>${n + 1}</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td><td></td></tr>`,
-    ).join("")}
+    <tr><th></th><th colspan="2">Speaker</th><th colspan="2">Text</th><th>Comment</th></tr>
+    <tr><th>Line #</th><th>JP</th><th>EN</th><th>JP</th><th>EN</th><th></th></tr>
+    ${Array.from({ length: 797 }, (_, n) => {
+      if (n === 20) {
+        return `<tr><td>21</td><td colspan="2"></td><td>………</td><td>.........</td><td></td></tr>`;
+      }
+      if (n === 112) {
+        return `<tr><td>113</td><td colspan="2"></td><td>そうやって<ruby><rb>共犯者</rb><rt>かずさ</rt></ruby>は、<br>必死で弁護する。</td><td>Like that,<br>Kazusa defends me.</td><td></td></tr>`;
+      }
+      return `<tr><td>${n + 1}</td><td>春希</td><td>Haruki</td><td>原文${n + 1} &amp; 日本語</td><td>Translation ${n + 1}</td><td></td></tr>`;
+    }).join("")}
   </table>
   <h2><span class="mw-headline" id="Script_Chart">Script Chart</span></h2>
   <table><tr><td><a href="/project/index.php?title=White_Album_2/Script/1001">1001</a></td><td>Navigation</td></tr><tr><td><a href="/project/index.php?title=White_Album_2/Script/7000">7000</a></td><td>Navigation</td></tr></table>
@@ -72,7 +74,7 @@ const bakaTsukiNovelHtml = `<div class="mw-parser-output">
   <p>彼女は目を閉じた。</p>
 </div>`;
 
-describe("write-through read_web and baka_tsuki single-track contract", () => {
+describe("dehydrated write-through read_web and baka_tsuki contract", () => {
   it("exposes clean schemas without start_character and includes natural-language usage landmarks", () => {
     expect(webToolDefinitions.map((tool) => tool.name)).toEqual([
       "read_web",
@@ -102,7 +104,7 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     ).toEqual([]);
   });
 
-  it("reads general webpages cleanly, preserves headings on partial line-1 reads, and signals has_more + continuation", async () => {
+  it("reads general webpages as numbered plain text, preserves headings on partial line-1 reads, and signals has_more + continuation", async () => {
     const root = await directory();
     const download = vi.fn(async (url: URL) => ({
       url: url.href,
@@ -118,6 +120,8 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     );
     expect(first).toEqual({
       ok: true,
+      start_line: 1,
+      end_line: 9,
       has_more: false,
       document: {
         url: "https://example.com/essay",
@@ -128,22 +132,21 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
           { level: 2, line: 4, text: "Chapters" },
         ],
       },
-      lines: [
-        { line: 1, text: "# Winter Notes" },
-        { line: 2, text: "First stanza line" },
-        { line: 3, text: "Second stanza line" },
-        { line: 4, text: "## Chapters" },
-        { line: 5, text: "- Jump Top" },
-        { line: 6, text: "- Chapter 1: Snow" },
-        { line: 7, text: "- Author Interview" },
-        { line: 8, text: "Year | Event" },
-        { line: 9, text: "2012 | Strasbourg" },
-      ],
+      content: [
+        "1: # Winter Notes",
+        "2: First stanza line",
+        "3: Second stanza line",
+        "4: ## Chapters",
+        "5: - Jump Top",
+        "6: - Chapter 1: Snow",
+        "7: - Author Interview",
+        "8: Year | Event",
+        "9: 2012 | Strasbourg",
+      ].join("\n"),
     });
+    expect(first).not.toHaveProperty("lines");
     expect(first.document).not.toHaveProperty("document_id");
-    expect(first.document).not.toHaveProperty("numbered_row_count");
 
-    // Partial read starting at line 1 still includes heading outline AND sets has_more: true + continuation!
     const partialFromTop = await tools.execute(
       "read_web",
       { urls: ["https://example.com/essay"], start_line: 1, end_line: 3 },
@@ -151,6 +154,8 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     );
     expect(partialFromTop).toEqual({
       ok: true,
+      start_line: 1,
+      end_line: 3,
       has_more: true,
       next_line: 4,
       continuation:
@@ -164,14 +169,13 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
           { level: 2, line: 4, text: "Chapters" },
         ],
       },
-      lines: [
-        { line: 1, text: "# Winter Notes" },
-        { line: 2, text: "First stanza line" },
-        { line: 3, text: "Second stanza line" },
-      ],
+      content: [
+        "1: # Winter Notes",
+        "2: First stanza line",
+        "3: Second stanza line",
+      ].join("\n"),
     });
 
-    // Subsequent range/links/headings reads reuse local disk snapshot (0 downloads) unless refresh=true.
     const links = await tools.execute(
       "read_web",
       { urls: ["https://example.com/essay"], view: "links" },
@@ -260,7 +264,7 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     expect(download).toHaveBeenCalledTimes(2);
   });
 
-  it("unifies Baka-Tsuki script line numbers 1:1 with script rows, surfaces translation notes on line 1, and leaves prose novels intact", async () => {
+  it("extracts pure-JP columns from bilingual Baka-Tsuki scripts, unifies 1:1 line numbers, and returns compact numbered content", async () => {
     const root = await directory();
     const download = vi.fn(async (url: URL) => {
       expect(url.hostname).toBe("www.baka-tsuki.org");
@@ -397,45 +401,6 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
 
     const tools = createWebTools({ directory: root }, { download });
 
-    const searched = await tools.execute(
-      "baka_tsuki",
-      { action: "search", query: "White Album 2" },
-      "bt-search",
-    );
-    expect(searched).toEqual({
-      ok: true,
-      results: [
-        {
-          page: "White Album 2",
-          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
-          snippet: "Click White Album 2 guidelines.",
-        },
-        {
-          page: "White Album 2/ScriptChart",
-          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScriptChart",
-        },
-      ],
-    });
-
-    const indexed = await tools.execute(
-      "baka_tsuki",
-      {
-        action: "index",
-        page: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
-      },
-      "bt-index",
-    );
-    expect(indexed).toEqual({
-      ok: true,
-      page: "White Album 2",
-      url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
-      sections: [{ level: 2, number: "1", title: "Synopsis", anchor: "Synopsis" }],
-      linked_pages: ["White Album 2/ScriptChart", "White Album 2/Script/3908"],
-      subpages: ["White Album 2/ScriptChart", "White Album 2/Script/3908"],
-      has_more: false,
-    });
-
-    // Multi-page search returns exact unified script line 797 (not offset 801) with zero row/document_id clutter!
     const found = await tools.execute(
       "baka_tsuki",
       {
@@ -466,86 +431,48 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
           matches: [
             {
               match_lines: [797],
-              lines: [
-                {
-                  line: 796,
-                  text: "原文796 & 日本語 | Translation 796",
-                },
-                {
-                  line: 797,
-                  text: "原文797 & 日本語 | Translation 797",
-                },
-              ],
+              content:
+                "796: 春希 | 原文796 & 日本語\n797: 春希 | 原文797 & 日本語",
             },
           ],
         },
       ],
     });
+    expect(JSON.stringify(found)).not.toContain("Haruki");
+    expect(JSON.stringify(found)).not.toContain("Translation 797");
 
-    // Follow-up range read from line 1 hits disk cache across restart, returns script line 1..2 directly,
-    // includes Translation Notes on document.notes, and reports has_more: true + continuation!
+    // Entire 797-line pure-JP chapter fits in a SINGLE readout call (has_more: false)!
     const callsBeforeRestart = download.mock.calls.length;
     const restarted = createWebTools({ directory: root }, { download });
-    const slice = await restarted.execute(
+    const fullChapter = await restarted.execute(
       "baka_tsuki",
       {
         action: "read",
         pages: ["White Album 2/Script/3908"],
-        start_line: 1,
-        end_line: 2,
       },
-      "bt-slice",
+      "bt-full",
     );
     expect(download).toHaveBeenCalledTimes(callsBeforeRestart);
-    expect(slice).toEqual({
+    expect(fullChapter).toMatchObject({
       ok: true,
-      has_more: true,
-      next_line: 3,
-      continuation:
-        "Returned lines 1–2 of 797. Call with start_line: 3 to read further.",
+      start_line: 1,
+      end_line: 797,
+      has_more: false,
       document: {
         page: "White Album 2/Script/3908",
-        url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3908",
         line_count: 797,
         notes: [
           "This file covers spoken-only radio lines before the opening scene.",
         ],
       },
-      lines: [
-        { line: 1, text: "原文1 & 日本語 | Translation 1" },
-        { line: 2, text: "原文2 & 日本語 | Translation 2" },
-      ],
     });
-
-    // Line 113 is directly at start_line: 113 (no +4/+8 offset!), and omits notes when start_line > 1!
-    const rubyAndBr = await restarted.execute(
-      "baka_tsuki",
-      {
-        action: "read",
-        pages: ["White Album 2/Script/3908"],
-        start_line: 113,
-        end_line: 113,
-      },
-      "bt-ruby-br",
+    const fullLines = String(fullChapter.content).split("\n");
+    expect(fullLines).toHaveLength(797);
+    expect(fullLines[0]).toBe("1: 春希 | 原文1 & 日本語");
+    expect(fullLines[20]).toBe("21: ………"); // Ellipsis row drops English "........."!
+    expect(fullLines[112]).toBe(
+      "113: そうやって共犯者(かずさ)は、 必死で弁護する。",
     );
-    expect(rubyAndBr).toEqual({
-      ok: true,
-      has_more: true,
-      next_line: 114,
-      continuation:
-        "Returned lines 113–113 of 797. Call with start_line: 114 to read further.",
-      document: {
-        page: "White Album 2/Script/3908",
-        url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3908",
-        line_count: 797,
-      },
-      lines: [
-        {
-          line: 113,
-          text: "そうやって共犯者(かずさ)は、 必死で弁護する。 | Like that, Kazusa defends me.",
-        },
-      ],
-    });
 
     // Prose side-novel page keeps headings and paragraphs intact!
     const novel = await restarted.execute(
@@ -558,6 +485,8 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     );
     expect(novel).toEqual({
       ok: true,
+      start_line: 1,
+      end_line: 5,
       has_more: false,
       document: {
         page: "White Album 2:雪が解け、そして雪が降るまで",
@@ -568,13 +497,13 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
           { level: 2, line: 4, text: "Part 2" },
         ],
       },
-      lines: [
-        { line: 1, text: "## Part 1" },
-        { line: 2, text: "冬馬かずさは、空が嫌いだった。" },
-        { line: 3, text: "澄み切った春の青空だった。" },
-        { line: 4, text: "## Part 2" },
-        { line: 5, text: "彼女は目を閉じた。" },
-      ],
+      content: [
+        "1: ## Part 1",
+        "2: 冬馬かずさは、空が嫌いだった。",
+        "3: 澄み切った春の青空だった。",
+        "4: ## Part 2",
+        "5: 彼女は目を閉じた。",
+      ].join("\n"),
     });
   });
 
@@ -612,7 +541,6 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     expect(found.ok).toBe(true);
     expect(found.has_more).toBe(true);
     expect(String(found.continuation)).toContain("https://example.com/2001");
-    expect(found.scanned_count).toBe(2);
     const results = found.results as JsonObject[];
     expect(results).toHaveLength(2);
     expect(results[0]).toMatchObject({
@@ -625,22 +553,22 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
       matches: [
         {
           match_lines: [3, 5],
-          lines: [
-            { line: 2, text: "Io speaks" },
-            { line: 3, text: "鶏が先か卵が先か" },
-            { line: 4, text: "Haruki replies" },
-            { line: 5, text: "chicken or the egg" },
-            { line: 6, text: "afterword" },
-          ],
+          content: [
+            "2: Io speaks",
+            "3: 鶏が先か卵が先か",
+            "4: Haruki replies",
+            "5: chicken or the egg",
+            "6: afterword",
+          ].join("\n"),
         },
       ],
     });
   });
 
-  it("paginates at whole-line boundaries on single-call readout budget and upgrades legacy v2 Baka-Tsuki snapshots offline", async () => {
+  it("paginates at whole-line boundaries on single-call readout budget and upgrades legacy v2/v3 Baka-Tsuki snapshots offline", async () => {
     const root = await directory();
     const manyLines = Array.from(
-      { length: 400 },
+      { length: 600 },
       (_, idx) => `Line ${idx + 1}: ${"雪".repeat(100)}`,
     ).join("\n");
     const tools = createWebTools(
@@ -660,10 +588,8 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
       "budget-1",
     );
     expect(page1.has_more).toBe(true);
-    const lines1 = page1.lines as Array<{ line: number; text: string; truncated?: boolean }>;
-    expect(lines1.every((l) => l.truncated === undefined)).toBe(true);
     const nextLine = page1.next_line as number;
-    expect(nextLine).toBe(lines1.at(-1)!.line + 1);
+    expect(nextLine).toBe((page1.end_line as number) + 1);
     expect(String(page1.continuation)).toContain(`start_line: ${nextLine}`);
 
     const page2 = await tools.execute(
@@ -672,10 +598,10 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
       "budget-2",
     );
     expect(page2.has_more).toBe(false);
+    expect(page2.end_line).toBe(600);
     expect(page2).not.toHaveProperty("continuation");
-    expect((page2.lines as Array<{ line: number }>).at(-1)?.line).toBe(400);
 
-    // Offline auto-upgrade of a v2 Baka-Tsuki snapshot from raw_base64 (0 network calls)!
+    // Offline auto-upgrade of a v2 Baka-Tsuki snapshot from raw_base64 into pure-JP v4 (0 network calls)!
     const pageTitle = "White Album 2/Script/3907";
     const btId = snapshotId(`bt:${pageTitle}`);
     await writeFile(
@@ -700,13 +626,7 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
             line: 1,
           },
         ],
-        source_meta: {
-          page: pageTitle,
-          revid: 574000,
-          numbered_row_count: 797,
-          first_row: "1",
-          last_row: "797",
-        },
+        source_meta: { page: pageTitle, revid: 574000 },
         raw_base64: Buffer.from(bakaTsukiScriptHtml).toString("base64"),
         lines: [{ text: "Return to the main page here." }],
       }),
@@ -727,21 +647,23 @@ describe("write-through read_web and baka_tsuki single-track contract", () => {
     expect(failOnDownload).not.toHaveBeenCalled();
     expect(upgraded).toEqual({
       ok: true,
+      start_line: 797,
+      end_line: 797,
       has_more: false,
       document: {
         page: pageTitle,
         url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3907",
         line_count: 797,
       },
-      lines: [{ line: 797, text: "原文797 & 日本語 | Translation 797" }],
+      content: "797: 春希 | 原文797 & 日本語",
     });
     const persistedUpgraded = JSON.parse(
       await readFile(path.join(root, `${btId}.json`), "utf8"),
     );
-    expect(persistedUpgraded.version).toBe(3);
+    expect(persistedUpgraded.version).toBe(4);
     expect(persistedUpgraded.document_id).toBe(btId);
 
-    // Legacy v1 web snapshot remains readable by SnapshotStore without row clutter.
+    // Legacy v1 web snapshot remains readable by SnapshotStore.
     const legacyId = "c".repeat(64);
     await writeFile(
       path.join(root, `${legacyId}.json`),

@@ -8,7 +8,7 @@ import {
 } from "./model.js";
 import { WebToolError } from "./network.js";
 
-const READ_CHAR_BUDGET = 32000;
+const READ_CHAR_BUDGET = 48000;
 export const MAX_MATCHES_PER_DOC = 8;
 export const MAX_TOTAL_MATCHES = 48;
 const SEARCH_LINE_CLIP = 500;
@@ -18,7 +18,12 @@ export interface TargetLoadBatch {
   readonly errors: readonly JsonObject[];
 }
 
-interface FormattedLine {
+interface FormattedTextLine {
+  readonly rendered: string;
+  readonly chars: number;
+}
+
+interface FormattedObjectEntry {
   readonly entry: JsonObject;
   readonly chars: number;
 }
@@ -42,19 +47,21 @@ function findFirstQueryMatch(
   return best;
 }
 
+function formatNumberedLine(lineNumber: number, text: string): string {
+  return `${lineNumber}: ${text}`;
+}
+
 function formatSearchLine(
   lineNumber: number,
   line: Line,
   matchOffset?: number,
   queryLength = 0,
-): FormattedLine {
+): FormattedTextLine {
   if (line.text.length <= SEARCH_LINE_CLIP) {
+    const rendered = formatNumberedLine(lineNumber, line.text);
     return {
-      entry: {
-        line: lineNumber,
-        text: line.text,
-      },
-      chars: line.text.length,
+      rendered,
+      chars: rendered.length + 1,
     };
   }
   const sliceStart =
@@ -69,14 +76,15 @@ function formatSearchLine(
           ),
         )
       : SEARCH_LINE_CLIP;
-  const text = line.text.slice(sliceStart, sliceEnd);
+  const prefix = sliceStart > 0 ? "…" : "";
+  const suffix = sliceEnd < line.text.length ? "…" : "";
+  const rendered = formatNumberedLine(
+    lineNumber,
+    `${prefix}${line.text.slice(sliceStart, sliceEnd)}${suffix}`,
+  );
   return {
-    entry: {
-      line: lineNumber,
-      text,
-      truncated: true,
-    },
-    chars: text.length,
+    rendered,
+    chars: rendered.length + 1,
   };
 }
 
@@ -92,46 +100,50 @@ function readContentRange(
     if (start > 1) {
       throw new WebToolError("range", "Document has 0 lines");
     }
-    return { ok: true, document: docSummary, lines: [], has_more: false };
+    return {
+      ok: true,
+      document: docSummary,
+      content: "",
+      has_more: false,
+    };
   }
   if (start > totalLines) {
     throw new WebToolError("range", `Document has ${totalLines} lines`);
   }
 
-  const selected: JsonObject[] = [];
+  const renderedLines: string[] = [];
   const requestedEnd = Math.min(endArg ?? totalLines, totalLines);
   let remaining = READ_CHAR_BUDGET;
   let next = start;
+  let lastReturned = start;
 
   for (; next <= requestedEnd; next++) {
     const line = document.lines[next - 1]!;
-    if (selected.length > 0 && remaining - line.text.length < 0) {
+    const fullLine = formatNumberedLine(next, line.text);
+    const cost = renderedLines.length > 0 ? fullLine.length + 1 : fullLine.length;
+
+    if (renderedLines.length > 0 && remaining - cost < 0) {
       break;
     }
-    if (line.text.length > READ_CHAR_BUDGET) {
-      selected.push({
-        line: next,
-        text: line.text.slice(0, READ_CHAR_BUDGET),
-        truncated: true,
-      });
+    if (fullLine.length > READ_CHAR_BUDGET) {
+      renderedLines.push(`${fullLine.slice(0, READ_CHAR_BUDGET)}…`);
+      lastReturned = next;
       next++;
       break;
     }
-    selected.push({
-      line: next,
-      text: line.text,
-    });
-    remaining -= line.text.length;
+    renderedLines.push(fullLine);
+    lastReturned = next;
+    remaining -= cost;
   }
 
-  const lastReturned = selected.at(-1)!.line as number;
   const hasMore = lastReturned < totalLines;
   const hitBudget = next <= requestedEnd;
 
   return {
     ok: true,
     document: docSummary,
-    lines: selected,
+    start_line: start,
+    end_line: lastReturned,
     has_more: hasMore,
     ...(hasMore
       ? {
@@ -141,6 +153,7 @@ function readContentRange(
             : `Returned lines ${start}–${lastReturned} of ${totalLines}. Call with start_line: ${lastReturned + 1} to read further.`,
         }
       : {}),
+    content: renderedLines.join("\n"),
   };
 }
 
@@ -186,7 +199,7 @@ function searchContent(
     const blocks: Array<{
       end: number;
       matchLines: number[];
-      lines: Map<number, FormattedLine>;
+      lines: Map<number, FormattedTextLine>;
     }> = [];
     let docMatches = 0;
     let moreInDocument = false;
@@ -210,9 +223,9 @@ function searchContent(
       const merges = prev !== undefined && winStart <= prev.end + 1;
       const from = merges ? prev.end + 1 : winStart;
 
-      const additions: Array<[number, FormattedLine]> = [];
+      const additions: Array<[number, FormattedTextLine]> = [];
       let addedChars = 0;
-      let replacement: FormattedLine | undefined;
+      let replacement: FormattedTextLine | undefined;
       if (merges && prev.lines.has(lineNo)) {
         replacement = formatSearchLine(lineNo, line, hit.offset, hit.length);
         addedChars += replacement.chars - prev.lines.get(lineNo)!.chars;
@@ -261,7 +274,9 @@ function searchContent(
         line_count: document.lines.length,
         matches: blocks.map((block) => ({
           match_lines: block.matchLines,
-          lines: [...block.lines.values()].map((item) => item.entry),
+          content: [...block.lines.values()]
+            .map((item) => item.rendered)
+            .join("\n"),
         })),
         ...(moreInDocument
           ? {
@@ -304,7 +319,7 @@ function searchContent(
   };
 }
 
-function formatLinkEntry(index: number, link: PageLink): FormattedLine {
+function formatLinkEntry(index: number, link: PageLink): FormattedObjectEntry {
   const entry: JsonObject = {
     index,
     text: link.text,

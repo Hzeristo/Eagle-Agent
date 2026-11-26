@@ -15,6 +15,8 @@ import {
 import type { TargetLoadBatch } from "./reader.js";
 
 const SCRIPT_ROW_PATTERN = /^\d+(?:[a-z]|[-.]\d+)?$/i;
+const JP_HEADER_PATTERN = /^(?:jp|ja|jpn|japanese|raw|原文|日本語)$/i;
+const EN_HEADER_PATTERN = /^(?:en|eng|english|tl|trans|translation|英訳)$/i;
 const BLOCK_TAG_PATTERN =
   /^(?:p|div|section|article|header|footer|nav|aside|ul|ol|dl|dt|dd|blockquote|figure|figcaption)$/;
 
@@ -162,17 +164,46 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
     }
     if (tag === "table") {
       flush();
+      let bilingualJpCols: number[] | undefined;
+
+      const expandLogicalCells = (cells: DomNode[]): string[] => {
+        const logical: string[] = [];
+        for (const cell of cells) {
+          const text = compactText(inlineNodeText(cell));
+          const rawSpan =
+            cell.type === "tag" ? Number(cell.attribs?.colspan ?? 1) : 1;
+          const span =
+            Number.isSafeInteger(rawSpan) && rawSpan >= 1 && rawSpan <= 12
+              ? rawSpan
+              : 1;
+          logical.push(text);
+          for (let s = 1; s < span; s++) logical.push("");
+        }
+        return logical;
+      };
+
       $(node)
         .find("tr")
         .each((_idx, tr) => {
           if ($(tr).closest("table").get(0) !== node) return;
           const cellElements = $(tr).children("th,td").toArray();
           const tdCount = $(tr).children("td").length;
-          const rawCells = cellElements.map((cell) =>
-            compactText(inlineNodeText(cell)),
-          );
-          const nonEmptyCells = rawCells.filter(Boolean);
+          const logicalCells = expandLogicalCells(cellElements);
+          const nonEmptyCells = logicalCells.filter(Boolean);
           if (nonEmptyCells.length === 0) return;
+
+          if (trackScriptRows && tdCount === 0 && bilingualJpCols === undefined) {
+            const jpCols: number[] = [];
+            const enCols: number[] = [];
+            logicalCells.forEach((label, colIdx) => {
+              if (colIdx === 0) return;
+              if (JP_HEADER_PATTERN.test(label)) jpCols.push(colIdx);
+              else if (EN_HEADER_PATTERN.test(label)) enCols.push(colIdx);
+            });
+            if (jpCols.length > 0 && enCols.length > 0) {
+              bilingualJpCols = jpCols;
+            }
+          }
 
           const rowLine = entries.length + 1;
           $(tr)
@@ -185,7 +216,7 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
               ),
             );
 
-          const firstLabel = rawCells[0];
+          const firstLabel = logicalCells[0];
           const firstCellHasLink =
             cellElements[0] !== undefined &&
             $(cellElements[0]).find("a[href]").length > 0;
@@ -196,7 +227,16 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
             nonEmptyCells.length >= 2 &&
             Boolean(firstLabel && SCRIPT_ROW_PATTERN.test(firstLabel));
 
-          const bodyCells = rawCells.slice(1).filter(Boolean);
+          let bodyCells = logicalCells.slice(1).filter(Boolean);
+          if (isNumbered && bilingualJpCols !== undefined) {
+            const jpOnly = bilingualJpCols
+              .map((colIdx) => logicalCells[colIdx] ?? "")
+              .filter(Boolean);
+            if (jpOnly.length > 0) {
+              bodyCells = jpOnly;
+            }
+          }
+
           pushEntry({
             text: nonEmptyCells.join(" | "),
             ...(tdCount === 0 ? { isTableHeader: true } : {}),
