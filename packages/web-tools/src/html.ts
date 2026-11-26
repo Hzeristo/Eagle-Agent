@@ -18,10 +18,13 @@ const SCRIPT_ROW_PATTERN = /^\d+(?:[a-z]|[-.]\d+)?$/i;
 const BLOCK_TAG_PATTERN =
   /^(?:p|div|section|article|header|footer|nav|aside|ul|ol|dl|dt|dd|blockquote|figure|figcaption)$/;
 
-export interface ScriptTableStats {
-  numberedRowCount: number;
-  firstRow: string | null;
-  lastRow: string | null;
+export interface WalkedEntry {
+  readonly text: string;
+  readonly rawRow?: string;
+  readonly bodyText?: string;
+  readonly isHeading?: boolean;
+  readonly isTableHeader?: boolean;
+  readonly sectionHeading?: string;
 }
 
 export interface WalkDomOptions {
@@ -38,8 +41,8 @@ export interface WalkDomOptions {
 
 export interface WalkDomResult {
   readonly lines: Line[];
+  readonly entries: WalkedEntry[];
   readonly headings: Heading[];
-  readonly primaryScriptTable?: ScriptTableStats;
 }
 
 export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
@@ -79,11 +82,10 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
     root = docRoot;
   }
 
-  const lines: Line[] = [];
+  const entries: WalkedEntry[] = [];
   const headings: Heading[] = [];
-  const tableStats: ScriptTableStats[] = [];
 
-  if (!root) return { lines, headings };
+  if (!root) return { lines: [], entries, headings };
   $(root)
     .find("ruby")
     .each((_idx, ruby) => {
@@ -98,10 +100,21 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
 
   let pending = "";
   let listPrefix = "";
+  let currentSection: string | undefined;
+
+  const pushEntry = (entry: WalkedEntry) => {
+    entries.push({
+      ...entry,
+      ...(currentSection !== undefined && entry.sectionHeading === undefined
+        ? { sectionHeading: currentSection }
+        : {}),
+    });
+  };
+
   const flush = () => {
     const text = compactText(pending);
     if (text) {
-      lines.push({ text: `${listPrefix}${text}` });
+      pushEntry({ text: `${listPrefix}${text}` });
       listPrefix = "";
     }
     pending = "";
@@ -123,44 +136,45 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
       flush();
       const level = Number(tag[1]);
       const headingText = compactText(inlineNodeText(node));
-      const targetLine = lines.length + 1;
+      const targetLine = entries.length + 1;
       $(node)
         .find("a[href]")
         .each((_idx, a) =>
           onLink($(a).attr("href"), compactText(inlineNodeText(a)), targetLine),
         );
       if (headingText) {
-        lines.push({ text: `${"#".repeat(level)} ${headingText}` });
-        headings.push({ level, line: lines.length, text: headingText });
+        currentSection = headingText;
+        pushEntry({
+          text: `${"#".repeat(level)} ${headingText}`,
+          isHeading: true,
+          sectionHeading: headingText,
+        });
+        headings.push({ level, line: entries.length, text: headingText });
       }
       return;
     }
     if (tag === "pre") {
       flush();
       for (const rawLine of $(node).text().replace(/\r\n?/g, "\n").split("\n")) {
-        lines.push({ text: rawLine.trimEnd() });
+        pushEntry({ text: rawLine.trimEnd() });
       }
       return;
     }
     if (tag === "table") {
       flush();
-      const stats: ScriptTableStats = {
-        numberedRowCount: 0,
-        firstRow: null,
-        lastRow: null,
-      };
       $(node)
         .find("tr")
         .each((_idx, tr) => {
           if ($(tr).closest("table").get(0) !== node) return;
           const cellElements = $(tr).children("th,td").toArray();
+          const tdCount = $(tr).children("td").length;
           const rawCells = cellElements.map((cell) =>
             compactText(inlineNodeText(cell)),
           );
           const nonEmptyCells = rawCells.filter(Boolean);
           if (nonEmptyCells.length === 0) return;
 
-          const rowLine = lines.length + 1;
+          const rowLine = entries.length + 1;
           $(tr)
             .find("a[href]")
             .each((_aIdx, a) =>
@@ -177,28 +191,27 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
             $(cellElements[0]).find("a[href]").length > 0;
           const isNumbered =
             trackScriptRows &&
+            tdCount > 0 &&
             !firstCellHasLink &&
             nonEmptyCells.length >= 2 &&
             Boolean(firstLabel && SCRIPT_ROW_PATTERN.test(firstLabel));
 
-          if (isNumbered && firstLabel) {
-            stats.numberedRowCount += 1;
-            stats.firstRow ??= firstLabel;
-            stats.lastRow = firstLabel;
-          }
-          lines.push({
+          const bodyCells = rawCells.slice(1).filter(Boolean);
+          pushEntry({
             text: nonEmptyCells.join(" | "),
-            ...(isNumbered && firstLabel ? { row: firstLabel } : {}),
+            ...(tdCount === 0 ? { isTableHeader: true } : {}),
+            ...(isNumbered && firstLabel
+              ? { rawRow: firstLabel, bodyText: bodyCells.join(" | ") }
+              : {}),
           });
         });
-      if (stats.numberedRowCount > 0) tableStats.push(stats);
       return;
     }
     if (tag === "a") {
       onLink(
         $(node).attr("href"),
         compactText(inlineNodeText(node)),
-        lines.length + 1,
+        entries.length + 1,
       );
       for (const child of node.children) walk(child);
       return;
@@ -221,19 +234,18 @@ export function walkHtmlDocument(options: WalkDomOptions): WalkDomResult {
   walk(root);
   flush();
 
-  const primaryScriptTable = [...tableStats].sort(
-    (left, right) => right.numberedRowCount - left.numberedRowCount,
-  )[0];
-
   return {
-    lines,
+    lines: entries.map((entry) => ({ text: entry.text })),
+    entries,
     headings,
-    ...(primaryScriptTable ? { primaryScriptTable } : {}),
   };
 }
 
 export function clampLinkLines(links: PageLink[], lineCount: number): void {
-  if (lineCount === 0) return;
+  if (lineCount === 0) {
+    for (const link of links) delete link.line;
+    return;
+  }
   for (const link of links) {
     if (link.line !== undefined && link.line > lineCount) {
       link.line = lineCount;

@@ -250,11 +250,13 @@ async function setup(
       ok: true,
       document: { title: "White Album 2/Script/3907", line_count: 800 },
       lines: [
-        { line: 1, text: "Return to the main page here." },
-        { line: 189, row: "181", text: "春希 | 「白い、雪だ…」" },
+        { line: 1, text: "春希 | 「……」" },
+        { line: 189, text: "春希 | 「白い、雪だ…」" },
       ],
       has_more: true,
       next_line: 190,
+      continuation:
+        "Returned lines 1–189 of 800. Call with start_line: 190 to read further.",
     }),
   );
   const tools: LocalWebTools = { execute };

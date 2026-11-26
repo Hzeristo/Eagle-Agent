@@ -26,44 +26,40 @@ const sharedReadProperties: JsonObject = {
     type: "string",
     enum: ["content", "links", "headings"],
     description:
-      "Facet to read: 'content' (default), 'links', or 'headings'.",
+      "What to inspect: 'content' (default body/script lines), 'links' (single page, or filtered across pages with queries), or 'headings' (single page without queries).",
   },
   queries: {
     type: "array",
     items: { type: "string" },
     description:
-      "1 to 10 case-insensitive literal strings to search across targets in one call. Omit to read 1 target sequentially.",
+      "1 to 10 case-insensitive literal strings to search across targets and locate matching line numbers. Omit to read 1 target sequentially in full context.",
   },
   start_line: {
     type: "integer",
     description:
-      "1-based start line/item index (default 1; in multi-target search applies to the first target).",
+      "1-based start line (or link/heading index) for a single target (default 1; starting at 1 also returns any heading outline or translation notes). Omit when searching multiple targets.",
   },
   end_line: {
     type: "integer",
-    description: "1-based inclusive end line/item index.",
+    description:
+      "1-based inclusive end line (or link/heading index) for a single target. Omit to read up to the single-call readout limit, or when searching multiple targets.",
   },
   context_lines: {
     type: "integer",
     description:
-      "Surrounding lines before and after each content match (0-20, default 2; content search only).",
-  },
-  start_character: {
-    type: "integer",
-    description:
-      "0-based character offset on start_line to resume an oversized line (single-target content read only).",
+      "Surrounding lines before and after each content match (0-20, default 2; only used with queries on view='content').",
   },
   refresh: {
     type: "boolean",
     description:
-      "Re-download instead of reusing the local snapshot cache (default false).",
+      "Re-download from the origin server instead of reusing the local cache (default false).",
   },
 };
 
 export const readWebToolDefinition: WebToolDefinition = {
   name: "read_web",
   description:
-    "Read or search public static HTML/plain-text webpages (for baka-tsuki.org use baka_tsuki instead). Transparently caches immutable local snapshots so repeated reads or searches of the same URL are instant offline. Pass 1 URL in urls to read [start_line, end_line], links, or headings; pass 1 to 16 URLs with queries to search literal text or links across pages in one call.",
+    "Read or search public static HTML and plain-text webpages (for www.baka-tsuki.org pages, use baka_tsuki instead). Pass 1 URL in 'urls' without 'queries' to read continuous text by 1-based line number (start_line..end_line; starting at line 1 includes the page's heading outline), or set view='links'/'headings' to inspect page structure. Pass 1 to 16 URLs with 'queries' to search literal phrases across pages and locate line numbers before reading a section sequentially. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(
     {
       urls: {
@@ -81,30 +77,30 @@ export const readWebToolDefinition: WebToolDefinition = {
 export const bakaTsukiToolDefinition: WebToolDefinition = {
   name: "baka_tsuki",
   description:
-    "Read and search Baka-Tsuki (www.baka-tsuki.org) novels and visual-novel scripts via MediaWiki API with transparent local snapshot caching. Actions: 'search' (find work/page TITLES ONLY by title query—never searches dialogue or body text), 'index' (list sections, TOC links, and subpages of a work page), or 'read' (pass 1 page in pages to read [start_line, end_line]/links/headings, or pass 1 to 24 pages with queries to snapshot and search chapter/script text in a single call).",
+    "Read and search light novels and visual-novel scripts on Baka-Tsuki (www.baka-tsuki.org), such as Hyouka or White Album 2 (where route scripts live at subpages like 'White Album 2/Script/3907', full scene charts at 'White Album 2/ScriptChart', and side novels like 'White Album 2:雪が解け、そして雪が降るまで'). How to use: (1) Call action='index' on a work's main page or chart page to list its sections, linked pages, and subpage titles instead of guessing page names; use action='search' only to find work or page TITLES (it never searches dialogue or body text). (2) Call action='read' with 1 to 24 pages in 'pages' plus 'queries' to scan chapters/scripts and locate line numbers. (3) For close reading, call action='read' on 1 page WITHOUT 'queries' (with optional start_line/end_line) to read continuous scenes in full context—on script pages, line numbers (1..line_count) match the script's own line numbers directly, and any pre-script translation notes appear in document.notes on line 1. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(
     {
       action: {
         type: "string",
         enum: ["search", "index", "read"],
         description:
-          "'search' (title lookup only) requires query; 'index' requires page; 'read' requires pages.",
+          "'search' (title lookup only) requires query; 'index' (TOC & subpage list) requires page; 'read' (sequential reading or text search) requires pages.",
       },
       query: {
         type: "string",
         description:
-          "Work or page title to look up for action='search' (e.g. 'White Album 2'). Do not pass dialogue phrases here.",
+          "Work or page title to look up for action='search' (e.g. 'White Album 2' or 'Hyouka'). Never pass dialogue lines here.",
       },
       page: {
         type: "string",
         description:
-          "Baka-Tsuki page title or URL for action='index' (e.g. 'White Album 2').",
+          "Baka-Tsuki page title or URL for action='index' (e.g. 'White Album 2' or 'White Album 2/ScriptChart').",
       },
       pages: {
         type: "array",
         items: { type: "string" },
         description:
-          "1 Baka-Tsuki page title/URL for sequential reading, or 1 to 24 pages when searching with queries (action='read').",
+          "1 Baka-Tsuki page title/URL for sequential reading (e.g. ['White Album 2/Script/3907']), or 1 to 24 pages when searching with queries.",
       },
       ...sharedReadProperties,
     },
@@ -139,7 +135,6 @@ export interface ReadFacetOptions {
   readonly start: number;
   readonly end?: number;
   readonly contextLines: number;
-  readonly character: number;
   readonly refresh: boolean;
 }
 
@@ -219,6 +214,13 @@ function parseReadFacetOptions(
   value: JsonObject,
   targetCount: number,
 ): ReadFacetOptions {
+  if ("start_character" in value && value.start_character !== undefined) {
+    throw new WebToolError(
+      "arguments",
+      "start_character is not supported; paginate by line using start_line and end_line",
+    );
+  }
+
   const view = value.view ?? "content";
   if (view !== "content" && view !== "links" && view !== "headings") {
     throw new WebToolError(
@@ -226,6 +228,17 @@ function parseReadFacetOptions(
       "view must be 'content', 'links', or 'headings'",
     );
   }
+
+  if (
+    targetCount > 1 &&
+    (value.start_line !== undefined || value.end_line !== undefined)
+  ) {
+    throw new WebToolError(
+      "arguments",
+      "start_line and end_line only apply to a single target; omit them when searching across multiple targets",
+    );
+  }
+
   const start = parseIntArg(
     value.start_line,
     "start_line must be a positive integer",
@@ -249,12 +262,11 @@ function parseReadFacetOptions(
     if (
       targetCount !== 1 ||
       value.queries !== undefined ||
-      value.context_lines !== undefined ||
-      value.start_character !== undefined
+      value.context_lines !== undefined
     ) {
       throw new WebToolError(
         "arguments",
-        "view='headings' requires 1 target and does not accept queries, context_lines, or start_character",
+        "view='headings' requires 1 target and does not accept queries or context_lines",
       );
     }
     return {
@@ -262,19 +274,15 @@ function parseReadFacetOptions(
       start,
       ...(end !== undefined ? { end } : {}),
       contextLines: DEFAULT_CONTEXT_LINES,
-      character: 0,
       refresh,
     };
   }
 
   if (view === "links") {
-    if (
-      value.context_lines !== undefined ||
-      value.start_character !== undefined
-    ) {
+    if (value.context_lines !== undefined) {
       throw new WebToolError(
         "arguments",
-        "view='links' does not accept context_lines or start_character",
+        "view='links' does not accept context_lines",
       );
     }
     if (value.queries !== undefined) {
@@ -284,14 +292,13 @@ function parseReadFacetOptions(
         start,
         ...(end !== undefined ? { end } : {}),
         contextLines: DEFAULT_CONTEXT_LINES,
-        character: 0,
         refresh,
       };
     }
     if (targetCount !== 1) {
       throw new WebToolError(
         "arguments",
-        "Listing links without queries requires exactly 1 target",
+        "Listing links without queries requires 1 target",
       );
     }
     return {
@@ -299,18 +306,11 @@ function parseReadFacetOptions(
       start,
       ...(end !== undefined ? { end } : {}),
       contextLines: DEFAULT_CONTEXT_LINES,
-      character: 0,
       refresh,
     };
   }
 
   if (value.queries !== undefined) {
-    if (value.start_character !== undefined) {
-      throw new WebToolError(
-        "arguments",
-        "start_character cannot be used with queries",
-      );
-    }
     const queries = parseQueries(value.queries);
     const contextLines = parseIntArg(
       value.context_lines,
@@ -323,7 +323,6 @@ function parseReadFacetOptions(
       start,
       ...(end !== undefined ? { end } : {}),
       contextLines,
-      character: 0,
       refresh,
     };
   }
@@ -337,17 +336,11 @@ function parseReadFacetOptions(
   if (value.context_lines !== undefined) {
     throw new WebToolError("arguments", "context_lines requires queries");
   }
-  const character = parseIntArg(
-    value.start_character,
-    "start_character must be a nonnegative integer",
-    { min: 0, fallback: 0 },
-  );
   return {
     view,
     start,
     ...(end !== undefined ? { end } : {}),
     contextLines: DEFAULT_CONTEXT_LINES,
-    character,
     refresh,
   };
 }
@@ -394,12 +387,14 @@ const READ_OPTION_KEYS = [
   "start_line",
   "end_line",
   "context_lines",
-  "start_character",
   "refresh",
 ] as const;
 
 function assertNoReadOptions(value: JsonObject, action: string): void {
-  if (READ_OPTION_KEYS.some((key) => value[key] !== undefined)) {
+  if (
+    READ_OPTION_KEYS.some((key) => value[key] !== undefined) ||
+    value.start_character !== undefined
+  ) {
     throw new WebToolError(
       "arguments",
       `action='${action}' does not accept read/search options`,

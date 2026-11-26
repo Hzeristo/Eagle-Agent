@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import type { JsonObject } from "@mas-chat/protocol";
 
+export const DOCUMENT_SCHEMA_VERSION = 3;
 export const MAX_HEADING_OUTLINE = 40;
 
 export type DocumentSource = "web" | "baka_tsuki";
 
 export interface Line {
   text: string;
-  row?: string;
 }
 
 export interface Heading {
@@ -24,7 +24,7 @@ export interface PageLink {
 }
 
 export interface Document {
-  version: 2;
+  version: typeof DOCUMENT_SCHEMA_VERSION;
   source: DocumentSource;
   document_id: string;
   source_url: string;
@@ -36,6 +36,7 @@ export interface Document {
   title: string;
   headings: Heading[];
   links: PageLink[];
+  notes?: string[];
   source_meta?: JsonObject;
   raw_base64: string;
   lines: Line[];
@@ -51,6 +52,7 @@ export interface CachedDocument {
   readonly lines: readonly Line[];
   readonly headings: readonly Heading[];
   readonly links: readonly PageLink[];
+  readonly notes?: readonly string[];
   readonly source_meta?: JsonObject;
 }
 
@@ -68,26 +70,27 @@ export function compactText(text: string): string {
 
 export function summarizeDocument(
   document: CachedDocument,
-  includeOutline: boolean,
+  includeFrontmatter: boolean,
 ): JsonObject {
-  const meta = document.source_meta ?? {};
-  const outline = includeOutline
-    ? document.headings.slice(0, MAX_HEADING_OUTLINE).map((heading) => ({
-        level: heading.level,
-        line: heading.line,
-        text: heading.text,
-      }))
-    : undefined;
+  const outline =
+    includeFrontmatter && document.headings.length > 0
+      ? document.headings.slice(0, MAX_HEADING_OUTLINE).map((heading) => ({
+          level: heading.level,
+          line: heading.line,
+          text: heading.text,
+        }))
+      : undefined;
+  const notes =
+    includeFrontmatter && document.notes && document.notes.length > 0
+      ? [...document.notes]
+      : undefined;
 
   if (document.source === "baka_tsuki") {
     return {
-      document_id: document.document_id,
       page: document.target,
       url: document.final_url,
-      revid: typeof meta.revid === "number" ? meta.revid : null,
       line_count: document.lines.length,
-      heading_count: document.headings.length,
-      link_count: document.links.length,
+      ...(notes !== undefined ? { notes } : {}),
       ...(outline !== undefined
         ? {
             headings: outline,
@@ -96,23 +99,13 @@ export function summarizeDocument(
               : {}),
           }
         : {}),
-      ...(typeof meta.numbered_row_count === "number"
-        ? {
-            numbered_row_count: meta.numbered_row_count,
-            first_row: meta.first_row ?? null,
-            last_row: meta.last_row ?? null,
-          }
-        : {}),
     };
   }
 
   return {
-    document_id: document.document_id,
     url: document.final_url,
     title: document.title,
     line_count: document.lines.length,
-    heading_count: document.headings.length,
-    link_count: document.links.length,
     ...(outline !== undefined
       ? {
           headings: outline,

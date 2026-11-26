@@ -52,7 +52,6 @@ function formatSearchLine(
     return {
       entry: {
         line: lineNumber,
-        ...(line.row ? { row: line.row } : {}),
         text: line.text,
       },
       chars: line.text.length,
@@ -74,7 +73,6 @@ function formatSearchLine(
   return {
     entry: {
       line: lineNumber,
-      ...(line.row ? { row: line.row } : {}),
       text,
       truncated: true,
     },
@@ -86,67 +84,63 @@ function readContentRange(
   document: CachedDocument,
   start: number,
   endArg: number | undefined,
-  startCharacter: number,
 ): JsonObject {
-  const includeOutline =
-    start === 1 && endArg === undefined && startCharacter === 0;
-  const docSummary = summarizeDocument(document, includeOutline);
+  const docSummary = summarizeDocument(document, start === 1);
+  const totalLines = document.lines.length;
 
-  if (document.lines.length === 0) {
-    if (start > 1 || startCharacter > 0) {
+  if (totalLines === 0) {
+    if (start > 1) {
       throw new WebToolError("range", "Document has 0 lines");
     }
     return { ok: true, document: docSummary, lines: [], has_more: false };
   }
-  if (start > document.lines.length) {
-    throw new WebToolError(
-      "range",
-      `Document has ${document.lines.length} lines`,
-    );
+  if (start > totalLines) {
+    throw new WebToolError("range", `Document has ${totalLines} lines`);
   }
+
   const selected: JsonObject[] = [];
-  const end = Math.min(
-    endArg ?? document.lines.length,
-    document.lines.length,
-  );
+  const requestedEnd = Math.min(endArg ?? totalLines, totalLines);
   let remaining = READ_CHAR_BUDGET;
   let next = start;
-  let character = startCharacter;
-  for (; next <= end; next++) {
+
+  for (; next <= requestedEnd; next++) {
     const line = document.lines[next - 1]!;
-    if (character > line.text.length) {
-      throw new WebToolError(
-        "range",
-        "start_character exceeds this line's length",
-      );
-    }
-    const text = line.text.slice(character, character + remaining);
-    const complete = character + text.length === line.text.length;
-    selected.push({
-      line: next,
-      ...(line.row ? { row: line.row } : {}),
-      text,
-      ...(complete ? {} : { truncated: true }),
-    });
-    remaining -= text.length;
-    if (!complete) {
-      character += text.length;
+    if (selected.length > 0 && remaining - line.text.length < 0) {
       break;
     }
-    character = 0;
-    if (remaining === 0) {
+    if (line.text.length > READ_CHAR_BUDGET) {
+      selected.push({
+        line: next,
+        text: line.text.slice(0, READ_CHAR_BUDGET),
+        truncated: true,
+      });
       next++;
       break;
     }
+    selected.push({
+      line: next,
+      text: line.text,
+    });
+    remaining -= line.text.length;
   }
-  const hasMore = next <= end;
+
+  const lastReturned = selected.at(-1)!.line as number;
+  const hasMore = lastReturned < totalLines;
+  const hitBudget = next <= requestedEnd;
+
   return {
     ok: true,
     document: docSummary,
     lines: selected,
     has_more: hasMore,
-    ...(hasMore ? { next_line: next } : {}),
-    ...(character > 0 ? { next_character: character } : {}),
+    ...(hasMore
+      ? {
+          next_line: lastReturned + 1,
+          continuation: hitBudget
+            ? `Stopped at line ${lastReturned} of ${totalLines} (single-call readout limit). Call again with start_line: ${lastReturned + 1} to continue reading.`
+            : `Returned lines ${start}–${lastReturned} of ${totalLines}. Call with start_line: ${lastReturned + 1} to read further.`,
+        }
+      : {}),
   };
 }
 
@@ -163,14 +157,15 @@ function searchContent(
     documents.length > 1 ? MAX_MATCHES_PER_DOC : MAX_TOTAL_MATCHES;
   let remaining = READ_CHAR_BUDGET;
   let totalMatches = 0;
-  let hasMore = false;
+  let batchCapped = false;
   let nextTarget: string | undefined;
   let nextLine: number | undefined;
+  const docCappedTargets: string[] = [];
   const results: JsonObject[] = [];
 
   for (let docIndex = 0; docIndex < documents.length; docIndex++) {
     const document = documents[docIndex]!;
-    const docStart = docIndex === 0 ? start : 1;
+    const docStart = documents.length === 1 ? start : 1;
     if (
       documents.length === 1 &&
       document.lines.length > 0 &&
@@ -183,10 +178,11 @@ function searchContent(
     }
     if (docStart > document.lines.length) continue;
 
-    const scanEnd = Math.min(
-      endArg ?? document.lines.length,
-      document.lines.length,
-    );
+    const scanEnd =
+      documents.length === 1
+        ? Math.min(endArg ?? document.lines.length, document.lines.length)
+        : document.lines.length;
+
     const blocks: Array<{
       end: number;
       matchLines: number[];
@@ -204,6 +200,7 @@ function searchContent(
       if (docMatches >= perDocCap) {
         moreInDocument = true;
         nextLineInDocument = lineNo;
+        docCappedTargets.push(document.target);
         break;
       }
 
@@ -235,7 +232,7 @@ function searchContent(
         totalMatches > 0 &&
         (totalMatches >= MAX_TOTAL_MATCHES || remaining - addedChars < 0)
       ) {
-        hasMore = true;
+        batchCapped = true;
         nextTarget = document.target;
         nextLine = lineNo;
         break;
@@ -261,7 +258,6 @@ function searchContent(
     if (blocks.length > 0) {
       results.push({
         target: document.target,
-        document_id: document.document_id,
         line_count: document.lines.length,
         matches: blocks.map((block) => ({
           match_lines: block.matchLines,
@@ -275,7 +271,25 @@ function searchContent(
           : {}),
       });
     }
-    if (hasMore) break;
+    if (batchCapped) break;
+  }
+
+  const singleRangePartial =
+    documents.length === 1 &&
+    !batchCapped &&
+    docCappedTargets.length === 0 &&
+    endArg !== undefined &&
+    endArg < documents[0]!.lines.length;
+  const hasMore =
+    batchCapped || docCappedTargets.length > 0 || singleRangePartial;
+
+  let continuation: string | undefined;
+  if (batchCapped) {
+    continuation = `Search stopped at '${nextTarget}' line ${nextLine} (single-call match limit). Search that target with start_line: ${nextLine} or omit queries on a single page to read scenes sequentially.`;
+  } else if (docCappedTargets.length > 0) {
+    continuation = `Capped at ${perDocCap} matches per page in ${docCappedTargets.slice(0, 4).join(", ")}${docCappedTargets.length > 4 ? ` (+${docCappedTargets.length - 4} more)` : ""}. Search a single page with start_line: next_line_in_document for later hits, or omit queries to read around matched line numbers in full.`;
+  } else if (singleRangePartial) {
+    continuation = `Searched lines ${start}–${endArg!} of ${documents[0]!.lines.length}. Call with start_line: ${endArg! + 1} to search the rest of the page.`;
   }
 
   return {
@@ -283,7 +297,9 @@ function searchContent(
     scanned_count: documents.length,
     results,
     has_more: hasMore,
-    ...(hasMore ? { next_target: nextTarget!, next_line: nextLine! } : {}),
+    ...(batchCapped ? { next_target: nextTarget!, next_line: nextLine! } : {}),
+    ...(singleRangePartial ? { next_line: endArg! + 1 } : {}),
+    ...(continuation ? { continuation } : {}),
     ...(errors.length > 0 ? { errors: [...errors] } : {}),
   };
 }
@@ -307,37 +323,41 @@ function readLinksRange(
   start: number,
   endArg: number | undefined,
 ): JsonObject {
-  const docSummary = summarizeDocument(document, false);
-  if (document.links.length === 0) {
+  const totalLinks = document.links.length;
+  const docSummary: JsonObject = {
+    ...summarizeDocument(document, false),
+    link_count: totalLinks,
+  };
+  if (totalLinks === 0) {
     if (start > 1) throw new WebToolError("range", "Document has 0 links");
     return { ok: true, document: docSummary, links: [], has_more: false };
   }
-  if (start > document.links.length) {
-    throw new WebToolError(
-      "range",
-      `Document has ${document.links.length} links`,
-    );
+  if (start > totalLinks) {
+    throw new WebToolError("range", `Document has ${totalLinks} links`);
   }
-  const end = Math.min(
-    endArg ?? document.links.length,
-    document.links.length,
-  );
+  const requestedEnd = Math.min(endArg ?? totalLinks, totalLinks);
   const selected: JsonObject[] = [];
   let remaining = READ_CHAR_BUDGET;
   let next = start;
-  for (; next <= end; next++) {
+  for (; next <= requestedEnd; next++) {
     const formatted = formatLinkEntry(next, document.links[next - 1]!);
     if (selected.length > 0 && remaining - formatted.chars < 0) break;
     selected.push(formatted.entry);
     remaining -= formatted.chars;
   }
-  const hasMore = next <= end;
+  const lastReturned = selected.at(-1)!.index as number;
+  const hasMore = lastReturned < totalLinks;
   return {
     ok: true,
     document: docSummary,
     links: selected,
     has_more: hasMore,
-    ...(hasMore ? { next_line: next } : {}),
+    ...(hasMore
+      ? {
+          next_line: lastReturned + 1,
+          continuation: `Returned links ${start}–${lastReturned} of ${totalLinks}. Call with view: 'links', start_line: ${lastReturned + 1} to continue.`,
+        }
+      : {}),
   };
 }
 
@@ -353,14 +373,15 @@ function searchLinksBatch(
     documents.length > 1 ? MAX_MATCHES_PER_DOC * 2 : MAX_TOTAL_MATCHES * 2;
   let remaining = READ_CHAR_BUDGET;
   let totalMatches = 0;
-  let hasMore = false;
+  let batchCapped = false;
   let nextTarget: string | undefined;
   let nextLine: number | undefined;
+  const docCappedTargets: string[] = [];
   const results: JsonObject[] = [];
 
   for (let docIndex = 0; docIndex < documents.length; docIndex++) {
     const document = documents[docIndex]!;
-    const docStart = docIndex === 0 ? start : 1;
+    const docStart = documents.length === 1 ? start : 1;
     if (
       documents.length === 1 &&
       document.links.length > 0 &&
@@ -371,21 +392,23 @@ function searchLinksBatch(
         `Document has ${document.links.length} links`,
       );
     }
-    const scanEnd = Math.min(
-      endArg ?? document.links.length,
-      document.links.length,
-    );
+    const scanEnd =
+      documents.length === 1
+        ? Math.min(endArg ?? document.links.length, document.links.length)
+        : document.links.length;
     const matched: JsonObject[] = [];
     let moreInDocument = false;
     let nextLineInDocument: number | undefined;
 
     for (let i = docStart; i <= scanEnd; i++) {
       const link = document.links[i - 1]!;
-      const haystack = `${link.text}\n${link.page ?? ""}\n${link.url}`.toLocaleLowerCase();
+      const haystack =
+        `${link.text}\n${link.page ?? ""}\n${link.url}`.toLocaleLowerCase();
       if (!findFirstQueryMatch(haystack, queries)) continue;
       if (matched.length >= perDocCap) {
         moreInDocument = true;
         nextLineInDocument = i;
+        docCappedTargets.push(document.target);
         break;
       }
       const formatted = formatLinkEntry(i, link);
@@ -394,7 +417,7 @@ function searchLinksBatch(
         (totalMatches >= MAX_TOTAL_MATCHES * 2 ||
           remaining - formatted.chars < 0)
       ) {
-        hasMore = true;
+        batchCapped = true;
         nextTarget = document.target;
         nextLine = i;
         break;
@@ -406,7 +429,6 @@ function searchLinksBatch(
     if (matched.length > 0) {
       results.push({
         target: document.target,
-        document_id: document.document_id,
         links: matched,
         ...(moreInDocument
           ? {
@@ -416,15 +438,23 @@ function searchLinksBatch(
           : {}),
       });
     }
-    if (hasMore) break;
+    if (batchCapped) break;
   }
 
+  const hasMore = batchCapped || docCappedTargets.length > 0;
   return {
     ok: true,
     scanned_count: documents.length,
     results,
     has_more: hasMore,
-    ...(hasMore ? { next_target: nextTarget!, next_line: nextLine! } : {}),
+    ...(batchCapped ? { next_target: nextTarget!, next_line: nextLine! } : {}),
+    ...(hasMore
+      ? {
+          continuation: batchCapped
+            ? `Link search stopped at '${nextTarget}' link ${nextLine}. Narrow queries or search that target with start_line: ${nextLine}.`
+            : `Link matches reached per-page preview cap in ${docCappedTargets.slice(0, 4).join(", ")}.`,
+        }
+      : {}),
     ...(errors.length > 0 ? { errors: [...errors] } : {}),
   };
 }
@@ -434,25 +464,23 @@ function readHeadingsRange(
   start: number,
   endArg: number | undefined,
 ): JsonObject {
-  const docSummary = summarizeDocument(document, false);
-  if (document.headings.length === 0) {
+  const totalHeadings = document.headings.length;
+  const docSummary: JsonObject = {
+    ...summarizeDocument(document, false),
+    heading_count: totalHeadings,
+  };
+  if (totalHeadings === 0) {
     if (start > 1) throw new WebToolError("range", "Document has 0 headings");
     return { ok: true, document: docSummary, headings: [], has_more: false };
   }
-  if (start > document.headings.length) {
-    throw new WebToolError(
-      "range",
-      `Document has ${document.headings.length} headings`,
-    );
+  if (start > totalHeadings) {
+    throw new WebToolError("range", `Document has ${totalHeadings} headings`);
   }
-  const end = Math.min(
-    endArg ?? document.headings.length,
-    document.headings.length,
-  );
+  const requestedEnd = Math.min(endArg ?? totalHeadings, totalHeadings);
   const selected: JsonObject[] = [];
   let remaining = READ_CHAR_BUDGET;
   let next = start;
-  for (; next <= end; next++) {
+  for (; next <= requestedEnd; next++) {
     const heading = document.headings[next - 1]!;
     if (selected.length > 0 && remaining - heading.text.length < 0) break;
     selected.push({
@@ -463,13 +491,19 @@ function readHeadingsRange(
     });
     remaining -= heading.text.length;
   }
-  const hasMore = next <= end;
+  const lastReturned = selected.at(-1)!.index as number;
+  const hasMore = lastReturned < totalHeadings;
   return {
     ok: true,
     document: docSummary,
     headings: selected,
     has_more: hasMore,
-    ...(hasMore ? { next_line: next } : {}),
+    ...(hasMore
+      ? {
+          next_line: lastReturned + 1,
+          continuation: `Returned headings ${start}–${lastReturned} of ${totalHeadings}. Call with view: 'headings', start_line: ${lastReturned + 1} to continue.`,
+        }
+      : {}),
   };
 }
 
@@ -515,10 +549,5 @@ export function executeReadBatch(
       batch.errors,
     );
   }
-  return readContentRange(
-    batch.documents[0]!,
-    options.start,
-    options.end,
-    options.character,
-  );
+  return readContentRange(batch.documents[0]!, options.start, options.end);
 }

@@ -7,9 +7,12 @@ import {
 } from "./html.js";
 import {
   compactText,
+  DOCUMENT_SCHEMA_VERSION,
   sha256Hex,
   snapshotId,
   type Document,
+  type Heading,
+  type Line,
   type PageLink,
 } from "./model.js";
 import {
@@ -18,12 +21,14 @@ import {
   type Downloader,
 } from "./network.js";
 import type { TargetLoadBatch } from "./reader.js";
-import type { SnapshotStore } from "./snapshot-store.js";
+import type { LegacySnapshot, SnapshotStore } from "./snapshot-store.js";
 
 const BAKA_TSUKI_API = "https://www.baka-tsuki.org/project/api.php";
 const BAKA_TSUKI_INDEX = "https://www.baka-tsuki.org/project/index.php";
 const MAX_SEARCH_RESULTS = 20;
 const MAX_INDEX_LINKS = 300;
+const SCRIPT_CREDIT_SECTION_PATTERN = /^(?:translation|editing|credits?|staff)$/i;
+const SCRIPT_RETURN_LINE_PATTERN = /^return to (?:the )?main page\b|^return to white album\b/i;
 
 export function bakaTsukiPageUrl(title: string): string {
   const url = new URL(BAKA_TSUKI_INDEX);
@@ -204,7 +209,7 @@ export async function searchBakaTsuki(
   };
 }
 
-interface ParsedWikiPage {
+export interface ParsedWikiPage {
   title: string;
   revid: number | null;
   html?: string;
@@ -319,18 +324,22 @@ export async function indexBakaTsukiPage(
   }
 
   const linkedPages = parsed.wikiLinks.slice(0, MAX_INDEX_LINKS);
+  const hasMoreLinks = parsed.wikiLinks.length > MAX_INDEX_LINKS;
+  const hasMore = hasMoreLinks || hasMoreSubpages;
   return {
     ok: true,
     page: parsed.title,
     url: bakaTsukiPageUrl(parsed.title),
-    revid: parsed.revid,
     sections: parsed.sections,
     linked_pages: linkedPages,
-    ...(parsed.wikiLinks.length > MAX_INDEX_LINKS
-      ? { has_more_links: true }
-      : {}),
     subpages,
-    has_more_subpages: hasMoreSubpages,
+    has_more: hasMore,
+    ...(hasMore
+      ? {
+          continuation:
+            "Directory output was capped (up to 300 linked pages and 200 subpages). Inspect a more specific index page (e.g. a ScriptChart page) or use action='search' with a title prefix to find additional subpages.",
+        }
+      : {}),
   };
 }
 
@@ -419,24 +428,75 @@ export function extractBakaTsukiDocument(
     },
   });
 
-  clampLinkLines(links, walked.lines.length);
+  const scriptIndices: number[] = [];
+  const nonScriptProseIndices: number[] = [];
+  walked.entries.forEach((entry, idx) => {
+    if (entry.rawRow !== undefined) {
+      scriptIndices.push(idx);
+    } else if (!entry.isHeading && !entry.isTableHeader) {
+      nonScriptProseIndices.push(idx);
+    }
+  });
+
+  let lines: Line[];
+  let headings: Heading[];
+  let notes: string[] | undefined;
+
+  if (
+    scriptIndices.length >= 5 &&
+    scriptIndices.length > nonScriptProseIndices.length
+  ) {
+    const oldToUnifiedLine = new Map<number, number>();
+    lines = scriptIndices.map((entryIndex, idx) => {
+      const entry = walked.entries[entryIndex]!;
+      const unifiedLine = idx + 1;
+      oldToUnifiedLine.set(entryIndex + 1, unifiedLine);
+      const body = entry.bodyText ?? entry.text;
+      return {
+        text: entry.rawRow === String(unifiedLine) ? body : `${entry.rawRow} | ${body}`,
+      };
+    });
+    headings = [];
+
+    const extractedNotes: string[] = [];
+    for (const entryIndex of nonScriptProseIndices) {
+      const entry = walked.entries[entryIndex]!;
+      if (SCRIPT_RETURN_LINE_PATTERN.test(entry.text)) continue;
+      if (
+        entry.sectionHeading &&
+        SCRIPT_CREDIT_SECTION_PATTERN.test(entry.sectionHeading)
+      ) {
+        continue;
+      }
+      extractedNotes.push(entry.text);
+    }
+    if (extractedNotes.length > 0) {
+      notes = extractedNotes;
+    }
+
+    for (const link of links) {
+      if (link.line === undefined) continue;
+      const mapped = oldToUnifiedLine.get(link.line);
+      if (mapped !== undefined) {
+        link.line = mapped;
+      } else {
+        delete link.line;
+      }
+    }
+  } else {
+    lines = walked.lines;
+    headings = walked.headings;
+    clampLinkLines(links, lines.length);
+  }
 
   const rawBuffer = Buffer.from(html, "utf8");
-  const primaryScriptTable = walked.primaryScriptTable;
   const sourceMeta: JsonObject = {
     page: parsed.title,
     revid: parsed.revid,
-    ...(primaryScriptTable
-      ? {
-          numbered_row_count: primaryScriptTable.numberedRowCount,
-          first_row: primaryScriptTable.firstRow,
-          last_row: primaryScriptTable.lastRow,
-        }
-      : {}),
   };
 
   return {
-    version: 2,
+    version: DOCUMENT_SCHEMA_VERSION,
     source: "baka_tsuki",
     document_id: documentId,
     source_url: canonicalUrl,
@@ -446,11 +506,40 @@ export function extractBakaTsukiDocument(
     source_bytes: rawBuffer.length,
     sha256: sha256Hex(rawBuffer),
     title: parsed.title,
-    headings: walked.headings,
+    headings,
     links,
+    ...(notes ? { notes } : {}),
     source_meta: sourceMeta,
     raw_base64: rawBuffer.toString("base64"),
-    lines: walked.lines,
+    lines,
+  };
+}
+
+function upgradeLegacyBakaTsukiSnapshot(legacy: LegacySnapshot): Document {
+  const title =
+    typeof legacy.source_meta?.page === "string"
+      ? legacy.source_meta.page
+      : legacy.title;
+  const revid =
+    typeof legacy.source_meta?.revid === "number"
+      ? legacy.source_meta.revid
+      : null;
+  const wikiLinks = legacy.links
+    .map((link) => link.page)
+    .filter((page): page is string => typeof page === "string" && page.length > 0);
+  const rebuilt = extractBakaTsukiDocument(
+    {
+      title,
+      revid,
+      html: Buffer.from(legacy.raw_base64, "base64").toString("utf8"),
+      sections: [],
+      wikiLinks,
+    },
+    legacy.document_id,
+  );
+  return {
+    ...rebuilt,
+    fetched_at: legacy.fetched_at,
   };
 }
 
@@ -467,7 +556,9 @@ export async function loadBakaTsukiPages(
     (target) => target,
     async (target) => {
       if (!refresh) {
-        const cached = await store.tryLoad(snapshotId(`bt:${target}`));
+        const cached = await store.tryLoad(snapshotId(`bt:${target}`), {
+          upgradeBakaTsuki: upgradeLegacyBakaTsukiSnapshot,
+        });
         if (cached) return cached;
       }
       const parsed = parseWikiResponse(
@@ -485,7 +576,9 @@ export async function loadBakaTsukiPages(
       );
       const canonicalId = snapshotId(`bt:${parsed.title}`);
       if (!refresh && parsed.title !== target) {
-        const existingCanonical = await store.tryLoad(canonicalId);
+        const existingCanonical = await store.tryLoad(canonicalId, {
+          upgradeBakaTsuki: upgradeLegacyBakaTsukiSnapshot,
+        });
         if (existingCanonical) return existingCanonical;
       }
       return store.save(extractBakaTsukiDocument(parsed, canonicalId));
