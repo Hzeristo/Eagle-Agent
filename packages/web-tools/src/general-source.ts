@@ -6,7 +6,6 @@ import {
 } from "./html.js";
 import {
   compactText,
-  DOCUMENT_SCHEMA_VERSION,
   sha256Hex,
   snapshotId,
   type Document,
@@ -107,7 +106,6 @@ export function extractGeneralDocument(
   }
 
   return {
-    version: DOCUMENT_SCHEMA_VERSION,
     source: "web",
     document_id: documentId,
     source_url: sourceUrl,
@@ -119,7 +117,6 @@ export function extractGeneralDocument(
     title,
     headings,
     links,
-    raw_base64: download.body.toString("base64"),
     lines,
   };
 }

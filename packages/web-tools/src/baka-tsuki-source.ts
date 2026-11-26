@@ -7,7 +7,6 @@ import {
 } from "./html.js";
 import {
   compactText,
-  DOCUMENT_SCHEMA_VERSION,
   sha256Hex,
   snapshotId,
   type Document,
@@ -21,7 +20,7 @@ import {
   type Downloader,
 } from "./network.js";
 import type { TargetLoadBatch } from "./reader.js";
-import type { LegacySnapshot, SnapshotStore } from "./snapshot-store.js";
+import type { SnapshotStore } from "./snapshot-store.js";
 
 const BAKA_TSUKI_API = "https://www.baka-tsuki.org/project/api.php";
 const BAKA_TSUKI_INDEX = "https://www.baka-tsuki.org/project/index.php";
@@ -496,7 +495,6 @@ export function extractBakaTsukiDocument(
   };
 
   return {
-    version: DOCUMENT_SCHEMA_VERSION,
     source: "baka_tsuki",
     document_id: documentId,
     source_url: canonicalUrl,
@@ -510,36 +508,7 @@ export function extractBakaTsukiDocument(
     links,
     ...(notes ? { notes } : {}),
     source_meta: sourceMeta,
-    raw_base64: rawBuffer.toString("base64"),
     lines,
-  };
-}
-
-function upgradeLegacyBakaTsukiSnapshot(legacy: LegacySnapshot): Document {
-  const title =
-    typeof legacy.source_meta?.page === "string"
-      ? legacy.source_meta.page
-      : legacy.title;
-  const revid =
-    typeof legacy.source_meta?.revid === "number"
-      ? legacy.source_meta.revid
-      : null;
-  const wikiLinks = legacy.links
-    .map((link) => link.page)
-    .filter((page): page is string => typeof page === "string" && page.length > 0);
-  const rebuilt = extractBakaTsukiDocument(
-    {
-      title,
-      revid,
-      html: Buffer.from(legacy.raw_base64, "base64").toString("utf8"),
-      sections: [],
-      wikiLinks,
-    },
-    legacy.document_id,
-  );
-  return {
-    ...rebuilt,
-    fetched_at: legacy.fetched_at,
   };
 }
 
@@ -556,9 +525,7 @@ export async function loadBakaTsukiPages(
     (target) => target,
     async (target) => {
       if (!refresh) {
-        const cached = await store.tryLoad(snapshotId(`bt:${target}`), {
-          upgradeBakaTsuki: upgradeLegacyBakaTsukiSnapshot,
-        });
+        const cached = await store.tryLoad(snapshotId(`bt:${target}`));
         if (cached) return cached;
       }
       const parsed = parseWikiResponse(
@@ -576,9 +543,7 @@ export async function loadBakaTsukiPages(
       );
       const canonicalId = snapshotId(`bt:${parsed.title}`);
       if (!refresh && parsed.title !== target) {
-        const existingCanonical = await store.tryLoad(canonicalId, {
-          upgradeBakaTsuki: upgradeLegacyBakaTsukiSnapshot,
-        });
+        const existingCanonical = await store.tryLoad(canonicalId);
         if (existingCanonical) return existingCanonical;
       }
       return store.save(extractBakaTsukiDocument(parsed, canonicalId));

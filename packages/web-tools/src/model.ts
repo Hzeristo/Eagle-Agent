@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { JsonObject } from "@mas-chat/protocol";
 
-export const DOCUMENT_SCHEMA_VERSION = 4;
 export const MAX_HEADING_OUTLINE = 40;
 
 export type DocumentSource = "web" | "baka_tsuki";
@@ -24,7 +23,6 @@ export interface PageLink {
 }
 
 export interface Document {
-  version: typeof DOCUMENT_SCHEMA_VERSION;
   source: DocumentSource;
   document_id: string;
   source_url: string;
@@ -38,7 +36,6 @@ export interface Document {
   links: PageLink[];
   notes?: string[];
   source_meta?: JsonObject;
-  raw_base64: string;
   lines: Line[];
 }
 

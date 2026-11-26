@@ -565,22 +565,18 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
     });
   });
 
-  it("paginates at whole-line boundaries on single-call readout budget and upgrades legacy v2/v3 Baka-Tsuki snapshots offline", async () => {
+  it("paginates at whole-line boundaries on single-call readout budget and treats stale or corrupt cache files as clean cache misses", async () => {
     const root = await directory();
     const manyLines = Array.from(
       { length: 600 },
       (_, idx) => `Line ${idx + 1}: ${"雪".repeat(100)}`,
     ).join("\n");
-    const tools = createWebTools(
-      { directory: root },
-      {
-        download: async (url) => ({
-          url: url.href,
-          contentType: "text/plain; charset=utf-8",
-          body: Buffer.from(manyLines),
-        }),
-      },
-    );
+    const download = vi.fn(async (url: URL) => ({
+      url: url.href,
+      contentType: "text/plain; charset=utf-8",
+      body: Buffer.from(manyLines),
+    }));
+    const tools = createWebTools({ directory: root }, { download });
 
     const page1 = await tools.execute(
       "read_web",
@@ -600,90 +596,57 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
     expect(page2.has_more).toBe(false);
     expect(page2.end_line).toBe(600);
     expect(page2).not.toHaveProperty("continuation");
+    expect(download).toHaveBeenCalledTimes(1);
 
-    // Offline auto-upgrade of a v2 Baka-Tsuki snapshot from raw_base64 into pure-JP v4 (0 network calls)!
-    const pageTitle = "White Album 2/Script/3907";
-    const btId = snapshotId(`bt:${pageTitle}`);
+    const snowId = snapshotId("web:https://example.com/snow");
+    const savedDiskJson = JSON.parse(
+      await readFile(path.join(root, `${snowId}.json`), "utf8"),
+    );
+    expect(savedDiskJson).not.toHaveProperty("version");
+    expect(savedDiskJson).not.toHaveProperty("raw_base64");
+    expect(savedDiskJson.sha256).toMatch(/^[a-f0-9]{64}$/);
+
+    // Stale versioned or corrupt files on disk act as clean cache misses and get overwritten on next read.
+    const store = new SnapshotStore(root);
+    const staleId = snapshotId("web:https://example.com/stale");
     await writeFile(
-      path.join(root, `${btId}.json`),
+      path.join(root, `${staleId}.json`),
       JSON.stringify({
         version: 2,
-        source: "baka_tsuki",
-        document_id: btId,
-        source_url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3907",
-        final_url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3907",
+        source: "web",
+        document_id: staleId,
+        source_url: "https://example.com/stale",
+        final_url: "https://example.com/stale",
         fetched_at: "2026-11-23T00:00:00.000Z",
-        content_type: "text/html; charset=utf-8",
-        source_bytes: Buffer.byteLength(bakaTsukiScriptHtml),
+        content_type: "text/plain",
+        source_bytes: 5,
         sha256: "a".repeat(64),
-        title: pageTitle,
-        headings: [{ level: 2, line: 1, text: "Text" }],
-        links: [
-          {
-            text: "here",
-            url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
-            page: "White Album 2",
-            line: 1,
-          },
-        ],
-        source_meta: { page: pageTitle, revid: 574000 },
-        raw_base64: Buffer.from(bakaTsukiScriptHtml).toString("base64"),
-        lines: [{ text: "Return to the main page here." }],
+        title: "Stale",
+        headings: [],
+        links: [],
+        raw_base64: "c3RhbGU=",
+        lines: [{ text: "stale" }],
       }),
     );
+    expect(await store.tryLoad(staleId)).toBeUndefined();
 
-    const failOnDownload = vi.fn(async () => {
-      throw new Error("must not hit network");
-    });
-    const offlineTools = createWebTools(
-      { directory: root },
-      { download: failOnDownload },
-    );
-    const upgraded = await offlineTools.execute(
-      "baka_tsuki",
-      { action: "read", pages: [pageTitle], start_line: 797, end_line: 797 },
-      "offline-upgrade",
-    );
-    expect(failOnDownload).not.toHaveBeenCalled();
-    expect(upgraded).toEqual({
-      ok: true,
-      start_line: 797,
-      end_line: 797,
-      has_more: false,
-      document: {
-        page: pageTitle,
-        url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScript%2F3907",
-        line_count: 797,
-      },
-      content: "797: 春希 | 原文797 & 日本語",
-    });
-    const persistedUpgraded = JSON.parse(
-      await readFile(path.join(root, `${btId}.json`), "utf8"),
-    );
-    expect(persistedUpgraded.version).toBe(4);
-    expect(persistedUpgraded.document_id).toBe(btId);
+    const corruptId = snapshotId("web:https://example.com/corrupt");
+    await writeFile(path.join(root, `${corruptId}.json`), "{broken json");
+    expect(await store.tryLoad(corruptId)).toBeUndefined();
 
-    // Legacy v1 web snapshot remains readable by SnapshotStore.
-    const legacyId = "c".repeat(64);
-    await writeFile(
-      path.join(root, `${legacyId}.json`),
-      JSON.stringify({
-        version: 1,
-        document_id: legacyId,
-        source_url: "https://example.com/old",
-        final_url: "https://example.com/old",
-        fetched_at: "2026-10-29T00:00:00.000Z",
-        content_type: "text/html",
-        source_bytes: 12,
-        sha256: "d".repeat(64),
-        title: "Legacy",
-        raw_base64: Buffer.from("legacy").toString("base64"),
-        lines: [{ text: "legacy line", row: "487", table: 1 }],
-      }),
+    const refreshedTools = createWebTools({ directory: root }, { download });
+    const recovered = await refreshedTools.execute(
+      "read_web",
+      { urls: ["https://example.com/stale"], start_line: 1, end_line: 2 },
+      "recover-stale",
     );
-    const store = new SnapshotStore(root);
-    const legacyLoaded = await store.tryLoad(legacyId);
-    expect(legacyLoaded?.lines).toEqual([{ text: "legacy line" }]);
+    expect(recovered.ok).toBe(true);
+    expect(download).toHaveBeenCalledTimes(2);
+    const overwritten = JSON.parse(
+      await readFile(path.join(root, `${staleId}.json`), "utf8"),
+    );
+    expect(overwritten).not.toHaveProperty("version");
+    expect(overwritten).not.toHaveProperty("raw_base64");
   });
 
   it("fetches from a local HTTP fixture through an injected transport without any model calls", async () => {

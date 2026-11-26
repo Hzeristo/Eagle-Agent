@@ -3,13 +3,14 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（`@mas-chat/web-tools` 纯日文源头脱水、带行号纯文本 `content` 契约、单轨行号统一与快照 v4 离线升级）
+最近更新：2026-11-26（`@mas-chat/web-tools` 纯日文源头脱水、带行号纯文本 `content` 契约、单轨行号统一与无版本纯缓存 `SnapshotStore`）
 
-### 2026-11-26：`@mas-chat/web-tools` 源头脱水（纯日文列提取 + 去逐行 JSON 外壳）、单轨行号统一与 `has_more` 动态路标
+### 2026-11-26：`@mas-chat/web-tools` 源头脱水（纯日文列提取 + 去逐行 JSON 外壳）、单轨行号统一与纯缓存 `SnapshotStore`
 
-消除双语台本英译冗余、逐行 JSON 对象包装税与双轨行号摩擦，保持外层薄控制信封与底层 `SnapshotStore` 溯源元数据完整：
+消除双语台本英译冗余、逐行 JSON 对象包装税、双轨行号摩擦及派生缓存中的多版本兼容包袱，保持外层薄控制信封与 `sha256` 溯源哈希完整：
 
-- **双语台本纯日文列脱水与紧凑行文本 `content` 契约**：通过解析 Baka-Tsuki 台本表头 `colspan` 逻辑列识别 `JP`/`EN` 对照表，仅保留日文角色与日文原词列（单语轻小说如《冰菓》及通用网页不受影响）；正文读取与检索命中统一取消逐行 `{"line","text"}` 对象数组，在外层薄 JSON 控制信封内返回单块带行号纯文本 `content`（`"1: ...\n2: ..."`），单次读取预算上调至 `48,000` 字符，使全部 WA2 单章台本均可单次完整拉取而免于多轮分页续跑。快照 schema 升至 `version: 4`，旧版 `v2/v3` Baka-Tsuki 快照直接基于本地 `raw_base64` 零网络请求原地升级。
+- **双语台本纯日文列脱水与紧凑行文本 `content` 契约**：通过解析 Baka-Tsuki 台本表头 `colspan` 逻辑列识别 `JP`/`EN` 对照表，仅保留日文角色与日文原词列（单语轻小说如《冰菓》及通用网页不受影响）；正文读取与检索命中统一取消逐行 `{"line","text"}` 对象数组，在外层薄 JSON 控制信封内返回单块带行号纯文本 `content`（`"1: ...\n2: ..."`），单次读取预算上调至 `48,000` 字符，使全部 WA2 单章台本均可单次完整拉取而免于多轮分页续跑。
+- **回归无版本纯缓存 `SnapshotStore`（移除 `version`、`raw_base64` 与历史迁移分支）**：将 `web-documents/` 严格定位于可再生公网派生缓存，移除 `version` 字段、占 95% 磁盘体积的 `raw_base64` 备份及全部 `v1..v4` 兼容升级代码；读取时凡结构不匹配或损坏文件一律静默视为 Cache Miss 重新抓取覆盖。
 - **废除 `line / row` 双轨制，台本页行号与原作编号 `1..N` 严格合一**：剥除返回导航、译校署名头、`## Text` 及表头行，非空 `Translation Notes` 提取至 `document.notes`（`start_line === 1` 时随文档头返回），去除 `row`/`numbered_row_count`/`first_row`/`last_row` 字段。
 - **修正 `has_more`、首屏大纲条件与区间参数对称性**：单页读取将 `has_more` 统一定义为 `last_returned_line < line_count`（修复指定 `end_line` 时的假阴性并改为整行边界分页），跨页检索在任一单篇触顶（`more_in_document`）或总配额触顶时均置 `has_more: true` 并附带 `continuation` 自然语言路标；`start_line === 1` 时无论是否指定 `end_line` 均附带非空 `headings`/`notes`；`start_line`/`end_line` 收敛为单目标专属参数，并从对模型暴露的 Schema 与返回体中移除 `start_character`、`document_id`、`revid` 内部噪音，改以自然语言讲清 `baka_tsuki` 与 `read_web` 的定位及检索—顺读配合方式。
 
