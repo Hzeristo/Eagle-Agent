@@ -33,6 +33,7 @@
 ## 排除项
 
 - Pi、AgentX、Aider、Codex CLI：coding-agent harness，与产品边界冲突；
+- OpenClaw（基于 `pi-ai` / `pi-coding-agent` + 多渠道 Gateway）与 Hermes Agent（Nous Research，Python `AIAgent` + 终端沙箱 + 程序化 `skills/` 自生成）：跨厂商最小公分母消息抽象破坏 OpenAI `reasoning.encrypted_content` / `phase` 与 Gemini 原生签名无损重放，会话内有损 `compaction` 造成精密概念退化，缺失 WAL 后台流游标恢复，且重度绑定宿主机 Shell / Coding / 全渠道网关与全局 `SOUL.md` 人格模具（详见 [Personal Agent 路线审视与 Claude Code 记忆架构参考](agent-memory-reference.md)）；
 - AIChat、NextChat：当前源码未提供所需 Responses 事件栈；
 - Open WebUI：存在 `/v1/responses` 代理和部分事件转换，但主聊天路径不是目标所需的原生 background Responses runtime；
 - `console-chat-gpt`：有 Responses、summary 和托管工具，但项目已 deprecated，且无可靠 background/resume。
