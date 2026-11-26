@@ -1,9 +1,11 @@
 import {
   classifyActiveTurn,
+  hiddenTransportAttempts,
   resolveTurns,
   turnPathFromTurns,
   type AssistantMessagePhase,
   type BackendProvider,
+  type InflightTurnSnapshot,
   type JournalRecord,
   type ResolvedTurn,
   type RunStatus,
@@ -14,14 +16,13 @@ import {
   type TurnProcessStep,
   type TurnTextProjection,
 } from "@mas-chat/protocol";
-import type { SessionSnapshot } from "@mas-chat/application";
+import type { SessionListedItem } from "@mas-chat/application";
 import { NotFoundError } from "./http.js";
 
 export type SessionRecovery = "attachable" | "running";
 
 export type TurnProjector = (
   turn: ResolvedTurn,
-  records: JournalRecord[],
   provider: BackendProvider,
 ) => TurnTextProjection;
 
@@ -32,20 +33,20 @@ export interface TurnVersionView {
 }
 
 export interface SessionMessageView {
+  citations?: SourceCitation[];
   detail?: string;
+  forkable?: boolean;
   id: string;
   kind?: "status" | "process";
   phase?: AssistantMessagePhase;
   processSteps?: TurnProcessStep[];
+  retryable?: boolean;
   role: "user" | "assistant" | "process";
   text: string;
-  citations?: SourceCitation[];
   turnId: string;
   turnStatus?: RunStatus;
-  versions?: TurnVersionView[];
   versionIndex?: number;
-  retryable?: boolean;
-  forkable?: boolean;
+  versions?: TurnVersionView[];
 }
 
 export interface SessionView {
@@ -74,30 +75,20 @@ export interface SessionListItem {
   updatedAt: string;
 }
 
-function hiddenTransportAttempts(turns: readonly ResolvedTurn[]): Set<string> {
-  return new Set(
-    turns.flatMap((turn) =>
-      turn.input.lineage?.fork?.kind === "transport_fallback"
-        ? [turn.input.lineage.fork.sourceTurnId]
-        : [],
-    ),
-  );
-}
-
 /** O(T) reverse-order computation of the latest visible descendant for every turn. */
 function latestDescendantHeads(
   visibleTurns: readonly ResolvedTurn[],
 ): Map<string, string> {
   const byId = new Map(
-    visibleTurns.map((turn) => [turn.input.turnId, turn] as const),
+    visibleTurns.map((turn) => [turn.turnId, turn] as const),
   );
   const latest = new Map<string, string>();
   for (let i = visibleTurns.length - 1; i >= 0; i -= 1) {
     const candidate = visibleTurns[i]!;
-    const candidateId = candidate.input.turnId;
+    const candidateId = candidate.turnId;
     let current: ResolvedTurn | undefined = candidate;
     while (current !== undefined) {
-      const id = current.input.turnId;
+      const id = current.turnId;
       if (latest.has(id)) break;
       latest.set(id, candidateId);
       current =
@@ -110,8 +101,8 @@ function latestDescendantHeads(
 }
 
 function statusDetail(turn: ResolvedTurn): string | undefined {
-  if (turn.status === "failed" && turn.failure) {
-    const raw = turn.failure.error.message;
+  if (turn.status === "failed" && turn.error) {
+    const raw = turn.error.message;
     if (typeof raw === "string" && raw.trim()) {
       const clean = raw.replace(/\s+/g, " ").trim();
       return clean.length <= 84 ? clean : `${clean.slice(0, 83)}…`;
@@ -119,7 +110,7 @@ function statusDetail(turn: ResolvedTurn): string | undefined {
   }
   if (
     turn.status === "incomplete" &&
-    turn.output?.response?.localTermination === "tool_round_limit"
+    turn.response?.localTermination === "tool_round_limit"
   ) {
     return "已达单轮本地工具翻阅上限";
   }
@@ -149,15 +140,16 @@ export function createSessionView(
   selectedHeadTurnId: string | undefined,
   locallyActive: boolean,
   project: TurnProjector,
+  inflight?: InflightTurnSnapshot,
 ): SessionView {
-  const turns = resolveTurns(records);
+  const turns = resolveTurns(records, inflight);
   const hidden = hiddenTransportAttempts(turns);
-  const visibleTurns = turns.filter((turn) => !hidden.has(turn.input.turnId));
-  const defaultHead = visibleTurns.at(-1)?.input.turnId ?? null;
+  const visibleTurns = turns.filter((turn) => !hidden.has(turn.turnId));
+  const defaultHead = visibleTurns.at(-1)?.turnId ?? null;
   const headTurnId = selectedHeadTurnId ?? defaultHead;
   if (
     headTurnId !== null &&
-    !visibleTurns.some((turn) => turn.input.turnId === headTurnId)
+    !visibleTurns.some((turn) => turn.turnId === headTurnId)
   ) {
     throw new NotFoundError(`Unknown visible turn ${headTurnId}`);
   }
@@ -184,7 +176,7 @@ export function createSessionView(
     headTurnId === null
       ? []
       : turnPathFromTurns(turns, headTurnId).filter(
-          (turn) => !hidden.has(turn.input.turnId),
+          (turn) => !hidden.has(turn.turnId),
         );
   const messages: SessionMessageView[] = [];
   const provider = metadata.binding.provider;
@@ -192,36 +184,35 @@ export function createSessionView(
   for (const turn of path) {
     const siblings = siblingsByParent.get(turn.parentTurnId) ?? [];
     const versions = siblings.map((sibling) => ({
-      turnId: sibling.input.turnId,
-      headTurnId: latestHeads.get(sibling.input.turnId) ?? sibling.input.turnId,
+      turnId: sibling.turnId,
+      headTurnId: latestHeads.get(sibling.turnId) ?? sibling.turnId,
       status: sibling.status,
     }));
-    const projected = project(turn, records, provider);
+    const projected = project(turn, provider);
     messages.push({
-      id: `${turn.input.turnId}:user`,
+      id: `${turn.turnId}:user`,
       role: "user",
       text: projected.userText,
-      turnId: turn.input.turnId,
+      turnId: turn.turnId,
       turnStatus: turn.status,
       versions,
       versionIndex: versions.findIndex(
-        (version) => version.turnId === turn.input.turnId,
+        (version) => version.turnId === turn.turnId,
       ),
       retryable:
         metadata.activeTurnId === undefined ||
-        (recovery === "attachable" &&
-          metadata.activeTurnId === turn.input.turnId),
+        (recovery === "attachable" && metadata.activeTurnId === turn.turnId),
       forkable:
         metadata.activeTurnId === undefined && turn.status === "completed",
     });
 
     if (projected.processSteps && projected.processSteps.length > 0) {
       messages.push({
-        id: `${turn.input.turnId}:process`,
+        id: `${turn.turnId}:process`,
         kind: "process",
         role: "process",
         text: "",
-        turnId: turn.input.turnId,
+        turnId: turn.turnId,
         turnStatus: turn.status,
         processSteps: projected.processSteps,
       });
@@ -236,7 +227,7 @@ export function createSessionView(
         ...(assistant.citations?.length
           ? { citations: assistant.citations }
           : {}),
-        turnId: turn.input.turnId,
+        turnId: turn.turnId,
       });
     }
 
@@ -244,12 +235,12 @@ export function createSessionView(
     if (notice !== undefined) {
       const detail = statusDetail(turn);
       messages.push({
-        id: `${turn.input.turnId}:status`,
+        id: `${turn.turnId}:status`,
         kind: "status",
         role: "assistant",
         text: notice,
         ...(detail ? { detail } : {}),
-        turnId: turn.input.turnId,
+        turnId: turn.turnId,
         turnStatus: turn.status,
       });
     }
@@ -258,7 +249,7 @@ export function createSessionView(
   const head = path.at(-1);
   const status = head?.status ?? "idle";
   const canSupersedeActiveHead =
-    recovery === "attachable" && head?.input.turnId === metadata.activeTurnId;
+    recovery === "attachable" && head?.turnId === metadata.activeTurnId;
 
   return {
     sessionId,
@@ -276,50 +267,20 @@ export function createSessionView(
   };
 }
 
-/** Lightweight list-view summary: avoids projecting every turn in every session. */
-export function summarizeSession(
-  snapshot: SessionSnapshot,
-  project: TurnProjector,
-): SessionListItem {
-  const { metadata, records } = snapshot;
-  const turns = resolveTurns(records);
-  const hidden = hiddenTransportAttempts(turns);
-  const visibleTurns = turns.filter((turn) => !hidden.has(turn.input.turnId));
-  const headTurn = visibleTurns.at(-1);
-  const rootTurn =
-    headTurn === undefined
-      ? undefined
-      : turnPathFromTurns(turns, headTurn.input.turnId).find(
-          (turn) => !hidden.has(turn.input.turnId),
-        );
-  const previewTurn = metadata.fork
-    ? (visibleTurns.find(
-        (turn) => turn.parentTurnId === metadata.fork!.sourceTurnId,
-      ) ??
-      headTurn ??
-      rootTurn)
-    : rootTurn;
-  const rawPreview = previewTurn
-    ? project(previewTurn, records, metadata.binding.provider)
-        .userText.trim()
-        .replace(/\s+/g, " ")
-    : "";
-
+/** O(1) list-view summary backed directly by SQLite session index metadata. */
+export function summarizeSession(summary: SessionListedItem): SessionListItem {
   return {
-    archived: snapshot.archived,
-    ...(metadata.fork === undefined ? {} : { fork: metadata.fork }),
-    provider: metadata.binding.provider,
-    sessionId: metadata.sessionId,
-    status:
-      metadata.activeTurnId !== undefined
-        ? metadata.status
-        : (headTurn?.status ?? "idle"),
-    createdAt: metadata.createdAt,
-    updatedAt: metadata.updatedAt,
-    ...(metadata.title === undefined ? {} : { title: metadata.title }),
-    ...(metadata.titleSource === undefined
+    archived: summary.archived,
+    ...(summary.fork === undefined ? {} : { fork: summary.fork }),
+    provider: summary.binding.provider,
+    sessionId: summary.sessionId,
+    status: summary.status,
+    createdAt: summary.createdAt,
+    updatedAt: summary.updatedAt,
+    ...(summary.title === undefined ? {} : { title: summary.title }),
+    ...(summary.titleSource === undefined
       ? {}
-      : { titleSource: metadata.titleSource }),
-    ...(rawPreview === "" ? {} : { preview: rawPreview.slice(0, 96) }),
+      : { titleSource: summary.titleSource }),
+    ...(summary.preview === undefined ? {} : { preview: summary.preview }),
   };
 }

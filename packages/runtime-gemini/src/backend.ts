@@ -23,11 +23,7 @@ import {
   GeminiRunError,
   type GeminiFailureStage,
 } from "./errors.js";
-import {
-  GeminiAssembler,
-  GeminiProtocolError,
-  replayTurnJournal,
-} from "./reducer.js";
+import { GeminiAssembler, GeminiProtocolError } from "./reducer.js";
 import {
   buildGeminiRequest,
   snapshotGeminiRequest,
@@ -82,37 +78,41 @@ function requestFromSnapshot(
   };
 }
 
-/** Single-pass trusted restoration of an active Gemini turn from the journal. */
+/** O(1) trusted restoration of an active Gemini turn from inflight checkpoint. */
 function restoreActiveRun(session: RunSession): ActiveRun {
-  const { sessionId, activeTurnId, lastEventIndex } = session.metadata;
-  const turnId = activeTurnId!;
-  const { records } = session;
+  const {
+    metadata: { sessionId },
+    records,
+    inflight,
+  } = session;
+  if (!inflight) {
+    throw new GeminiProtocolError("Session has no active Gemini turn");
+  }
   const turns = resolveTurns(records);
-  const turn = turns.find((candidate) => candidate.input.turnId === turnId)!;
-  const hasContinuation = records.some(
-    (record) => record.kind === "interaction.input" && record.turnId === turnId,
+  const submittedInput = [
+    ...buildNativeHistoryFromTurns(turns, inflight.lineage.parentTurnId),
+    ...inflight.inputItems,
+    ...inflight.prefix,
+  ];
+  const assembler = GeminiAssembler.fromCheckpoint(
+    inflight.turnId,
+    submittedInput,
+    inflight.prefix.length,
+    inflight.providerState,
   );
-  const initialInput = hasContinuation
-    ? undefined
-    : [
-        ...buildNativeHistoryFromTurns(turns, turn.parentTurnId),
-        ...turn.input.items,
-      ];
-  const { assembler, continuation, cursor, prefix, toolResults } =
-    replayTurnJournal(turn, records, initialInput);
-  const configuration = continuation
-    ? continuation.configuration
-    : turn.input.configuration;
+  const toolResults = new Map<string, NativeItem>(
+    inflight.toolResults.map((entry) => [entry.callId, entry.item]),
+  );
 
   return {
     sessionId,
-    turnId,
+    turnId: inflight.turnId,
     assembler,
-    eventIndex: lastEventIndex,
-    cursor,
-    interactionIndex: continuation ? continuation.interactionIndex : 0,
-    prefix,
-    request: requestFromSnapshot(configuration, assembler.submittedInput),
+    eventIndex: inflight.eventIndex,
+    cursor: inflight.providerEventId,
+    interactionIndex: inflight.interactionIndex,
+    prefix: [...inflight.prefix],
+    request: requestFromSnapshot(inflight.configuration, submittedInput),
     toolResults,
   };
 }
@@ -203,13 +203,10 @@ export class GeminiBackend implements RunBackend {
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
     const { activeTurnId, responseId } = session.metadata;
-    if (!activeTurnId || !responseId) {
+    if (!activeTurnId || !responseId || !session.inflight) {
       throw new GeminiProtocolError("Session has no resumable Gemini task");
     }
-    const input = session.records.find(
-      (record) => record.kind === "turn.input" && record.turnId === activeTurnId,
-    )!;
-    if (input.kind === "turn.input" && !input.configuration.background) {
+    if (!session.inflight.configuration.background) {
       throw new GeminiProtocolError(
         "A legacy foreground Gemini turn cannot be resumed",
       );
@@ -219,13 +216,7 @@ export class GeminiBackend implements RunBackend {
 
   async cancel(session: RunSession): Promise<NormalizedEvent> {
     const { sessionId, activeTurnId, responseId } = session.metadata;
-    const input = session.records.find(
-      (record) => record.kind === "turn.input" && record.turnId === activeTurnId,
-    );
-    if (
-      !responseId ||
-      (input?.kind === "turn.input" && !input.configuration.background)
-    ) {
+    if (!responseId || (session.inflight && !session.inflight.configuration.background)) {
       const current = activeTurnId
         ? await this.#store.stopTurn(sessionId, activeTurnId)
         : session.metadata;
@@ -243,8 +234,6 @@ export class GeminiBackend implements RunBackend {
       try {
         response = await this.#transport.cancel(responseId);
       } catch (error) {
-        // Cancel can lose to completion (or its HTTP response can be lost).
-        // Query the existing task before deciding that cancellation failed.
         response = await this.#transport.retrieve(responseId);
         if (response.status === "queued" || response.status === "in_progress") {
           throw error;
@@ -290,7 +279,7 @@ export class GeminiBackend implements RunBackend {
     let failures = 0;
 
     try {
-      // A crash may have occurred after the terminal event fsync but before output commit.
+      // A crash may have occurred after the terminal checkpoint flush before output commit.
       if (run.assembler.terminal) {
         await this.#commit(run);
         if (run.assembler.diagnostic) {
@@ -346,8 +335,6 @@ export class GeminiBackend implements RunBackend {
           if (run.assembler.requiresAction) continue;
           failures = 0;
           await delay(1000, undefined, { signal });
-          // Without an opaque event cursor, poll output-only snapshots instead of
-          // replaying a cursorless stream and duplicating already accepted deltas.
           open =
             run.cursor === undefined
               ? undefined
@@ -394,6 +381,8 @@ export class GeminiBackend implements RunBackend {
       }
     } catch (error) {
       yield* this.#handleFailure(run, error, stage, signal);
+    } finally {
+      await this.#store.flushTurn(run.sessionId, run.turnId);
     }
   }
 
@@ -510,8 +499,7 @@ export class GeminiBackend implements RunBackend {
       run.sessionId,
       run.turnId,
       run.interactionIndex,
-      run.prefix.length,
-      request.input as unknown as NativeItem[],
+      run.prefix,
       snapshotGeminiRequest(request, this.#settings.idleTimeoutMs),
     );
     run.eventIndex = metadata.lastEventIndex;
@@ -530,16 +518,12 @@ export class GeminiBackend implements RunBackend {
     run: ActiveRun,
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
-    // A closed stream is not a failed background task. Retrieve authoritative,
-    // output-only state first, including a terminal lost with the connection.
     const response = await this.#transport.retrieve(
       run.assembler.responseId!,
       signal,
     );
     const running =
       response.status === "queued" || response.status === "in_progress";
-    // Polling can return the entire input history on every call. An unchanged
-    // nonterminal status carries no new application state to journal/publish.
     if (
       !running ||
       response.status !== run.assembler.status ||
@@ -561,11 +545,9 @@ export class GeminiBackend implements RunBackend {
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
     const current = await this.#store.getMetadata(run.sessionId);
-    if (current.activeTurnId !== run.turnId) return; // Cancel/completion won the write race.
+    if (current.activeTurnId !== run.turnId) return;
     const diagnostic = geminiFailure(error, stage);
     if (run.assembler.responseId) {
-      // Retain task ownership and its persisted cursor. Never create a replacement
-      // request, or mark a still-running remote task as failed, after a read error.
       throw new RunInterruptedError({
         ...diagnostic,
         message: `${diagnostic.message}; Gemini task remains available for attach or cancel`,
@@ -592,21 +574,16 @@ export class GeminiBackend implements RunBackend {
     try {
       result = assembler.accept(event, run.eventIndex + 1);
     } catch (error) {
-      const raw =
-        error instanceof GeminiProviderError
-          ? { event_type: "error", error: geminiFailure(error, "stream") }
-          : event;
-      const metadata = await this.#store.recordEvent(
-        sessionId,
-        turnId,
-        assembler.responseId,
-        raw,
-        {
-          status: previousStatus,
-          rejected: true,
-          interactionIndex: run.interactionIndex,
-        },
-      );
+      const sanitizedDiagnostic = geminiFailure(error, "stream");
+      const metadata = await this.#store.checkpointTurn(sessionId, turnId, {
+        status: previousStatus,
+        interactionIndex: run.interactionIndex,
+        ...(assembler.responseId ? { responseId: assembler.responseId } : {}),
+        diagnostic: sanitizedDiagnostic,
+        reducedItems: assembler.output(),
+        providerState: assembler.toCheckpoint(),
+        flush: true,
+      });
       run.eventIndex = metadata.lastEventIndex;
       throw error;
     }
@@ -614,24 +591,17 @@ export class GeminiBackend implements RunBackend {
     try {
       const providerEventId =
         typeof event.event_id === "string" ? event.event_id : undefined;
-      const shouldPersistReduced =
-        assembler.terminal ||
-        assembler.requiresAction ||
-        (event.event_type === "step.stop" &&
-          assembler.stepType(event.index as number) === "function_call");
-      const metadata = await this.#store.recordEvent(
-        sessionId,
-        turnId,
-        assembler.responseId,
-        event,
-        {
-          status: assembler.status,
-          interactionIndex: run.interactionIndex,
-          ...(providerEventId ? { providerEventId } : {}),
-          ...(assembler.diagnostic ? { diagnostic: assembler.diagnostic } : {}),
-          ...(shouldPersistReduced ? { reducedItems: assembler.output() } : {}),
-        },
-      );
+      const shouldFlush = assembler.terminal || assembler.requiresAction;
+      const metadata = await this.#store.checkpointTurn(sessionId, turnId, {
+        status: assembler.status,
+        interactionIndex: run.interactionIndex,
+        ...(assembler.responseId ? { responseId: assembler.responseId } : {}),
+        ...(providerEventId ? { providerEventId } : {}),
+        ...(assembler.diagnostic ? { diagnostic: assembler.diagnostic } : {}),
+        reducedItems: assembler.output(),
+        providerState: assembler.toCheckpoint(),
+        ...(shouldFlush ? { flush: true } : {}),
+      });
       run.eventIndex = metadata.lastEventIndex;
       run.cursor = providerEventId ?? run.cursor;
       if (assembler.terminal) await this.#commit(run);

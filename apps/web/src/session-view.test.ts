@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { SessionCommandConflictError, SessionRunOwnedError } from "@mas-chat/application";
+import {
+  SessionCommandConflictError,
+  SessionRunOwnedError,
+} from "@mas-chat/application";
 import { projectTurn } from "@mas-chat/backends";
 import { ConfigError } from "@mas-chat/config";
 import {
+  deriveSessionPreview,
   JOURNAL_SCHEMA_VERSION,
+  resolveTurns,
+  type InflightTurnSnapshot,
   type JournalRecord,
   type RunConfigurationSnapshot,
   type SessionMetadata,
@@ -47,24 +53,54 @@ function metadata(status: SessionMetadata["status"]): SessionMetadata {
   };
 }
 
+function activeInflight(): InflightTurnSnapshot {
+  return {
+    schemaVersion: JOURNAL_SCHEMA_VERSION,
+    sessionId: "session-1",
+    turnId: "failed",
+    startedAt: at,
+    updatedAt: at,
+    lineage: { parentTurnId: "root" },
+    configuration,
+    inputItems: [{ type: "message", role: "user", content: "Question" }],
+    interactionIndex: 0,
+    status: "in_progress",
+    eventIndex: 2,
+    lastSequenceNumber: 2,
+    responseId: "resp-failed",
+    prefix: [],
+    reducedItems: [
+      {
+        id: "msg-partial",
+        type: "message",
+        role: "assistant",
+        phase: "final_answer",
+        status: "in_progress",
+        content: [{ type: "output_text", text: "Partial answer" }],
+      },
+    ],
+    toolResults: [],
+  };
+}
+
 function records(includeRetry: boolean): JournalRecord[] {
   const values: JournalRecord[] = [
-    { ...base, binding: { provider: "openai", api: "responses", model: "gpt-6-astra" }, kind: "session.created" },
     {
       ...base,
-      kind: "turn.input",
-      turnId: "root",
-      lineage: { parentTurnId: null },
-      items: [{ type: "message", role: "user", content: "Root" }],
-      configuration,
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      kind: "session.created",
     },
     {
       ...base,
-      kind: "turn.output",
+      kind: "turn.committed",
       turnId: "root",
+      startedAt: at,
+      lineage: { parentTurnId: null },
+      inputItems: [{ type: "message", role: "user", content: "Root" }],
+      configuration,
       responseId: "resp-root",
       status: "completed",
-      items: [
+      outputItems: [
         {
           id: "msg-root",
           type: "message",
@@ -74,93 +110,36 @@ function records(includeRetry: boolean): JournalRecord[] {
         },
       ],
     },
-    {
-      ...base,
-      kind: "turn.input",
-      turnId: "failed",
-      lineage: { parentTurnId: "root" },
-      items: [{ type: "message", role: "user", content: "Question" }],
-      configuration,
-    },
-    {
-      ...base,
-      kind: "response.event",
-      eventIndex: 0, status: "in_progress",
-      turnId: "failed",
-      responseId: "resp-failed",
-      sequenceNumber: 0,
-      event: {
-        type: "response.created",
-        sequence_number: 0,
-        response: { id: "resp-failed" },
-      },
-    },
-    {
-      ...base,
-      kind: "response.event",
-      eventIndex: 0, status: "in_progress",
-      turnId: "failed",
-      responseId: "resp-failed",
-      sequenceNumber: 1,
-      event: {
-        type: "response.output_item.added",
-        sequence_number: 1,
-        response_id: "resp-failed",
-        output_index: 0,
-        item: {
-          id: "msg-partial",
-          type: "message",
-          role: "assistant",
-          phase: "final_answer",
-          status: "in_progress",
-          content: [],
-        },
-      },
-    },
-    {
-      ...base,
-      kind: "response.event",
-      eventIndex: 0, status: "in_progress",
-      turnId: "failed",
-      responseId: "resp-failed",
-      sequenceNumber: 2,
-      event: {
-        type: "response.output_text.delta",
-        sequence_number: 2,
-        response_id: "resp-failed",
-        item_id: "msg-partial",
-        output_index: 0,
-        delta: "Partial answer",
-      },
-    },
   ];
   if (includeRetry) {
     values.push(
       {
         ...base,
-        kind: "turn.failed",
+        kind: "turn.committed",
         turnId: "failed",
+        startedAt: at,
+        lineage: { parentTurnId: "root" },
+        inputItems: [{ type: "message", role: "user", content: "Question" }],
+        configuration,
         responseId: "resp-failed",
+        status: "failed",
+        outputItems: [],
         error: { name: "NetworkError", message: "cut off" },
       },
       {
         ...base,
-        kind: "turn.input",
+        kind: "turn.committed",
         turnId: "retry",
+        startedAt: at,
         lineage: {
           parentTurnId: "root",
           fork: { kind: "retry", sourceTurnId: "failed" },
         },
-        items: [{ type: "message", role: "user", content: "Question" }],
+        inputItems: [{ type: "message", role: "user", content: "Question" }],
         configuration,
-      },
-      {
-        ...base,
-        kind: "turn.output",
-        turnId: "retry",
         responseId: "resp-retry",
         status: "completed",
-        items: [
+        outputItems: [
           {
             id: "msg-retry",
             type: "message",
@@ -179,47 +158,59 @@ describe("web session projection", () => {
   it.each(["retry", "edit"] as const)(
     "shows a completed root %s as a version of the same message",
     (kind) => {
-      const rootRecords = records(true).slice(0, 3);
-      rootRecords.push(
-        {
-          ...base,
-          kind: "turn.input",
-          turnId: "replacement",
-          lineage: { parentTurnId: null, fork: { kind, sourceTurnId: "root" } },
-          items: [{ role: "user", content: kind === "edit" ? "Edited root" : "Root" }],
-          configuration,
-        },
-        {
-          ...base,
-          kind: "turn.output",
-          turnId: "replacement",
-          responseId: "resp-replacement",
-          status: "completed",
-          items: [{ type: "message", role: "assistant", content: "Replacement answer" }],
-        },
-      );
+      const rootRecords = records(true).slice(0, 2);
+      rootRecords.push({
+        ...base,
+        kind: "turn.committed",
+        turnId: "replacement",
+        startedAt: at,
+        lineage: { parentTurnId: null, fork: { kind, sourceTurnId: "root" } },
+        inputItems: [
+          { role: "user", content: kind === "edit" ? "Edited root" : "Root" },
+        ],
+        configuration,
+        responseId: "resp-replacement",
+        status: "completed",
+        outputItems: [
+          { type: "message", role: "assistant", content: "Replacement answer" },
+        ],
+      });
 
       const latest = createSessionView(
-        "session-1", metadata("completed"), rootRecords, undefined, false, projectTurn,
+        "session-1",
+        metadata("completed"),
+        rootRecords,
+        undefined,
+        false,
+        projectTurn,
       );
       expect(latest.messages.map((message) => message.text)).toEqual([
         kind === "edit" ? "Edited root" : "Root",
         "Replacement answer",
       ]);
-      expect(latest.messages[0]?.versions?.map((version) => version.turnId))
-        .toEqual(["root", "replacement"]);
+      expect(latest.messages[0]?.versions?.map((version) => version.turnId)).toEqual(
+        ["root", "replacement"],
+      );
       expect(latest.messages[0]?.versionIndex).toBe(1);
 
       const original = createSessionView(
-        "session-1", metadata("completed"), rootRecords, "root", false, projectTurn,
+        "session-1",
+        metadata("completed"),
+        rootRecords,
+        "root",
+        false,
+        projectTurn,
       );
-      expect(original.messages.map((message) => message.text)).toEqual(["Root", "Root answer"]);
+      expect(original.messages.map((message) => message.text)).toEqual([
+        "Root",
+        "Root answer",
+      ]);
       expect(original.messages[0]?.versions).toHaveLength(2);
       expect(original.messages[0]?.versionIndex).toBe(0);
     },
   );
 
-  it("rebuilds partial text for an attachable unfinished turn", () => {
+  it("rebuilds partial text for an attachable unfinished turn from inflight state", () => {
     const view = createSessionView(
       "session-1",
       metadata("in_progress"),
@@ -227,6 +218,7 @@ describe("web session projection", () => {
       undefined,
       false,
       projectTurn,
+      activeInflight(),
     );
 
     expect(view.recovery).toBe("attachable");
@@ -268,35 +260,31 @@ describe("web session projection", () => {
 
   it("projects an edited prompt as another sibling version", () => {
     const editedRecords = records(true);
-    editedRecords.push(
-      {
-        ...base,
-        kind: "turn.input",
-        turnId: "edit",
-        lineage: {
-          parentTurnId: "root",
-          fork: { kind: "edit", sourceTurnId: "retry" },
+    editedRecords.push({
+      ...base,
+      kind: "turn.committed",
+      turnId: "edit",
+      startedAt: at,
+      lineage: {
+        parentTurnId: "root",
+        fork: { kind: "edit", sourceTurnId: "retry" },
+      },
+      inputItems: [
+        { type: "message", role: "user", content: "Edited question" },
+      ],
+      configuration,
+      responseId: "resp-edit",
+      status: "completed",
+      outputItems: [
+        {
+          id: "msg-edit",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "Edited answer" }],
         },
-        items: [{ type: "message", role: "user", content: "Edited question" }],
-        configuration,
-      },
-      {
-        ...base,
-        kind: "turn.output",
-        turnId: "edit",
-        responseId: "resp-edit",
-        status: "completed",
-        items: [
-          {
-            id: "msg-edit",
-            type: "message",
-            role: "assistant",
-            phase: "final_answer",
-            content: [{ type: "output_text", text: "Edited answer" }],
-          },
-        ],
-      },
-    );
+      ],
+    });
 
     const view = createSessionView(
       "session-1",
@@ -328,6 +316,7 @@ describe("web session projection", () => {
       "root",
       false,
       projectTurn,
+      activeInflight(),
     );
 
     expect(view.headTurnId).toBe("root");
@@ -342,6 +331,8 @@ describe("web session projection", () => {
   it("does not advertise attach when no response ID was persisted", () => {
     const activeWithoutResponseId = metadata("in_progress");
     delete activeWithoutResponseId.responseId;
+    const inflight = activeInflight();
+    delete inflight.responseId;
 
     const view = createSessionView(
       "session-1",
@@ -350,6 +341,7 @@ describe("web session projection", () => {
       undefined,
       false,
       projectTurn,
+      inflight,
     );
 
     expect(view.recovery).toBeUndefined();
@@ -362,6 +354,9 @@ describe("web session projection", () => {
       activeTurnId: "failed",
       interactionIndex: 1,
     };
+    const inflight = activeInflight();
+    delete inflight.responseId;
+    inflight.interactionIndex = 1;
 
     const view = createSessionView(
       "session-1",
@@ -370,6 +365,7 @@ describe("web session projection", () => {
       undefined,
       false,
       projectTurn,
+      inflight,
     );
 
     expect(view.recovery).toBeUndefined();
@@ -396,59 +392,33 @@ describe("web session projection", () => {
     });
   });
 
-  it("summarizes sessions for list display from the root user prompt and disambiguates forks by post-fork prompt", () => {
-    const summary = summarizeSession(
-      {
-        metadata: metadata("completed"),
-        records: records(true),
-        archived: false,
-        locallyActive: false,
-      },
-      projectTurn,
-    );
+  it("summarizes sessions from indexed SessionSummary and derives previews cleanly", () => {
+    const turns = resolveTurns(records(true));
+    expect(deriveSessionPreview(turns, "openai")).toBe("Root");
+    expect(
+      deriveSessionPreview(turns, "openai", {
+        sourceSessionId: "origin",
+        sourceTurnId: "root",
+      }),
+    ).toBe("Question");
+
+    const summary = summarizeSession({
+      sessionId: "session-1",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      archived: false,
+      locallyActive: false,
+      status: "completed",
+      createdAt: at,
+      updatedAt: at,
+      preview: "Root",
+      title: "冬马曜子论",
+      titleSource: "auto",
+    });
     expect(summary).toMatchObject({
       sessionId: "session-1",
       provider: "openai",
       archived: false,
       status: "completed",
-      preview: "Root",
-    });
-
-    const forkedSummary = summarizeSession(
-      {
-        metadata: {
-          ...metadata("in_progress"),
-          activeTurnId: "retry",
-          fork: { sourceSessionId: "origin", sourceTurnId: "root" },
-        },
-        records: records(true),
-        archived: false,
-        locallyActive: true,
-      },
-      projectTurn,
-    );
-    expect(forkedSummary).toMatchObject({
-      sessionId: "session-1",
-      provider: "openai",
-      status: "in_progress",
-      preview: "Question",
-      fork: { sourceSessionId: "origin", sourceTurnId: "root" },
-    });
-
-    const titledSummary = summarizeSession(
-      {
-        metadata: {
-          ...metadata("completed"),
-          title: "冬马曜子论",
-          titleSource: "auto",
-        },
-        records: records(true),
-        archived: false,
-        locallyActive: false,
-      },
-      projectTurn,
-    );
-    expect(titledSummary).toMatchObject({
       title: "冬马曜子论",
       titleSource: "auto",
       preview: "Root",
@@ -465,17 +435,16 @@ describe("web session projection", () => {
       { ...base, kind: "session.created", binding: geminiBinding },
       {
         ...base,
-        kind: "turn.input",
+        kind: "turn.committed",
         turnId: "g1",
-        items: [{ type: "user_input", content: [{ type: "text", text: "查一下曜子" }] }],
+        startedAt: at,
+        lineage: { parentTurnId: null },
+        inputItems: [
+          { type: "user_input", content: [{ type: "text", text: "查一下曜子" }] },
+        ],
         configuration: { ...configuration, store: true },
-      },
-      {
-        ...base,
-        kind: "turn.output",
-        turnId: "g1",
         status: "completed",
-        items: [
+        outputItems: [
           {
             type: "thought",
             summary: [
@@ -551,9 +520,15 @@ describe("web session projection", () => {
     expect(statusForError(new ConfigError("missing backend"))).toBe(400);
     expect(statusForError(new NotFoundError("missing"))).toBe(404);
     expect(statusForError(new InvalidSessionIdError("../bad"))).toBe(404);
-    expect(statusForError(Object.assign(new Error("missing"), { code: "ENOENT" }))).toBe(404);
+    expect(
+      statusForError(Object.assign(new Error("missing"), { code: "ENOENT" })),
+    ).toBe(404);
     expect(statusForError(new SessionRunOwnedError("s1"))).toBe(409);
-    expect(statusForError(new SessionCommandConflictError("conflict"))).toBe(409);
-    expect(statusForError(new Error("upstream backend prompt failure"))).toBe(500);
+    expect(statusForError(new SessionCommandConflictError("conflict"))).toBe(
+      409,
+    );
+    expect(statusForError(new Error("upstream backend prompt failure"))).toBe(
+      500,
+    );
   });
 });

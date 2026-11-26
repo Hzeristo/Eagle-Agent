@@ -112,23 +112,14 @@ async function main(): Promise<void> {
 
     const metadata = await store.getMetadata(sessionId);
     const records = await store.readJournal(sessionId);
-    const rawEventTypes = records
-      .filter((record) => record.kind === "response.event")
-      .map((record) =>
-        typeof record.event.type === "string" ? record.event.type : "unknown",
-      );
-    const executionModes = records
-      .filter((record) => record.kind === "turn.input")
-      .map((record) =>
-        record.kind === "turn.input" && record.configuration.background
-          ? "background"
-          : "foreground",
-      );
-    const outputRecord = records.findLast(
-      (record) => record.kind === "turn.output",
+    const committedTurns = records.filter(
+      (record) => record.kind === "turn.committed",
     );
-    const outputItems =
-      outputRecord?.kind === "turn.output" ? outputRecord.items : [];
+    const executionModes = committedTurns.map((record) =>
+      record.configuration.background ? "background" : "foreground",
+    );
+    const latestTurn = committedTurns.at(-1);
+    const outputItems = latestTurn?.outputItems ?? [];
     const reasoningItems = outputItems.filter(
       (item) => item.type === "reasoning",
     );
@@ -141,8 +132,6 @@ async function main(): Promise<void> {
       responseIdPresent: metadata.responseId !== undefined,
       lastSequenceNumber: metadata.lastSequenceNumber,
       journalRecordCount: records.length,
-      rawEventCount: rawEventTypes.length,
-      rawEventTypes,
       executionModes,
       outputItemTypes: outputItems.map((item) => item.type ?? "unknown"),
       reasoningItemCount: reasoningItems.length,
@@ -168,6 +157,7 @@ async function main(): Promise<void> {
       throw new Error(`Smoke response ended as ${metadata.status}`);
     }
   } finally {
+    store.close();
     await releaseLease();
   }
 }

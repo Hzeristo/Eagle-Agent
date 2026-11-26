@@ -54,7 +54,8 @@ async function main() {
   const requests: ReturnType<typeof buildGeminiRequest>[] = [];
   const backend = createGeminiBackend(
     {
-      ...config, apiKey: config.apiKey!,
+      ...config,
+      apiKey: config.apiKey!,
       codeExecution: config.codeExecution || testCodeExecution,
       urlContext: config.urlContext || testUrlContext,
     },
@@ -72,7 +73,9 @@ async function main() {
   );
   try {
     const session = await service.createSession(sessionBinding(app, "gemini"));
-    const expectedDigest = createHash("sha256").update("chatter-gemini-code-smoke").digest("hex");
+    const expectedDigest = createHash("sha256")
+      .update("chatter-gemini-code-smoke")
+      .digest("hex");
     const targetUrl = "https://ai.google.dev/gemini-api/docs/url-context";
     const prompts = testUrlContext
       ? [
@@ -80,14 +83,14 @@ async function main() {
           "Repeat the maximum URL count you just read, from our previous turn. Reply only with the number; do not use any tools.",
         ]
       : testCodeExecution
-      ? [
-          "Use the code execution tool to calculate the SHA-256 hex digest of the UTF-8 string chatter-gemini-code-smoke. Reply only with the digest. Do not search the web.",
-          "Repeat the digest calculated in the previous turn. Do not run code or search again.",
-        ]
-      : [
-          "Search official Google Gemini API documentation and answer in one sentence: which parameter disables server-side interaction storage? Cite the official source.",
-          "Restate the parameter you just identified in one short sentence. Do not search again.",
-        ];
+        ? [
+            "Use the code execution tool to calculate the SHA-256 hex digest of the UTF-8 string chatter-gemini-code-smoke. Reply only with the digest. Do not search the web.",
+            "Repeat the digest calculated in the previous turn. Do not run code or search again.",
+          ]
+        : [
+            "Search official Google Gemini API documentation and answer in one sentence: which parameter disables server-side interaction storage? Cite the official source.",
+            "Restate the parameter you just identified in one short sentence. Do not search again.",
+          ];
     let resumed = false;
     for (const prompt of prompts) {
       let stream = await service.continueSession(session, prompt);
@@ -108,36 +111,61 @@ async function main() {
         throw new Error("Gemini smoke did not complete");
     }
     const records = await store.readJournal(session);
-    const inputs = records.filter((record) => record.kind === "turn.input");
-    const outputs = records.filter((record) => record.kind === "turn.output");
-    if (outputs.length !== 2 || inputs.length !== 2)
+    const turns = records.filter((record) => record.kind === "turn.committed");
+    if (turns.length !== 2)
       throw new Error("Expected two committed Gemini turns");
     if (
       !isDeepStrictEqual(requests[1]?.input, [
-        ...inputs[0]!.items,
-        ...outputs[0]!.items,
-        ...inputs[1]!.items,
+        ...turns[0]!.inputItems,
+        ...turns[0]!.outputItems,
+        ...turns[1]!.inputItems,
       ])
     )
       throw new Error("Native Gemini history was not replayed verbatim");
-    const steps = outputs.flatMap((output) => output.items);
+    const steps = turns.flatMap((turn) => turn.outputItems);
     const codeCalls = steps.filter((step) => step.type === "code_execution_call");
-    const codeResults = steps.filter((step) => step.type === "code_execution_result");
+    const codeResults = steps.filter(
+      (step) => step.type === "code_execution_result",
+    );
     const urlCalls = steps.filter((step) => step.type === "url_context_call");
-    const urlResults = steps.filter((step) => step.type === "url_context_result");
-    if (testUrlContext && (
-      urlCalls.length === 0 ||
-      !urlResults.some((step) => Array.isArray(step.result) && step.result.some((result) =>
-        result !== null && typeof result === "object" && !Array.isArray(result) &&
-        result.url === targetUrl && result.status === "success")) ||
-      !outputs.every((output) => output.items.some((step) => step.type === "model_output" &&
-        JSON.stringify(step.content).includes("20")))
-    )) throw new Error("URL retrieval or its next-turn result recall was not verified");
-    if (testCodeExecution && (
-      codeCalls.length === 0 ||
-      !codeResults.some((step) => step.is_error !== true && String(step.result).includes(expectedDigest)) ||
-      !JSON.stringify(outputs[1]!.items).includes(expectedDigest)
-    )) throw new Error("Code execution or its next-turn result recall was not verified");
+    const urlResults = steps.filter(
+      (step) => step.type === "url_context_result",
+    );
+    if (
+      testUrlContext &&
+      (urlCalls.length === 0 ||
+        !urlResults.some(
+          (step) =>
+            Array.isArray(step.result) &&
+            step.result.some(
+              (result) =>
+                result !== null &&
+                typeof result === "object" &&
+                !Array.isArray(result) &&
+                result.url === targetUrl &&
+                result.status === "success",
+            ),
+        ) ||
+        !turns.every((turn) =>
+          turn.outputItems.some(
+            (step) =>
+              step.type === "model_output" &&
+              JSON.stringify(step.content).includes("20"),
+          ),
+        ))
+    )
+      throw new Error("URL retrieval or its next-turn result recall was not verified");
+    if (
+      testCodeExecution &&
+      (codeCalls.length === 0 ||
+        !codeResults.some(
+          (step) =>
+            step.is_error !== true &&
+            String(step.result).includes(expectedDigest),
+        ) ||
+        !JSON.stringify(turns[1]!.outputItems).includes(expectedDigest))
+    )
+      throw new Error("Code execution or its next-turn result recall was not verified");
     const signedStepCount = steps.filter(
       (step) => typeof step.signature === "string" && step.signature.length > 0,
     ).length;
@@ -148,7 +176,7 @@ async function main() {
     const result: JsonObject = {
       status: "completed",
       model: config.model,
-      turns: outputs.length,
+      turns: turns.length,
       signedStepCount,
       searchCalls: steps.filter((step) => step.type === "google_search_call")
         .length,
@@ -165,6 +193,7 @@ async function main() {
     };
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {
+    store.close();
     await release();
   }
 }

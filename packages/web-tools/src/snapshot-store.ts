@@ -132,9 +132,9 @@ export function toCachedDocument(document: Document): CachedDocument {
   };
 }
 
+/** Zero-idle-RAM write-through disk snapshot store; relies on OS page cache. */
 export class SnapshotStore {
   readonly #directory: string;
-  readonly #cache = new Map<string, CachedDocument>();
 
   constructor(directory: string) {
     this.#directory = directory;
@@ -146,8 +146,6 @@ export class SnapshotStore {
 
   /** Try loading a cached document view by ID; missing, stale, or corrupt files return undefined. */
   async tryLoad(id: string): Promise<CachedDocument | undefined> {
-    const cached = this.#cache.get(id);
-    if (cached) return cached;
     let raw: string;
     try {
       raw = await readFile(this.#filePath(id), "utf8");
@@ -156,22 +154,17 @@ export class SnapshotStore {
       throw error;
     }
     const document = parseDocument(raw, id);
-    if (!document) return undefined;
-    const view = toCachedDocument(document);
-    this.#cache.set(id, view);
-    return view;
+    return document ? toCachedDocument(document) : undefined;
   }
 
-  /** Atomically persist a document snapshot and return its cached view. */
+  /** Atomically persist a document snapshot and return its view. */
   async save(document: Document): Promise<CachedDocument> {
     await mkdir(this.#directory, { recursive: true });
     await atomicJson(this.#filePath(document.document_id), document);
-    const view = toCachedDocument(document);
-    this.#cache.set(document.document_id, view);
-    return view;
+    return toCachedDocument(document);
   }
 
-  /** Write-through snapshot loader: reuse existing snapshot unless refresh is true. */
+  /** Write-through snapshot loader: reuse existing disk snapshot unless refresh is true. */
   async loadOrCreate(
     id: string,
     create: () => Promise<Document>,

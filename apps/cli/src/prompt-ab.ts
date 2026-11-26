@@ -52,7 +52,11 @@ function assistantText(items: NativeItem[]): string {
       continue;
     }
     for (const part of item.content) {
-      if (isJsonObject(part) && part.type === "output_text" && typeof part.text === "string") {
+      if (
+        isJsonObject(part) &&
+        part.type === "output_text" &&
+        typeof part.text === "string"
+      ) {
         fragments.push(part.text);
       }
     }
@@ -130,23 +134,19 @@ async function main(): Promise<void> {
         }
 
         const records = await store.readJournal(sessionId);
-        const output = records.findLast(
-          (record) => record.kind === "turn.output",
+        const committedTurns = records.filter(
+          (record) => record.kind === "turn.committed",
         );
-        const items = output?.kind === "turn.output" ? output.items : [];
-        const response =
-          output?.kind === "turn.output" ? output.response : undefined;
+        const latest = committedTurns.at(-1);
+        const items = latest?.outputItems ?? [];
+        const response = latest?.response;
         const usage = isJsonObject(response?.usage) ? response.usage : undefined;
         const outputTokenDetails = isJsonObject(usage?.output_tokens_details)
           ? usage.output_tokens_details
           : undefined;
-        const executionModes = records
-          .filter((record) => record.kind === "turn.input")
-          .map((record) =>
-            record.kind === "turn.input" && record.configuration.background
-              ? "background"
-              : "foreground",
-          );
+        const executionModes = committedTurns.map((record) =>
+          record.configuration.background ? "background" : "foreground",
+        );
         const text = assistantText(items);
 
         process.stdout.write(
@@ -154,7 +154,7 @@ async function main(): Promise<void> {
             stage: "variant.result",
             variant: variant.id,
             sessionId,
-            status: output?.kind === "turn.output" ? output.status : "missing",
+            status: latest ? latest.status : "missing",
             executionModes,
             outputItemTypes: items.map((item) => item.type ?? "unknown"),
             reasoningTokens:
@@ -178,6 +178,7 @@ async function main(): Promise<void> {
       }
     }
   } finally {
+    store.close();
     await releaseLease();
   }
 

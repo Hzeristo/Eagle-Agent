@@ -3,7 +3,16 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（`@mas-chat/web-tools` 纯日文源头脱水、带行号纯文本 `content` 契约、单轨行号统一与无版本纯缓存 `SnapshotStore`）
+最近更新：2026-11-26（存储 v3：一轮一行 `turns.jsonl`、里程碑式 `inflight.json`、`node:sqlite` WAL/FTS5 派生索引与空闲内存归零）
+
+### 2026-11-26：存储 v3（`turns.jsonl` + 里程碑式 `inflight.json` + `index.sqlite` 派生索引）与空闲内存归零
+
+彻底清除早期原型阶段模仿逐事件 event-sourcing 留下的磁盘写放大（每个流式 token delta 执行 `events.jsonl` 追加 `fsync` + `metadata.json` 临时文件重写 rename + 全量历史重复落盘）与进程常驻缓存膨胀问题，更新此前关于逐条原始 SSE 事件落盘及 `SessionStore.#sessions` / `SnapshotStore.#cache` 常驻内存的旧规：
+
+- **一轮一行 `turns.jsonl` 唯一真源（`schemaVersion: 3`）**：废弃 `events.jsonl` 与每会话 `metadata.json`。每个会话目录下的 `turns.jsonl` 仅包含 `session.created`、低频 `session.titled` 以及每轮终态封存时追加一行的 `turn.committed`（完整保留原生 `inputItems`、`outputItems`、加密推理载荷、Gemini 签名、血缘 `lineage` 与请求快照），消除 `response.event` 流式碎片及多轮工具续写对前序完整历史的 $O(K)$ 重复拷贝。
+- **读写分级与里程碑式 `inflight.json`**：流式生成期间的 token / 思考 / 参数 delta 仅更新进程内活动运行态，零磁盘 I/O；`inflight.json` 仅在恢复里程碑原子落盘（`beginTurn`、首次取得远端后台 `responseId`、持久化本地 `toolResults`、`beginInteraction` 续轮切换，以及客户端断连/异常退出时的 `flushTurn`），支撑跨进程重启后的 `attach` / `cancel` 与未完成输出展示；一旦 `turn.committed` `fsync` 落稳即刻删除 `inflight.json`（若崩溃发生在追加与删除之间，重开时以 `turns.jsonl` 已封存记录为准自动清理残留）。
+- **零空闲 Session 与文档快照内存驻留**：移除 `SessionStore.#sessions` 全会话常驻 `Map` 与 `SnapshotStore.#cache` 文档常驻 `Map`；`SessionStore` 内存中仅保留当前正在流式执行的会话状态，轮次封存即释放，`web-documents/` 读取直接依托操作系统页缓存与 NVMe 高速顺序读。
+- **可随时删库自愈重建的 `node:sqlite` 派生索引（`index.sqlite`）**：采用 Node.js 24+ 内置 `node:sqlite`（零原生 C++ 编译依赖，跨 macOS / Linux / Windows 一致），固定启用 `WAL` + `synchronous = NORMAL` + `busy_timeout = 5000`；维护 `sessions` 元数据表（使 `GET /api/sessions` 与启动恢复检查降为 $O(1)$ 单次查询、零空闲 `.jsonl` 解析）与 `turns_fts` 全文检索虚表（启用 FTS5 `trigram` 分词索引，`< 3` 字符短词自动回退 `LIKE` 子串匹配，兼顾中日英混排检索）；当 `index.sqlite` 缺失或与磁盘文件 `mtime`/`size` 失步时自动从 `turns.jsonl` 增量/全量重建。
 
 ### 2026-11-26：`@mas-chat/web-tools` 源头脱水（纯日文列提取 + 去逐行 JSON 外壳）、单轨行号统一与纯缓存 `SnapshotStore`
 

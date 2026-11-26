@@ -192,6 +192,7 @@ async function main(argv: string[]): Promise<void> {
   } finally {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    store.close();
     await releaseLease();
   }
 }

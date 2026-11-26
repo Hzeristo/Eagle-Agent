@@ -10,12 +10,13 @@ import {
   type BackendProvider,
   type BackendRunPolicy as RunPolicy,
   type HistoricalJournalRecord,
-  type JournalRecord,
   type NormalizedEvent,
   type ResolvedTurn,
   type RunBackend,
   type SessionBinding,
   type SessionMetadata,
+  type SessionSearchHit,
+  type SessionSummary,
   type StoredSessionSnapshot,
 } from "@mas-chat/protocol";
 
@@ -24,6 +25,10 @@ import { RunRegistry } from "./run-registry.js";
 import type { SessionRepository } from "./session-repository.js";
 
 export interface SessionSnapshot extends StoredSessionSnapshot {
+  locallyActive: boolean;
+}
+
+export interface SessionListedItem extends SessionSummary {
   locallyActive: boolean;
 }
 
@@ -45,7 +50,6 @@ export interface SessionTitleContext {
 export interface SessionAutoTitler {
   extractTurnText(
     turn: ResolvedTurn,
-    records: JournalRecord[],
     provider: BackendProvider,
   ): { assistantText: string; userText: string };
   generateTitle(
@@ -100,12 +104,20 @@ export class SessionService {
     };
   }
 
-  async listSessions(): Promise<SessionSnapshot[]> {
-    const snapshots = await this.#store.listSessionSnapshots();
-    return snapshots.map((snapshot) => ({
-      ...snapshot,
-      locallyActive: this.#registry.has(snapshot.metadata.sessionId),
+  async listSessions(): Promise<SessionListedItem[]> {
+    const summaries = await this.#store.listSessionSummaries();
+    return summaries.map((summary) => ({
+      ...summary,
+      locallyActive: this.#registry.has(summary.sessionId),
     }));
+  }
+
+  async searchSessions(
+    query: string,
+    options?: { includeArchived?: boolean; limit?: number },
+  ): Promise<SessionSearchHit[]> {
+    if (!this.#store.searchSessions) return [];
+    return this.#store.searchSessions(query, options);
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
@@ -131,32 +143,30 @@ export class SessionService {
   }
 
   async reconcileInterruptedSessions(): Promise<void> {
-    for (const snapshot of await this.#store.listSessionSnapshots()) {
-      const activeTurnId = snapshot.metadata.activeTurnId;
+    for (const summary of await this.#store.listSessionSummaries()) {
       if (
-        activeTurnId === undefined ||
-        this.#registry.has(snapshot.metadata.sessionId)
+        summary.activeTurnId === undefined ||
+        this.#registry.has(summary.sessionId)
       ) {
         continue;
       }
-      const turns = resolveTurns(snapshot.records);
+      const snapshot = await this.#store.inspectSession(summary.sessionId);
+      const activeTurnId = snapshot.metadata.activeTurnId;
+      if (activeTurnId === undefined) continue;
+      const turns = resolveTurns(snapshot.records, snapshot.inflight);
       const disposition = classifyActiveTurn(snapshot.metadata, turns);
       if (disposition === "attachable") {
         continue;
       }
-      const active = turns.find((turn) => turn.input.turnId === activeTurnId)!;
-      await this.#store.failTurnIfActive(
-        snapshot.metadata.sessionId,
-        activeTurnId,
-        {
-          name: active.input.configuration.background
-            ? "ResponseIdUnavailable"
-            : "ForegroundRunOwnerLost",
-          message: active.input.configuration.background
-            ? "The interrupted background response has no persisted response ID"
-            : "The foreground response lost its owning service process",
-        },
-      );
+      const active = turns.find((turn) => turn.turnId === activeTurnId)!;
+      await this.#store.failTurnIfActive(summary.sessionId, activeTurnId, {
+        name: active.configuration.background
+          ? "ResponseIdUnavailable"
+          : "ForegroundRunOwnerLost",
+        message: active.configuration.background
+          ? "The interrupted background response has no persisted response ID"
+          : "The foreground response lost its owning service process",
+      });
     }
   }
 
@@ -167,10 +177,10 @@ export class SessionService {
   ): Promise<AsyncIterable<NormalizedEvent>> {
     return this.#ownedStream(sessionId, async (signal) => {
       let snapshot = await this.#store.inspectSession(sessionId);
-      const turns = resolveTurns(snapshot.records);
+      const turns = resolveTurns(snapshot.records, snapshot.inflight);
       if (
         options.parentTurnId != null &&
-        !turns.some((turn) => turn.input.turnId === options.parentTurnId)
+        !turns.some((turn) => turn.turnId === options.parentTurnId)
       ) {
         throw new SessionCommandConflictError(
           `Unknown turn ${options.parentTurnId}`,
@@ -233,7 +243,7 @@ export class SessionService {
         );
       }
       const turns = resolveTurns(snapshot.records);
-      const source = turns.find((turn) => turn.input.turnId === sourceTurnId);
+      const source = turns.find((turn) => turn.turnId === sourceTurnId);
       if (source === undefined) {
         throw new SessionCommandConflictError(`Unknown turn ${sourceTurnId}`);
       }
@@ -244,13 +254,11 @@ export class SessionService {
       }
 
       const pathTurnIds = new Set(
-        turnPathFromTurns(turns, sourceTurnId).map((turn) => turn.input.turnId),
+        turnPathFromTurns(turns, sourceTurnId).map((turn) => turn.turnId),
       );
       const history = snapshot.records.filter(
         (record): record is HistoricalJournalRecord =>
-          record.kind !== "session.created" &&
-          record.kind !== "session.titled" &&
-          pathTurnIds.has(record.turnId),
+          record.kind === "turn.committed" && pathTurnIds.has(record.turnId),
       );
       sessionId = this.#ids();
       binding = snapshot.metadata.binding;
@@ -293,8 +301,8 @@ export class SessionService {
   ): Promise<AsyncIterable<NormalizedEvent>> {
     return this.#ownedStream(sessionId, async (signal) => {
       let snapshot = await this.#store.inspectSession(sessionId);
-      const turns = resolveTurns(snapshot.records);
-      const source = turns.find((turn) => turn.input.turnId === sourceTurnId);
+      const turns = resolveTurns(snapshot.records, snapshot.inflight);
+      const source = turns.find((turn) => turn.turnId === sourceTurnId);
       if (source === undefined) {
         throw new SessionCommandConflictError(`Unknown turn ${sourceTurnId}`);
       }
@@ -316,7 +324,7 @@ export class SessionService {
       const backend = this.#resolveBackend(snapshot.metadata.binding);
       const input =
         editedPrompt === undefined
-          ? source.input.items
+          ? source.inputItems
           : backend.promptInput(editedPrompt);
       return backend.start(input, {
         session: snapshot,
@@ -477,7 +485,6 @@ export class SessionService {
       const provider = snapshot.metadata.binding.provider;
       const { userText, assistantText } = autoTitler.extractTurnText(
         targetTurn,
-        snapshot.records,
         provider,
       );
       if (!userText.trim() || !assistantText.trim()) return;

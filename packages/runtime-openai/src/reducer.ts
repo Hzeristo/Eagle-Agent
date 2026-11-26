@@ -6,7 +6,6 @@ import {
   type JsonValue,
   type NativeItem,
   type NormalizedEvent,
-  type ResponseEventRecord,
   type RunStatus,
   type TerminalStatus,
   type ToolStatus,
@@ -284,6 +283,94 @@ export function createResponseProjection(): ResponseProjection {
   };
 }
 
+/** Converts live streaming ResponseProjection into display-ready NativeItems. */
+export function partialItemsFromProjection(
+  projection: ResponseProjection,
+): NativeItem[] {
+  const entries: Array<{ item: NativeItem; outputIndex: number }> = [];
+
+  for (const reasoning of Object.values(projection.reasoning)) {
+    entries.push({
+      outputIndex: reasoning.outputIndex,
+      item: {
+        id: reasoning.id,
+        type: "reasoning",
+        summary: reasoning.summary
+          ? [{ type: "summary_text", text: reasoning.summary }]
+          : [],
+      },
+    });
+  }
+
+  for (const tool of Object.values(projection.tools)) {
+    entries.push({
+      outputIndex: tool.outputIndex,
+      item: {
+        id: tool.id,
+        type: tool.toolType,
+        status: tool.status,
+        ...(tool.callId === undefined ? {} : { call_id: tool.callId }),
+        ...(tool.name === undefined ? {} : { name: tool.name }),
+        ...(tool.action === undefined ? {} : { action: tool.action }),
+        ...(tool.argumentText === undefined
+          ? {}
+          : { arguments: tool.argumentText }),
+      },
+    });
+  }
+
+  for (const message of Object.values(projection.assistantMessages)) {
+    entries.push({
+      outputIndex: message.outputIndex,
+      item: {
+        id: message.id,
+        type: "message",
+        role: "assistant",
+        phase: message.phase,
+        status: message.status,
+        content: [
+          {
+            type: "output_text",
+            text: message.text,
+            annotations: message.annotations,
+          },
+        ],
+      },
+    });
+  }
+
+  entries.sort((left, right) => left.outputIndex - right.outputIndex);
+  return entries.map((entry) => entry.item);
+}
+
+export function serializeOpenAIState(
+  projection: ResponseProjection,
+  terminal?: TerminalResponse,
+): JsonObject {
+  return {
+    projection: projection as unknown as JsonObject,
+    ...(terminal === undefined
+      ? {}
+      : { terminal: terminal as unknown as JsonObject }),
+  };
+}
+
+export function restoreOpenAIState(raw: JsonObject | undefined): {
+  projection: ResponseProjection;
+  terminal: TerminalResponse | undefined;
+} {
+  if (!raw || !isJsonObject(raw.projection)) {
+    return { projection: createResponseProjection(), terminal: undefined };
+  }
+  const projection = structuredClone(
+    raw.projection,
+  ) as unknown as ResponseProjection;
+  const terminal = isJsonObject(raw.terminal)
+    ? (structuredClone(raw.terminal) as unknown as TerminalResponse)
+    : undefined;
+  return { projection, terminal };
+}
+
 export function reduceResponseEvent(
   state: ResponseProjection,
   event: JsonObject,
@@ -346,34 +433,6 @@ export function reduceResponseEvent(
     event,
     type,
     sequenceNumber,
-    responseId,
-    terminal,
-  );
-}
-
-/** Rebuild projections from accepted journal events without validating them again. */
-export function replayResponseEvent(
-  state: ResponseProjection,
-  record: ResponseEventRecord,
-): ReduceResult {
-  const event = record.event;
-  const type = stringValue(event.type) ?? "unknown";
-  const responseId = record.responseId ?? state.responseId;
-  const status = statusFromTerminalType(type);
-  const response = isJsonObject(event.response) ? event.response : undefined;
-  const terminal: TerminalResponse | undefined =
-    status === undefined
-      ? undefined
-      : {
-          status,
-          items: (response?.output ?? []) as NativeItem[],
-          ...(response === undefined ? {} : { response }),
-        };
-  return applyResponseEvent(
-    state,
-    event,
-    type,
-    record.sequenceNumber,
     responseId,
     terminal,
   );
@@ -467,8 +526,6 @@ function applyResponseEvent(
       const name = stringValue(item.name) ?? existing?.name;
       const callId =
         stringValue(item.call_id) ?? existing?.callId ?? itemId;
-      // Client function_call items only finish generating arguments at output_item.done;
-      // actual local execution runs after response.completed and emits local.tool.result.
       const status: ToolStatus =
         itemType === "function_call"
           ? stringValue(item.status) === "failed"

@@ -16,8 +16,6 @@ import {
   RunInterruptedError,
   toErrorRecord,
   type BackendStartOptions,
-  type InteractionInputRecord,
-  type JournalRecord,
   type JsonObject,
   type NativeItem,
   type NormalizedEvent,
@@ -25,7 +23,6 @@ import {
   type RunConfigurationSnapshot,
   type RunSession,
   type TerminalStatus,
-  type TurnInputRecord,
   type TurnLineage,
 } from "@mas-chat/protocol";
 
@@ -39,8 +36,10 @@ import {
   createResponseProjection,
   extractFunctionCalls,
   parseToolArguments,
+  partialItemsFromProjection,
   reduceResponseEvent,
-  replayResponseEvent,
+  restoreOpenAIState,
+  serializeOpenAIState,
   type ExtractedFunctionCall,
   type ResponseProjection,
   type TerminalResponse,
@@ -129,14 +128,6 @@ function isToolBudgetExceededItem(item: NativeItem): boolean {
   return parsed.error.code === TOOL_BUDGET_EXCEEDED_CODE;
 }
 
-function turnUsesBackground(records: JournalRecord[], turnId: string): boolean {
-  const input = records.find(
-    (record): record is TurnInputRecord =>
-      record.kind === "turn.input" && record.turnId === turnId,
-  );
-  return input!.configuration.background;
-}
-
 function requestFromSnapshot(
   configuration: RunConfigurationSnapshot,
   input: ResponseInputItem[],
@@ -179,77 +170,43 @@ function requestFromSnapshot(
 }
 
 function restoreActiveTurn(session: RunSession): ActiveOpenAIRun {
-  const { metadata, records } = session;
-  const { sessionId, lastEventIndex } = metadata;
-  const turnId = metadata.activeTurnId!;
+  const { metadata, records, inflight } = session;
+  if (!inflight) {
+    throw new Error(`Session ${metadata.sessionId} has no active turn`);
+  }
   const turns = resolveTurns(records);
-  const turn = turns.find((candidate) => candidate.input.turnId === turnId)!;
+  const baseInput = [
+    ...buildNativeHistoryFromTurns(turns, inflight.lineage.parentTurnId),
+    ...inflight.inputItems,
+  ] as unknown as ResponseInputItem[];
 
-  let latestContinuation: InteractionInputRecord | undefined;
-  for (const record of records) {
-    if (record.kind === "interaction.input" && record.turnId === turnId) {
-      latestContinuation = record;
-    }
-  }
-
-  const interactionIndex = latestContinuation
-    ? latestContinuation.interactionIndex
-    : 0;
-  const configuration = latestContinuation
-    ? latestContinuation.configuration
-    : turn.input.configuration;
-  const background = turn.input.configuration.background;
-
-  let baseInput: ResponseInputItem[];
-  let prefix: NativeItem[];
-  if (latestContinuation) {
-    const splitAt =
-      latestContinuation.items.length - latestContinuation.outputOffset;
-    baseInput = latestContinuation.items.slice(
-      0,
-      splitAt,
-    ) as unknown as ResponseInputItem[];
-    prefix = latestContinuation.items.slice(splitAt);
-  } else {
-    baseInput = [
-      ...buildNativeHistoryFromTurns(turns, turn.parentTurnId),
-      ...turn.input.items,
-    ] as unknown as ResponseInputItem[];
-    prefix = [];
-  }
-
-  let projection = createResponseProjection();
-  let terminal: TerminalResponse | undefined;
-  const toolResults = new Map<string, NativeItem>();
-
-  for (const record of records) {
-    if ("turnId" in record && record.turnId !== turnId) continue;
-    if (
-      record.kind === "response.event" &&
-      (record.interactionIndex ?? 0) === interactionIndex
-    ) {
-      const replayed = replayResponseEvent(projection, record);
-      projection = replayed.state;
-      terminal = replayed.terminal ?? terminal;
-    } else if (
-      record.kind === "tool.result" &&
-      record.interactionIndex === interactionIndex
-    ) {
-      toolResults.set(record.callId, record.item);
-    }
-  }
+  const restored = restoreOpenAIState(inflight.providerState);
+  const projection: ResponseProjection = {
+    ...restored.projection,
+    lastSequenceNumber: Math.max(
+      restored.projection.lastSequenceNumber,
+      inflight.lastSequenceNumber,
+    ),
+    ...(inflight.responseId === undefined
+      ? {}
+      : { responseId: inflight.responseId }),
+    status: inflight.status,
+  };
+  const toolResults = new Map<string, NativeItem>(
+    inflight.toolResults.map((entry) => [entry.callId, entry.item]),
+  );
 
   return {
-    sessionId,
-    turnId,
-    background,
+    sessionId: metadata.sessionId,
+    turnId: inflight.turnId,
+    background: inflight.configuration.background,
     baseInput,
-    configuration,
-    eventIndex: lastEventIndex,
-    interactionIndex,
-    prefix,
+    configuration: inflight.configuration,
+    eventIndex: inflight.eventIndex,
+    interactionIndex: inflight.interactionIndex,
+    prefix: [...inflight.prefix],
     projection,
-    terminal,
+    terminal: restored.terminal,
     toolResults,
   };
 }
@@ -368,9 +325,9 @@ export class OpenAIBackend implements RunBackend {
     session: RunSession,
     signal?: AbortSignal,
   ): AsyncGenerator<NormalizedEvent> {
-    const { metadata, records } = session;
+    const { metadata } = session;
     const { sessionId } = metadata;
-    if (metadata.activeTurnId === undefined) {
+    if (metadata.activeTurnId === undefined || !session.inflight) {
       throw new Error(`Session ${sessionId} has no resumable response`);
     }
 
@@ -394,7 +351,7 @@ export class OpenAIBackend implements RunBackend {
       return;
     }
 
-    if (!turnUsesBackground(records, metadata.activeTurnId)) {
+    if (!run.background) {
       throw new ForegroundResponseNotResumableError(sessionId);
     }
 
@@ -417,9 +374,9 @@ export class OpenAIBackend implements RunBackend {
   }
 
   async cancel(session: RunSession): Promise<NormalizedEvent> {
-    const { metadata, records } = session;
+    const { metadata } = session;
     const { sessionId } = metadata;
-    if (metadata.activeTurnId === undefined) {
+    if (metadata.activeTurnId === undefined || !session.inflight) {
       throw new Error(`Session ${sessionId} has no cancellable response`);
     }
 
@@ -431,7 +388,7 @@ export class OpenAIBackend implements RunBackend {
     const betweenResponses =
       metadata.responseId === undefined || pendingCalls.length > 0;
 
-    if (!betweenResponses && !turnUsesBackground(records, metadata.activeTurnId)) {
+    if (!betweenResponses && !run.background) {
       throw new ForegroundResponseNotCancellableError(sessionId);
     }
 
@@ -585,22 +542,26 @@ export class OpenAIBackend implements RunBackend {
                 "OpenAI response requested unsupported client function execution",
               );
             }
-            const persisted = await this.#store.recordEvent(
+            run.terminal = result.terminal;
+            const persisted = await this.#store.checkpointTurn(
               run.sessionId,
               run.turnId,
-              responseId,
-              event,
               {
+                responseId,
                 status: "in_progress",
                 interactionIndex: run.interactionIndex,
                 reducedItems: result.terminal!.items,
+                providerState: serializeOpenAIState(
+                  run.projection,
+                  run.terminal,
+                ),
+                flush: true,
                 ...(result.unsequenced
                   ? {}
                   : { sequenceNumber: run.projection.lastSequenceNumber }),
               },
             );
             run.eventIndex = persisted.lastEventIndex;
-            run.terminal = result.terminal;
 
             for (const normalized of result.normalized) {
               if (normalized.kind === "terminal") {
@@ -625,14 +586,21 @@ export class OpenAIBackend implements RunBackend {
             break;
           }
 
-          const persisted = await this.#store.recordEvent(
+          const liveItems =
+            result.terminal?.items ??
+            partialItemsFromProjection(run.projection);
+          const persisted = await this.#store.checkpointTurn(
             run.sessionId,
             run.turnId,
-            responseId,
-            event,
             {
+              responseId,
               status: run.projection.status,
               interactionIndex: run.interactionIndex,
+              reducedItems: liveItems,
+              providerState: serializeOpenAIState(
+                run.projection,
+                result.terminal,
+              ),
               ...(result.unsequenced
                 ? {}
                 : { sequenceNumber: run.projection.lastSequenceNumber }),
@@ -680,6 +648,8 @@ export class OpenAIBackend implements RunBackend {
         openAIErrorRecord(error),
       );
       throw error;
+    } finally {
+      await this.#store.flushTurn(run.sessionId, run.turnId);
     }
   }
 
@@ -841,8 +811,7 @@ export class OpenAIBackend implements RunBackend {
       run.sessionId,
       run.turnId,
       run.interactionIndex,
-      run.prefix.length,
-      nextRequest.input as unknown as NativeItem[],
+      run.prefix,
       nextConfiguration,
     );
     run.eventIndex = metadata.lastEventIndex;

@@ -2,19 +2,18 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  JsonObject,
-  NativeItem,
-  NormalizedEvent,
+import {
+  buildNativeHistory,
+  resolveTurns,
+  RunInterruptedError,
+  type JsonObject,
+  type NormalizedEvent,
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { GeminiBackend, projectGeminiTurn } from "./backend.js";
 import { createGeminiBackend } from "./factory.js";
 import { GeminiAssembler } from "./reducer.js";
-import { GeminiRunError } from "./errors.js";
 import { buildGeminiRequest } from "./request.js";
-import { buildNativeHistory } from "@mas-chat/protocol";
-import { RunInterruptedError, resolveTurns } from "@mas-chat/protocol";
 import type { GeminiTransport } from "./transport.js";
 
 const codeFixture: JsonObject[] = (
@@ -22,7 +21,10 @@ const codeFixture: JsonObject[] = (
     new URL("../test/fixtures/code-execution.jsonl", import.meta.url),
     "utf8",
   )
-).trim().split("\n").map((line) => JSON.parse(line) as JsonObject);
+)
+  .trim()
+  .split("\n")
+  .map((line) => JSON.parse(line) as JsonObject);
 const fixture: JsonObject[] = (
   await readFile(
     new URL("../test/fixtures/search.jsonl", import.meta.url),
@@ -50,9 +52,21 @@ async function setup(stream: JsonObject[] = fixture) {
   const requests: ReturnType<typeof buildGeminiRequest>[] = [];
   let next = stream;
   const transport: GeminiTransport = {
-    resume: vi.fn(async () => (async function* () { yield* structuredClone(next); })()),
-    retrieve: vi.fn(async (): Promise<JsonObject> => { throw Object.assign(new Error("fixture unavailable"), { status: 404 }); }),
-    cancel: vi.fn(async (): Promise<JsonObject> => ({ id: "interaction-1", status: "cancelled", steps: [] })),
+    resume: vi.fn(async () =>
+      (async function* () {
+        yield* structuredClone(next);
+      })(),
+    ),
+    retrieve: vi.fn(async (): Promise<JsonObject> => {
+      throw Object.assign(new Error("fixture unavailable"), { status: 404 });
+    }),
+    cancel: vi.fn(
+      async (): Promise<JsonObject> => ({
+        id: "interaction-1",
+        status: "cancelled",
+        steps: [],
+      }),
+    ),
     async create(request) {
       requests.push(structuredClone(request));
       return (async function* () {
@@ -78,6 +92,7 @@ async function collect(stream: AsyncIterable<NormalizedEvent>) {
 }
 afterEach(async () => {
   vi.restoreAllMocks();
+  SessionStore.closeAll();
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
@@ -85,78 +100,155 @@ afterEach(async () => {
 
 describe("Gemini native background backend", () => {
   it.each([
-    { webSearch: true, codeExecution: true, tools: ["google_search", "code_execution"] },
+    {
+      webSearch: true,
+      codeExecution: true,
+      tools: ["google_search", "code_execution"],
+    },
     { webSearch: false, codeExecution: true, tools: ["code_execution"] },
     { webSearch: true, codeExecution: false, tools: ["google_search"] },
     { webSearch: false, codeExecution: false, tools: [] },
-    { webSearch: true, codeExecution: true, urlContext: true, tools: ["google_search", "code_execution", "url_context"] },
-    { webSearch: false, codeExecution: false, urlContext: true, tools: ["url_context"] },
-  ])("binds hosted tools independently in the factory: $tools", async (settings) => {
-    const { store, transport, requests } = await setup(codeFixture);
-    const backend = createGeminiBackend({
-      apiKey: "fixture-key", baseURL: "https://example.com", model: binding.model,
-      webSearch: settings.webSearch, codeExecution: settings.codeExecution,
-      ...("urlContext" in settings ? { urlContext: settings.urlContext } : {}),
-    }, { store, transport });
-    await collect(backend.start(backend.promptInput("Calculate"), {
-      ...options, session: await store.inspectSession("session"),
-    }));
-    expect(requests[0]!.tools.map((tool) => tool.type)).toEqual(settings.tools);
-    const input = (await store.readJournal("session")).find((record) => record.kind === "turn.input")!;
-    expect(input.configuration.tools).toEqual(requests[0]!.tools);
-    expect(input.configuration.idleTimeoutMs).toBe(1_800_000);
-  });
+    {
+      webSearch: true,
+      codeExecution: true,
+      urlContext: true,
+      tools: ["google_search", "code_execution", "url_context"],
+    },
+    {
+      webSearch: false,
+      codeExecution: false,
+      urlContext: true,
+      tools: ["url_context"],
+    },
+  ])(
+    "binds hosted tools independently in the factory: $tools",
+    async (settings) => {
+      const { store, transport, requests } = await setup(codeFixture);
+      const backend = createGeminiBackend(
+        {
+          apiKey: "fixture-key",
+          baseURL: "https://example.com",
+          model: binding.model,
+          webSearch: settings.webSearch,
+          codeExecution: settings.codeExecution,
+          ...("urlContext" in settings
+            ? { urlContext: settings.urlContext }
+            : {}),
+        },
+        { store, transport },
+      );
+      await collect(
+        backend.start(backend.promptInput("Calculate"), {
+          ...options,
+          session: await store.inspectSession("session"),
+        }),
+      );
+      expect(requests[0]!.tools.map((tool) => tool.type)).toEqual(
+        settings.tools,
+      );
+      const committed = (await store.readJournal("session")).find(
+        (record) => record.kind === "turn.committed",
+      )!;
+      expect(committed.configuration.tools).toEqual(requests[0]!.tools);
+      expect(committed.configuration.idleTimeoutMs).toBe(1_800_000);
+    },
+  );
 
   it("persists code, results and signatures before terminal, then replays them after restart", async () => {
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     const { store, backend, transport, requests } = await setup([
-      ...codeFixture.slice(0, 11), codeFixture[10]!, ...codeFixture.slice(11),
+      ...codeFixture.slice(0, 11),
+      codeFixture[10]!,
+      ...codeFixture.slice(11),
     ]);
     const events: NormalizedEvent[] = [];
     for await (const event of backend.start(backend.promptInput("Calculate"), {
-      ...options, session: await store.inspectSession("session"),
+      ...options,
+      session: await store.inspectSession("session"),
     })) {
       const snapshot = await store.inspectSession("session");
-      expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
-      if (event.kind === "terminal") expect(snapshot.records.at(-1)?.kind).toBe("turn.output");
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
+      if (event.kind === "terminal") {
+        expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
+      } else {
+        expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
+      }
+      projectGeminiTurn(
+        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+      );
       events.push(event);
     }
     expect(accept).toHaveBeenCalledTimes(codeFixture.length + 1);
     const records = await store.readJournal("session");
-    expect(records.filter((record) => record.kind === "response.event")).toHaveLength(codeFixture.length);
-    const output = records.find((record) => record.kind === "turn.output")!;
-    expect(output.items[1]).toMatchObject({
-      type: "code_execution_call", id: "code-1", arguments: { code: "print(total)", language: "python" },
+    expect(records).toHaveLength(2);
+    const committed = records.find(
+      (record) => record.kind === "turn.committed",
+    )!;
+    expect(committed.outputItems[1]).toMatchObject({
+      type: "code_execution_call",
+      id: "code-1",
+      arguments: { code: "print(total)", language: "python" },
       signature: "synthetic-code-call-1-signature",
     });
-    expect(output.items[2]).toMatchObject({
-      type: "code_execution_result", call_id: "code-1", is_error: true,
+    expect(committed.outputItems[2]).toMatchObject({
+      type: "code_execution_result",
+      call_id: "code-1",
+      is_error: true,
       result: "NameError: name 'total' is not defined\n",
     });
-    expect(output.items[3]).toMatchObject({
-      type: "code_execution_call", arguments: { code: "print(sum(range(1, 11)))" },
+    expect(committed.outputItems[3]).toMatchObject({
+      type: "code_execution_call",
+      arguments: { code: "print(sum(range(1, 11)))" },
     });
-    expect(output.items[4]).toMatchObject({
-      type: "code_execution_result", call_id: "code-2", result: "55\n",
+    expect(committed.outputItems[4]).toMatchObject({
+      type: "code_execution_result",
+      call_id: "code-2",
+      result: "55\n",
       signature: "synthetic-code-result-2-signature",
     });
-    expect(events).toContainEqual(expect.objectContaining({ kind: "tool", toolType: "code_execution_result", status: "failed" }));
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
-    expect(events.filter((event) => event.kind === "assistant_text").map((event) => event.delta).join("")).toBe("55");
-    expect(JSON.stringify(events)).not.toMatch(/synthetic-code|print\(|NameError/);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "tool",
+        toolType: "code_execution_result",
+        status: "failed",
+      }),
+    );
+    expect(events.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    expect(
+      events
+        .filter((event) => event.kind === "assistant_text")
+        .map((event) => event.delta)
+        .join(""),
+    ).toBe("55");
+    expect(JSON.stringify(events)).not.toMatch(
+      /synthetic-code|print\(|NameError/,
+    );
+    store.close();
     const reopened = new SessionStore(store.rootDirectory);
     const snapshot = await reopened.inspectSession("session");
-    const next = createGeminiBackend({
-      apiKey: "fixture-key", baseURL: "https://example.com", model: binding.model,
-      codeExecution: true,
-    }, { store: reopened, transport });
-    await collect(next.start(next.promptInput("Recall"), { ...options, session: snapshot }));
+    const next = createGeminiBackend(
+      {
+        apiKey: "fixture-key",
+        baseURL: "https://example.com",
+        model: binding.model,
+        codeExecution: true,
+      },
+      { store: reopened, transport },
+    );
+    await collect(
+      next.start(next.promptInput("Recall"), { ...options, session: snapshot }),
+    );
     expect(requests[1]!.input).toEqual([
-      ...records.find((record) => record.kind === "turn.input")!.items,
-      ...output.items, ...next.promptInput("Recall"),
+      ...committed.inputItems,
+      ...committed.outputItems,
+      ...next.promptInput("Recall"),
     ]);
-    expect(projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records).assistantMessages[0]?.text).toBe("55");
+    expect(
+      projectGeminiTurn(resolveTurns(snapshot.records)[0]!)
+        .assistantMessages[0]?.text,
+    ).toBe("55");
   });
 
   it("accepts code steps supplied only by a terminal snapshot", async () => {
@@ -167,30 +259,61 @@ describe("Gemini native background backend", () => {
         interaction: {
           status: "completed",
           steps: [
-            { type: "code_execution_call", id: "code", arguments: { language: "python", code: "print(55)" }, signature: "synthetic-call" },
-            { type: "code_execution_result", call_id: "code", result: "55\n", signature: "synthetic-result" },
+            {
+              type: "code_execution_call",
+              id: "code",
+              arguments: { language: "python", code: "print(55)" },
+              signature: "synthetic-call",
+            },
+            {
+              type: "code_execution_result",
+              call_id: "code",
+              result: "55\n",
+              signature: "synthetic-result",
+            },
             { type: "model_output", content: [{ type: "text", text: "55" }] },
           ],
         },
       },
     ]);
-    const events = await collect(backend.start(backend.promptInput("Calculate"), {
-      ...options, session: await store.inspectSession("session"),
-    }));
-    expect(events).toContainEqual(expect.objectContaining({ kind: "tool", toolType: "code_execution_call", status: "completed" }));
-    expect(events).toContainEqual(expect.objectContaining({ kind: "tool", toolType: "code_execution_result", status: "completed" }));
+    const events = await collect(
+      backend.start(backend.promptInput("Calculate"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "tool",
+        toolType: "code_execution_call",
+        status: "completed",
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "tool",
+        toolType: "code_execution_result",
+        status: "completed",
+      }),
+    );
     expect(events.at(-1)).toMatchObject({ status: "completed" });
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({ kind: "turn.output", items: expect.any(Array) });
+    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+      kind: "turn.committed",
+      outputItems: expect.any(Array),
+    });
   });
 
-  it("accepts each provider event once even while projecting and persisting every update", async () => {
+  it("accepts each provider event once even while projecting every live update", async () => {
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     const { backend, store } = await setup();
     for await (const _event of backend.start(backend.promptInput("Question"), {
-      ...options, session: await store.inspectSession("session"),
+      ...options,
+      session: await store.inspectSession("session"),
     })) {
       const snapshot = await store.inspectSession("session");
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
+      projectGeminiTurn(
+        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+      );
     }
     expect(accept.mock.calls.map(([event]) => event)).toEqual(fixture);
   });
@@ -207,7 +330,10 @@ describe("Gemini native background backend", () => {
       .map((line) => JSON.parse(line) as JsonObject);
     const { backend, store, requests } = await setup(events);
     const first = await collect(
-      backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }),
+      backend.start(backend.promptInput("Question"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
     );
     const snapshot = await store.inspectSession("session");
     expect(snapshot.metadata.status).toBe("completed");
@@ -215,17 +341,14 @@ describe("Gemini native background backend", () => {
     expect(first.every((event) => event.responseId === undefined)).toBe(true);
     const answer = first.find((event) => event.kind === "assistant_text")!;
     expect(answer).toMatchObject({ itemId: "turn-1:step:1", delta: "OK" });
-    const projected = projectGeminiTurn(
-      resolveTurns(snapshot.records)[0]!,
-      snapshot.records,
-    );
+    const projected = projectGeminiTurn(resolveTurns(snapshot.records)[0]!);
     expect(projected.assistantMessages[0]?.id).toBe(answer.itemId);
-    expect(
-      snapshot.records
-        .filter((record) => record.kind === "response.event")
-        .every((record) => record.responseId === undefined),
-    ).toBe(true);
-    await collect(backend.start(backend.promptInput("Again"), { ...options, session: await store.inspectSession("session") }));
+    await collect(
+      backend.start(backend.promptInput("Again"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
     expect((requests[1]!.input as unknown[]).slice(1, 3)).toEqual([
       { type: "thought", signature: "synthetic-stateless-signature" },
       { type: "model_output", content: [{ type: "text", text: "OK" }] },
@@ -236,22 +359,31 @@ describe("Gemini native background backend", () => {
     const { backend, store, requests } = await setup();
     const input = backend.promptInput("Question");
     const emitted: NormalizedEvent[] = [];
-    for await (const event of backend.start(input, { ...options, session: await store.inspectSession("session") })) {
+    for await (const event of backend.start(input, {
+      ...options,
+      session: await store.inspectSession("session"),
+    })) {
       const snapshot = await store.inspectSession("session");
-      expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
-      if (event.kind === "terminal")
-        expect(snapshot.records.at(-1)?.kind).toBe("turn.output");
+      if (event.kind === "terminal") {
+        expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
+      } else {
+        expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
+      }
       emitted.push(event);
     }
     const records = await store.readJournal("session");
-    const output = records.find((record) => record.kind === "turn.output")!;
-    expect(output.items.map((step) => step.type)).toEqual([
+    const committed = records.find(
+      (record) => record.kind === "turn.committed",
+    )!;
+    expect(committed.outputItems.map((step) => step.type)).toEqual([
       "thought",
       "google_search_call",
       "google_search_result",
       "model_output",
     ]);
-    expect(output.items.slice(0, 3).map((step) => step.signature)).toEqual([
+    expect(
+      committed.outputItems.slice(0, 3).map((step) => step.signature),
+    ).toEqual([
       "synthetic-thought-signature",
       "synthetic-call-signature",
       "synthetic-result-signature",
@@ -274,10 +406,15 @@ describe("Gemini native background backend", () => {
     expect(JSON.stringify(emitted)).not.toContain(
       "synthetic-thought-signature",
     );
-    await collect(backend.start(backend.promptInput("Follow-up"), { ...options, session: await store.inspectSession("session") }));
+    await collect(
+      backend.start(backend.promptInput("Follow-up"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
     expect(requests[1]?.input).toEqual([
       ...input,
-      ...output.items,
+      ...committed.outputItems,
       ...backend.promptInput("Follow-up"),
     ]);
     expect(requests.map((request) => request.system_instruction)).toEqual([
@@ -304,7 +441,10 @@ describe("Gemini native background backend", () => {
       ...fixture.slice(14),
     ]);
     const events = await collect(
-      backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }),
+      backend.start(backend.promptInput("Question"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
     );
     expect(
       events
@@ -312,11 +452,7 @@ describe("Gemini native background backend", () => {
         .map((event) => event.delta)
         .join(""),
     ).toBe("The answer.");
-    expect(
-      (await store.readJournal("session")).filter(
-        (record) => record.kind === "response.event",
-      ),
-    ).toHaveLength(fixture.length);
+    expect(await store.readJournal("session")).toHaveLength(2);
   });
 
   it.each(["failed", "incomplete", "cancelled", "budget_exceeded"])(
@@ -328,7 +464,12 @@ describe("Gemini native background backend", () => {
         interaction: { id: "interaction-1", status: terminal },
       };
       const { backend, store } = await setup(events);
-      await collect(backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }));
+      await collect(
+        backend.start(backend.promptInput("Question"), {
+          ...options,
+          session: await store.inspectSession("session"),
+        }),
+      );
       const records = await store.readJournal("session");
       expect((await store.getMetadata("session")).status).toBe(
         terminal === "budget_exceeded" ? "incomplete" : terminal,
@@ -337,8 +478,7 @@ describe("Gemini native background backend", () => {
         backend.promptInput("Question"),
       );
       expect(
-        projectGeminiTurn(resolveTurns(records)[0]!, records)
-          .assistantMessages[0]?.text,
+        projectGeminiTurn(resolveTurns(records)[0]!).assistantMessages[0]?.text,
       ).toBe("The answer.");
     },
   );
@@ -374,22 +514,38 @@ describe("Gemini native background backend", () => {
         },
       ],
     },
-  ])("preserves the task for attach/cancel after $label", async ({ label, events }) => {
-    const { backend, store } = await setup(events as JsonObject[]);
-    await expect(
-      collect(backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") })),
-    ).rejects.toThrow(RunInterruptedError);
-    const snapshot = await store.inspectSession("session");
-    expect(snapshot.metadata.activeTurnId).toBe("turn-1");
-    expect(snapshot.metadata.responseId).toBe("interaction-1");
-    expect(snapshot.records.some((record) => record.kind === "turn.failed")).toBe(false);
-    expect(() => buildNativeHistory(snapshot.records, "turn-1")).toThrow("active");
-    if (label === "EOF") {
-      const view = projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
-      expect(view.assistantMessages[0]).toMatchObject({ text: "The answer." });
-      expect(view.assistantMessages[0]?.citations).toHaveLength(1);
-    }
-  });
+  ])(
+    "preserves the task for attach/cancel after $label",
+    async ({ label, events }) => {
+      const { backend, store } = await setup(events as JsonObject[]);
+      await expect(
+        collect(
+          backend.start(backend.promptInput("Question"), {
+            ...options,
+            session: await store.inspectSession("session"),
+          }),
+        ),
+      ).rejects.toThrow(RunInterruptedError);
+      const snapshot = await store.inspectSession("session");
+      expect(snapshot.metadata.activeTurnId).toBe("turn-1");
+      expect(snapshot.metadata.responseId).toBe("interaction-1");
+      expect(
+        snapshot.records.some((record) => record.kind === "turn.committed"),
+      ).toBe(false);
+      expect(() =>
+        buildNativeHistory(snapshot.records, "turn-1", snapshot.inflight),
+      ).toThrow("active");
+      if (label === "EOF") {
+        const view = projectGeminiTurn(
+          resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        );
+        expect(view.assistantMessages[0]).toMatchObject({
+          text: "The answer.",
+        });
+        expect(view.assistantMessages[0]?.citations).toHaveLength(1);
+      }
+    },
+  );
 
   it("can stop before any provider ID without inventing an ID or replaying partial output", async () => {
     const { store, transport } = await setup();
@@ -525,17 +681,11 @@ describe("Gemini native background backend", () => {
     };
     const { backend, store } = await setup([metadata, metadata, ...fixture]);
     const events = await collect(
-      backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }),
+      backend.start(backend.promptInput("Question"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
     );
-    const records = await store.readJournal("session");
-    const raw = records.filter((record) => record.kind === "response.event");
-    expect(raw[0]).toMatchObject({
-      event: metadata,
-      status: "queued",
-      eventIndex: 0,
-    });
-    expect(raw[0]!.responseId).toBeUndefined();
-    expect(raw).toHaveLength(fixture.length + 1);
     expect(events[0]?.eventIndex).toBe(1);
     expect(
       events.some((event) => event.sourceType === "provider.metadata"),
@@ -593,7 +743,10 @@ describe("Gemini native background backend", () => {
       final,
     ]);
     const events = await collect(
-      backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") }),
+      backend.start(backend.promptInput("Question"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
     );
     expect(
       events
@@ -606,11 +759,16 @@ describe("Gemini native background backend", () => {
     ).toMatchObject({
       citations: [{ url: "https://example.com/final", title: "Final source" }],
     });
-    const output = (await store.readJournal("session")).find(
-      (record) => record.kind === "turn.output",
+    const committed = (await store.readJournal("session")).find(
+      (record) => record.kind === "turn.committed",
     )!;
-    expect(output.items).toEqual(complete);
-    await collect(backend.start(backend.promptInput("Again"), { ...options, session: await store.inspectSession("session") }));
+    expect(committed.outputItems).toEqual(complete);
+    await collect(
+      backend.start(backend.promptInput("Again"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
     expect((requests[1]!.input as unknown[]).slice(1, 5)).toEqual(complete);
   });
 
@@ -641,12 +799,19 @@ describe("Gemini native background backend", () => {
     ];
     const { backend, store } = await setup(events as JsonObject[]);
     await expect(
-      collect(backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") })),
+      collect(
+        backend.start(backend.promptInput("Question"), {
+          ...options,
+          session: await store.inspectSession("session"),
+        }),
+      ),
     ).rejects.toThrow("terminal text disagrees");
-    expect((await store.inspectSession("session")).metadata.activeTurnId).toBe("turn-1");
     const snapshot = await store.inspectSession("session");
-    expect(projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records)
-      .assistantMessages[0]?.text).toBe("Streamed");
+    expect(snapshot.metadata.activeTurnId).toBe("turn-1");
+    expect(
+      projectGeminiTurn(resolveTurns(snapshot.records, snapshot.inflight)[0]!)
+        .assistantMessages[0]?.text,
+    ).toBe("Streamed");
   });
 
   it("does not concatenate repeated signatures or cumulative native tool arrays", () => {
@@ -742,7 +907,7 @@ describe("Gemini native background backend", () => {
     expect(assembler.output()).toEqual(output);
   });
 
-  it("preserves sanitized stream error diagnostics while excluding echoed credentials from the journal", async () => {
+  it("preserves sanitized stream error diagnostics while excluding echoed credentials from inflight state", async () => {
     const { backend, store } = await setup([
       fixture[0]!,
       {
@@ -755,18 +920,22 @@ describe("Gemini native background backend", () => {
       },
     ]);
     await expect(
-      collect(backend.start(backend.promptInput("Question"), { ...options, session: await store.inspectSession("session") })),
+      collect(
+        backend.start(backend.promptInput("Question"), {
+          ...options,
+          session: await store.inspectSession("session"),
+        }),
+      ),
     ).rejects.toThrow(RunInterruptedError);
-    const journal = await store.readJournal("session");
-    expect(JSON.stringify(journal)).not.toContain("echo-secret-key");
-    expect(journal.at(-1)).toMatchObject({
-      rejected: true,
-      event: { error: {
+    const rawInflight = await readFile(store.inflightPath("session"), "utf8");
+    expect(rawInflight).not.toContain("echo-secret-key");
+    expect(JSON.parse(rawInflight)).toMatchObject({
+      diagnostic: {
         category: "rate_limit",
         stage: "stream",
         status: 429,
         code: "RESOURCE_EXHAUSTED",
-      } },
+      },
     });
   });
 

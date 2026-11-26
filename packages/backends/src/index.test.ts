@@ -11,6 +11,7 @@ import { createBackendRegistry, type BackendFactories } from "./index.js";
 const directories: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  SessionStore.closeAll();
   await Promise.all(
     directories
       .splice(0)

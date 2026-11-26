@@ -3,14 +3,13 @@ import {
   describeToolCall,
   isJsonObject,
   splitReasoningHeadline,
-  type JournalRecord,
   type NativeItem,
   type ResolvedTurn,
   type ToolStatus,
   type TurnProcessStep,
   type TurnTextProjection,
 } from "@mas-chat/protocol";
-import { replayTurnJournal, stepText } from "./reducer.js";
+import { stepText } from "./reducer.js";
 
 type Message = TurnTextProjection["assistantMessages"][number];
 
@@ -38,12 +37,12 @@ function projectProcessSteps(
   turn: ResolvedTurn,
   entries: ReadonlyArray<readonly [number, NativeItem]>,
 ): TurnProcessStep[] {
-  const { turnId } = turn.input;
+  const { turnId } = turn;
   const turnActive = turn.status === "queued" || turn.status === "in_progress";
   const steps: TurnProcessStep[] = [];
   const openCalls = new Map<
     string,
-    { listIndex: number; callStep: NativeItem }
+    { callStep: NativeItem; listIndex: number }
   >();
 
   for (const [index, step] of entries) {
@@ -93,9 +92,7 @@ function projectProcessSteps(
       });
       const updated: TurnProcessStep = {
         kind: "tool",
-        id: paired
-          ? steps[paired.listIndex]!.id
-          : `${turnId}:step:${index}`,
+        id: paired ? steps[paired.listIndex]!.id : `${turnId}:step:${index}`,
         toolType: stepType,
         status: failed ? "failed" : "completed",
         icon: desc.icon,
@@ -150,39 +147,19 @@ function projectProcessSteps(
   return steps;
 }
 
-export function projectGeminiTurn(
-  turn: ResolvedTurn,
-  records: JournalRecord[],
-): TurnTextProjection {
-  const { turnId } = turn.input;
-  let entries: Array<readonly [number, NativeItem]>;
-  if (!turn.output || turn.output.response?.localStop === true) {
-    const { prefix, assembler, toolResults } = replayTurnJournal(turn, records);
-    const liveEntries = assembler.stepEntries();
-    const nextOffset =
-      (liveEntries.at(-1)?.[0] ?? prefix.length - 1) + 1;
-    entries = [
-      ...prefix.map((step, index) => [index, step] as const),
-      ...liveEntries,
-      ...[...toolResults.values()].map(
-        (step, idx) => [nextOffset + idx, step] as const,
-      ),
-    ];
-  } else {
-    entries = turn.output.items.map((step, index) => [index, step] as const);
-  }
-
+export function projectGeminiTurn(turn: ResolvedTurn): TurnTextProjection {
+  const entries = turn.outputItems.map((step, index) => [index, step] as const);
   const processSteps = projectProcessSteps(turn, entries);
 
   return {
-    userText: turn.input.items
+    userText: turn.inputItems
       .filter((step) => step.type === "user_input")
       .map((step) => stepText(step.content))
       .join("\n"),
     ...(processSteps.length > 0 ? { processSteps } : {}),
     assistantMessages: entries.flatMap(([index, step]) => {
       if (step.type !== "model_output") return [];
-      const message = toMessage(turnId, index, step);
+      const message = toMessage(turn.turnId, index, step);
       return message.text ? [message] : [];
     }),
   };

@@ -88,8 +88,8 @@ async function main(): Promise<void> {
     undefined,
     undefined,
     {
-      extractTurnText(turn, records, provider) {
-        const projected = projectTurn(turn, records, provider);
+      extractTurnText(turn, provider) {
+        const projected = projectTurn(turn, provider);
         const finals = projected.assistantMessages.filter(
           (msg) => msg.phase !== "commentary",
         );
@@ -111,6 +111,7 @@ async function main(): Promise<void> {
   try {
     await service.reconcileInterruptedSessions();
   } catch (error) {
+    store.close();
     await releaseLease();
     throw error;
   }
@@ -119,7 +120,7 @@ async function main(): Promise<void> {
     sessionId: string,
     selectedHeadTurnId?: string,
   ): Promise<SessionView> {
-    const { metadata, records, locallyActive } =
+    const { metadata, records, inflight, locallyActive } =
       await service.inspectSession(sessionId);
     return createSessionView(
       sessionId,
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
       selectedHeadTurnId,
       locallyActive,
       projectTurn,
+      inflight,
     );
   }
 
@@ -171,10 +173,16 @@ async function main(): Promise<void> {
       }
 
       if (request.method === "GET" && pathname === "/api/sessions") {
-        const snapshots = await service.listSessions();
-        const sessions = snapshots.map((snapshot) =>
-          summarizeSession(snapshot, projectTurn),
-        );
+        const q = url.searchParams.get("q")?.trim();
+        if (q) {
+          const hits = await service.searchSessions(q, {
+            includeArchived: url.searchParams.get("archived") === "true",
+          });
+          sendJson(response, 200, { hits });
+          return;
+        }
+        const summaries = await service.listSessions();
+        const sessions = summaries.map(summarizeSession);
         sendJson(response, 200, {
           sessions: sessions.filter((session) => !session.archived),
           archivedSessions: sessions.filter((session) => session.archived),
@@ -316,6 +324,7 @@ async function main(): Promise<void> {
   async function releaseLeaseOnce(): Promise<void> {
     if (leaseReleased) return;
     leaseReleased = true;
+    store.close();
     await releaseLease();
   }
   server.once("close", () => {

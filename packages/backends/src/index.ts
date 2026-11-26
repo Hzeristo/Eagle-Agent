@@ -1,10 +1,8 @@
 import type {
   BackendProvider,
-  JournalRecord,
   ResolvedTurn,
   RunBackend,
   SessionBinding,
-  SessionCreatedRecord,
   TurnTextProjection,
 } from "@mas-chat/protocol";
 import {
@@ -34,20 +32,20 @@ export type TitleGeneratorFn = (
 ) => Promise<string | undefined>;
 
 export interface BackendFactories {
-  openai(
-    config: OpenAIConfig & { apiKey: string },
-    dependencies: { store: OpenAIRunStore },
-  ): RunBackend;
   gemini(
     config: GeminiConfig & { apiKey: string },
     dependencies: { store: GeminiRunStore },
   ): RunBackend;
-  openaiTitle?(config: {
+  geminiTitle?(config: {
     apiKey: string;
     baseURL: string;
     model: string;
   }): TitleGeneratorFn;
-  geminiTitle?(config: {
+  openai(
+    config: OpenAIConfig & { apiKey: string },
+    dependencies: { store: OpenAIRunStore },
+  ): RunBackend;
+  openaiTitle?(config: {
     apiKey: string;
     baseURL: string;
     model: string;
@@ -146,9 +144,7 @@ const projections = { openai: projectOpenAITurn, gemini: projectGeminiTurn };
 /** Reading native history never requires credentials or an SDK client. */
 export function projectTurn(
   turn: ResolvedTurn,
-  records: JournalRecord[],
-  provider: BackendProvider = (records[0] as SessionCreatedRecord).binding
-    .provider,
+  provider: BackendProvider,
 ): TurnTextProjection {
-  return projections[provider](turn, records);
+  return projections[provider](turn);
 }

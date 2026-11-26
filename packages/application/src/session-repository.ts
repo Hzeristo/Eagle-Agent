@@ -4,6 +4,8 @@ import type {
   SessionBinding,
   SessionForkMetadata,
   SessionMetadata,
+  SessionSearchHit,
+  SessionSummary,
   SessionTitleSource,
   StoredSessionSnapshot,
 } from "@mas-chat/protocol";
@@ -27,7 +29,11 @@ export interface SessionRepository {
     error: JsonObject,
   ): Promise<SessionMetadata | undefined>;
   inspectSession(sessionId: string): Promise<StoredSessionSnapshot>;
-  listSessionSnapshots(): Promise<StoredSessionSnapshot[]>;
+  listSessionSummaries(): Promise<SessionSummary[]>;
+  searchSessions?(
+    query: string,
+    options?: { includeArchived?: boolean; limit?: number },
+  ): Promise<SessionSearchHit[]>;
   setSessionTitle(
     sessionId: string,
     title: string,

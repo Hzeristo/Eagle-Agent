@@ -8,9 +8,13 @@ import type {
   TurnLineage,
 } from "@mas-chat/protocol";
 
-export interface OpenAIEventCheckpoint {
+export interface OpenAITurnCheckpoint {
+  diagnostic?: JsonObject;
+  flush?: boolean;
   interactionIndex?: number;
+  providerState?: JsonObject;
   reducedItems?: NativeItem[];
+  responseId?: string;
   sequenceNumber?: number;
   status: RunStatus;
 }
@@ -34,8 +38,7 @@ export interface OpenAIRunStore {
     sessionId: string,
     turnId: string,
     interactionIndex: number,
-    outputOffset: number,
-    items: NativeItem[],
+    prefix: NativeItem[],
     configuration: RunConfigurationSnapshot,
   ): Promise<SessionMetadata>;
   beginTurn(
@@ -45,19 +48,21 @@ export interface OpenAIRunStore {
     configuration: RunConfigurationSnapshot,
     lineage?: TurnLineage,
   ): Promise<SessionMetadata>;
+  checkpointTurn(
+    sessionId: string,
+    turnId: string,
+    checkpoint: OpenAITurnCheckpoint,
+  ): Promise<SessionMetadata>;
   failTurnIfActive(
     sessionId: string,
     turnId: string,
     error: JsonObject,
   ): Promise<SessionMetadata | undefined>;
-  getMetadata(sessionId: string): Promise<SessionMetadata>;
-  recordEvent(
+  flushTurn(
     sessionId: string,
     turnId: string,
-    responseId: string | undefined,
-    event: JsonObject,
-    checkpoint: OpenAIEventCheckpoint,
-  ): Promise<SessionMetadata>;
+  ): Promise<SessionMetadata | undefined>;
+  getMetadata(sessionId: string): Promise<SessionMetadata>;
   recordToolResult(
     sessionId: string,
     turnId: string,

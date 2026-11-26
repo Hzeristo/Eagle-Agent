@@ -13,7 +13,7 @@ export interface NativeItem extends JsonObject {
   type?: string;
 }
 
-export const JOURNAL_SCHEMA_VERSION = 2 as const;
+export const JOURNAL_SCHEMA_VERSION = 3 as const;
 
 export type BackendProvider = "openai" | "gemini";
 export type SessionBinding =
@@ -73,6 +73,11 @@ interface JournalRecordBase {
 
 export type SessionTitleSource = "auto" | "user";
 
+export interface SessionForkMetadata extends JsonObject {
+  sourceSessionId: string;
+  sourceTurnId: string;
+}
+
 export interface SessionCreatedRecord extends JournalRecordBase {
   binding: SessionBinding;
   fork?: SessionForkMetadata;
@@ -83,11 +88,6 @@ export interface SessionTitledRecord extends JournalRecordBase {
   kind: "session.titled";
   source: SessionTitleSource;
   title: string;
-}
-
-export interface SessionForkMetadata extends JsonObject {
-  sourceSessionId: string;
-  sourceTurnId: string;
 }
 
 export type TurnForkKind = "edit" | "retry" | "transport_fallback";
@@ -102,97 +102,66 @@ export interface TurnLineage extends JsonObject {
   parentTurnId: string | null;
 }
 
-export interface TurnInputRecord extends JournalRecordBase {
+/** Canonical sealed turn record: exactly one JSONL line per finished user turn. */
+export interface TurnCommittedRecord extends JournalRecordBase {
+  aborted?: true;
   configuration: RunConfigurationSnapshot;
-  items: NativeItem[];
-  kind: "turn.input";
-  /** Omitted parents default to the latest completed turn when writing. */
-  lineage?: TurnLineage;
-  turnId: string;
-}
-
-/** A client-tool continuation within the same user turn, with its own task/cursor. */
-export interface InteractionInputRecord extends JournalRecordBase {
-  kind: "interaction.input";
-  turnId: string;
-  interactionIndex: number;
-  outputOffset: number;
-  items: NativeItem[];
-  configuration: RunConfigurationSnapshot;
-  eventIndex: number;
-}
-
-export interface ToolResultRecord extends JournalRecordBase {
-  kind: "tool.result";
-  turnId: string;
-  interactionIndex: number;
-  callId: string;
-  item: NativeItem;
-  eventIndex: number;
-}
-
-export interface ResponseEventRecord extends JournalRecordBase {
-  diagnostic?: JsonObject;
-  interactionIndex?: number;
-  reducedItems?: NativeItem[];
-  event: JsonObject;
-  kind: "response.event";
-  responseId?: string;
-  /** Provider sequence cursor (OpenAI Responses). Omitted when unsequenced or opaque-cursor provider. */
-  sequenceNumber?: number;
-  turnId: string;
-  eventIndex: number;
-  status: RunStatus;
-  providerEventId?: string;
-  rejected?: true;
-}
-
-export interface TurnOutputRecord extends JournalRecordBase {
-  items: NativeItem[];
-  kind: "turn.output";
+  error?: JsonObject;
+  inputItems: NativeItem[];
+  kind: "turn.committed";
+  lineage: TurnLineage;
+  outputItems: NativeItem[];
   response?: JsonObject;
   responseId?: string;
+  startedAt: string;
   status: TerminalStatus;
-  turnId: string;
-}
-
-export interface TurnAbortedRecord extends JournalRecordBase {
-  error: JsonObject;
-  kind: "turn.aborted";
-  turnId: string;
-}
-
-export interface TurnFailedRecord extends JournalRecordBase {
-  error: JsonObject;
-  kind: "turn.failed";
-  responseId?: string;
   turnId: string;
 }
 
 export type JournalRecord =
   | SessionCreatedRecord
   | SessionTitledRecord
-  | TurnInputRecord
-  | InteractionInputRecord
-  | ToolResultRecord
-  | ResponseEventRecord
-  | TurnOutputRecord
-  | TurnAbortedRecord
-  | TurnFailedRecord;
+  | TurnCommittedRecord;
 
-export type HistoricalJournalRecord = Exclude<
-  JournalRecord,
-  { kind: "session.created" | "session.titled" }
->;
+export type HistoricalJournalRecord = TurnCommittedRecord;
+
+export interface InflightToolResult {
+  callId: string;
+  item: NativeItem;
+}
+
+/** Ephemeral recovery checkpoint for an active turn (deleted once committed to turns.jsonl). */
+export interface InflightTurnSnapshot {
+  configuration: RunConfigurationSnapshot;
+  diagnostic?: JsonObject;
+  eventIndex: number;
+  inputItems: NativeItem[];
+  interactionIndex: number;
+  lastSequenceNumber: number;
+  lineage: TurnLineage;
+  prefix: NativeItem[];
+  providerEventId?: string;
+  providerState?: JsonObject;
+  reducedItems: NativeItem[];
+  responseId?: string;
+  schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
+  sessionId: string;
+  startedAt: string;
+  status: Exclude<RunStatus, "idle">;
+  toolResults: InflightToolResult[];
+  turnId: string;
+  updatedAt: string;
+}
 
 export interface SessionMetadata {
-  binding: SessionBinding;
-  lastEventIndex: number;
   activeTurnId?: string;
-  interactionIndex?: number;
+  binding: SessionBinding;
   createdAt: string;
   fork?: SessionForkMetadata;
+  interactionIndex?: number;
+  lastEventIndex: number;
   lastSequenceNumber: number;
+  providerEventId?: string;
   responseId?: string;
   schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
   sessionId: string;
@@ -200,6 +169,32 @@ export interface SessionMetadata {
   title?: string;
   titleSource?: SessionTitleSource;
   updatedAt: string;
+}
+
+export interface SessionSummary {
+  activeTurnId?: string;
+  archived: boolean;
+  binding: SessionBinding;
+  createdAt: string;
+  fork?: SessionForkMetadata;
+  preview?: string;
+  responseId?: string;
+  sessionId: string;
+  status: RunStatus;
+  title?: string;
+  titleSource?: SessionTitleSource;
+  updatedAt: string;
+}
+
+export interface SessionSearchHit {
+  archived: boolean;
+  assistantText: string;
+  binding: SessionBinding;
+  sessionId: string;
+  title?: string;
+  turnId: string;
+  updatedAt: string;
+  userText: string;
 }
 
 interface NormalizedEventBase {
@@ -248,9 +243,9 @@ export interface AnnotationNormalizedEvent extends NormalizedEventBase {
 }
 
 export interface CitationsNormalizedEvent extends NormalizedEventBase {
-  kind: "citations";
-  itemId: string;
   citations: SourceCitation[];
+  itemId: string;
+  kind: "citations";
 }
 
 export interface TerminalNormalizedEvent extends NormalizedEventBase {
@@ -280,8 +275,9 @@ export type NormalizedEvent =
   | ErrorNormalizedEvent
   | UnknownNormalizedEvent;
 
-/** Parsed once by storage; consumers reuse this snapshot without rereading it. */
+/** Parsed once on demand; never retained permanently in idle memory. */
 export interface RunSession {
+  inflight?: InflightTurnSnapshot;
   metadata: SessionMetadata;
   records: JournalRecord[];
 }
@@ -299,12 +295,12 @@ export class RunInterruptedError extends Error {
 }
 
 export interface BackendStartOptions {
-  session: RunSession;
   developerPrompt?: string | null;
+  fork?: TurnForkMetadata;
+  parentTurnId?: string | null;
+  session: RunSession;
   sessionFollowingInstruction?: string | null;
   signal?: AbortSignal;
-  parentTurnId?: string | null;
-  fork?: TurnForkMetadata;
 }
 
 export type BackendRunPolicy = Omit<
@@ -314,54 +310,62 @@ export type BackendRunPolicy = Omit<
 
 export type TurnProcessStep =
   | {
-      kind: "reasoning";
-      id: string;
-      title: string;
-      text: string;
       expandable: boolean;
+      id: string;
+      kind: "reasoning";
+      text: string;
+      title: string;
     }
   | {
-      kind: "tool";
-      id: string;
-      toolType: string;
-      status: ToolStatus;
-      title: string;
       detail?: string;
       errorText?: string;
       icon?: ToolIconKind;
+      id: string;
+      kind: "tool";
+      status: ToolStatus;
+      title: string;
+      toolType: string;
     };
 
 export interface TurnTextProjection {
-  userText: string;
-  processSteps?: TurnProcessStep[];
   assistantMessages: Array<{
-    id: string;
-    text: string;
-    phase: AssistantMessagePhase;
     citations?: SourceCitation[];
+    id: string;
+    phase: AssistantMessagePhase;
+    text: string;
   }>;
+  processSteps?: TurnProcessStep[];
+  userText: string;
 }
 
 /** Only native protocol implementations depend on vendor SDKs. */
 export interface RunBackend {
-  promptInput(prompt: string): NativeItem[];
-  start(
-    items: NativeItem[],
-    options: BackendStartOptions,
-  ): AsyncIterable<NormalizedEvent>;
   attach?(
     session: RunSession,
     signal?: AbortSignal,
   ): AsyncIterable<NormalizedEvent>;
   cancel(session: RunSession): Promise<NormalizedEvent>;
+  promptInput(prompt: string): NativeItem[];
+  start(
+    items: NativeItem[],
+    options: BackendStartOptions,
+  ): AsyncIterable<NormalizedEvent>;
 }
 
 export interface ResolvedTurn {
-  failure?: TurnAbortedRecord | TurnFailedRecord;
-  input: TurnInputRecord;
-  output?: TurnOutputRecord;
+  aborted?: true;
+  at: string;
+  configuration: RunConfigurationSnapshot;
+  error?: JsonObject;
+  inputItems: NativeItem[];
+  lineage: TurnLineage;
+  outputItems: NativeItem[];
   parentTurnId: string | null;
+  response?: JsonObject;
+  responseId?: string;
+  startedAt: string;
   status: RunStatus;
+  turnId: string;
 }
 
 export * from "./turns.js";

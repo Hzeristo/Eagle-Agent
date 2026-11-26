@@ -1,18 +1,13 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  buildNativeHistory,
   citationFromAnnotation,
   collectCitations,
   describeToolCall,
   isJsonObject,
-  type InteractionInputRecord,
-  type JournalRecord,
   type JsonObject,
   type JsonValue,
   type NativeItem,
   type NormalizedEvent,
-  type ResolvedTurn,
-  type ResponseEventRecord,
   type RunStatus,
   type TerminalStatus,
   type ToolDisplayDescription,
@@ -95,11 +90,6 @@ function isTerminalStatus(value: RunStatus): value is TerminalStatus {
   return TERMINAL_STATUSES.has(value);
 }
 
-/** The wire may echo input despite include_input:false. Used only after acceptance. */
-function snapshotOutput(steps: JsonObject[], inputCount: number): JsonObject[] {
-  return steps[0]?.type === "user_input" ? steps.slice(inputCount) : steps;
-}
-
 // Text deltas append text. Native tool fields and opaque signatures replace fields.
 function applyToolFields(
   target: JsonObject,
@@ -119,8 +109,6 @@ function applyToolFields(
       Array.isArray(value) &&
       !previous.every((item, index) => isDeepStrictEqual(item, value[index]))
     ) {
-      // A disjoint array may be a fragment or a replacement. Only a terminal
-      // snapshot can resolve that ambiguity without inventing native history.
       onAmbiguous();
     }
     target[key] = structuredClone(value);
@@ -130,7 +118,11 @@ function applyToolFields(
 function appendTextPart(step: JsonObject, text: string): void {
   const parts = (step.content ??= []) as JsonValue[];
   const last = parts.at(-1);
-  if (isJsonObject(last) && last.type === "text" && typeof last.text === "string") {
+  if (
+    isJsonObject(last) &&
+    last.type === "text" &&
+    typeof last.text === "string"
+  ) {
     last.text += text;
   } else {
     parts.push({ type: "text", text });
@@ -199,6 +191,104 @@ export class GeminiAssembler {
     readonly outputOffset = 0,
   ) {}
 
+  static fromCheckpoint(
+    streamId: string,
+    submittedInput: NativeItem[],
+    outputOffset: number,
+    checkpoint: JsonObject | undefined,
+  ): GeminiAssembler {
+    const assembler = new GeminiAssembler(
+      streamId,
+      submittedInput,
+      outputOffset,
+    );
+    if (!checkpoint) return assembler;
+
+    if (typeof checkpoint.responseId === "string") {
+      assembler.#responseId = checkpoint.responseId;
+    }
+    if (typeof checkpoint.status === "string") {
+      assembler.#status = checkpoint.status as RunStatus;
+    }
+    assembler.#terminal = checkpoint.terminal === true;
+    assembler.#requiresAction = checkpoint.requiresAction === true;
+    if (isJsonObject(checkpoint.usage)) {
+      assembler.#usage = structuredClone(checkpoint.usage);
+    }
+    if (isJsonObject(checkpoint.response)) {
+      assembler.#response = structuredClone(checkpoint.response);
+    }
+    if (isJsonObject(checkpoint.diagnostic)) {
+      assembler.#diagnostic = structuredClone(checkpoint.diagnostic);
+    }
+    if (Array.isArray(checkpoint.steps)) {
+      for (const entry of checkpoint.steps) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === "number" &&
+          isJsonObject(entry[1])
+        ) {
+          assembler.#steps.set(entry[0], structuredClone(entry[1]));
+        }
+      }
+    }
+    if (Array.isArray(checkpoint.stopped)) {
+      for (const index of checkpoint.stopped) {
+        if (typeof index === "number") assembler.#stopped.add(index);
+      }
+    }
+    if (Array.isArray(checkpoint.ambiguousSteps)) {
+      for (const index of checkpoint.ambiguousSteps) {
+        if (typeof index === "number") assembler.#ambiguousSteps.add(index);
+      }
+    }
+    if (Array.isArray(checkpoint.argumentFragments)) {
+      for (const entry of checkpoint.argumentFragments) {
+        if (
+          Array.isArray(entry) &&
+          typeof entry[0] === "number" &&
+          typeof entry[1] === "string"
+        ) {
+          assembler.#argumentFragments.set(entry[0], entry[1]);
+        }
+      }
+    }
+    if (Array.isArray(checkpoint.seenEventIds)) {
+      for (const eventId of checkpoint.seenEventIds) {
+        if (typeof eventId === "string") assembler.#seenEventIds.add(eventId);
+      }
+    }
+    return assembler;
+  }
+
+  toCheckpoint(): JsonObject {
+    return {
+      status: this.#status,
+      terminal: this.#terminal,
+      requiresAction: this.#requiresAction,
+      steps: [...this.#steps.entries()].map(([index, step]) => [
+        index,
+        structuredClone(step),
+      ]),
+      stopped: [...this.#stopped],
+      ambiguousSteps: [...this.#ambiguousSteps],
+      argumentFragments: [...this.#argumentFragments.entries()],
+      seenEventIds: [...this.#seenEventIds],
+      ...(this.#responseId === undefined
+        ? {}
+        : { responseId: this.#responseId }),
+      ...(this.#usage === undefined
+        ? {}
+        : { usage: structuredClone(this.#usage) }),
+      ...(this.#response === undefined
+        ? {}
+        : { response: structuredClone(this.#response) }),
+      ...(this.#diagnostic === undefined
+        ? {}
+        : { diagnostic: structuredClone(this.#diagnostic) }),
+    };
+  }
+
   get responseId(): string | undefined {
     return this.#responseId;
   }
@@ -241,102 +331,6 @@ export class GeminiAssembler {
       ...this.#response,
       localTermination: "tool_round_limit",
     };
-  }
-
-  /** Apply a trusted journal event directly without re-running stream validation. */
-  applyAcceptedRecord(
-    record: ResponseEventRecord,
-    resolveInputCount: () => number = () => this.submittedInput.length,
-  ): void {
-    const { event } = record;
-    if (record.providerEventId) this.#seenEventIds.add(record.providerEventId);
-    this.#responseId = record.responseId ?? this.#responseId;
-    this.#status = record.status;
-    this.#diagnostic = record.diagnostic ?? this.#diagnostic;
-    const interaction = isJsonObject(event.interaction)
-      ? event.interaction
-      : undefined;
-    if (interaction) this.#response = interaction;
-    this.#usage =
-      (isJsonObject(interaction?.usage) ? interaction.usage : undefined) ??
-      (isJsonObject(event.usage) ? event.usage : undefined) ??
-      this.#usage;
-
-    const index = event.index as number;
-    if (event.event_type === "step.start") {
-      this.#steps.set(index, structuredClone(event.step as JsonObject));
-    } else if (event.event_type === "step.stop") {
-      this.#stopped.add(index);
-    } else if (event.event_type === "step.delta") {
-      const step = this.#steps.get(index);
-      if (step) this.#applyTrustedDelta(step, index, event.delta as JsonObject);
-    } else if (
-      event.event_type === "interaction.completed" ||
-      interaction?.status === "requires_action" ||
-      event.status === "requires_action"
-    ) {
-      if (!record.reducedItems && Array.isArray(interaction?.steps)) {
-        const rawSteps = interaction.steps as JsonObject[];
-        const output =
-          rawSteps[0]?.type === "user_input"
-            ? snapshotOutput(rawSteps, resolveInputCount())
-            : rawSteps;
-        this.#replaceSnapshotSteps(output);
-      }
-      this.#requiresAction =
-        interaction?.status === "requires_action" ||
-        event.status === "requires_action";
-      this.#terminal = !this.#requiresAction;
-    }
-
-    if (record.reducedItems) {
-      this.#steps.clear();
-      record.reducedItems.forEach((step, idx) =>
-        this.#steps.set(idx, structuredClone(step)),
-      );
-    }
-  }
-
-  #applyTrustedDelta(step: JsonObject, index: number, delta: JsonObject): void {
-    switch (delta.type) {
-      case "text":
-        appendTextPart(step, delta.text as string);
-        return;
-      case "thought_summary":
-        appendThoughtSummary(step, delta.content as JsonObject);
-        return;
-      case "thought_signature":
-        step.signature = delta.signature!;
-        return;
-      case "arguments_delta":
-        this.#argumentFragments.set(
-          index,
-          (this.#argumentFragments.get(index) ?? "") +
-            String(delta.arguments ?? ""),
-        );
-        return;
-      case "text_annotation_delta":
-        appendStepAnnotations(step, delta.annotations as JsonValue[]);
-        return;
-      default:
-        applyToolFields(step, delta, () => this.#ambiguousSteps.add(index));
-    }
-  }
-
-  #replaceSnapshotSteps(outputSteps: JsonObject[]): void {
-    const previous = new Map(this.#steps);
-    this.#steps.clear();
-    this.#stopped.clear();
-    this.#ambiguousSteps.clear();
-    outputSteps.forEach((step, index) => {
-      this.#steps.set(index, { ...previous.get(index), ...structuredClone(step) });
-      this.#stopped.add(index);
-    });
-    if (this.#status !== "completed") {
-      for (const [index, step] of previous) {
-        if (!this.#steps.has(index)) this.#steps.set(index, step);
-      }
-    }
   }
 
   accept(
@@ -508,8 +502,6 @@ export class GeminiAssembler {
       ) {
         throw new GeminiProtocolError("Incomplete Gemini terminal function call");
       }
-      // Omitted optional fields do not revoke state already received,
-      // especially opaque signatures. Explicit terminal fields win.
       return {
         ...structuredClone(this.#steps.get(index) ?? {}),
         ...structuredClone(step),
@@ -518,9 +510,6 @@ export class GeminiAssembler {
 
     for (const [index, streamed] of this.#steps) {
       let native = complete[index];
-      // Failed/cancelled tasks may return no output, or only a truncated
-      // snapshot. Keep already accepted partial steps for display; they
-      // are never used as successful next-turn history.
       if (!native && status !== "completed") {
         native = structuredClone(streamed);
         complete[index] = native;
@@ -565,8 +554,6 @@ export class GeminiAssembler {
       }
     }
 
-    // The terminal native snapshot is authoritative, including segmentation,
-    // signatures, annotations and fields not included in streamed deltas.
     this.#steps.clear();
     this.#stopped.clear();
     this.#ambiguousSteps.clear();
@@ -829,68 +816,4 @@ export class GeminiAssembler {
       ...(desc.errorText ? { errorText: desc.errorText } : {}),
     };
   }
-}
-
-export interface ReplayedGeminiTurn {
-  assembler: GeminiAssembler;
-  continuation: InteractionInputRecord | undefined;
-  cursor: string | undefined;
-  prefix: NativeItem[];
-  toolResults: Map<string, NativeItem>;
-}
-
-/** Single-pass trusted replay of a turn's journal records without stream validation. */
-export function replayTurnJournal(
-  turn: ResolvedTurn,
-  records: JournalRecord[],
-  submittedInput?: NativeItem[],
-): ReplayedGeminiTurn {
-  const { turnId } = turn.input;
-  let continuation: InteractionInputRecord | undefined;
-  let start = 0;
-  for (let i = records.length - 1; i >= 0; i -= 1) {
-    const record = records[i]!;
-    if (record.kind === "interaction.input" && record.turnId === turnId) {
-      continuation = record;
-      start = i + 1;
-      break;
-    }
-  }
-
-  const interactionIndex = continuation ? continuation.interactionIndex : 0;
-  const outputOffset = continuation ? continuation.outputOffset : 0;
-  const prefix = continuation
-    ? continuation.items.slice(continuation.items.length - outputOffset)
-    : [];
-  const input = continuation ? continuation.items : (submittedInput ?? []);
-  let cachedInputCount =
-    continuation || submittedInput ? input.length : undefined;
-  const resolveInputCount = () =>
-    (cachedInputCount ??=
-      buildNativeHistory(records, turn.parentTurnId).length +
-      turn.input.items.length);
-
-  const assembler = new GeminiAssembler(turnId, input, outputOffset);
-  const toolResults = new Map<string, NativeItem>();
-  let cursor: string | undefined;
-
-  for (let i = start; i < records.length; i += 1) {
-    const record = records[i]!;
-    if (
-      record.kind === "tool.result" &&
-      record.turnId === turnId &&
-      record.interactionIndex === interactionIndex
-    ) {
-      toolResults.set(record.callId, record.item);
-    } else if (
-      record.kind === "response.event" &&
-      record.turnId === turnId &&
-      !record.rejected
-    ) {
-      if (record.providerEventId !== undefined) cursor = record.providerEventId;
-      assembler.applyAcceptedRecord(record, resolveInputCount);
-    }
-  }
-
-  return { assembler, continuation, cursor, prefix, toolResults };
 }

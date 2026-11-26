@@ -3,7 +3,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildNativeHistory, resolveTurns, RunInterruptedError, type JsonObject, type NormalizedEvent, type NativeItem } from "@mas-chat/protocol";
+import {
+  buildNativeHistory,
+  resolveTurns,
+  RunInterruptedError,
+  type JsonObject,
+  type NativeItem,
+  type NormalizedEvent,
+} from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { GeminiBackend, projectGeminiTurn } from "./backend.js";
 import { GeminiAssembler } from "./reducer.js";
@@ -13,38 +20,135 @@ import { buildGeminiRequest } from "./request.js";
 import { createGeminiBackend } from "./factory.js";
 
 const roots: string[] = [];
-afterEach(async () => { vi.restoreAllMocks(); await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))); });
-const binding = { provider: "gemini", api: "interactions", model: "gemini-4-argon" } as const;
-const stream = async function* (events: JsonObject[]) { yield* structuredClone(events); };
-const collect = async (events: AsyncIterable<NormalizedEvent>) => { const output: NormalizedEvent[] = []; for await (const event of events) output.push(event); return output; };
-function callEvents(id: string, name = "read_web", arguments_: JsonObject = { urls: ["https://example.com/"] }): JsonObject[] {
+afterEach(async () => {
+  vi.restoreAllMocks();
+  SessionStore.closeAll();
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
+  );
+});
+const binding = {
+  provider: "gemini",
+  api: "interactions",
+  model: "gemini-4-argon",
+} as const;
+const stream = async function* (events: JsonObject[]) {
+  yield* structuredClone(events);
+};
+const collect = async (events: AsyncIterable<NormalizedEvent>) => {
+  const output: NormalizedEvent[] = [];
+  for await (const event of events) output.push(event);
+  return output;
+};
+function callEvents(
+  id: string,
+  name = "read_web",
+  arguments_: JsonObject = { urls: ["https://example.com/"] },
+): JsonObject[] {
   return [
-    { event_type: "interaction.created", event_id: "created", interaction: { id, status: "in_progress" } },
-    { event_type: "step.start", event_id: "start", index: 0, step: { type: "function_call", id: "call-1", name, signature: `signature-${id}` } },
-    { event_type: "step.delta", event_id: "args-1", index: 0, delta: { type: "arguments_delta", arguments: JSON.stringify(arguments_).slice(0, 8) } },
-    { event_type: "step.delta", event_id: "args-2", index: 0, delta: { type: "arguments_delta", arguments: JSON.stringify(arguments_).slice(8) } },
+    {
+      event_type: "interaction.created",
+      event_id: "created",
+      interaction: { id, status: "in_progress" },
+    },
+    {
+      event_type: "step.start",
+      event_id: "start",
+      index: 0,
+      step: { type: "function_call", id: "call-1", name, signature: `signature-${id}` },
+    },
+    {
+      event_type: "step.delta",
+      event_id: "args-1",
+      index: 0,
+      delta: {
+        type: "arguments_delta",
+        arguments: JSON.stringify(arguments_).slice(0, 8),
+      },
+    },
+    {
+      event_type: "step.delta",
+      event_id: "args-2",
+      index: 0,
+      delta: {
+        type: "arguments_delta",
+        arguments: JSON.stringify(arguments_).slice(8),
+      },
+    },
     { event_type: "step.stop", event_id: "stop", index: 0 },
-    { event_type: "interaction.completed", event_id: "boundary", interaction: { id, status: "requires_action" } },
+    {
+      event_type: "interaction.completed",
+      event_id: "boundary",
+      interaction: { id, status: "requires_action" },
+    },
   ];
 }
-const finalStep: NativeItem = { type: "model_output", content: [{ type: "text", text: "Read row 797." }], signature: "answer-signature" };
-function finalEvents(id: string): JsonObject[] { return [
-  { event_type: "interaction.created", event_id: "created", interaction: { id, status: "in_progress" } },
-  { event_type: "step.start", event_id: "start", index: 0, step: { type: "model_output" } },
-  { event_type: "step.delta", event_id: "text", index: 0, delta: { type: "text", text: "Read row 797." } },
-  { event_type: "step.stop", event_id: "stop", index: 0 },
-  { event_type: "interaction.completed", event_id: "boundary", interaction: { id, status: "completed", steps: [finalStep] } },
-]; }
-async function setup(sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")], maxToolRounds = 10) {
-  const root = await mkdtemp(path.join(tmpdir(), "chatter-local-tools-")); roots.push(root);
-  const store = new SessionStore(root); await store.createSession("session", binding);
+const finalStep: NativeItem = {
+  type: "model_output",
+  content: [{ type: "text", text: "Read row 797." }],
+  signature: "answer-signature",
+};
+function finalEvents(id: string): JsonObject[] {
+  return [
+    {
+      event_type: "interaction.created",
+      event_id: "created",
+      interaction: { id, status: "in_progress" },
+    },
+    {
+      event_type: "step.start",
+      event_id: "start",
+      index: 0,
+      step: { type: "model_output" },
+    },
+    {
+      event_type: "step.delta",
+      event_id: "text",
+      index: 0,
+      delta: { type: "text", text: "Read row 797." },
+    },
+    { event_type: "step.stop", event_id: "stop", index: 0 },
+    {
+      event_type: "interaction.completed",
+      event_id: "boundary",
+      interaction: { id, status: "completed", steps: [finalStep] },
+    },
+  ];
+}
+async function setup(
+  sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")],
+  maxToolRounds = 10,
+) {
+  const root = await mkdtemp(path.join(tmpdir(), "chatter-local-tools-"));
+  roots.push(root);
+  const store = new SessionStore(root);
+  await store.createSession("session", binding);
   let index = 0;
-  const create = vi.fn(async (_request: ReturnType<typeof buildGeminiRequest>) => stream(sequence[index++]!));
-  const transport: GeminiTransport = { create, retrieve: vi.fn(async (): Promise<JsonObject> => { throw Object.assign(new Error("offline"), { status: 403 }); }),
-    resume: vi.fn(async () => stream([])), cancel: vi.fn(async () => ({ id: `task-${index - 1}`, status: "cancelled" })) };
-  const execute = vi.fn(async (): Promise<JsonObject> => ({ ok: true, document: { document_id: "d".repeat(64), numbered_row_count: 797 } }));
+  const create = vi.fn(async (_request: ReturnType<typeof buildGeminiRequest>) =>
+    stream(sequence[index++]!),
+  );
+  const transport: GeminiTransport = {
+    create,
+    retrieve: vi.fn(async (): Promise<JsonObject> => {
+      throw Object.assign(new Error("offline"), { status: 403 });
+    }),
+    resume: vi.fn(async () => stream([])),
+    cancel: vi.fn(async () => ({ id: `task-${index - 1}`, status: "cancelled" })),
+  };
+  const execute = vi.fn(
+    async (): Promise<JsonObject> => ({
+      ok: true,
+      document: { document_id: "d".repeat(64), numbered_row_count: 797 },
+    }),
+  );
   const tools: LocalWebTools = { execute };
-  const backend = new GeminiBackend(store, transport, () => "turn", { localWebToolsEnabled: true, maxToolRounds, model: binding.model }, tools);
+  const backend = new GeminiBackend(
+    store,
+    transport,
+    () => "turn",
+    { localWebToolsEnabled: true, maxToolRounds, model: binding.model },
+    tools,
+  );
   return { store, backend, transport, create, execute, tools };
 }
 
@@ -57,49 +161,106 @@ describe("Gemini local tool continuations", () => {
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
       requests.push(JSON.parse(Buffer.concat(chunks).toString()));
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      const events = requests.length === 1 ? callEvents("sdk-task-0") : finalEvents("sdk-task-1");
-      response.end(events.map((event) => `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+      const events =
+        requests.length === 1
+          ? callEvents("sdk-task-0")
+          : finalEvents("sdk-task-1");
+      response.end(
+        events
+          .map(
+            (event) =>
+              `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`,
+          )
+          .join(""),
+      );
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
-      const backend = createGeminiBackend({ apiKey: "fixture-key", baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
-        model: binding.model, localWebTools: { directory: path.join(store.rootDirectory, "documents") } }, { store, webTools: tools });
-      await collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }));
+      const backend = createGeminiBackend(
+        {
+          apiKey: "fixture-key",
+          baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+          model: binding.model,
+          localWebTools: { directory: path.join(store.rootDirectory, "documents") },
+        },
+        { store, webTools: tools },
+      );
+      await collect(
+        backend.start(backend.promptInput("Read"), {
+          session: await store.inspectSession("session"),
+        }),
+      );
       expect(requests).toHaveLength(2);
-      expect(requests[0]!.generation_config).not.toHaveProperty("max_output_tokens");
-      expect(requests[0]!.tools).toContainEqual(expect.objectContaining({ type: "function", name: "read_web" }));
-      expect(requests[0]!.tools).toContainEqual(expect.objectContaining({ type: "function", name: "baka_tsuki" }));
-      expect(requests[1]!.input).toContainEqual(expect.objectContaining({ type: "function_result", call_id: "call-1" }));
+      expect(requests[0]!.generation_config).not.toHaveProperty(
+        "max_output_tokens",
+      );
+      expect(requests[0]!.tools).toContainEqual(
+        expect.objectContaining({ type: "function", name: "read_web" }),
+      );
+      expect(requests[0]!.tools).toContainEqual(
+        expect.objectContaining({ type: "function", name: "baka_tsuki" }),
+      );
+      expect(requests[1]!.input).toContainEqual(
+        expect.objectContaining({ type: "function_result", call_id: "call-1" }),
+      );
       expect(requests[1]).not.toHaveProperty("previous_interaction_id");
       expect(execute).toHaveBeenCalledTimes(1);
       expect((await store.getMetadata("session")).status).toBe("completed");
-    } finally { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); }
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it("cancels between the durable tool result and continuation without launching another request", async () => {
     const { store, backend, create } = await setup();
-    const iterator = backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") });
-    while (true) { const next = await iterator.next(); if (next.value?.sourceType === "local.tool.result") break; }
-    expect(await backend.cancel(await store.inspectSession("session"))).toMatchObject({ status: "cancelled" });
+    const iterator = backend.start(backend.promptInput("Read"), {
+      session: await store.inspectSession("session"),
+    });
+    while (true) {
+      const next = await iterator.next();
+      if (next.value?.sourceType === "local.tool.result") break;
+    }
+    expect(await backend.cancel(await store.inspectSession("session"))).toMatchObject(
+      { status: "cancelled" },
+    );
     expect(await iterator.next()).toMatchObject({ done: true });
     expect(create).toHaveBeenCalledTimes(1);
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({ kind: "turn.output", status: "cancelled", items: [
-      { type: "function_call" }, { type: "function_result" },
-    ] });
+    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+      kind: "turn.committed",
+      status: "cancelled",
+      outputItems: [{ type: "function_call" }, { type: "function_result" }],
+    });
   });
 
   it("does not let a stale cancellation overwrite a newer interaction in the same turn", async () => {
     const { store, backend, transport, create } = await setup();
-    const iterator = backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") });
-    while (true) { const next = await iterator.next(); if (next.value?.sourceType === "local.tool.result") break; }
+    const iterator = backend.start(backend.promptInput("Read"), {
+      session: await store.inspectSession("session"),
+    });
+    while (true) {
+      const next = await iterator.next();
+      if (next.value?.sourceType === "local.tool.result") break;
+    }
     let resolveCancel!: (value: JsonObject) => void;
-    vi.mocked(transport.cancel).mockImplementation(() => new Promise((resolve) => { resolveCancel = resolve; }));
+    vi.mocked(transport.cancel).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveCancel = resolve;
+        }),
+    );
     const cancel = backend.cancel(await store.inspectSession("session"));
-    await iterator.next(); // Continuation creates task-1 while cancellation of task-0 waits.
+    await iterator.next();
     resolveCancel({ id: "task-0", status: "cancelled" });
     await expect(cancel).rejects.toBeInstanceOf(RunInterruptedError);
-    expect(await store.getMetadata("session")).toMatchObject({ activeTurnId: "turn", interactionIndex: 1, responseId: "task-1" });
-    while (!(await iterator.next()).done) { /* Finish the authoritative current interaction. */ }
+    expect(await store.getMetadata("session")).toMatchObject({
+      activeTurnId: "turn",
+      interactionIndex: 1,
+      responseId: "task-1",
+    });
+    while (!(await iterator.next()).done) {
+      /* Finish the authoritative current interaction. */
+    }
     expect((await store.getMetadata("session")).status).toBe("completed");
     expect(create).toHaveBeenCalledTimes(2);
   });
@@ -109,93 +270,217 @@ describe("Gemini local tool continuations", () => {
       ...Array.from({ length: 11 }, (_, i) => callEvents(`task-${i}`)),
       finalEvents("task-11"),
     ]);
-    const events = await collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }));
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
-    expect(events.filter((event) => event.kind === "assistant_text").map((event) => event.delta).join("")).toBe("Read row 797.");
+    const events = await collect(
+      backend.start(backend.promptInput("Read"), {
+        session: await store.inspectSession("session"),
+      }),
+    );
+    expect(events.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    expect(
+      events
+        .filter((event) => event.kind === "assistant_text")
+        .map((event) => event.delta)
+        .join(""),
+    ).toBe("Read row 797.");
     expect(create).toHaveBeenCalledTimes(12);
     expect(execute).toHaveBeenCalledTimes(10);
-    expect(create.mock.calls[11]![0].input).toContainEqual(expect.objectContaining({
-      type: "function_result",
-      is_error: true,
-      result: expect.objectContaining({ ok: false, error: expect.objectContaining({ code: "tool_budget_exceeded" }) }),
-    }));
+    expect(create.mock.calls[11]![0].input).toContainEqual(
+      expect.objectContaining({
+        type: "function_result",
+        is_error: true,
+        result: expect.objectContaining({
+          ok: false,
+          error: expect.objectContaining({ code: "tool_budget_exceeded" }),
+        }),
+      }),
+    );
     expect((await store.getMetadata("session")).status).toBe("completed");
   });
 
   it("terminates with local incomplete if the model keeps calling tools after budget exhaustion", async () => {
-    const { store, backend, create, execute } = await setup(Array.from({ length: 12 }, (_, i) => callEvents(`task-${i}`)));
-    const events = await collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }));
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "incomplete", sourceType: "local.tool_round_limit" });
-    expect(create).toHaveBeenCalledTimes(12); expect(execute).toHaveBeenCalledTimes(10);
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({ status: "incomplete", response: { status: "requires_action", localTermination: "tool_round_limit" } });
+    const { store, backend, create, execute } = await setup(
+      Array.from({ length: 12 }, (_, i) => callEvents(`task-${i}`)),
+    );
+    const events = await collect(
+      backend.start(backend.promptInput("Read"), {
+        session: await store.inspectSession("session"),
+      }),
+    );
+    expect(events.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "incomplete",
+      sourceType: "local.tool_round_limit",
+    });
+    expect(create).toHaveBeenCalledTimes(12);
+    expect(execute).toHaveBeenCalledTimes(10);
+    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+      kind: "turn.committed",
+      status: "incomplete",
+      response: { status: "requires_action", localTermination: "tool_round_limit" },
+    });
   });
-  it("runs multiple interactions in one turn, preserves native signatures/results, and commits before completion", async () => {
-    const { store, backend, create, execute } = await setup([callEvents("task-0"), callEvents("task-1", "baka_tsuki", { action: "read", pages: ["White Album 2/Script/3908"], start_line: 797 }), finalEvents("task-2")]);
+
+  it("runs multiple interactions in one turn, preserves native signatures/results, and seals 1 turn.committed record", async () => {
+    const { store, backend, create, execute } = await setup([
+      callEvents("task-0"),
+      callEvents("task-1", "baka_tsuki", {
+        action: "read",
+        pages: ["White Album 2/Script/3908"],
+        start_line: 797,
+      }),
+      finalEvents("task-2"),
+    ]);
     const output: NormalizedEvent[] = [];
-    for await (const event of backend.start(backend.promptInput("Read the complete page"), { session: await store.inspectSession("session") })) {
-      if (event.kind === "terminal") expect((await store.readJournal("session")).at(-1)?.kind).toBe("turn.output");
+    for await (const event of backend.start(
+      backend.promptInput("Read the complete page"),
+      { session: await store.inspectSession("session") },
+    )) {
+      if (event.kind === "terminal") {
+        expect((await store.readJournal("session")).at(-1)?.kind).toBe(
+          "turn.committed",
+        );
+      }
       output.push(event);
     }
     expect(create).toHaveBeenCalledTimes(3);
     expect(execute).toHaveBeenCalledTimes(2);
     expect(output.filter((event) => event.kind === "terminal")).toHaveLength(1);
-    expect(output.filter((event) => event.kind === "assistant_text").map((event) => event.delta).join("")).toBe("Read row 797.");
+    expect(
+      output
+        .filter((event) => event.kind === "assistant_text")
+        .map((event) => event.delta)
+        .join(""),
+    ).toBe("Read row 797.");
     const records = await store.readJournal("session");
-    expect(records.filter((record) => record.kind === "turn.input")).toHaveLength(1);
-    expect(records.filter((record) => record.kind === "interaction.input")).toHaveLength(2);
-    expect(records.filter((record) => record.kind === "tool.result")).toHaveLength(2);
-    const final = records.find((record) => record.kind === "turn.output")!;
-    expect(final).toMatchObject({ status: "completed", items: [
-      { type: "function_call", signature: "signature-task-0" }, { type: "function_result", call_id: "call-1" },
-      { type: "function_call", signature: "signature-task-1" }, { type: "function_result", call_id: "call-1" }, finalStep,
-    ] });
-    expect(create.mock.calls[2]![0].input).toEqual([...backend.promptInput("Read the complete page"), ...final.items.slice(0, 4)]);
+    expect(records).toHaveLength(2); // session.created + 1 turn.committed!
+    const final = records.find((record) => record.kind === "turn.committed")!;
+    expect(final).toMatchObject({
+      status: "completed",
+      outputItems: [
+        { type: "function_call", signature: "signature-task-0" },
+        { type: "function_result", call_id: "call-1" },
+        { type: "function_call", signature: "signature-task-1" },
+        { type: "function_result", call_id: "call-1" },
+        finalStep,
+      ],
+    });
+    expect(create.mock.calls[2]![0].input).toEqual([
+      ...backend.promptInput("Read the complete page"),
+      ...final.outputItems.slice(0, 4),
+    ]);
+    store.close();
     const reopened = new SessionStore(store.rootDirectory);
     const snapshot = await reopened.inspectSession("session");
-    expect(buildNativeHistory(snapshot.records)).toEqual([...backend.promptInput("Read the complete page"), ...final.items]);
-    expect(projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records).assistantMessages[0]).toMatchObject({ id: "turn:step:4", text: "Read row 797." });
+    expect(buildNativeHistory(snapshot.records)).toEqual([
+      ...backend.promptInput("Read the complete page"),
+      ...final.outputItems,
+    ]);
+    expect(
+      projectGeminiTurn(resolveTurns(snapshot.records)[0]!)
+        .assistantMessages[0],
+    ).toMatchObject({ id: "turn:step:4", text: "Read row 797." });
   });
 
-  it("recovers a persisted tool result without executing it or validating prior stream events again", async () => {
+  it("recovers a persisted tool result from inflight.json without executing it or validating prior stream events again", async () => {
     const { store, backend, transport, create, execute, tools } = await setup();
-    const iterator = backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") });
-    while (true) { const next = await iterator.next(); if (next.value?.sourceType === "local.tool.result") break; }
+    const iterator = backend.start(backend.promptInput("Read"), {
+      session: await store.inspectSession("session"),
+    });
+    while (true) {
+      const next = await iterator.next();
+      if (next.value?.sourceType === "local.tool.result") break;
+    }
     await iterator.return(undefined);
-    expect((await store.readJournal("session")).at(-1)?.kind).toBe("tool.result");
+    expect((await store.inspectSession("session")).inflight?.toolResults).toHaveLength(
+      1,
+    );
+    store.close();
+
     const reopened = new SessionStore(store.rootDirectory);
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    const restored = new GeminiBackend(reopened, transport, undefined, { localWebToolsEnabled: true, model: binding.model }, tools);
+    const restored = new GeminiBackend(
+      reopened,
+      transport,
+      undefined,
+      { localWebToolsEnabled: true, model: binding.model },
+      tools,
+    );
     await collect(restored.attach(await reopened.inspectSession("session")));
     expect(execute).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(2);
-    expect(accept.mock.calls.map(([event]) => event)).toEqual(finalEvents("task-1"));
+    expect(accept.mock.calls.map(([event]) => event)).toEqual(
+      finalEvents("task-1"),
+    );
     expect((await reopened.getMetadata("session")).status).toBe("completed");
   });
 
   it("keeps cursors and duplicate IDs scoped to the current interaction after disconnect", async () => {
     const final = finalEvents("task-1");
-    const { store, backend, transport, execute, create, tools } = await setup([callEvents("task-0"), final.slice(0, 3)]);
-    await expect(collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }))).rejects.toBeInstanceOf(RunInterruptedError);
+    const { store, backend, transport, execute, create, tools } = await setup([
+      callEvents("task-0"),
+      final.slice(0, 3),
+    ]);
+    await expect(
+      collect(
+        backend.start(backend.promptInput("Read"), {
+          session: await store.inspectSession("session"),
+        }),
+      ),
+    ).rejects.toBeInstanceOf(RunInterruptedError);
+    store.close();
+
     const reopened = new SessionStore(store.rootDirectory);
-    vi.mocked(transport.retrieve).mockResolvedValue({ id: "task-1", status: "in_progress" });
-    vi.mocked(transport.resume).mockImplementation(async () => stream(final.slice(2)));
-    const restored = new GeminiBackend(reopened, transport, undefined, { localWebToolsEnabled: true, model: binding.model }, tools);
+    vi.mocked(transport.retrieve).mockResolvedValue({
+      id: "task-1",
+      status: "in_progress",
+    });
+    vi.mocked(transport.resume).mockImplementation(async () =>
+      stream(final.slice(2)),
+    );
+    const restored = new GeminiBackend(
+      reopened,
+      transport,
+      undefined,
+      { localWebToolsEnabled: true, model: binding.model },
+      tools,
+    );
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    const events = await collect(restored.attach(await reopened.inspectSession("session")));
+    const events = await collect(
+      restored.attach(await reopened.inspectSession("session")),
+    );
     expect(transport.resume).toHaveBeenCalledWith("task-1", "text", undefined);
     expect(events.some((event) => event.kind === "assistant_text")).toBe(false);
-    expect(execute).toHaveBeenCalledTimes(1); expect(create).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(2);
     expect(accept.mock.calls.map(([event]) => event)).toEqual(final.slice(2));
-    expect((await reopened.readJournal("session")).at(-1)).toMatchObject({ kind: "turn.output", status: "completed", items: [
-      { type: "function_call" }, { type: "function_result" }, finalStep,
-    ] });
+    expect((await reopened.readJournal("session")).at(-1)).toMatchObject({
+      kind: "turn.committed",
+      status: "completed",
+      outputItems: [
+        { type: "function_call" },
+        { type: "function_result" },
+        finalStep,
+      ],
+    });
   });
 
   it("returns tool failures to the model as native errors and can still finish the answer", async () => {
     const { store, backend, execute, create } = await setup();
-    execute.mockResolvedValue({ ok: false, error: { code: "http_error", message: "Page returned HTTP 403" } });
-    await collect(backend.start(backend.promptInput("Read"), { session: await store.inspectSession("session") }));
-    expect(create.mock.calls[1]![0].input).toContainEqual(expect.objectContaining({ type: "function_result", is_error: true }));
+    execute.mockResolvedValue({
+      ok: false,
+      error: { code: "http_error", message: "Page returned HTTP 403" },
+    });
+    await collect(
+      backend.start(backend.promptInput("Read"), {
+        session: await store.inspectSession("session"),
+      }),
+    );
+    expect(create.mock.calls[1]![0].input).toContainEqual(
+      expect.objectContaining({ type: "function_result", is_error: true }),
+    );
     expect((await store.getMetadata("session")).status).toBe("completed");
   });
 
@@ -214,7 +499,10 @@ describe("Gemini local tool continuations", () => {
         session: await store.inspectSession("session"),
       }),
     );
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
+    expect(events.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
     expect(execute).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(3);
     expect((await store.getMetadata("session")).status).toBe("completed");
@@ -222,14 +510,50 @@ describe("Gemini local tool continuations", () => {
 
   it("marks the turn failed cleanly without wedging the session when continuation retries are exhausted", async () => {
     const firstRound: JsonObject[] = [
-      { event_type: "interaction.created", event_id: "created", interaction: { id: "task-0", status: "in_progress" } },
-      { event_type: "step.start", event_id: "pre-start", index: 0, step: { type: "model_output" } },
-      { event_type: "step.delta", event_id: "pre-text", index: 0, delta: { type: "text", text: "Checking page..." } },
+      {
+        event_type: "interaction.created",
+        event_id: "created",
+        interaction: { id: "task-0", status: "in_progress" },
+      },
+      {
+        event_type: "step.start",
+        event_id: "pre-start",
+        index: 0,
+        step: { type: "model_output" },
+      },
+      {
+        event_type: "step.delta",
+        event_id: "pre-text",
+        index: 0,
+        delta: { type: "text", text: "Checking page..." },
+      },
       { event_type: "step.stop", event_id: "pre-stop", index: 0 },
-      { event_type: "step.start", event_id: "start", index: 1, step: { type: "function_call", id: "call-1", name: "read_web", signature: "sig-0" } },
-      { event_type: "step.delta", event_id: "args", index: 1, delta: { type: "arguments_delta", arguments: JSON.stringify({ urls: ["https://example.com/"] }) } },
+      {
+        event_type: "step.start",
+        event_id: "start",
+        index: 1,
+        step: {
+          type: "function_call",
+          id: "call-1",
+          name: "read_web",
+          signature: "sig-0",
+        },
+      },
+      {
+        event_type: "step.delta",
+        event_id: "args",
+        index: 1,
+        delta: {
+          type: "arguments_delta",
+          arguments: JSON.stringify({ urls: ["https://example.com/"] }),
+        },
+      },
       { event_type: "step.stop", event_id: "stop", index: 1 },
-      { event_type: "interaction.completed", event_id: "boundary", interaction: { id: "task-0", status: "requires_action" } },
+      {
+        event_type: "interaction.completed",
+        event_id: "boundary",
+        interaction: { id: "task-0", status: "requires_action" },
+      },
     ];
     const { store, backend, create, execute } = await setup();
     create
@@ -244,12 +568,23 @@ describe("Gemini local tool continuations", () => {
     ).rejects.toThrow("Gemini connection failed");
     expect(execute).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(4);
-    const snapshot = await new SessionStore(store.rootDirectory).inspectSession("session");
+    store.close();
+
+    const snapshot = await new SessionStore(store.rootDirectory).inspectSession(
+      "session",
+    );
     expect(snapshot.metadata.status).toBe("failed");
     expect(snapshot.metadata.activeTurnId).toBeUndefined();
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    expect(projectGeminiTurn(resolveTurns(snapshot.records)[0]!, snapshot.records).assistantMessages).toEqual([
-      { id: "turn:step:0", phase: "unknown", text: "Checking page...", citations: [] },
+    expect(
+      projectGeminiTurn(resolveTurns(snapshot.records)[0]!).assistantMessages,
+    ).toEqual([
+      {
+        id: "turn:step:0",
+        phase: "unknown",
+        text: "Checking page...",
+        citations: [],
+      },
     ]);
     expect(accept).not.toHaveBeenCalled();
   });

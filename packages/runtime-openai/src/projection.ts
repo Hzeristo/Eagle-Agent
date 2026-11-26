@@ -4,7 +4,6 @@ import {
   isJsonObject,
   splitReasoningHeadline,
   type AssistantMessagePhase,
-  type JournalRecord,
   type JsonObject,
   type NativeItem,
   type ResolvedTurn,
@@ -12,11 +11,7 @@ import {
   type TurnProcessStep,
   type TurnTextProjection,
 } from "@mas-chat/protocol";
-import {
-  createResponseProjection,
-  parseToolArguments,
-  replayResponseEvent,
-} from "./reducer.js";
+import { parseToolArguments } from "./reducer.js";
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
@@ -179,174 +174,19 @@ function projectNativeItems(
   };
 }
 
-function projectTerminalTurn(
-  turn: ResolvedTurn,
-): Pick<TurnTextProjection, "assistantMessages" | "processSteps"> {
-  return projectNativeItems(
-    turn.input.turnId,
-    turn.output!.items,
-    turn.status === "completed",
-    false,
+export function projectOpenAITurn(turn: ResolvedTurn): TurnTextProjection {
+  const turnActive = turn.status === "queued" || turn.status === "in_progress";
+  const fallbackCompleted =
+    turn.status === "completed" && turn.response?.localStop !== true;
+  const projected = projectNativeItems(
+    turn.turnId,
+    turn.outputItems,
+    fallbackCompleted,
+    turnActive,
   );
-}
-
-function projectActiveTurn(
-  turn: ResolvedTurn,
-  records: JournalRecord[],
-): Pick<TurnTextProjection, "assistantMessages" | "processSteps"> {
-  const { turnId } = turn.input;
-  let currentInteraction = 0;
-  for (const record of records) {
-    if (record.kind === "interaction.input" && record.turnId === turnId) {
-      currentInteraction = record.interactionIndex;
-    }
-  }
-
-  const priorItems: NativeItem[] = [];
-  const currentToolResults = new Map<string, NativeItem>();
-  let currentReducedItems: NativeItem[] | undefined;
-  let projection = createResponseProjection();
-
-  const reducedByInteraction = new Map<number, NativeItem[]>();
-  const toolResultsByInteraction = new Map<number, NativeItem[]>();
-
-  for (const record of records) {
-    if ("turnId" in record && record.turnId !== turnId) continue;
-    if (record.kind === "response.event") {
-      const idx = record.interactionIndex ?? 0;
-      if (record.reducedItems) {
-        reducedByInteraction.set(idx, record.reducedItems);
-      }
-      if (idx === currentInteraction) {
-        if (record.reducedItems) {
-          currentReducedItems = record.reducedItems;
-        }
-        projection = replayResponseEvent(projection, record).state;
-      }
-    } else if (record.kind === "tool.result") {
-      const list = toolResultsByInteraction.get(record.interactionIndex) ?? [];
-      list.push(record.item);
-      toolResultsByInteraction.set(record.interactionIndex, list);
-      if (record.interactionIndex === currentInteraction) {
-        currentToolResults.set(record.callId, record.item);
-      }
-    }
-  }
-
-  for (let idx = 0; idx < currentInteraction; idx += 1) {
-    const items = reducedByInteraction.get(idx) ?? [];
-    const results = toolResultsByInteraction.get(idx) ?? [];
-    priorItems.push(...items, ...results);
-  }
-
-  if (currentReducedItems) {
-    return projectNativeItems(
-      turnId,
-      [...priorItems, ...currentReducedItems, ...currentToolResults.values()],
-      false,
-      true,
-    );
-  }
-
-  const priorProjected = projectNativeItems(turnId, priorItems, true, true);
-  const orderedProcessEntries: Array<{
-    outputIndex: number;
-    step: TurnProcessStep;
-  }> = [];
-
-  for (const reasoning of Object.values(projection.reasoning)) {
-    const raw = reasoning.summary.trim();
-    if (!raw) continue;
-    const split = splitReasoningHeadline(raw, false);
-    orderedProcessEntries.push({
-      outputIndex: reasoning.outputIndex,
-      step: {
-        kind: "reasoning",
-        id: reasoning.id,
-        title: split.title,
-        text: "",
-        expandable: false,
-      },
-    });
-  }
-
-  for (const tool of Object.values(projection.tools)) {
-    const toolResultItem = tool.callId
-      ? currentToolResults.get(tool.callId)
-      : undefined;
-    const parsedResult = toolResultItem
-      ? parseToolArguments(toolResultItem.output)
-      : undefined;
-    const status: ToolStatus = toolResultItem
-      ? parsedResult?.ok === false
-        ? "failed"
-        : "completed"
-      : tool.status;
-    const desc = describeToolCall({
-      toolType: toolResultItem ? "function_result" : tool.toolType,
-      ...(tool.name ? { name: tool.name } : {}),
-      ...(tool.action ? { arguments: tool.action } : {}),
-      phase:
-        status === "failed"
-          ? "failed"
-          : status === "completed"
-            ? "done"
-            : "active",
-      ...(parsedResult ? { result: parsedResult } : {}),
-    });
-    orderedProcessEntries.push({
-      outputIndex: tool.outputIndex,
-      step: {
-        kind: "tool",
-        id: tool.id,
-        toolType: toolResultItem ? "function_result" : tool.toolType,
-        status,
-        icon: desc.icon,
-        title: desc.title,
-        ...(desc.detail ? { detail: desc.detail } : {}),
-        ...(desc.errorText ? { errorText: desc.errorText } : {}),
-      },
-    });
-  }
-
-  orderedProcessEntries.sort((a, b) => a.outputIndex - b.outputIndex);
-  const processSteps = [
-    ...(priorProjected.processSteps ?? []),
-    ...orderedProcessEntries.map((entry) => entry.step),
-  ];
-
-  const liveAssistantMessages = Object.values(projection.assistantMessages)
-    .sort((left, right) => left.outputIndex - right.outputIndex)
-    .filter((message) => message.text !== "")
-    .map((message) => ({
-      id: message.id,
-      phase: message.phase,
-      text: message.text,
-      citations: collectCitations([{ annotations: message.annotations }]),
-    }));
-
-  const assistantMessages = [
-    ...priorProjected.assistantMessages,
-    ...liveAssistantMessages,
-  ];
 
   return {
-    assistantMessages,
-    ...(processSteps.length > 0 ? { processSteps } : {}),
-  };
-}
-
-export function projectOpenAITurn(
-  turn: ResolvedTurn,
-  records: JournalRecord[],
-): TurnTextProjection {
-  const projected =
-    turn.output !== undefined && turn.output.response?.localStop !== true
-      ? projectTerminalTurn(turn)
-      : projectActiveTurn(turn, records);
-
-  return {
-    userText: turn.input.items
+    userText: turn.inputItems
       .filter((item) => stringValue(item.role) === "user")
       .map((item) => textValue(item.content))
       .join("\n"),

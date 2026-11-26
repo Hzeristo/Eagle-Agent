@@ -8,12 +8,14 @@ import type {
   TurnLineage,
 } from "@mas-chat/protocol";
 
-export interface GeminiEventCheckpoint {
+export interface GeminiTurnCheckpoint {
   diagnostic?: JsonObject;
+  flush?: boolean;
   interactionIndex: number;
   providerEventId?: string;
+  providerState?: JsonObject;
   reducedItems?: NativeItem[];
-  rejected?: true;
+  responseId?: string;
   status: RunStatus;
 }
 
@@ -31,8 +33,7 @@ export interface GeminiRunStore {
     sessionId: string,
     turnId: string,
     interactionIndex: number,
-    outputOffset: number,
-    items: NativeItem[],
+    prefix: NativeItem[],
     configuration: RunConfigurationSnapshot,
   ): Promise<SessionMetadata>;
   beginTurn(
@@ -42,19 +43,21 @@ export interface GeminiRunStore {
     configuration: RunConfigurationSnapshot,
     lineage?: TurnLineage,
   ): Promise<SessionMetadata>;
+  checkpointTurn(
+    sessionId: string,
+    turnId: string,
+    checkpoint: GeminiTurnCheckpoint,
+  ): Promise<SessionMetadata>;
   failTurnIfActive(
     sessionId: string,
     turnId: string,
     error: JsonObject,
   ): Promise<SessionMetadata | undefined>;
-  getMetadata(sessionId: string): Promise<SessionMetadata>;
-  recordEvent(
+  flushTurn(
     sessionId: string,
     turnId: string,
-    responseId: string | undefined,
-    event: JsonObject,
-    checkpoint: GeminiEventCheckpoint,
-  ): Promise<SessionMetadata>;
+  ): Promise<SessionMetadata | undefined>;
+  getMetadata(sessionId: string): Promise<SessionMetadata>;
   recordToolResult(
     sessionId: string,
     turnId: string,

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -90,12 +90,12 @@ class FakeTransport implements ResponsesTransport {
   };
 
   constructor(options: {
-    createEvents?: JsonObject[];
-    resumeEvents?: JsonObject[];
     createError?: Error;
-    resumeError?: Error;
-    streamError?: Error;
+    createEvents?: JsonObject[];
     rejectBackground?: boolean;
+    resumeError?: Error;
+    resumeEvents?: JsonObject[];
+    streamError?: Error;
   }) {
     this.createEvents = options.createEvents ?? [];
     this.resumeEvents = options.resumeEvents ?? [];
@@ -140,6 +140,7 @@ class FakeTransport implements ResponsesTransport {
 
 afterEach(async () => {
   vi.restoreAllMocks();
+  SessionStore.closeAll();
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -148,7 +149,7 @@ afterEach(async () => {
 });
 
 describe("OpenAIBackend", () => {
-  it("accepts each provider event once even while projecting and persisting every update", async () => {
+  it("accepts each provider event once while projecting live in-memory updates and sealing 1 line in turns.jsonl", async () => {
     const fixture = await loadFixture();
     const accept = vi.spyOn(streamBoundary, "reduceResponseEvent");
     const store = await temporaryStore();
@@ -161,9 +162,15 @@ describe("OpenAIBackend", () => {
       { session: await store.inspectSession("session-1") },
     )) {
       const snapshot = await store.inspectSession("session-1");
-      projectOpenAITurn(resolveTurns(snapshot.records)[0]!, snapshot.records);
+      projectOpenAITurn(
+        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+      );
     }
     expect(accept.mock.calls.map(([, event]) => event)).toEqual(fixture);
+    await expect(stat(store.inflightPath("session-1"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect(await store.readJournal("session-1")).toHaveLength(2);
   });
 
   it("ignores unsequenced Codex sideband events before and during a response", async () => {
@@ -216,11 +223,6 @@ describe("OpenAIBackend", () => {
       status: "completed",
       lastSequenceNumber: 1,
     });
-    expect(
-      (await store.readJournal("session-1"))
-        .filter((record) => record.kind === "response.event")
-        .map((record) => record.event.type),
-    ).toEqual(["response.created", "response.completed"]);
   });
 
   it("accepts a terminal event after unsequenced transport timing telemetry", async () => {
@@ -284,9 +286,9 @@ describe("OpenAIBackend", () => {
       lastSequenceNumber: 41,
     });
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.output",
+      kind: "turn.committed",
       status: "completed",
-      items: [expect.objectContaining({ id: "msg-timing" })],
+      outputItems: [expect.objectContaining({ id: "msg-timing" })],
     });
   });
 
@@ -344,13 +346,9 @@ describe("OpenAIBackend", () => {
       status: "failed",
       lastSequenceNumber: 1,
     });
-    const lastEvent = (await store.readJournal("session-1"))
-      .filter((record) => record.kind === "response.event")
-      .at(-1)!;
-    expect(lastEvent.sequenceNumber).toBeUndefined();
   });
 
-  it("resumes an unsequenced bootstrap before zero and persists duplicate delivery once", async () => {
+  it("resumes an unsequenced bootstrap before zero and ignores duplicate delivery", async () => {
     const store = await temporaryStore();
     await store.beginTurn(
       "session-1",
@@ -367,16 +365,12 @@ describe("OpenAIBackend", () => {
         include: [],
       },
     );
-    await recordOpenAIEvent(
-      store,
-      "session-1",
-      "turn-bootstrap",
-      "resp-bootstrap",
-      {
-        type: "response.created",
-        response: { id: "resp-bootstrap", status: "in_progress", output: [] },
-      },
-    );
+    await store.checkpointTurn("session-1", "turn-bootstrap", {
+      responseId: "resp-bootstrap",
+      status: "in_progress",
+    });
+    store.close();
+
     const delta: JsonObject = {
       type: "response.output_text.delta",
       sequence_number: 0,
@@ -429,15 +423,7 @@ describe("OpenAIBackend", () => {
       expect.objectContaining({ sequenceNumber: 0, delta: "Recovered" }),
     ]);
     const records = await reopened.readJournal("session-1");
-    expect(
-      records
-        .filter((record) => record.kind === "response.event")
-        .map((record) => record.event.type),
-    ).toEqual([
-      "response.created",
-      "response.output_text.delta",
-      "response.completed",
-    ]);
+    expect(records).toHaveLength(2);
     expect(await reopened.getMetadata("session-1")).toMatchObject({
       status: "completed",
       lastSequenceNumber: 1,
@@ -466,7 +452,8 @@ describe("OpenAIBackend", () => {
       message: "Response stream error: upstream unavailable",
     });
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       error: { name: "ResponseStreamError" },
     });
   });
@@ -495,7 +482,8 @@ describe("OpenAIBackend", () => {
 
     const failure = (await store.readJournal("session-1")).at(-1);
     expect(failure).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       error: {
         eventType: "response.output_text.delta",
         eventKeys: ["delta", "type"],
@@ -504,7 +492,7 @@ describe("OpenAIBackend", () => {
     expect(JSON.stringify(failure)).not.toContain("private content");
   });
 
-  it("persists each event before exposing it and commits replayable output", async () => {
+  it("updates active cursor before exposing each event and commits replayable output", async () => {
     const store = await temporaryStore();
     const transport = new FakeTransport({ createEvents: await loadFixture() });
     const backend = new OpenAIBackend(store, transport, {}, () => "turn-1");
@@ -577,16 +565,14 @@ describe("OpenAIBackend", () => {
     );
 
     const records = await store.readJournal("session-1");
-    const turnInputs = records.filter((record) => record.kind === "turn.input");
-    expect(turnInputs).toHaveLength(2);
-    expect(turnInputs[0]!.configuration.instructions).toBe("Base behavior");
-    expect(turnInputs[1]!.configuration.instructions).toBe(
+    const turns = records.filter((record) => record.kind === "turn.committed");
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.configuration.instructions).toBe("Base behavior");
+    expect(turns[1]!.configuration.instructions).toBe(
       "Base behavior\n\nFollow the established thread",
     );
-    expect(turnInputs[0]!.items).toEqual([{ role: "user", content: "First" }]);
-    expect(turnInputs[1]!.items).toEqual([
-      { role: "user", content: "Second" },
-    ]);
+    expect(turns[0]!.inputItems).toEqual([{ role: "user", content: "First" }]);
+    expect(turns[1]!.inputItems).toEqual([{ role: "user", content: "Second" }]);
     expect(
       buildNativeHistory(records).some((item) => item.role === "developer"),
     ).toBe(false);
@@ -616,7 +602,8 @@ describe("OpenAIBackend", () => {
     });
     expect(interrupted.activeTurnId).toBeUndefined();
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       turnId: "turn-1",
     });
   });
@@ -626,7 +613,12 @@ describe("OpenAIBackend", () => {
     const transport = new FakeTransport({
       createError: new Error("offline fixture failure"),
     });
-    const backend = new OpenAIBackend(store, transport, {}, () => "turn-failed");
+    const backend = new OpenAIBackend(
+      store,
+      transport,
+      {},
+      () => "turn-failed",
+    );
 
     await expect(
       collect(
@@ -673,19 +665,18 @@ describe("OpenAIBackend", () => {
       undefined,
     ]);
     const records = await store.readJournal("session-1");
-    expect(
-      records
-        .filter((record) => record.kind === "turn.input")
-        .map((record) => record.configuration.background),
-    ).toEqual([true, false]);
-    expect(records.map((record) => record.kind)).toContain("turn.aborted");
+    const committed = records.filter(
+      (record) => record.kind === "turn.committed",
+    );
+    expect(committed.map((turn) => turn.configuration.background)).toEqual([
+      true,
+      false,
+    ]);
+    expect(committed[0]?.aborted).toBe(true);
     expect(transport.requests[0]?.instructions).toBe(
       transport.requests[1]?.instructions,
     );
-    const successfulTurn = records.findLast(
-      (record) => record.kind === "turn.input",
-    )!;
-    expect(successfulTurn.lineage).toEqual({
+    expect(committed.at(-1)!.lineage).toEqual({
       parentTurnId: null,
       fork: {
         kind: "transport_fallback",
@@ -744,7 +735,8 @@ describe("OpenAIBackend", () => {
     expect(metadata.status).toBe("failed");
     expect(metadata.activeTurnId).toBeUndefined();
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       responseId: "resp_fixture",
     });
     expect(buildNativeHistory(await store.readJournal("session-1"))).toEqual(
@@ -771,21 +763,11 @@ describe("OpenAIBackend", () => {
       [{ role: "user", content: "Question" }],
       configuration,
     );
-    await recordOpenAIEvent(
-      store,
-      "session-1",
-      "turn-foreground",
-      "resp-foreground",
-      {
-        type: "response.created",
-        sequence_number: 0,
-        response: {
-          id: "resp-foreground",
-          status: "in_progress",
-          output: [],
-        },
-      },
-    );
+    await store.checkpointTurn("session-1", "turn-foreground", {
+      responseId: "resp-foreground",
+      status: "in_progress",
+      sequenceNumber: 0,
+    });
     const backend = new OpenAIBackend(store, new FakeTransport({}));
 
     await expect(
@@ -846,7 +828,8 @@ describe("OpenAIBackend", () => {
       expect(metadata.status).toBe("failed");
       expect(metadata.activeTurnId).toBeUndefined();
       expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-        kind: "turn.failed",
+        kind: "turn.committed",
+        status: "failed",
         turnId: "turn-stream-error",
         responseId: "resp-stream-error",
       });
@@ -897,7 +880,8 @@ describe("OpenAIBackend", () => {
     expect(metadata.status).toBe("failed");
     expect(metadata.activeTurnId).toBeUndefined();
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       turnId: "turn-error-event",
       responseId: "resp-error-event",
     });
@@ -947,33 +931,9 @@ describe("OpenAIBackend", () => {
 
     const output = (await store.readJournal("session-1")).at(-1);
     expect(output).toMatchObject({
-      kind: "turn.output",
+      kind: "turn.committed",
       status: "cancelled",
       response: { status: "cancelled" },
     });
   });
 });
-
-async function recordOpenAIEvent(
-  store: SessionStore,
-  session: string,
-  turn: string,
-  response: string,
-  event: JsonObject,
-) {
-  const statuses: Record<string, import("@mas-chat/protocol").RunStatus> = {
-    "response.created": "queued",
-    "response.queued": "queued",
-    "response.in_progress": "in_progress",
-    "response.completed": "completed",
-    "response.failed": "failed",
-    "response.incomplete": "incomplete",
-    "response.cancelled": "cancelled",
-  };
-  return store.recordEvent(session, turn, response, event, {
-    status: statuses[String(event.type)] ?? "in_progress",
-    ...(typeof event.sequence_number === "number"
-      ? { sequenceNumber: event.sequence_number }
-      : {}),
-  });
-}

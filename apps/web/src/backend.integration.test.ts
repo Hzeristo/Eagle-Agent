@@ -28,6 +28,7 @@ const fixture = await readFile(
 );
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
+  SessionStore.closeAll();
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
@@ -396,7 +397,7 @@ describe("native SDK through application entry points", () => {
     const sessionId = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
     const store = new SessionStore(context.data);
     const root = (await store.readJournal(sessionId)).find(
-      (record) => record.kind === "turn.input",
+      (record) => record.kind === "turn.committed",
     )!;
     await exec(
       process.execPath,
@@ -683,7 +684,11 @@ describe("native SDK through application entry points", () => {
     expect(session.status).toBe("in_progress");
     expect(session.activeTurnId).toBeDefined();
     expect(session.responseId).toBe("interaction-1");
-    expect((await store.readJournal(session.sessionId)).some((record) => record.kind === "turn.failed")).toBe(false);
+    expect(
+      (await store.readJournal(session.sessionId)).some(
+        (record) => record.kind === "turn.committed" && record.status === "failed",
+      ),
+    ).toBe(false);
   });
 
   it("prints structured live-smoke diagnostics without provider-echoed credentials", async () => {

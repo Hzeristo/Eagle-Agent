@@ -9,5 +9,9 @@ export type {
   OpenAITitlePromptSlice,
 } from "./title.js";
 export { projectOpenAITurn } from "./projection.js";
-export type { OpenAIEventCheckpoint, OpenAIRunStore, OpenAITurnOutputCommit } from "./store.js";
+export type {
+  OpenAIRunStore,
+  OpenAITurnCheckpoint,
+  OpenAITurnOutputCommit,
+} from "./store.js";
 export type { ResponsesTransport } from "./transport.js";

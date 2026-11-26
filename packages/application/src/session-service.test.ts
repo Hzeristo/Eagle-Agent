@@ -5,14 +5,19 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 
-import { RunInterruptedError, type RunBackend, type JsonObject, type RunConfigurationSnapshot } from "@mas-chat/protocol";
+import {
+  RunInterruptedError,
+  type JsonObject,
+  type RunBackend,
+  type RunConfigurationSnapshot,
+} from "@mas-chat/protocol";
 import {
   createOpenAIBackend,
   type ResponsesTransport,
 } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 
-import { SessionCommandConflictError, SessionRunOwnedError } from "./errors.js";
+import { SessionRunOwnedError } from "./errors.js";
 import { acquireDataDirectoryLease } from "./lease.js";
 import { SessionService } from "./session-service.js";
 
@@ -157,7 +162,14 @@ function createService(
   resumeError?: Error,
   sessionIds = ["fork-session"],
 ): SessionService {
-  const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport: new CompletingTransport(resumeError), ids: () => turnIds.shift()! });
+  const controller = createOpenAIBackend(
+    { apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" },
+    {
+      store,
+      transport: new CompletingTransport(resumeError),
+      ids: () => turnIds.shift()!,
+    },
+  );
   return new SessionService(
     store,
     () => controller,
@@ -168,54 +180,93 @@ function createService(
 }
 
 afterEach(async () => {
+  SessionStore.closeAll();
   await Promise.all(
-    temporaryDirectories.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
   );
 });
 
 describe("SessionService", () => {
   it("keeps interrupted background tasks owned across attach, cancel and retry failures", async () => {
     const store = await temporaryStore();
-    await store.createSession("session", { provider: "gemini", api: "interactions", model: "gemini-4-argon" });
-    await store.beginTurn("session", "remote", [], {
-      model: "gemini-4-argon", background: true, store: true, stream: true, tools: [],
+    await store.createSession("session", {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
     });
-    await store.recordEvent("session", "remote", "task", {
-      event_type: "interaction.created", interaction: { id: "task", status: "in_progress" },
-    }, { status: "in_progress", providerEventId: "opaque:cursor" });
+    await store.beginTurn("session", "remote", [], {
+      model: "gemini-4-argon",
+      background: true,
+      store: true,
+      stream: true,
+      tools: [],
+    });
+    await store.checkpointTurn("session", "remote", {
+      responseId: "task",
+      status: "in_progress",
+      providerEventId: "opaque:cursor",
+    });
     let creates = 0;
     const backend: RunBackend = {
       promptInput: () => [],
-      start: async function* () { creates++; },
-      attach: async function* () { throw new RunInterruptedError({ message: "read unavailable" }); },
-      cancel: async () => { throw new RunInterruptedError({ message: "cancel unconfirmed" }); },
+      start: async function* () {
+        creates++;
+      },
+      attach: async function* () {
+        throw new RunInterruptedError({ message: "read unavailable" });
+      },
+      cancel: async () => {
+        throw new RunInterruptedError({ message: "cancel unconfirmed" });
+      },
     };
     const service = new SessionService(store, () => backend, {});
     await service.reconcileInterruptedSessions();
-    await expect(consume(await service.attach("session"))).rejects.toBeInstanceOf(RunInterruptedError);
-    await expect(service.cancel("session")).rejects.toBeInstanceOf(RunInterruptedError);
-    await expect(service.retryTurn("session", "remote")).rejects.toBeInstanceOf(RunInterruptedError);
+    await expect(consume(await service.attach("session"))).rejects.toBeInstanceOf(
+      RunInterruptedError,
+    );
+    await expect(service.cancel("session")).rejects.toBeInstanceOf(
+      RunInterruptedError,
+    );
+    await expect(
+      service.retryTurn("session", "remote"),
+    ).rejects.toBeInstanceOf(RunInterruptedError);
     const snapshot = await service.inspectSession("session");
     expect(snapshot.locallyActive).toBe(false);
-    expect(snapshot.metadata).toMatchObject({ activeTurnId: "remote", responseId: "task", status: "in_progress" });
-    expect(snapshot.records).toHaveLength(3);
+    expect(snapshot.metadata).toMatchObject({
+      activeTurnId: "remote",
+      responseId: "task",
+      status: "in_progress",
+    });
     expect(creates).toBe(0);
   });
 
   it("reconciles an interrupted continuation without a task ID as failed so retry works immediately", async () => {
     const store = await temporaryStore();
-    await store.createSession("session", { provider: "gemini", api: "interactions", model: "gemini-4-argon" });
+    await store.createSession("session", {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+    });
     const config: RunConfigurationSnapshot = {
-      model: "gemini-4-argon", background: true, store: true, stream: true, tools: [],
+      model: "gemini-4-argon",
+      background: true,
+      store: true,
+      stream: true,
+      tools: [],
     };
     await store.beginTurn("session", "turn-1", [], config);
-    await store.beginInteraction("session", "turn-1", 1, 2, [], config);
+    await store.beginInteraction("session", "turn-1", 1, [], config);
     const backend: RunBackend = {
       promptInput: () => [],
       start: async function* () {},
-      cancel: async () => ({ kind: "terminal", sourceType: "local.abort", eventIndex: 0, status: "cancelled" }),
+      cancel: async () => ({
+        kind: "terminal",
+        sourceType: "local.abort",
+        eventIndex: 0,
+        status: "cancelled",
+      }),
     };
     const service = new SessionService(store, () => backend, {});
 
@@ -230,17 +281,26 @@ describe("SessionService", () => {
     "keeps repeated root %s requests free of sibling answers",
     async (kind) => {
       const store = await temporaryStore();
-      await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+      await store.createSession("session-1", {
+        provider: "openai",
+        api: "responses",
+        model: "gpt-6-astra",
+      });
       const transport = new CompletingTransport();
       const turnIds = ["root", "replacement", "retry-again", "next"];
-      const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => turnIds.shift()! });
+      const controller = createOpenAIBackend(
+        { apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" },
+        { store, transport, ids: () => turnIds.shift()! },
+      );
       const service = new SessionService(store, () => controller, {});
       const prompt = kind === "edit" ? "Edited root" : "Root";
 
       await consume(await service.continueSession("session-1", "Root"));
-      await consume(kind === "edit"
-        ? await service.editTurn("session-1", "root", prompt)
-        : await service.retryTurn("session-1", "root"));
+      await consume(
+        kind === "edit"
+          ? await service.editTurn("session-1", "root", prompt)
+          : await service.retryTurn("session-1", "root"),
+      );
       await consume(await service.retryTurn("session-1", "replacement"));
 
       expect(transport.requests.map((request) => request.input)).toEqual([
@@ -250,16 +310,15 @@ describe("SessionService", () => {
       ]);
 
       const records = await store.readJournal("session-1");
-      const retriedInput = records.filter((record) => record.kind === "turn.input")
+      const retried = records
+        .filter((record) => record.kind === "turn.committed")
         .find((record) => record.turnId === "retry-again")!;
-      const retriedOutput = records.filter((record) => record.kind === "turn.output")
-        .find((record) => record.turnId === "retry-again")!;
-      expect(retriedInput.lineage?.parentTurnId).toBeNull();
+      expect(retried.lineage.parentTurnId).toBeNull();
 
       await consume(await service.continueSession("session-1", "Follow-up"));
       expect(transport.requests[3]?.input).toEqual([
-        ...retriedInput.items,
-        ...retriedOutput.items,
+        ...retried.inputItems,
+        ...retried.outputItems,
         { role: "user", content: "Follow-up" },
       ]);
     },
@@ -267,7 +326,11 @@ describe("SessionService", () => {
 
   it("keeps inspect and list pure, then reconciles interrupted work explicitly", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: false,
@@ -287,24 +350,29 @@ describe("SessionService", () => {
     const service = createService(store, []);
     const before = await store.readJournal("session-1");
 
-    expect((await service.inspectSession("session-1")).metadata.activeTurnId).toBe(
-      "interrupted",
-    );
+    expect(
+      (await service.inspectSession("session-1")).metadata.activeTurnId,
+    ).toBe("interrupted");
     expect(await service.listSessions()).toHaveLength(1);
     expect(await store.readJournal("session-1")).toEqual(before);
 
     await service.reconcileInterruptedSessions();
 
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
       turnId: "interrupted",
+      status: "failed",
       error: { name: "ForegroundRunOwnerLost" },
     });
   });
 
   it("serializes local ownership before stream consumption", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const service = createService(store, ["turn-1"]);
     const first = await service.continueSession("session-1", "First");
 
@@ -313,48 +381,63 @@ describe("SessionService", () => {
     ).rejects.toBeInstanceOf(SessionRunOwnedError);
 
     await consume(first);
-    expect((await service.inspectSession("session-1")).locallyActive).toBe(false);
+    expect((await service.inspectSession("session-1")).locallyActive).toBe(
+      false,
+    );
   });
 
   it.each([
     ["HTTP", Object.assign(new Error("403 forbidden"), { status: 403 })],
     ["transport", new Error("socket closed during attach")],
-  ] as const)("turns any %s attach error into a terminal failed turn", async (_kind, error) => {
-    const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
-    const configuration: RunConfigurationSnapshot = {
-      model: "test-model",
-      background: true,
-      stream: true,
-      store: false,
-      reasoning: {},
-      text: {},
-      tools: [],
-      include: [],
-    };
-    await store.beginTurn(
-      "session-1",
-      "turn-remote",
-      [{ role: "user", content: "Question" }],
-      configuration,
-    );
-    await recordOpenAIEvent(store, "session-1", "turn-remote", "response-remote", {
-      type: "response.in_progress",
-      sequence_number: 0,
-      response_id: "response-remote",
-    });
-    const service = createService(store, [], error);
+  ] as const)(
+    "turns any %s attach error into a terminal failed turn",
+    async (_kind, error) => {
+      const store = await temporaryStore();
+      await store.createSession("session-1", {
+        provider: "openai",
+        api: "responses",
+        model: "gpt-6-astra",
+      });
+      const configuration: RunConfigurationSnapshot = {
+        model: "test-model",
+        background: true,
+        stream: true,
+        store: false,
+        reasoning: {},
+        text: {},
+        tools: [],
+        include: [],
+      };
+      await store.beginTurn(
+        "session-1",
+        "turn-remote",
+        [{ role: "user", content: "Question" }],
+        configuration,
+      );
+      await store.checkpointTurn("session-1", "turn-remote", {
+        responseId: "response-remote",
+        status: "in_progress",
+        sequenceNumber: 0,
+      });
+      const service = createService(store, [], error);
 
-    await expect(consume(await service.attach("session-1"))).rejects.toThrow(
-      error.message,
-    );
-    expect((await store.getMetadata("session-1")).status).toBe("failed");
-    expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
-  });
+      await expect(consume(await service.attach("session-1"))).rejects.toThrow(
+        error.message,
+      );
+      expect((await store.getMetadata("session-1")).status).toBe("failed");
+      expect(
+        (await store.getMetadata("session-1")).activeTurnId,
+      ).toBeUndefined();
+    },
+  );
 
   it("stops locally when remote cancellation fails", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const configuration: RunConfigurationSnapshot = {
       model: "test-model",
       background: true,
@@ -371,16 +454,19 @@ describe("SessionService", () => {
       [{ role: "user", content: "Long task" }],
       configuration,
     );
-    await recordOpenAIEvent(store, "session-1", "turn-stop", "response-stop", {
-      type: "response.in_progress",
-      sequence_number: 0,
-      response_id: "response-stop",
+    await store.checkpointTurn("session-1", "turn-stop", {
+      responseId: "response-stop",
+      status: "in_progress",
+      sequenceNumber: 0,
     });
     const transport = new CompletingTransport();
     transport.cancelError = Object.assign(new Error("500 cancel unavailable"), {
       status: 500,
     });
-    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport });
+    const controller = createOpenAIBackend(
+      { apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" },
+      { store, transport },
+    );
     const service = new SessionService(store, () => controller, {});
 
     const terminal = await service.cancel("session-1");
@@ -392,18 +478,26 @@ describe("SessionService", () => {
     });
     expect((await store.getMetadata("session-1")).activeTurnId).toBeUndefined();
     expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
-      kind: "turn.failed",
+      kind: "turn.committed",
+      status: "failed",
       error: { name: "TurnStoppedByUser" },
     });
   });
 
   it("propagates stop through the active stream and aborts the SDK request", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const transport = new BlockingTransport(false);
-    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => "turn-stop" });
+    const controller = createOpenAIBackend(
+      { apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" },
+      { store, transport, ids: () => "turn-stop" },
+    );
     const service = new SessionService(store, () => controller, {});
-    expect((await store.readJournal("session-1"))).toHaveLength(1);
+    expect(await store.readJournal("session-1")).toHaveLength(1);
     const stream = await service.continueSession("session-1", "Long task");
     const consuming = consume(stream);
 
@@ -422,11 +516,18 @@ describe("SessionService", () => {
 
   it("uses remote cancellation, then aborts the local consumer", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const transport = new BlockingTransport(true);
-    const controller = createOpenAIBackend({ apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" }, { store, transport, ids: () => "turn-stop" });
+    const controller = createOpenAIBackend(
+      { apiKey: "fixture", baseURL: "http://unused", model: "gpt-6-astra" },
+      { store, transport, ids: () => "turn-stop" },
+    );
     const service = new SessionService(store, () => controller, {});
-    expect((await store.readJournal("session-1"))).toHaveLength(1);
+    expect(await store.readJournal("session-1")).toHaveLength(1);
     const stream = await service.continueSession("session-1", "Long task");
     const consuming = consume(stream);
 
@@ -454,7 +555,11 @@ describe("SessionService", () => {
 
   it("keeps retry and edit in place but creates a new session for explicit fork", async () => {
     const store = await temporaryStore();
-    await store.createSession("session-1", { provider: "openai", api: "responses", model: "gpt-6-astra" });
+    await store.createSession("session-1", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
     const service = createService(store, ["root", "retry", "edit", "fork"]);
 
     await consume(await service.continueSession("session-1", "Root"));
@@ -468,10 +573,10 @@ describe("SessionService", () => {
     expect(forked.sessionId).toBe("fork-session");
     await consume(forked.events);
 
-    const inputs = (await store.readJournal("session-1")).filter(
-      (record) => record.kind === "turn.input",
+    const committed = (await store.readJournal("session-1")).filter(
+      (record) => record.kind === "turn.committed",
     );
-    expect(inputs.map((input) => input.lineage)).toEqual([
+    expect(committed.map((turn) => turn.lineage)).toEqual([
       { parentTurnId: null },
       { parentTurnId: null, fork: { kind: "retry", sourceTurnId: "root" } },
       { parentTurnId: null, fork: { kind: "edit", sourceTurnId: "root" } },
@@ -482,11 +587,11 @@ describe("SessionService", () => {
       sourceSessionId: "session-1",
       sourceTurnId: "root",
     });
-    const forkInputs = forkSnapshot.records.filter(
-      (record) => record.kind === "turn.input",
+    const forkTurns = forkSnapshot.records.filter(
+      (record) => record.kind === "turn.committed",
     );
-    expect(forkInputs.map((input) => input.turnId)).toEqual(["root", "fork"]);
-    expect(forkInputs.map((input) => input.lineage)).toEqual([
+    expect(forkTurns.map((turn) => turn.turnId)).toEqual(["root", "fork"]);
+    expect(forkTurns.map((turn) => turn.lineage)).toEqual([
       { parentTurnId: null },
       { parentTurnId: "root" },
     ]);
@@ -500,7 +605,9 @@ describe("SessionService", () => {
     );
 
     await expect(
-      acquireDataDirectoryLease(store.rootDirectory, () => store.ensureFormat()),
+      acquireDataDirectoryLease(store.rootDirectory, () =>
+        store.ensureFormat(),
+      ),
     ).rejects.toMatchObject({ code: "ELOCKED" });
 
     await release();
@@ -526,9 +633,16 @@ describe("SessionService", () => {
         textVerbosity: "medium",
         webSearch: false,
       },
-      { store, transport, ids: (() => { let n = 0; return () => `turn-${++n}`; })() },
+      {
+        store,
+        transport,
+        ids: (() => {
+          let n = 0;
+          return () => `turn-${++n}`;
+        })(),
+      },
     );
-    const titleCalls: Array<{ userText: string; assistantText: string }> = [];
+    const titleCalls: Array<{ assistantText: string; userText: string }> = [];
     let sessionSeq = 0;
     const service = new SessionService(
       store,
@@ -538,9 +652,11 @@ describe("SessionService", () => {
       () => `session-${++sessionSeq}`,
       {
         extractTurnText(turn) {
-          const user = String((turn.input.items[0] as JsonObject)?.content ?? "");
-          const out = turn.output?.items[0] as JsonObject | undefined;
-          const content = Array.isArray(out?.content) ? (out.content[0] as JsonObject) : undefined;
+          const user = String((turn.inputItems[0] as JsonObject)?.content ?? "");
+          const out = turn.outputItems[0] as JsonObject | undefined;
+          const content = Array.isArray(out?.content)
+            ? (out.content[0] as JsonObject)
+            : undefined;
           return {
             userText: user,
             assistantText: String(content?.text ?? ""),
@@ -569,14 +685,12 @@ describe("SessionService", () => {
       titleSource: "auto",
     });
 
-    // Turn 2 must not re-run auto-titling on an already titled session.
     for await (const _event of await service.continueSession(s1, "第二轮追问")) {
       /* consume Turn 2 */
     }
     await new Promise((r) => setTimeout(r, 25));
     expect(titleCalls).toHaveLength(1);
 
-    // Forking strips inherited session.titled so the forked branch gets its own topic title!
     const forked = await service.forkTurn(s1, "turn-1", "冬马曜子支线");
     for await (const _event of forked.events) {
       /* consume forked turn */
@@ -600,14 +714,3 @@ describe("SessionService", () => {
     });
   });
 });
-
-async function recordOpenAIEvent(store: SessionStore, session: string, turn: string, response: string, event: JsonObject) {
-  const statuses: Record<string, import("@mas-chat/protocol").RunStatus> = {
-    "response.created": "queued", "response.queued": "queued", "response.in_progress": "in_progress",
-    "response.completed": "completed", "response.failed": "failed", "response.incomplete": "incomplete", "response.cancelled": "cancelled",
-  };
-  return store.recordEvent(session, turn, response, event, {
-    status: statuses[String(event.type)] ?? "in_progress",
-    ...(typeof event.sequence_number === "number" ? { sequenceNumber: event.sequence_number } : {}),
-  });
-}

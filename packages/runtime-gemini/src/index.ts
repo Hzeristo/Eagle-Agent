@@ -10,8 +10,8 @@ export type {
 } from "./title.js";
 export { projectGeminiTurn } from "./projection.js";
 export type {
-  GeminiEventCheckpoint,
   GeminiRunStore,
+  GeminiTurnCheckpoint,
   GeminiTurnOutputCommit,
 } from "./store.js";
 export type { GeminiTransport } from "./transport.js";
