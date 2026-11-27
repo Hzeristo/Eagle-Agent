@@ -92,14 +92,14 @@ describe("backend registry", () => {
       apiKey: "fixture-b",
     });
 
-    const memoryPack: ToolPack = {
-      name: "memory",
+    const workerPack: ToolPack = {
+      name: "worker",
       definitions: [
         {
-          name: "memory",
-          capability: "personal_memory",
-          mutability: "append_only",
-          description: "Memory",
+          name: "worker",
+          capability: "worker_control",
+          mutability: "state_mutating",
+          description: "Dispatch worker",
           parameters: { type: "object" },
         },
       ],
@@ -108,22 +108,41 @@ describe("backend registry", () => {
     const botHost = registry.createToolHostForRole({
       provider: "openai",
       actor: "bot",
-      extraPacks: [memoryPack],
+      extraPacks: [workerPack],
     });
+    // Even without explicit allowedCapabilities, actor="worker" automatically strips memory & board!
     const workerHost = registry.createToolHostForRole({
       provider: "openai",
       actor: "worker",
-      allowedCapabilities: ["public_web"],
-      extraPacks: [memoryPack],
+      extraPacks: [workerPack],
     });
     expect(botHost?.definitions.map((d) => d.name)).toEqual([
       "read_web",
       "baka_tsuki",
       "memory",
+      "board",
+      "worker",
     ]);
     expect(workerHost?.definitions.map((d) => d.name)).toEqual([
       "read_web",
       "baka_tsuki",
     ]);
+
+    // Verify seeded reading-craft rubric is live through built-in memory pack
+    const indexRes = await botHost!.execute(
+      "memory",
+      { action: "index" },
+      "inv-idx",
+    );
+    expect(indexRes).toMatchObject({
+      ok: true,
+      topics: [
+        expect.objectContaining({
+          path: "topics/reading-craft.md",
+          kind: "rubric",
+        }),
+      ],
+    });
+    registry.close();
   });
 });

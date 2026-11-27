@@ -1,6 +1,6 @@
 # 架构边界、状态生命周期与数据流全景图
 
-> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **4 张结构与并发时序图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、Schema v4.1 多 Bot 内核数据流图）。  
+> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **5 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、Schema v4.1 多 Bot 内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图）。  
 > - **严禁在此维护手绘 UML 接口/方法签名图**（以 `packages/protocol/src/*.ts` 编译器类型为唯一权威）；  
 > - **跨切片字段是否空转**不在图中连线，统一由 `docs/implementation-plan.md` §2.4「跨切片协议字段与端口活性矩阵」跟踪；  
 > - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 强制锁死。
@@ -9,7 +9,7 @@
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包，虚线节点为 Slice 2–4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+实线节点为当前已落地包（Slice 1–2），虚线节点为 Slice 3–4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
 
 ```mermaid
 flowchart TB
@@ -21,7 +21,7 @@ flowchart TB
 
   subgraph L1["Layer 1 — 沙箱工具包与持久化存储（零厂商 SDK）"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web & baka_tsuki ToolPack)"]
-    MEM["@mas-chat/memory [Slice 2] (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
+    MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
     STORE["@mas-chat/storage (turns.jsonl + inflight.json + node:sqlite Index)"]
   end
 
@@ -46,7 +46,7 @@ flowchart TB
   end
 
   WEBTOOLS --> PROTO
-  MEM -.-> PROTO
+  MEM --> PROTO
   STORE --> PROTO
 
   RTOA --> PROTO
@@ -55,7 +55,7 @@ flowchart TB
   BACKENDS --> CFG
   BACKENDS --> PROTO
   BACKENDS --> WEBTOOLS
-  BACKENDS -.-> MEM
+  BACKENDS --> MEM
   BACKENDS --> RTOA
   BACKENDS --> RTGM
 
@@ -79,7 +79,6 @@ flowchart TB
   WEB -.->|"Slice 4-5 HTTP/SSE"| DAEMON
   CLI -.->|"Slice 4 HTTP/SSE"| DAEMON
 
-  style MEM stroke-dasharray: 5 5
   style CORE stroke-dasharray: 5 5
   style DAEMON stroke-dasharray: 5 5
 ```
@@ -220,9 +219,10 @@ flowchart LR
   end
 
   subgraph Sandbox["<MAS_CHAT_DATA_DIR> 受管沙箱状态层"]
-    BOARD["board/BOARD.md (<=120 lines, Section 3-Way Merge) [Slice 2]"]
-    MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Slice 2]"]
-    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Slice 2]"]
+    BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge) [Live]"]
+    MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Live]"]
+    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Live]"]
+    MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama) [Live]"]
     SQLITE["state.sqlite (jobs / entity_edges / friction_events / turns_fts) [Slice 3]"]
     JOURNALS["sessions/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
   end
@@ -239,13 +239,79 @@ flowchart LR
   WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
   WPOOL -->|"Persist Full Trace & Artifacts"| SQLITE
 
-  BOT_A <-->|"board read/write + tail <board_delta> (Frozen Top Instructions)"| BOARD
+  BOT_A <-->|"board read/patch/archive + tail <board_delta> (Frozen Top Instructions)"| BOARD
   BOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
 
-  BOT_A <-->|"Broad Metadata Search + Span Read + Append Inbox"| MEM_IDX
+  BOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
   MEM_IDX --- TOPICS
+  TOPICS -->|"Lazy (mtimeMs, size) + dirtyPaths Sync"| MEM_FTS
   BOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
   BOT_A -->|"coalesce / preempt / user_correction"| SQLITE
   SQLITE -->|"friction_events + entity_edges"| DREAM
   DREAM -->|"Explicit User Review / Snapshot Backup"| TOPICS
+
+  style ADAPTER stroke-dasharray: 5 5
+  style ROUTER stroke-dasharray: 5 5
+  style WPOOL stroke-dasharray: 5 5
+  style DREAM stroke-dasharray: 5 5
+  style SQLITE stroke-dasharray: 5 5
+```
+
+---
+
+## 5. 四层扁平记忆守门与 `BOARD.md` 小节级三路合并决策流（Slice 2 已落地）
+
+展示 `@mas-chat/memory` 如何在沙箱文件边界同时保证「严格单层扁平披露、零个人画像泄漏至 Worker、手工编辑容错」与「`BOARD.md` 亚毫秒级三路自动合入 vs 语义覆写冲突拦截」：
+
+```mermaid
+flowchart TB
+  subgraph MemFlow["A. memory/ 四层单层扁平沙箱守门与角色隔离"]
+    M_IN["Caller Request (Bot / Worker / User / Dream)"]
+    M_PATH{"lstat + realpath Containment & Flat Layout?"}
+    M_DENY["Reject: path_escape / forbidden_target (Blocks .., symlinks, .dream, topics/a/b.md)"]
+    M_ROLE{"Actor == worker?"}
+    M_RUBRIC{"kind == rubric & ref in allowedRefs?"}
+    M_LIVE{"Live Bot memory Tool vs Dream Maintenance?"}
+    M_INBOX["appendInboxNote ONLY (wx inbox/YYYY-MM-DD-slug.md)"]
+    M_GATE["Strict Write Gate: MEMORY.md <=200L Neutral Router | topics/*.md kind+summary<=120c"]
+    M_READ["Lenient Read & FTS5 Panorama Card (Top-12 summary + headings + CJK/Unicode relatedRefs)"]
+
+    M_IN --> M_PATH
+    M_PATH -->|"Invalid / Nested"| M_DENY
+    M_PATH -->|"Valid 1-Hop .md"| M_ROLE
+    M_ROLE -->|"Yes (Zero-Persona Worker)"| M_RUBRIC
+    M_RUBRIC -->|"No (user.md / topic / unauth)"| M_DENY
+    M_RUBRIC -->|"Yes"| M_READ
+    M_ROLE -->|"No (Bot / User / Dream)"| M_LIVE
+    M_LIVE -->|"Live Bot Note"| M_INBOX
+    M_LIVE -->|"Live Read / Search"| M_READ
+    M_LIVE -->|"Dream / User Write"| M_GATE
+  end
+
+  subgraph BoardFlow["B. board/BOARD.md 小节级确定性三路合并 (baseRev vs headRev)"]
+    B_IN["board.patch / archive (baseRev, candidate)"]
+    B_RING{"baseRev Valid & Retained in Ring?"}
+    B_FAST{"base == head?"}
+    B_SEC{"Per ## Section Slug Comparison"}
+    B_ORTH["Orthogonal Section Add / Edit / Delete -> Auto-Take Changed Side"]
+    B_SAME{"Both Modified Same ## Section: Any Base Line Deleted/Rewritten?"}
+    B_ADD["Pure Additive Bullet Appends -> Deterministic Union Preserving Order"]
+    B_CONF["Return board_conflict + Latest headContent Snapshot (Zero Silent Clobber)"]
+    B_CAP{"Merged <= 120 Lines & <= 8 KB?"}
+    B_COMMIT["Atomic Write BOARD.md -> rev = headRev + 1 -> Emit Compact <board_delta>"]
+
+    B_IN --> B_RING
+    B_RING -->|"Future Invalid / Evicted"| B_CONF
+    B_RING -->|"Found"| B_FAST
+    B_FAST -->|"Yes"| B_CAP
+    B_FAST -->|"No (Concurrent Edit)"| B_SEC
+    B_SEC -->|"Only 1 Side Changed Section"| B_ORTH
+    B_ORTH --> B_CAP
+    B_SEC -->|"Both Changed Same Section"| B_SAME
+    B_SAME -->|"No (headRemoved==0 & candRemoved==0)"| B_ADD
+    B_SAME -->|"Yes (Premise Deleted or Line Rewritten)"| B_CONF
+    B_ADD --> B_CAP
+    B_CAP -->|"Exceeds Ceiling"| B_CONF
+    B_CAP -->|"Within Budget"| B_COMMIT
+  end
 ```

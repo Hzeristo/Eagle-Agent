@@ -112,6 +112,9 @@ importers:
       '@mas-chat/config':
         specifier: workspace:*
         version: link:../config
+      '@mas-chat/memory':
+        specifier: workspace:*
+        version: link:../memory
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -130,6 +133,12 @@ importers:
         version: link:../storage
 
   packages/config:
+    dependencies:
+      '@mas-chat/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+
+  packages/memory:
     dependencies:
       '@mas-chat/protocol':
         specifier: workspace:*

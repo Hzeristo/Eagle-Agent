@@ -317,6 +317,7 @@ async function main(): Promise<void> {
   async function releaseLeaseOnce(): Promise<void> {
     if (leaseReleased) return;
     leaseReleased = true;
+    backends.close();
     store.close();
     await releaseLease();
   }
@@ -327,6 +328,8 @@ async function main(): Promise<void> {
     server.close(() => {
       void releaseLeaseOnce();
     });
+    server.closeIdleConnections();
+    server.closeAllConnections();
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);

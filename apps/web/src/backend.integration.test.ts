@@ -524,7 +524,14 @@ describe("native SDK through application entry points", () => {
       (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
         (tool) => tool.name ?? tool.type,
       ),
-    ).toEqual(["read_web", "baka_tsuki", "google_search", "code_execution"]);
+    ).toEqual([
+      "read_web",
+      "baka_tsuki",
+      "memory",
+      "board",
+      "google_search",
+      "code_execution",
+    ]);
     expect(stream).toContain('"toolType":"code_execution_call"');
     expect(stream).toContain('"toolType":"code_execution_result","status":"failed"');
     expect(stream).toContain('"status":"completed"');
@@ -578,6 +585,8 @@ describe("native SDK through application entry points", () => {
     ).toEqual([
       "read_web",
       "baka_tsuki",
+      "memory",
+      "board",
       "google_search",
       "code_execution",
       "url_context",

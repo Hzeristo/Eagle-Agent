@@ -48,16 +48,14 @@ function requireText(parts: string[], label: string): string {
   return text;
 }
 
-function sessionService(
-  store: SessionStore,
-  config: AppConfig,
-): SessionService {
+function sessionService(store: SessionStore, config: AppConfig) {
   const backends = createBackendRegistry(store, config);
-  return new SessionService(
+  const service = new SessionService(
     store,
     (binding) => backends.get(binding),
     () => conversationPolicy(config),
   );
+  return { backends, service };
 }
 
 function printableConfig(config: AppConfig) {
@@ -190,7 +188,7 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const store = new SessionStore(config.dataDirectory);
-  const service = sessionService(store, config);
+  const { backends, service } = sessionService(store, config);
 
   // Read-only diagnostic/query commands run concurrently via SQLite WAL without stealing the write lease.
   if (READ_ONLY_COMMANDS.has(command)) {
@@ -270,6 +268,7 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
     } finally {
+      backends.close();
       store.close();
     }
   }
@@ -362,6 +361,7 @@ async function main(argv: string[]): Promise<void> {
   } finally {
     process.removeListener("SIGINT", stop);
     process.removeListener("SIGTERM", stop);
+    backends.close();
     store.close();
     await releaseLease();
   }

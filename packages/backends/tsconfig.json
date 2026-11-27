@@ -10,6 +10,7 @@
     { "path": "../protocol" },
     { "path": "../storage" },
     { "path": "../web-tools" },
+    { "path": "../memory" },
     { "path": "../runtime-openai" },
     { "path": "../runtime-gemini" },
     { "path": "../config" }

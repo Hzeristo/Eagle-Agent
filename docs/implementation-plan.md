@@ -10,7 +10,7 @@
 | 切片 | 核心交付范围 | 当前状态 | 验证基线 | 封板阻塞项 |
 | --- | --- | --- | --- | --- |
 | **Slice 1** | Runtime Infra 换代（`TurnStateMachine` / `TurnExecution` / `ToolPack` / Gear 1–4 抢占 / `<steer_update>` 折叠保真）与提示词体系切换 | 🟢 **已清债验收封板** | 29 test files / 276 tests 通过，`build` & `typecheck` 零错误 | 无（6 项实现期技术债已全部清零） |
-| **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | ⚪ 待启动 | — | 依赖 Slice 1 封板 |
+| **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已实现并清债验收** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
 | **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）与 `@mas-chat/daemon-core`（`BotSupervisor` / `WorkerPoolScheduler` / `recall` / `DreamRunner`） | ⚪ 待启动 | — | 依赖 Slice 1–2 封板；回收 §2.3 过渡接缝 B1–B4 |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 单实例守护进程 + 多路复用 SSE）与无锁薄客户端 `apps/cli` | ⚪ 待启动 | — | 依赖 Slice 3 封板 |
 | **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台 | ⚪ 待启动 | — | 依赖 Slice 4 封板 |
@@ -61,6 +61,30 @@
 
 ---
 
+### 2.2b Slice 2 SWE 审阅与实现期技术债清单（Category A — 已在封板前全部清零）
+
+对 Slice 2 初版代码执行同等严格 SWE 走查后抓出的 6 项边界缺陷，均已原地修复并补齐回归单测：
+
+- [x] **S2-A1 [P1 · 静默丢数据风险] `BoardStore` 对已淘汰或越界 `baseRevision` 错误回退至 `history.at(0)`**
+  - **落地**：移除 `?? state.history.at(0)!` 危险兜底；对负数/超前 `baseRevision` 直接抛 `invalid_arguments`，对已滑出 32 版本保留环的陈旧 `baseRevision` 明确返回 `board_conflict` 附最新 `headContent`，彻底杜绝将保留窗口间新增的小节误判为删除。
+
+- [x] **S2-A2 [P1 · 手工编辑毒丸崩溃] 用户手写未带扉页的草稿文件会击穿整个 `memory.index` 与 `memory.search`**
+  - **落地**：贯彻严写宽读（Postel's Law）——`writeManagedFile` 维持严格 `parseTopicDocument` 扉页守门；读取与索引路径改用 `parseTopicDocumentLenient`，对用户随手保存在 `topics/` 下的无扉页草稿标记 `frontmatterValid: false` 并安全降级为 `kind: "topic"`（绝不误提权为 Worker 可读的 `"rubric"`），保障单文件瑕疵零全局雪崩。
+
+- [x] **S2-A3 [P1 · 并发序列化缺口与重入死锁预防] `MemoryStore` 写操作统一纳入单写者队列**
+  - **落地**：将 `appendInboxNote`、`writeManagedFile`、`removeInboxNote`、`createSnapshot`、`restoreSnapshot` 全部纳入 `#serialized` 串行队列，内部索引同步直接调用无锁 `#syncIndexUnlocked()` 消除重入死锁与 `restoreSnapshot` 期间的半清空竞态。
+
+- [x] **S2-A4 [P2 · 同小节三路合并语义健全性漏洞] 一方删前提、另一方追加结论时的孤儿推论风险**
+  - **落地**：收紧 `tryMergeSectionBodyLines`——同一 `##` 小节并发修改仅在双方均为纯追加（`headRemoved === 0 && candRemoved === 0` 且基线行相对次序未变）时自动合并；一旦任一方删除或改写了既有行，立即返回结构化 `BoardSectionConflict` 交调用方重审。
+
+- [x] **S2-A5 [P2 · 中文锚点漏提取] `extractRelatedEntityRefs` 正则仅匹配 ASCII，漏掉中文白板引用**
+  - **落地**：升级 `INLINE_ENTITY_REF_RE` 为 Unicode 感知正则并剥离中英文句末标点，确保 `board#当前焦点`、`archive:2026-11#当前焦点` 等中文小节引用完整进入一跳 `relatedRefs`。
+
+- [x] **S2-A6 [P3 · 亚毫秒同尺寸覆写漏索引] 同一毫秒内等字节长度修改绕过 `(mtimeMs, size)` 水位检查**
+  - **落地**：在 `MemoryStore` 内部维护进程内写脏集 `#dirtyPaths` 与快照恢复全量刷新标记 `#forceFullResync`，确保同毫秒等长覆写 100% 实时重算 FTS5 索引。
+
+---
+
 ### 2.3 跨切片架构过渡接缝登记表（Category B — 职责明确归属 Slice 2–5，当前严禁越界硬改）
 
 以下“表面不对称之处”均系 v3 单会话架构向 v4 常驻多 Bot 守护进程演进的**受控过渡接缝**，有明确的下游切片回收计划：
@@ -69,9 +93,10 @@
 | --- | --- | --- | --- |
 | **B1** | `RunBackend` 并存 `cancel(session)` 与 `cancelOrphaned(session)`；`SessionService.cancel` 仍走 `backend.cancel(snapshot)` | `packages/application`（`SessionService`）属于 v3 单会话壳，现有测试集锁定其离线 `TurnStoppedByUser` 契约，且整个包将在 Slice 3 退役 | **Slice 3**：`@mas-chat/daemon-core` 上线后，在线运行统一由 `BotSupervisor` / `WorkerPoolScheduler` 调 `execution.interrupt({ kind: "abort_turn" })`，`cancelOrphaned` 专供 `KernelWatchdog` 冷启动扫尾，退役 `packages/application` |
 | **B2** | Provider 级默认 `DEFAULT_MAX_TOOL_ROUNDS = 24`，而 `DEFAULT_BOT_MAX_TOOL_ROUNDS = 6` 仅导出常量与按运行 `maxToolRounds` 覆盖口 | v3 单会话模式尚无后台 `Worker` 分流通道，若直接把单会话默认砍至 `6` 会损伤过渡期长文本阅读能力 | **Slice 3**：`BotSupervisor` 启动前台轮次固定注入 `maxToolRounds = 6`，`WorkerPoolScheduler` 启动后台作业固定注入 `maxToolRounds = 24` |
-| **B3** | `PROTOCOL_TOOL_SPECS` 与 `apps/web/src/process-format.ts` 已预置 `memory` / `board` / `worker` / `recall` 机械摘要规格，但尚无对应 `ToolPack` 实例挂载 | Slice 1 仅负责打通 `ToolPack` 组合、能力白名单与冷折叠存根协议；越界塞入空壳工具会欺骗模型产生无效调用 | **Slice 2** 挂载 `memory` 与 `board` `ToolPack`；**Slice 3** 挂载 `worker` 与 `recall` `ToolPack` |
+| **B3** | `PROTOCOL_TOOL_SPECS` 与 `apps/web/src/process-format.ts` 预置了 `worker` / `recall` 机械摘要规格（`memory` 与 `board` 已在 Slice 2 正式挂载） | `worker` 与 `recall` 执行体依赖 Slice 3 内核调度器 | **Slice 3** 挂载 `worker` 与 `recall` `ToolPack` |
 | **B4** | Gear 1 `coalesce` 与 Gear 3 `preempt_step` 仅完成运行时流控制，尚未写入 `friction_events` 表 | Layer 2 Runtime 严禁耦合 SQLite 业务表；摩擦信号属于内核级观测职责 | **Slice 3**：`BotSupervisor` 在调度 `TurnExecution.interrupt` 并收到 `coalesced` / `preempted_step` 结果时自动写入 `state.sqlite` 的 `friction_events` 表 |
-| **B5** | 种子阅读标尺 `prompts/topics/reading-craft.md` 暂存仓库 `prompts/topics/`，尚未物化至 `<MAS_CHAT_DATA_DIR>/memory/topics/` | 运行期数据目录的 `memory/` 沙箱结构、扉页校验器与原子写入锁属于 `@mas-chat/memory` 职责 | **Slice 2**：`@mas-chat/memory` 初始化沙箱时消费 `SEED_READING_CRAFT_TOPIC_PATH`，按幂等种子策略物化至 `memory/topics/reading-craft.md` |
+| **B5** | ✅ **已在 Slice 2 回收**：`MemoryStore.initialize` 消费 `SEED_READING_CRAFT_TOPIC_PATH` 幂等物化 `memory/topics/reading-craft.md` | — | **已完成（Slice 2）** |
+| **B6** | `BoardStore` 当前将最近 32 版修订环持久化在 `board/.revisions.json`，尚未迁入 `state.sqlite` 的 `board_revisions` 表 | Schema v4 单写者内核库 `state.sqlite` 归属 Slice 3 `@mas-chat/storage` 升级范围 | **Slice 3**：`state.sqlite` 落地后将修订历史与 `board_state` 统一纳入内核事务，并平滑读取/迁移既有 `BOARD.md` |
 
 ---
 
@@ -86,9 +111,12 @@
 | `SteerTurnPart` & `<steer_update>` | `protocol/src/{anatomy,folding}.ts` | 双引擎 `STEP_BOUNDARY` 注入器 | `analyzeTurn`、`180k` 冷折叠保真器与 Web 过程卡片 | 🟢 **Live** |
 | `LocalToolDefinition.{capability, mutability}` | `protocol/src/tool-host.ts` | `createWebToolPack` 及后续 `ToolPack` | `composeLocalToolHost`（白名单过滤）与 `partitionToolCallsByMutability`（`Promise.all` 并行批次） | 🟢 **Live** |
 | `LocalToolHost.specs` & `customSpecs` | `protocol/src/{tool-host,tool-specs}.ts` | 各 `ToolPack.specs` | `formatToolMechanicalStub` / `buildMechanicalToolStubsFromParts` | 🟢 **Live** |
-| `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` 沙箱种子初始化器 | 🟡 **Reserved → Slice 2** |
-| `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `createBackendRegistry.createToolHostForRole` | 🟡 **Reserved → Slice 2** |
-| `EntityRef` 命名空间：`mem:` / `board` | `protocol/src/entities.ts` | `memory` / `board` `ToolPack` | `recall` 链式展开器与 `entity_edges` 索引 | 🟡 **Reserved → Slice 2 & 3** |
+| `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` `MemoryStore.initialize`（由 `createBackendRegistry` 注入） | 🟢 **Live（Slice 2 合龙）** |
+| `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `createBackendRegistry.createToolHostForRole`（Bot 默认开启，Worker 自动剥离） | 🟢 **Live（Slice 2 合龙）** |
+| `EntityRef` 命名空间：`mem:` / `board#` / `archive:` | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` | `memory.search` 全景卡片、`board.archive` 与 Slice 3 `recall` / `entity_edges` | 🟢 **Live（Slice 2 生产 & 检索已合龙，Slice 3 接入 `recall`）** |
+| `MemoryStore.buildEpochMemorySnapshot` & `BoardStore.buildEpochBoardSnapshot` | `memory/src/{memory-store,board-store}.ts` | `@mas-chat/memory`（单测已验证） | `BotSupervisor` 在新开 Epoch 首轮组装并逐字节冻结顶层 `instructions` | 🟡 **Reserved → Slice 3**（v3 `SessionService` 暂不改写单会话 Prompt） |
+| `BoardStore.computeDeltaSince(seenRevision)` | `memory/src/board-store.ts` | `@mas-chat/memory`（单测已验证） | `BotSupervisor` 在新轮起点与 `STEP_BOUNDARY` 比对 `seenBoardRev` 注入尾部 `<board_delta>` | 🟡 **Reserved → Slice 3** |
+| `MemoryStoreOptions.onRecallHit` | `memory/src/memory-store.ts` | `MemoryStore.readSpan` 触发遥测回调 | `BotSupervisor` / 内核总线写入 `state.sqlite` `friction_events(kind='recall_hit')` 供 `Dream` 修剪死重记忆 | 🟡 **Reserved → Slice 3** |
 | `BackendStartOptions.{toolHost, toolContext, maxToolRounds}` | `protocol/src/index.ts` | 单测已覆盖；生产由 `BotSupervisor (6)` / `WorkerPoolScheduler (24)` 注入 | `OpenAIBackend` / `GeminiBackend` | 🟡 **Reserved → Slice 3**（双引擎消费端已 Live） |
 | `ToolInvocationContext.{actor, actorId, allowedCapabilities, allowedRefs}` | `protocol/src/tool-host.ts` | `WorkerPoolScheduler` 注入 `JobBrief` 的 `refs ∪ rubricRefs` 闭包 | `composeLocalToolHost`（已 Live）与 `recall` `ToolPack` 越权守卫 | 🟡 **Reserved → Slice 3** |
 | `formatInlineAndSpill` & `ToolActivityDescriptor.spilledChars` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `recall` `ToolPack` | 常驻 Bot 上下文注入与 `apps/web` 内嵌折叠卡片 | 🟡 **Reserved → Slice 3 & 5** |
@@ -100,11 +128,11 @@
 ## 3. 后续切片实施大纲与准出质量门禁（Slice 2–5）
 
 ### Slice 2 — `@mas-chat/memory`（受管四层记忆沙箱与 `BOARD.md` 三路合并引擎）
-- [ ] 创建零厂商 SDK 依赖包 `packages/memory`（`@mas-chat/memory`）。
-- [ ] 落地单层扁平 `memory/` 沙箱：`MEMORY.md`（≤ 200 行中性路由守门，拦截事实剧透与多级摘要层）、`user.md`、`topics/*.md`（扉页 `summary` + `kind: "topic" | "rubric"` 校验，物化 `reading-craft.md` 种子）、`inbox/*.md` 追加日志与修改前快照备份。
-- [ ] 落地独立可重建索引 `memory-index.sqlite`（FTS5 `trigram`）：`memory.search` 单次宽进返回题要 + 一跳 `relatedRefs` 全景卡片（严禁正文截断预览），`memory.read` 按需拉取全文或行段。
-- [ ] 落地 `board/BOARD.md`（≤ 120 行 / ≤ 8 KB）小节级确定性三路合并器、冲突块提取、`board/archive/` 归档与 `<board_delta>` 生成器。
-- [ ] 导出自描述 `createMemoryToolPack` 与 `createBoardToolPack` 并接入 `@mas-chat/backends`。
+- [x] 创建零厂商 SDK 依赖包 `packages/memory`（`@mas-chat/memory`）。
+- [x] 落地单层扁平 `memory/` 沙箱：`MEMORY.md`（≤ 200 行中性路由守门，拦截事实剧透与多级摘要层）、`user.md`、`topics/*.md`（扉页 `summary` + `kind: "topic" | "rubric"` 校验，物化 `reading-craft.md` 种子）、`inbox/*.md` 追加日志与修改前快照备份。
+- [x] 落地独立可重建索引 `memory-index.sqlite`（FTS5 `trigram`）：`memory.search` 单次宽进返回题要 + 一跳 `relatedRefs` 全景卡片（严禁正文截断预览），`memory.read` 按需拉取全文或行段。
+- [x] 落地 `board/BOARD.md`（≤ 120 行 / ≤ 8 KB）小节级确定性三路合并器、冲突块提取、`board/archive/` 归档与 `<board_delta>` 生成器。
+- [x] 导出自描述 `createMemoryToolPack` 与 `createBoardToolPack` 并接入 `@mas-chat/backends`。
 - **准出门禁**：并发写合并单测、中性索引守门拒绝越界写入单测、Windows/macOS/Linux 路径逃逸拦截单测全绿。
 
 ### Slice 3 — Storage v4 微秒级 SQLite 内核与 `@mas-chat/daemon-core`

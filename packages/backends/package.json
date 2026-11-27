@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@mas-chat/config": "workspace:*",
+    "@mas-chat/memory": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/runtime-gemini": "workspace:*",
     "@mas-chat/runtime-openai": "workspace:*",

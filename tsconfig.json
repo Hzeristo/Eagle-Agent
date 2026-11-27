@@ -2,6 +2,7 @@
   "files": [],
   "references": [
     { "path": "./packages/web-tools" },
+    { "path": "./packages/memory" },
     {
       "path": "./packages/protocol"
     },
