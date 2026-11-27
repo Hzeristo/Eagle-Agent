@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（存储 v3：一轮一行 `turns.jsonl`、里程碑式 `inflight.json`、`node:sqlite` WAL/FTS5 派生索引与空闲内存归零）
+最近更新：2026-11-26（可逆上下文折叠 Context Folding、顶层指令恒定化与存储 v3）
+
+### 2026-11-26：可逆上下文折叠（Context Folding）、前缀缓存对齐与轮末异步事实札记
+
+针对多轮工具重度核查导致的输入成本膨胀、KV Prefix Cache 击穿与长窗口注意力稀释，在不破坏 `turns.jsonl` 真源完整性与对话正文文风的前提下落地跨轮可逆上下文折叠（详见 `docs/context-folding-design.md`）：
+
+- **零折叠基线缓存修复**：`buildSessionInstructions` 自首轮第 0 次请求起统一发送恒定的 `# System + # Following` 顶层指令，消除第 2 轮在 Token 0 处的全量缓存失效；OpenAI 请求绑定由 `sessionId` 单向哈希派生的 `prompt_cache_key`（跨轮与同轮工具续跑共享同一缓存路由键）。
+- **单调 Epoch 水位线与工具无关工作集保护**：仅在新轮起点（`interactionIndex === 0`）评估候选冷区明文脚手架水位（`MAS_CHAT_FOLD_TRIGGER_CHARS=320000`，`off` 一键旁路；字符计量严格剔除 `signature` 与 `encrypted_content` base64 密文），同轮工具续跑 100% 只追加。热区无条件保留最近 `2` 个完成轮及 `6` 轮内最后一次 `toolPayloadChars >= 20,000` 的重型上下文锚点轮；决定的 `foldedThroughTurnId` 随 `configuration` 落盘，确保同轮续跑、断线 `attach` 与二次换挡对已冷轮保持逐字节一致。
+- **保正文双层轨迹折叠与防音色污染适配**：冷轮 100% 原字保留用户提问与终态回答（`final_answer` / 终态 `model_output`），仅卸除中间推理与工具往返并替换为 Layer 1 确定性坐标路标（标注本地 `SnapshotStore` 可逆按行重读）+ Layer 2 轮末 fire-and-forget 预热的差量客观事实札记（复用 `*_TITLE_MODEL`，追加写入 `turns.jsonl` 的 `turn.digest` 记录，`SessionStore.setTurnDigest` 对已进入冷区水位线的轮次加不可变锁拒绝迟到写入，`forkTurn` 按路径自动继承）。OpenAI 将 `<folded_tool_trace>` 置入原生 `phase: "commentary"` 助手消息；Gemini 因 `ModelOutputStep` 无 `phase` 字段且 `FunctionCallStep` 强依赖前序 `thought_signature`，冷轮一并卸除 `thought + function_call + function_result`，将 `<folded_tool_trace>` 挂于该轮 `user_input` 尾部归档块，保持 `model_output` 纯净以杜绝 few-shot 标签模仿。
 
 ### 2026-11-26：存储 v3（`turns.jsonl` + 里程碑式 `inflight.json` + `index.sqlite` 派生索引）与空闲内存归零
 

@@ -352,12 +352,14 @@ describe("stateless history replay and turn classification", () => {
     expect(classifyActiveTurn(idle, bgTurn)).toBeUndefined();
   });
 
-  it("builds stateless first-turn and continuation instructions consistently", () => {
+  it("builds byte-identical session instructions across Turn 1 and Turn 2+ for prefix caching", () => {
     const policy = {
       developerPrompt: "Base behavior",
       sessionFollowingInstruction: "Continue this session",
     };
-    expect(buildSessionInstructions(false, policy)).toBe("Base behavior");
+    expect(buildSessionInstructions(false, policy)).toBe(
+      "Base behavior\n\nContinue this session",
+    );
     expect(buildSessionInstructions(true, policy)).toBe(
       "Base behavior\n\nContinue this session",
     );

@@ -106,6 +106,9 @@ async function main(): Promise<void> {
           signal,
         );
       },
+      generateTurnDigest({ provider, ...slice }, signal) {
+        return backends.generateTurnDigest(provider, slice, signal);
+      },
     },
   );
   try {

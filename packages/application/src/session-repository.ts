@@ -40,4 +40,9 @@ export interface SessionRepository {
     source?: SessionTitleSource,
     options?: { now?: Date; onlyIfNotUserTitled?: boolean },
   ): Promise<SessionMetadata>;
+  setTurnDigest?(
+    sessionId: string,
+    turnId: string,
+    digest: string,
+  ): Promise<boolean>;
 }

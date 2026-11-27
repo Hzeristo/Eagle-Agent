@@ -17,6 +17,7 @@ import {
   JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnIdFromTurns,
   resolveTurns,
+  turnPathFromTurns,
   type HistoricalJournalRecord,
   type InflightTurnSnapshot,
   type JournalRecord,
@@ -35,6 +36,7 @@ import {
   type StoredSessionSnapshot,
   type TerminalStatus,
   type TurnCommittedRecord,
+  type TurnDigestRecord,
   type TurnLineage,
 } from "@mas-chat/protocol";
 
@@ -513,6 +515,82 @@ export class SessionStore {
     });
   }
 
+  async setTurnDigest(
+    sessionId: string,
+    turnId: string,
+    digest: string,
+    options: { now?: Date } = {},
+  ): Promise<boolean> {
+    const clean = digest.trim();
+    if (!clean || clean.length > 4000) {
+      throw new SessionStateError(
+        "Turn digest must be 1 to 4000 non-empty characters",
+      );
+    }
+    return this.withLock(sessionId, async () => {
+      const loaded = await this.#loadSessionUnlocked(sessionId);
+      if (loaded.archived) return false;
+
+      const turns = resolveTurns(
+        loaded.snapshot.records,
+        loaded.snapshot.inflight,
+      );
+      const target = turns.find((turn) => turn.turnId === turnId);
+      if (!target || target.status !== "completed" || target.digest !== undefined) {
+        return false;
+      }
+
+      // Cold-watermark immutability lock: never mutate a turn already covered by
+      // any sealed or active turn's `foldedThroughTurnId` prefix.
+      for (const turn of turns) {
+        const watermarkId = turn.configuration.foldedThroughTurnId;
+        if (typeof watermarkId === "string") {
+          const foldedPath = turnPathFromTurns(turns, watermarkId);
+          if (foldedPath.some((entry) => entry.turnId === turnId)) {
+            return false;
+          }
+        }
+      }
+
+      const record: TurnDigestRecord = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.digest",
+        sessionId,
+        turnId,
+        at: (options.now ?? new Date()).toISOString(),
+        digest: clean,
+      };
+      const { mtimeMs, size } = await appendAndSync(
+        loaded.location.journalPath,
+        record,
+      );
+      const active = this.#activeTurns.get(sessionId);
+      if (active) {
+        active.journalMtimeMs = mtimeMs;
+        active.journalSize = size;
+      }
+      const existingRow = this.#db().getSession(sessionId);
+      const preview =
+        existingRow?.preview ??
+        deriveSessionPreview(
+          turns,
+          loaded.snapshot.metadata.binding.provider,
+          loaded.snapshot.metadata.fork,
+        );
+      this.#db().upsertSession(
+        toIndexedRow(
+          loaded.snapshot.metadata,
+          loaded.archived,
+          preview,
+          mtimeMs,
+          size,
+          loaded.snapshot.metadata.activeTurnId !== undefined,
+        ),
+      );
+      return true;
+    });
+  }
+
   async beginTurn(
     sessionId: string,
     turnId: string,
@@ -537,6 +615,14 @@ export class SessionStore {
       ) {
         throw new SessionStateError(
           `Turn ${turnId} references an unknown parent`,
+        );
+      }
+      if (
+        typeof configuration.foldedThroughTurnId === "string" &&
+        !turns.some((turn) => turn.turnId === configuration.foldedThroughTurnId)
+      ) {
+        throw new SessionStateError(
+          `Turn ${turnId} references an unknown folded watermark ${configuration.foldedThroughTurnId}`,
         );
       }
       if (

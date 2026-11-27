@@ -228,9 +228,11 @@ describe("peer backend configuration", () => {
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
     expect(prompt.version).toBe("2026-11-24.13");
+    expect(config.foldTriggerChars).toBe(320_000);
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: prompt.developerPrompt,
       sessionFollowingInstruction: prompt.sessionFollowingInstruction,
+      foldTriggerChars: 320_000,
     });
   });
 
@@ -289,7 +291,31 @@ describe("peer backend configuration", () => {
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: "Updated literary critic prompt with sharper focus.",
       sessionFollowingInstruction: null,
+      foldTriggerChars: 320_000,
     });
+
+    const disabledFolding = loadConfig({
+      cwd: dir,
+      promptFilePath: promptPath,
+      env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "off" },
+    });
+    expect(disabledFolding.foldTriggerChars).toBeNull();
+    expect(conversationPolicy(disabledFolding).foldTriggerChars).toBeNull();
+
+    const customFolding = loadConfig({
+      cwd: dir,
+      promptFilePath: promptPath,
+      env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "180000" },
+    });
+    expect(customFolding.foldTriggerChars).toBe(180_000);
+
+    expect(() =>
+      loadConfig({
+        cwd: dir,
+        promptFilePath: promptPath,
+        env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "-5" },
+      }),
+    ).toThrow(ConfigError);
 
     // Transient empty file during an editor save retains the last valid cached prompt.
     await writeFile(promptPath, "", "utf8");

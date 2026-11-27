@@ -3,6 +3,7 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import {
   DEFAULT_DATA_DIRECTORY,
+  DEFAULT_FOLD_TRIGGER_CHARS,
   type BackendProvider,
   type BackendRunPolicy,
   type SessionBinding,
@@ -14,11 +15,13 @@ import {
 } from "./prompt-file.js";
 
 export { DEFAULT_PROMPT_FILE_PATH, type PromptProfile } from "./prompt-file.js";
+export { DEFAULT_FOLD_TRIGGER_CHARS } from "@mas-chat/protocol";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_MAX_TOOL_ROUNDS = 24;
 export const DEFAULT_GEMINI_MAX_TOOL_ROUNDS = DEFAULT_MAX_TOOL_ROUNDS;
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
+const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
 
 export type ApiKeySource = ".env" | "environment" | "missing";
 
@@ -77,6 +80,7 @@ export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
   readonly dataDirectory: string;
+  readonly foldTriggerChars: number | null;
   readonly promptFilePath: string;
   readonly readPrompt: () => PromptProfile;
   readonly envFileLoaded: boolean;
@@ -187,6 +191,27 @@ function optionalIntegerValue(
   return value;
 }
 
+function foldTriggerValue(values: Record<string, string>): number | null {
+  const raw = values.MAS_CHAT_FOLD_TRIGGER_CHARS?.trim();
+  if (!raw || ["auto", "default"].includes(raw.toLowerCase())) {
+    return DEFAULT_FOLD_TRIGGER_CHARS;
+  }
+  if (["0", "false", "no", "off", "none"].includes(raw.toLowerCase())) {
+    return null;
+  }
+  const value = Number(raw);
+  if (
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > MAX_FOLD_TRIGGER_CHARS
+  ) {
+    throw new ConfigError(
+      `MAS_CHAT_FOLD_TRIGGER_CHARS must be an integer from 1 to ${MAX_FOLD_TRIGGER_CHARS} or 'off'`,
+    );
+  }
+  return value;
+}
+
 function baseUrlValue(
   values: Record<string, string>,
   name: string,
@@ -254,6 +279,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     cwd,
     stringValue(values, "MAS_CHAT_DATA_DIR", DEFAULT_DATA_DIRECTORY),
   );
+  const foldTriggerChars = foldTriggerValue(values);
   const selected = values.MAS_CHAT_BACKEND?.trim();
   const selectedBackend = selected ? parseBackend(selected) : undefined;
   const webDocumentsDirectory = path.join(dataDirectory, "web-documents");
@@ -411,6 +437,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
     dataDirectory,
+    foldTriggerChars,
     promptFilePath,
     readPrompt,
     envFileLoaded,
@@ -450,6 +477,7 @@ export function conversationPolicy(config: AppConfig): BackendRunPolicy {
   return {
     developerPrompt: prompt.developerPrompt,
     sessionFollowingInstruction: prompt.sessionFollowingInstruction,
+    foldTriggerChars: config.foldTriggerChars,
   };
 }
 
@@ -460,6 +488,7 @@ export function publicConfig(config: AppConfig) {
   };
   return {
     selectedBackend: config.selectedBackend ?? null,
+    foldTriggerChars: config.foldTriggerChars,
     providers: {
       openai: redact(config.providers.openai),
       gemini: redact(config.providers.gemini),

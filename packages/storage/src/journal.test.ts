@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   JOURNAL_SCHEMA_VERSION,
+  resolveTurns,
   type JsonObject,
   type RunConfigurationSnapshot,
 } from "@mas-chat/protocol";
@@ -616,5 +617,83 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
           "\n",
       ),
     ).toThrow("Invalid persisted session title");
+  });
+
+  it("persists turn.digest records and enforces the cold-watermark immutability lock", async () => {
+    const store = await temporaryStore();
+    await store.createSession("digest-session", {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
+
+    for (const [id, parentId] of [
+      ["t1", null],
+      ["t2", "t1"],
+    ] as const) {
+      await store.beginTurn(
+        "digest-session",
+        id,
+        [{ role: "user", content: `Ask ${id}` }],
+        configuration,
+        { parentTurnId: parentId },
+      );
+      await store.recordTurnOutput("digest-session", id, {
+        responseId: `resp-${id}`,
+        status: "completed",
+        items: [
+          {
+            id: `msg-${id}`,
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: `Ans ${id}` }],
+          },
+        ],
+      });
+    }
+
+    // Write digest on t2 before it is folded -> succeeds once, idempotent on repeat.
+    expect(
+      await store.setTurnDigest("digest-session", "t2", "  - 核查了第 10-80 行  "),
+    ).toBe(true);
+    expect(
+      await store.setTurnDigest("digest-session", "t2", "- 重复写入应忽略"),
+    ).toBe(false);
+
+    // Turn t3 seals with foldedThroughTurnId = "t1", locking t1 in the cold zone.
+    await store.beginTurn(
+      "digest-session",
+      "t3",
+      [{ role: "user", content: "Ask t3" }],
+      { ...configuration, foldedThroughTurnId: "t1" },
+      { parentTurnId: "t2" },
+    );
+    await store.recordTurnOutput("digest-session", "t3", {
+      responseId: "resp-t3",
+      status: "completed",
+      items: [],
+    });
+
+    // Late async digest for t1 MUST be rejected by the cold-watermark immutability lock!
+    expect(
+      await store.setTurnDigest(
+        "digest-session",
+        "t1",
+        "- 迟到的预热不可篡改已冻结冷轮",
+      ),
+    ).toBe(false);
+
+    const resolved = resolveTurns(await store.readJournal("digest-session"));
+    expect(resolved.find((t) => t.turnId === "t1")?.digest).toBeUndefined();
+    expect(resolved.find((t) => t.turnId === "t2")?.digest).toBe(
+      "- 核查了第 10-80 行",
+    );
+
+    // Deleting index.sqlite and rebuilding preserves turn.digest from turns.jsonl.
+    await store.rebuildIndex();
+    const afterRebuild = resolveTurns(await store.readJournal("digest-session"));
+    expect(afterRebuild.find((t) => t.turnId === "t2")?.digest).toBe(
+      "- 核查了第 10-80 行",
+    );
   });
 });

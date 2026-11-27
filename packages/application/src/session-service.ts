@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  buildTurnDigestPromptSlice,
   classifyActiveTurn,
   resolveTurns,
   RunInterruptedError,
+  sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
+  shouldPrewarmTurnDigest,
   toErrorRecord,
   turnPathFromTurns,
   type BackendProvider,
@@ -18,6 +21,7 @@ import {
   type SessionSearchHit,
   type SessionSummary,
   type StoredSessionSnapshot,
+  type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 
 import { SessionCommandConflictError } from "./errors.js";
@@ -47,6 +51,10 @@ export interface SessionTitleContext {
   userText: string;
 }
 
+export interface SessionTurnDigestContext extends TurnDigestPromptSlice {
+  provider: BackendProvider;
+}
+
 export interface SessionAutoTitler {
   extractTurnText(
     turn: ResolvedTurn,
@@ -54,6 +62,10 @@ export interface SessionAutoTitler {
   ): { assistantText: string; userText: string };
   generateTitle(
     context: SessionTitleContext,
+    signal?: AbortSignal,
+  ): Promise<string | undefined>;
+  generateTurnDigest?(
+    context: SessionTurnDigestContext,
     signal?: AbortSignal,
   ): Promise<string | undefined>;
 }
@@ -258,7 +270,8 @@ export class SessionService {
       );
       const history = snapshot.records.filter(
         (record): record is HistoricalJournalRecord =>
-          record.kind === "turn.committed" && pathTurnIds.has(record.turnId),
+          (record.kind === "turn.committed" || record.kind === "turn.digest") &&
+          pathTurnIds.has(record.turnId),
       );
       sessionId = this.#ids();
       binding = snapshot.metadata.binding;
@@ -454,8 +467,13 @@ export class SessionService {
       }
     } finally {
       release();
-      if (completed && this.#autoTitler) {
-        void this.#maybeAutoTitleSession(sessionId);
+      if (completed) {
+        if (this.#autoTitler) {
+          void this.#maybeAutoTitleSession(sessionId);
+        }
+        if (this.#autoTitler?.generateTurnDigest && this.#store.setTurnDigest) {
+          void this.#maybePrewarmTurnDigest(sessionId);
+        }
       }
     }
   }
@@ -502,6 +520,37 @@ export class SessionService {
       });
     } catch {
       // Sidecar title summarization is best-effort and must never fail or disrupt the session.
+    }
+  }
+
+  async #maybePrewarmTurnDigest(sessionId: string): Promise<void> {
+    const generateDigest = this.#autoTitler?.generateTurnDigest?.bind(
+      this.#autoTitler,
+    );
+    const setTurnDigest = this.#store.setTurnDigest?.bind(this.#store);
+    if (!generateDigest || !setTurnDigest) return;
+
+    try {
+      const snapshot = await this.#store.inspectSession(sessionId);
+      if (snapshot.archived) return;
+      const provider = snapshot.metadata.binding.provider;
+      const policy = this.#resolveRunPolicy();
+      if (policy.foldTriggerChars === null) return;
+
+      const turns = resolveTurns(snapshot.records);
+      const targetTurn = turns.findLast((turn) => turn.status === "completed");
+      if (!targetTurn || !shouldPrewarmTurnDigest(targetTurn, provider)) {
+        return;
+      }
+
+      const slice = buildTurnDigestPromptSlice(targetTurn, provider);
+      const generated = await generateDigest({ provider, ...slice });
+      const clean = sanitizeGeneratedDigest(generated ?? "");
+      if (!clean) return;
+
+      await setTurnDigest(sessionId, targetTurn.turnId, clean);
+    } catch {
+      // Sidecar archival digest prewarm is best-effort and never blocks or fails the session.
     }
   }
 }

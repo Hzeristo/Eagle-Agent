@@ -1,7 +1,11 @@
 import OpenAI from "openai";
 import {
+  formatTurnDigestPrompt,
+  sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
   SESSION_TITLE_INSTRUCTIONS,
+  TURN_DIGEST_INSTRUCTIONS,
+  type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 
 export interface OpenAITitleGeneratorConfig {
@@ -48,5 +52,35 @@ export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
     );
 
     return sanitizeGeneratedTitle(response.output_text ?? "");
+  };
+}
+
+const DEFAULT_DIGEST_TIMEOUT_MS = 30_000;
+
+export function createOpenAIDigestGenerator(config: OpenAITitleGeneratorConfig) {
+  const client = new OpenAI({
+    apiKey: config.apiKey,
+    baseURL: config.baseURL,
+    maxRetries: 0,
+    timeout: config.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+  });
+
+  return async function generateOpenAIDigest(
+    slice: TurnDigestPromptSlice,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const response = await client.responses.create(
+      {
+        model: config.model,
+        store: false,
+        stream: false,
+        instructions: TURN_DIGEST_INSTRUCTIONS,
+        input: formatTurnDigestPrompt(slice),
+        max_output_tokens: 1024,
+      },
+      ...(signal ? [{ signal }] : []),
+    );
+
+    return sanitizeGeneratedDigest(response.output_text ?? "");
   };
 }

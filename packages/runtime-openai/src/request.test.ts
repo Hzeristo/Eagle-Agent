@@ -106,20 +106,25 @@ describe("stateless Responses request", () => {
     );
   });
 
-  it("sends only the base prompt on the first request before any history exists", () => {
+  it("sends constant combined instructions from Turn 1 onward and derives a stable prompt_cache_key", () => {
     const request = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "Question" }] as ResponseInputItem[],
       {
+        sessionId: "session-abc",
+        foldedThroughTurnId: null,
         developerPrompt: "Base behavior",
         sessionFollowingInstruction: "Continue this session",
       },
     );
 
-    expect(request.instructions).toBe("Base behavior");
-    expect(snapshotRunConfiguration(request).instructions).toBe(
-      "Base behavior",
-    );
+    expect(request.instructions).toBe("Base behavior\n\nContinue this session");
+    expect(request.prompt_cache_key).toMatch(/^[0-9a-f]{32}$/);
+    expect(snapshotRunConfiguration(request, null)).toMatchObject({
+      instructions: "Base behavior\n\nContinue this session",
+      foldedThroughTurnId: null,
+      prompt_cache_key: request.prompt_cache_key,
+    });
   });
 
   it("serializes local reading tools with strict: false and optional maxOutputTokens", () => {

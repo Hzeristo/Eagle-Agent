@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   FunctionTool,
   ResponseCreateParamsStreaming,
@@ -44,7 +45,17 @@ export interface OpenAIRequestSettings {
 
 export interface StatelessRequestOptions
   extends OpenAIRequestSettings,
-    BackendRunPolicy {}
+    BackendRunPolicy {
+  foldedThroughTurnId?: string | null;
+  sessionId?: string;
+}
+
+export function derivePromptCacheKey(sessionId: string): string {
+  return createHash("sha256")
+    .update(`mas-chat-cache:${sessionId}`)
+    .digest("hex")
+    .slice(0, 32);
+}
 
 function toFunctionTool(definition: WebToolDefinition): FunctionTool {
   return {
@@ -104,6 +115,9 @@ export function buildStatelessResponseRequest(
     stream: true,
     store: false,
     input: [...history, ...newItems],
+    ...(options.sessionId
+      ? { prompt_cache_key: derivePromptCacheKey(options.sessionId) }
+      : {}),
     ...(instructions === undefined ? {} : { instructions }),
     ...(options.maxOutputTokens === undefined
       ? {}
@@ -123,12 +137,17 @@ export function buildStatelessResponseRequest(
 
 export function snapshotRunConfiguration(
   request: ResponseCreateParamsStreaming,
+  foldedThroughTurnId?: string | null,
 ): RunConfigurationSnapshot {
   return {
     model: String(request.model),
     background: request.background === true,
     stream: true,
     store: false,
+    ...(foldedThroughTurnId === undefined ? {} : { foldedThroughTurnId }),
+    ...(typeof request.prompt_cache_key === "string"
+      ? { prompt_cache_key: request.prompt_cache_key }
+      : {}),
     ...(typeof request.instructions === "string"
       ? { instructions: request.instructions }
       : {}),

@@ -70,6 +70,7 @@ export function buildGeminiRequest(
 export function snapshotGeminiRequest(
   request: ReturnType<typeof buildGeminiRequest>,
   idleTimeoutMs = DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
+  foldedThroughTurnId?: string | null,
 ): RunConfigurationSnapshot {
   return {
     model: request.model,
@@ -79,6 +80,7 @@ export function snapshotGeminiRequest(
     api: "interactions",
     apiVersion: "v1beta",
     idleTimeoutMs,
+    ...(foldedThroughTurnId === undefined ? {} : { foldedThroughTurnId }),
     ...(request.system_instruction
       ? { instructions: request.system_instruction }
       : {}),

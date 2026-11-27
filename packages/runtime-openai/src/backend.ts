@@ -8,10 +8,11 @@ import type {
 import type { LocalWebTools } from "@mas-chat/web-tools";
 
 import {
-  buildNativeHistoryFromTurns,
+  buildFoldedHistoryFromTurns,
   describeToolCall,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
+  renderHistoryAtWatermark,
   resolveTurns,
   RunInterruptedError,
   toErrorRecord,
@@ -144,6 +145,9 @@ function requestFromSnapshot(
     stream: true,
     store: false,
     input,
+    ...(typeof configuration.prompt_cache_key === "string"
+      ? { prompt_cache_key: configuration.prompt_cache_key }
+      : {}),
     ...(typeof configuration.instructions === "string"
       ? { instructions: configuration.instructions }
       : {}),
@@ -176,7 +180,12 @@ function restoreActiveTurn(session: RunSession): ActiveOpenAIRun {
   }
   const turns = resolveTurns(records);
   const baseInput = [
-    ...buildNativeHistoryFromTurns(turns, inflight.lineage.parentTurnId),
+    ...renderHistoryAtWatermark(
+      turns,
+      "openai",
+      inflight.lineage.parentTurnId,
+      inflight.configuration.foldedThroughTurnId,
+    ),
     ...inflight.inputItems,
   ] as unknown as ResponseInputItem[];
 
@@ -247,13 +256,21 @@ export class OpenAIBackend implements RunBackend {
       options.parentTurnId === undefined
         ? latestCompletedTurnIdFromTurns(turns)
         : options.parentTurnId;
-    const history = buildNativeHistoryFromTurns(
+    const folded = buildFoldedHistoryFromTurns(
       turns,
+      "openai",
       parentTurnId,
-    ) as ResponseInputItem[];
+      options.foldTriggerChars,
+    );
+    const history = folded.history as ResponseInputItem[];
     const newItems = items as unknown as ResponseInputItem[];
     const requestOptions: StatelessRequestOptions = {
       ...this.#settings,
+      sessionId,
+      foldedThroughTurnId: folded.foldedThroughTurnId,
+      ...(options.foldTriggerChars === undefined
+        ? {}
+        : { foldTriggerChars: options.foldTriggerChars }),
       ...(options.developerPrompt === undefined
         ? {}
         : { developerPrompt: options.developerPrompt }),
@@ -806,7 +823,10 @@ export class OpenAIBackend implements RunBackend {
       nextInput,
       run.background,
     );
-    const nextConfiguration = snapshotRunConfiguration(nextRequest);
+    const nextConfiguration = snapshotRunConfiguration(
+      nextRequest,
+      run.configuration.foldedThroughTurnId,
+    );
     const metadata = await this.#store.beginInteraction(
       run.sessionId,
       run.turnId,
@@ -898,7 +918,10 @@ export class OpenAIBackend implements RunBackend {
       options,
       background,
     );
-    const configuration = snapshotRunConfiguration(request);
+    const configuration = snapshotRunConfiguration(
+      request,
+      options.foldedThroughTurnId,
+    );
     await this.#store.beginTurn(
       sessionId,
       turnId,

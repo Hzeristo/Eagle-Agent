@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 
 import {
+  resolveTurns,
   RunInterruptedError,
   type JsonObject,
   type RunBackend,
@@ -712,5 +713,152 @@ describe("SessionService", () => {
       title: "手动精修标题",
       titleSource: "user",
     });
+  });
+
+  it("prewarms Layer-2 turn digests asynchronously on heavy tool turns, folds across turns, and inherits digests on fork", async () => {
+    const store = await temporaryStore();
+    const capturedRequests: JsonObject[] = [];
+    let turnCounter = 0;
+    let createRound = 0;
+    const heavyToolResult: JsonObject = {
+      ok: true,
+      start_line: 1,
+      end_line: 600,
+      document: { title: "White_Album_2:Script/3907", line_count: 600 },
+      content: "冬".repeat(22_000),
+    };
+
+    const openAIBackend = createOpenAIBackend(
+      {
+        apiKey: "test-key",
+        baseURL: "https://api.openai.com/v1",
+        model: "gpt-6-astra",
+        webSearch: false,
+        codeInterpreter: false,
+        localWebTools: {
+          directory: path.join(store.rootDirectory, "web-documents"),
+          generalWeb: true,
+          bakaTsuki: true,
+        },
+      },
+      {
+        store,
+        ids: () => `turn-${++turnCounter}`,
+        onRequest: (req) => capturedRequests.push(req as unknown as JsonObject),
+        transport: {
+          async create() {
+            const round = ++createRound;
+            // Round 1 of Turn 1 requests a local baka_tsuki read; all subsequent requests emit final_answer.
+            const outputItems: JsonObject[] =
+              round === 1
+                ? [
+                    {
+                      id: "fc_1",
+                      type: "function_call",
+                      call_id: "call_1",
+                      name: "baka_tsuki",
+                      arguments: JSON.stringify({
+                        action: "read",
+                        pages: ["White_Album_2:Script/3907"],
+                      }),
+                    },
+                  ]
+                : [
+                    {
+                      id: `msg_${round}`,
+                      type: "message",
+                      role: "assistant",
+                      phase: "final_answer",
+                      content: [{ type: "output_text", text: `回答 ${round}` }],
+                    },
+                  ];
+            return (async function* () {
+              yield {
+                type: "response.created",
+                sequence_number: 1,
+                response: { id: `resp_${round}`, status: "in_progress" },
+              };
+              yield {
+                type: "response.completed",
+                sequence_number: 2,
+                response: {
+                  id: `resp_${round}`,
+                  status: "completed",
+                  output: outputItems,
+                },
+              };
+            })();
+          },
+          async resume() {
+            throw new Error("unused");
+          },
+          async cancel() {
+            throw new Error("unused");
+          },
+        },
+        webTools: {
+          definitions: [],
+          async execute() {
+            return heavyToolResult;
+          },
+        },
+      },
+    );
+
+    const digestCalls: string[] = [];
+    let sessionSeq = 0;
+    const service = new SessionService(
+      store,
+      () => openAIBackend,
+      { foldTriggerChars: 10_000 },
+      undefined,
+      () => `s-${++sessionSeq}`,
+      {
+        extractTurnText: () => ({ userText: "u", assistantText: "a" }),
+        generateTitle: async () => "会话标题",
+        async generateTurnDigest(ctx) {
+          digestCalls.push(ctx.finalAnswerText);
+          return "- 差量札记：第 312 行提到机场送别时间。";
+        },
+      },
+    );
+
+    const sid = await service.createSession({
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    });
+
+    // Turn 1: executes local tool (>= 20k chars) + continuation round -> prewarms digest!
+    await consume(await service.continueSession(sid, "细读 3907"));
+    // Verify in-turn continuation (capturedRequests[1]) did NOT fold mid-turn!
+    expect(capturedRequests).toHaveLength(2);
+    expect(JSON.stringify(capturedRequests[1])).toContain("冬".repeat(100));
+    expect(JSON.stringify(capturedRequests[1])).not.toContain(
+      "folded_tool_trace",
+    );
+
+    for (
+      let i = 0;
+      i < 30 &&
+      resolveTurns(await store.readJournal(sid))[0]?.digest === undefined;
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(resolveTurns(await store.readJournal(sid))[0]?.digest).toBe(
+      "- 差量札记：第 312 行提到机场送别时间。",
+    );
+    expect(digestCalls).toHaveLength(1);
+
+    // Fork from turn-1: forked session inherits turn.digest automatically!
+    const forked = await service.forkTurn(sid, "turn-1", "分叉追问");
+    await consume(forked.events);
+    const forkedTurns = resolveTurns(
+      await store.readJournal(forked.sessionId),
+    );
+    expect(forkedTurns.find((t) => t.turnId === "turn-1")?.digest).toBe(
+      "- 差量札记：第 312 行提到机场送别时间。",
+    );
   });
 });

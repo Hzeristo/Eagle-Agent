@@ -3,6 +3,7 @@ import type {
   ResolvedTurn,
   RunBackend,
   SessionBinding,
+  TurnDigestPromptSlice,
   TurnTextProjection,
 } from "@mas-chat/protocol";
 import {
@@ -13,12 +14,14 @@ import {
 } from "@mas-chat/config";
 import {
   createOpenAIBackend,
+  createOpenAIDigestGenerator,
   createOpenAITitleGenerator,
   projectOpenAITurn,
   type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
+  createGeminiDigestGenerator,
   createGeminiTitleGenerator,
   projectGeminiTurn,
   type GeminiRunStore,
@@ -31,11 +34,21 @@ export type TitleGeneratorFn = (
   signal?: AbortSignal,
 ) => Promise<string | undefined>;
 
+export type DigestGeneratorFn = (
+  slice: TurnDigestPromptSlice,
+  signal?: AbortSignal,
+) => Promise<string | undefined>;
+
 export interface BackendFactories {
   gemini(
     config: GeminiConfig & { apiKey: string },
     dependencies: { store: GeminiRunStore },
   ): RunBackend;
+  geminiDigest?(config: {
+    apiKey: string;
+    baseURL: string;
+    model: string;
+  }): DigestGeneratorFn;
   geminiTitle?(config: {
     apiKey: string;
     baseURL: string;
@@ -45,6 +58,11 @@ export interface BackendFactories {
     config: OpenAIConfig & { apiKey: string },
     dependencies: { store: OpenAIRunStore },
   ): RunBackend;
+  openaiDigest?(config: {
+    apiKey: string;
+    baseURL: string;
+    model: string;
+  }): DigestGeneratorFn;
   openaiTitle?(config: {
     apiKey: string;
     baseURL: string;
@@ -57,6 +75,8 @@ const factories: BackendFactories = {
   gemini: createGeminiBackend,
   openaiTitle: createOpenAITitleGenerator,
   geminiTitle: createGeminiTitleGenerator,
+  openaiDigest: createOpenAIDigestGenerator,
+  geminiDigest: createGeminiDigestGenerator,
 };
 
 /** Readonly configuration in; no SDK construction or environment reads here. */
@@ -71,6 +91,8 @@ export function createBackendRegistry(
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
   let openaiTitler: TitleGeneratorFn | undefined;
   let geminiTitler: TitleGeneratorFn | undefined;
+  let openaiDigester: DigestGeneratorFn | undefined;
+  let geminiDigester: DigestGeneratorFn | undefined;
 
   return {
     get(binding: SessionBinding): RunBackend {
@@ -135,6 +157,40 @@ export function createBackendRegistry(
         model: profile.titleModel,
       });
       return geminiTitler(slice, signal);
+    },
+
+    async generateTurnDigest(
+      provider: BackendProvider,
+      slice: TurnDigestPromptSlice,
+      signal?: AbortSignal,
+    ): Promise<string | undefined> {
+      if (provider === "openai") {
+        const profile = profiles.openai;
+        if (!profile.titleModel || profile.apiKeySource === "missing") {
+          return undefined;
+        }
+        const build =
+          implementations.openaiDigest ?? createOpenAIDigestGenerator;
+        openaiDigester ??= build({
+          apiKey: requireApiKey(profile),
+          baseURL: profile.baseURL,
+          model: profile.titleModel,
+        });
+        return openaiDigester(slice, signal);
+      }
+
+      const profile = profiles.gemini;
+      if (!profile.titleModel || profile.apiKeySource === "missing") {
+        return undefined;
+      }
+      const build =
+        implementations.geminiDigest ?? createGeminiDigestGenerator;
+      geminiDigester ??= build({
+        apiKey: requireApiKey(profile),
+        baseURL: profile.baseURL,
+        model: profile.titleModel,
+      });
+      return geminiDigester(slice, signal);
     },
   };
 }

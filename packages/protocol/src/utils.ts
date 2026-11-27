@@ -36,12 +36,12 @@ export function toErrorRecord(
 
 /**
  * Stateless APIs (OpenAI store:false, Gemini without previous_interaction_id)
- * do not persist request-level instructions across turns, so the concise base
- * developer prompt is sent on every turn without entering replay items, while
- * the multi-turn following cue is appended only when prior history exists.
+ * send request-level instructions on every turn without persisting them in
+ * replay items. Combining base + following instructions from Turn 1 onward
+ * keeps Token-0 prefix bytes identical across Turn 1 and Turn 2+ for KV cache hits.
  */
 export function buildSessionInstructions(
-  hasHistory: boolean,
+  _hasHistory: boolean,
   policy: BackendRunPolicy = {},
 ): string | undefined {
   if (policy.developerPrompt === null) {
@@ -49,10 +49,6 @@ export function buildSessionInstructions(
   }
 
   const base = (policy.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT).trim();
-  if (!hasHistory) {
-    return base || undefined;
-  }
-
   const following =
     policy.sessionFollowingInstruction === null
       ? undefined

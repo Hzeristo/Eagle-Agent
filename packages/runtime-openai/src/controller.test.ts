@@ -559,15 +559,23 @@ describe("OpenAIBackend", () => {
       }),
     );
 
-    expect(transport.requests[0]?.instructions).toBe("Base behavior");
+    expect(transport.requests[0]?.instructions).toBe(
+      "Base behavior\n\nFollow the established thread",
+    );
     expect(transport.requests[1]?.instructions).toBe(
       "Base behavior\n\nFollow the established thread",
+    );
+    expect(transport.requests[0]?.prompt_cache_key).toMatch(/^[0-9a-f]{32}$/);
+    expect(transport.requests[1]?.prompt_cache_key).toBe(
+      transport.requests[0]?.prompt_cache_key,
     );
 
     const records = await store.readJournal("session-1");
     const turns = records.filter((record) => record.kind === "turn.committed");
     expect(turns).toHaveLength(2);
-    expect(turns[0]!.configuration.instructions).toBe("Base behavior");
+    expect(turns[0]!.configuration.instructions).toBe(
+      "Base behavior\n\nFollow the established thread",
+    );
     expect(turns[1]!.configuration.instructions).toBe(
       "Base behavior\n\nFollow the established thread",
     );

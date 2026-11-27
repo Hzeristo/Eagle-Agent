@@ -418,7 +418,7 @@ describe("Gemini native background backend", () => {
       ...backend.promptInput("Follow-up"),
     ]);
     expect(requests.map((request) => request.system_instruction)).toEqual([
-      "base",
+      "base\n\nfollow",
       "base\n\nfollow",
     ]);
     expect(
@@ -962,5 +962,101 @@ describe("Gemini native background backend", () => {
         signature: "synthetic-thought-signature",
       },
     ]);
+  });
+
+  it("folds cold Gemini tool turns across Epochs without polluting model_output and preserves attach prefix stripping", async () => {
+    const { store, requests, transport, next } = await setup(codeFixture);
+    let turnSeq = 0;
+    const backend = new GeminiBackend(store, transport, () => `gturn-${++turnSeq}`);
+
+    // Turn 1: hosted code_execution tool turn (cold candidate once T2..T3 fill hot tail)
+    await collect(
+      backend.start(backend.promptInput("Turn 1 tool check"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+    await store.setTurnDigest(
+      "session",
+      "gturn-1",
+      "- 已通过演算脚本核验计数，无额外异常。",
+    );
+
+    // Turn 2 & Turn 3: fill HOT_TURNS = 2 tail
+    next(fixture);
+    await collect(
+      backend.start(backend.promptInput("Turn 2"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+    await collect(
+      backend.start(backend.promptInput("Turn 3"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+
+    // Turn 4 with low foldTriggerChars = 10: folds gturn-1, keeps gturn-2 & gturn-3 hot!
+    // Simulate a stream interruption after task ID acquisition, then attach() via retrieve()!
+    next([
+      fixture[0]!,
+      {
+        event_type: "error",
+        error: {
+          code: 400,
+          status: "INVALID_ARGUMENT",
+          message: "stream drop after task id",
+        },
+      },
+    ]);
+    await expect(
+      collect(
+        backend.start(backend.promptInput("Turn 4 after fold"), {
+          ...options,
+          foldTriggerChars: 10,
+          session: await store.inspectSession("session"),
+        }),
+      ),
+    ).rejects.toThrow(RunInterruptedError);
+
+    const turn4Req = requests.at(-1)!;
+    const firstStep = turn4Req.input[0] as unknown as JsonObject;
+    const secondStep = turn4Req.input[1] as unknown as JsonObject;
+    expect(firstStep.type).toBe("user_input");
+    expect(JSON.stringify(firstStep)).toContain("<folded_tool_trace>");
+    expect(JSON.stringify(firstStep)).toContain("已通过演算脚本核验计数");
+    expect(secondStep.type).toBe("model_output");
+    expect(JSON.stringify(secondStep)).not.toContain("folded_tool_trace");
+
+    // Verify attach() reconstructs the exact folded submittedInput so retrieve() prefix-stripping succeeds!
+    const createdTaskId = (await store.getMetadata("session")).responseId!;
+    vi.mocked(transport.retrieve).mockResolvedValueOnce({
+      id: createdTaskId,
+      status: "completed",
+      steps: [
+        ...(turn4Req.input as unknown as JsonObject[]),
+        {
+          type: "thought",
+          signature: "sig-4",
+          summary: [{ type: "text", text: "Resumed" }],
+        },
+        {
+          type: "model_output",
+          content: [{ type: "text", text: "Recovered answer 4" }],
+        },
+      ],
+    });
+    const attachedEvents = await collect(
+      backend.attach(await store.inspectSession("session")),
+    );
+    expect(attachedEvents.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    const allTurns = resolveTurns(await store.readJournal("session"));
+    const committed4 = allTurns.find((t) => t.turnId === "gturn-4")!;
+    expect(committed4.configuration.foldedThroughTurnId).toBe("gturn-1");
+    expect(committed4.outputItems).toHaveLength(2);
   });
 });

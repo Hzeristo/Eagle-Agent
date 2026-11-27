@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import type { LocalWebTools } from "@mas-chat/web-tools";
 import {
-  buildNativeHistoryFromTurns,
+  buildFoldedHistoryFromTurns,
   describeToolCall,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
+  renderHistoryAtWatermark,
   resolveTurns,
   RunInterruptedError,
   type BackendStartOptions,
@@ -50,6 +51,7 @@ interface ActiveRun {
   assembler: GeminiAssembler;
   cursor: string | undefined;
   eventIndex: number;
+  foldedThroughTurnId: string | null | undefined;
   interactionIndex: number;
   prefix: NativeItem[];
   request: ReturnType<typeof buildGeminiRequest>;
@@ -90,7 +92,12 @@ function restoreActiveRun(session: RunSession): ActiveRun {
   }
   const turns = resolveTurns(records);
   const submittedInput = [
-    ...buildNativeHistoryFromTurns(turns, inflight.lineage.parentTurnId),
+    ...renderHistoryAtWatermark(
+      turns,
+      "gemini",
+      inflight.lineage.parentTurnId,
+      inflight.configuration.foldedThroughTurnId,
+    ),
     ...inflight.inputItems,
     ...inflight.prefix,
   ];
@@ -109,6 +116,7 @@ function restoreActiveRun(session: RunSession): ActiveRun {
     turnId: inflight.turnId,
     assembler,
     eventIndex: inflight.eventIndex,
+    foldedThroughTurnId: inflight.configuration.foldedThroughTurnId,
     cursor: inflight.providerEventId,
     interactionIndex: inflight.interactionIndex,
     prefix: [...inflight.prefix],
@@ -156,25 +164,34 @@ export class GeminiBackend implements RunBackend {
       options.parentTurnId === undefined
         ? latestCompletedTurnIdFromTurns(turns)
         : options.parentTurnId;
-    const request = buildGeminiRequest(
-      buildNativeHistoryFromTurns(turns, head),
-      input,
-      {
-        ...this.#settings,
-        ...(options.developerPrompt === undefined
-          ? {}
-          : { developerPrompt: options.developerPrompt }),
-        ...(options.sessionFollowingInstruction === undefined
-          ? {}
-          : { sessionFollowingInstruction: options.sessionFollowingInstruction }),
-      },
+    const folded = buildFoldedHistoryFromTurns(
+      turns,
+      "gemini",
+      head,
+      options.foldTriggerChars,
     );
+    const request = buildGeminiRequest(folded.history, input, {
+      ...this.#settings,
+      ...(options.foldTriggerChars === undefined
+        ? {}
+        : { foldTriggerChars: options.foldTriggerChars }),
+      ...(options.developerPrompt === undefined
+        ? {}
+        : { developerPrompt: options.developerPrompt }),
+      ...(options.sessionFollowingInstruction === undefined
+        ? {}
+        : { sessionFollowingInstruction: options.sessionFollowingInstruction }),
+    });
     const turnId = this.#ids();
     await this.#store.beginTurn(
       sessionId,
       turnId,
       input,
-      snapshotGeminiRequest(request, this.#settings.idleTimeoutMs),
+      snapshotGeminiRequest(
+        request,
+        this.#settings.idleTimeoutMs,
+        folded.foldedThroughTurnId,
+      ),
       { parentTurnId: head, ...(options.fork ? { fork: options.fork } : {}) },
     );
     const run: ActiveRun = {
@@ -185,6 +202,7 @@ export class GeminiBackend implements RunBackend {
         request.input as unknown as NativeItem[],
       ),
       eventIndex: -1,
+      foldedThroughTurnId: folded.foldedThroughTurnId,
       cursor: undefined,
       interactionIndex: 0,
       prefix: [],
@@ -500,7 +518,11 @@ export class GeminiBackend implements RunBackend {
       run.turnId,
       run.interactionIndex,
       run.prefix,
-      snapshotGeminiRequest(request, this.#settings.idleTimeoutMs),
+      snapshotGeminiRequest(
+        request,
+        this.#settings.idleTimeoutMs,
+        run.foldedThroughTurnId,
+      ),
     );
     run.eventIndex = metadata.lastEventIndex;
     run.request = request;

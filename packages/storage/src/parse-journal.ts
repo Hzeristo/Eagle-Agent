@@ -58,9 +58,21 @@ function isValidLineage(
   return true;
 }
 
-function isValidConfig(value: unknown, provider: BackendProvider): boolean {
+function isValidConfig(
+  value: unknown,
+  provider: BackendProvider,
+  turnIds: ReadonlySet<string>,
+): boolean {
+  if (!isJsonObject(value)) return false;
+  if (
+    value.foldedThroughTurnId !== undefined &&
+    value.foldedThroughTurnId !== null &&
+    (typeof value.foldedThroughTurnId !== "string" ||
+      !turnIds.has(value.foldedThroughTurnId))
+  ) {
+    return false;
+  }
   return (
-    isJsonObject(value) &&
     typeof value.background === "boolean" &&
     typeof value.model === "string" &&
     value.stream === true &&
@@ -160,7 +172,7 @@ export function parseJournal(
           `Turn ${value.turnId} references an unknown parent`,
         );
       }
-      if (!isValidConfig(value.configuration, provider)) {
+      if (!isValidConfig(value.configuration, provider, turnIds)) {
         throw new SessionStateError("Invalid persisted request configuration");
       }
       if (
@@ -177,6 +189,20 @@ export function parseJournal(
         throw new SessionStateError("Invalid persisted committed turn");
       }
       turnIds.add(value.turnId);
+      records.push(value as unknown as JournalRecord);
+      continue;
+    }
+
+    if (value.kind === "turn.digest") {
+      if (
+        typeof value.turnId !== "string" ||
+        !turnIds.has(value.turnId) ||
+        typeof value.digest !== "string" ||
+        !value.digest.trim() ||
+        value.digest.length > 4000
+      ) {
+        throw new SessionStateError("Invalid persisted turn digest");
+      }
       records.push(value as unknown as JournalRecord);
       continue;
     }
@@ -241,7 +267,7 @@ export function parseInflight(
       `Inflight turn ${value.turnId} references an unknown parent`,
     );
   }
-  if (!isValidConfig(value.configuration, provider)) {
+  if (!isValidConfig(value.configuration, provider, committedTurnIds)) {
     throw new SessionStateError("Invalid persisted request configuration");
   }
   if (

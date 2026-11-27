@@ -58,6 +58,7 @@ export type ToolIconKind =
 
 export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
+  foldedThroughTurnId?: string | null;
   instructions?: string;
   model: string;
   store: boolean;
@@ -118,12 +119,19 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   turnId: string;
 }
 
+export interface TurnDigestRecord extends JournalRecordBase {
+  digest: string;
+  kind: "turn.digest";
+  turnId: string;
+}
+
 export type JournalRecord =
   | SessionCreatedRecord
   | SessionTitledRecord
-  | TurnCommittedRecord;
+  | TurnCommittedRecord
+  | TurnDigestRecord;
 
-export type HistoricalJournalRecord = TurnCommittedRecord;
+export type HistoricalJournalRecord = TurnCommittedRecord | TurnDigestRecord;
 
 export interface InflightToolResult {
   callId: string;
@@ -296,6 +304,7 @@ export class RunInterruptedError extends Error {
 
 export interface BackendStartOptions {
   developerPrompt?: string | null;
+  foldTriggerChars?: number | null;
   fork?: TurnForkMetadata;
   parentTurnId?: string | null;
   session: RunSession;
@@ -356,6 +365,7 @@ export interface ResolvedTurn {
   aborted?: true;
   at: string;
   configuration: RunConfigurationSnapshot;
+  digest?: string;
   error?: JsonObject;
   inputItems: NativeItem[];
   lineage: TurnLineage;
@@ -369,6 +379,7 @@ export interface ResolvedTurn {
 }
 
 export * from "./turns.js";
+export * from "./folding.js";
 export * from "./citations.js";
 export * from "./process-format.js";
 export * from "./utils.js";

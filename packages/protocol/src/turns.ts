@@ -104,12 +104,20 @@ export function resolveTurns(
   records: readonly JournalRecord[],
   inflight?: InflightTurnSnapshot,
 ): ResolvedTurn[] {
+  const digestsByTurnId = new Map<string, string>();
+  for (const record of records) {
+    if (record.kind === "turn.digest") {
+      digestsByTurnId.set(record.turnId, record.digest);
+    }
+  }
+
   const turns: ResolvedTurn[] = [];
   const seenIds = new Set<string>();
 
   for (const record of records) {
     if (record.kind !== "turn.committed") continue;
     seenIds.add(record.turnId);
+    const digest = digestsByTurnId.get(record.turnId);
     turns.push({
       turnId: record.turnId,
       startedAt: record.startedAt,
@@ -120,6 +128,7 @@ export function resolveTurns(
       inputItems: record.inputItems,
       status: record.status,
       outputItems: record.outputItems,
+      ...(digest === undefined ? {} : { digest }),
       ...(record.responseId === undefined
         ? {}
         : { responseId: record.responseId }),
