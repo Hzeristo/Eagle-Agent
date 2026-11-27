@@ -58,7 +58,7 @@ function isValidLineage(
   return true;
 }
 
-function isValidConfig(
+export function isValidRunConfig(
   value: unknown,
   provider: BackendProvider,
   turnIds: ReadonlySet<string>,
@@ -172,7 +172,7 @@ export function parseJournal(
           `Turn ${value.turnId} references an unknown parent`,
         );
       }
-      if (!isValidConfig(value.configuration, provider, turnIds)) {
+      if (!isValidRunConfig(value.configuration, provider, turnIds)) {
         throw new SessionStateError("Invalid persisted request configuration");
       }
       if (
@@ -267,7 +267,7 @@ export function parseInflight(
       `Inflight turn ${value.turnId} references an unknown parent`,
     );
   }
-  if (!isValidConfig(value.configuration, provider, committedTurnIds)) {
+  if (!isValidRunConfig(value.configuration, provider, committedTurnIds)) {
     throw new SessionStateError("Invalid persisted request configuration");
   }
   if (

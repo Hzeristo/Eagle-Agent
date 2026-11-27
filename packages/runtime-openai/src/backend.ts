@@ -9,7 +9,7 @@ import type { LocalWebTools } from "@mas-chat/web-tools";
 
 import {
   buildFoldedHistoryFromTurns,
-  describeToolCall,
+  extractToolActivityDescriptor,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
   renderHistoryAtWatermark,
@@ -777,13 +777,6 @@ export class OpenAIBackend implements RunBackend {
       run.eventIndex = metadata.lastEventIndex;
       run.toolResults.set(call.callId, outputItem);
 
-      const desc = describeToolCall({
-        toolType: "function_result",
-        name: call.name,
-        ...(parsedArgs ? { arguments: parsedArgs } : {}),
-        phase: result.ok === false ? "failed" : "done",
-        result,
-      });
       yield {
         kind: "tool",
         sourceType: "local.tool.result",
@@ -791,11 +784,14 @@ export class OpenAIBackend implements RunBackend {
         itemId: call.itemId,
         callId: call.callId,
         toolType: "function_result",
+        name: call.name,
         status: result.ok === false ? "failed" : "completed",
-        icon: desc.icon,
-        title: desc.title,
-        ...(desc.detail ? { detail: desc.detail } : {}),
-        ...(desc.errorText ? { errorText: desc.errorText } : {}),
+        descriptor: extractToolActivityDescriptor({
+          toolType: "function_result",
+          name: call.name,
+          ...(parsedArgs ? { arguments: parsedArgs } : {}),
+          result,
+        }),
       };
     }
 

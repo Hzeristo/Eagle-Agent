@@ -7,6 +7,10 @@ import {
 import { createIcon } from "./icons.js";
 import { renderRichText } from "./markdown.js";
 import { createProcessTimeline } from "./process.js";
+import {
+  describeToolActivity,
+  visualToolPhase,
+} from "../dist/process-format.js";
 import { createSidebarController } from "./sidebar.js";
 import {
   bootApp,
@@ -592,14 +596,23 @@ function handleEvent(event) {
         updateAssistant({ itemId, phase: "unknown" }),
     });
   } else if (event.kind === "tool") {
+    const desc =
+      event.title !== undefined
+        ? event
+        : describeToolActivity({
+            toolType: event.toolType,
+            name: event.name,
+            phase: visualToolPhase(event.toolType, event.status),
+            descriptor: event.descriptor,
+          });
     ensureLiveProcess().upsertTool({
       key: event.callId || event.itemId,
       toolType: event.toolType,
       status: event.status,
-      icon: event.icon,
-      title: event.title,
-      detail: event.detail,
-      errorText: event.errorText,
+      icon: desc.icon,
+      title: desc.title,
+      detail: desc.detail,
+      errorText: desc.errorText,
     });
   } else if (event.kind === "terminal") {
     flushAssistantRenders(true);

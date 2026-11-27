@@ -4,7 +4,7 @@ import {
   SessionCommandConflictError,
   SessionRunOwnedError,
 } from "@mas-chat/application";
-import { projectTurn } from "@mas-chat/backends";
+import { projectTurnForWeb as projectTurn } from "./process-format.js";
 import { ConfigError } from "@mas-chat/config";
 import {
   deriveSessionPreview,

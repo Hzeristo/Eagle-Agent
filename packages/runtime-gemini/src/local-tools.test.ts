@@ -4,6 +4,7 @@ import path from "node:path";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  analyzeTurn,
   buildNativeHistory,
   resolveTurns,
   RunInterruptedError,
@@ -12,7 +13,7 @@ import {
   type NormalizedEvent,
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-import { GeminiBackend, projectGeminiTurn } from "./backend.js";
+import { GeminiBackend } from "./backend.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 import type { LocalWebTools } from "@mas-chat/web-tools";
@@ -379,9 +380,11 @@ describe("Gemini local tool continuations", () => {
       ...final.outputItems,
     ]);
     expect(
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!)
-        .assistantMessages[0],
-    ).toMatchObject({ id: "turn:step:4", text: "Read row 797." });
+      resolveTurns(snapshot.records)[0]!.outputItems.at(-1),
+    ).toMatchObject({
+      type: "model_output",
+      content: [{ type: "text", text: "Read row 797." }],
+    });
   });
 
   it("recovers a persisted tool result from inflight.json without executing it or validating prior stream events again", async () => {
@@ -577,12 +580,14 @@ describe("Gemini local tool continuations", () => {
     expect(snapshot.metadata.activeTurnId).toBeUndefined();
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     expect(
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!).assistantMessages,
+      analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini").finalAnswers,
     ).toEqual([
       {
+        kind: "final_answer",
         id: "turn:step:0",
         phase: "unknown",
         text: "Checking page...",
+        chars: 16,
         citations: [],
       },
     ]);

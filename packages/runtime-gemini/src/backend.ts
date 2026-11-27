@@ -3,7 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { LocalWebTools } from "@mas-chat/web-tools";
 import {
   buildFoldedHistoryFromTurns,
-  describeToolCall,
+  extractToolActivityDescriptor,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
   renderHistoryAtWatermark,
@@ -32,8 +32,6 @@ import {
 } from "./request.js";
 import type { GeminiRunStore } from "./store.js";
 import type { GeminiTransport } from "./transport.js";
-
-export { projectGeminiTurn } from "./projection.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
 const TOOL_CALLS_PER_ROUND = 4;
@@ -475,15 +473,6 @@ export class GeminiBackend implements RunBackend {
       );
       run.eventIndex = metadata.lastEventIndex;
       run.toolResults.set(callId, item);
-      const desc = describeToolCall({
-        toolType: "function_result",
-        ...(typeof call.name === "string" ? { name: call.name } : {}),
-        ...(isJsonObject(call.arguments)
-          ? { arguments: call.arguments }
-          : {}),
-        phase: result.ok === false ? "failed" : "done",
-        result,
-      });
       yield {
         kind: "tool",
         sourceType: "local.tool.result",
@@ -491,11 +480,16 @@ export class GeminiBackend implements RunBackend {
         itemId: `${run.turnId}:tool:${run.interactionIndex}:${callId}`,
         callId: `${run.assembler.streamId}:call:${run.assembler.outputOffset}:${callId}`,
         toolType: "function_result",
+        ...(typeof call.name === "string" ? { name: call.name } : {}),
         status: result.ok === false ? "failed" : "completed",
-        icon: desc.icon,
-        title: desc.title,
-        ...(desc.detail ? { detail: desc.detail } : {}),
-        ...(desc.errorText ? { errorText: desc.errorText } : {}),
+        descriptor: extractToolActivityDescriptor({
+          toolType: "function_result",
+          ...(typeof call.name === "string" ? { name: call.name } : {}),
+          ...(isJsonObject(call.arguments)
+            ? { arguments: call.arguments }
+            : {}),
+          result,
+        }),
       };
     }
 

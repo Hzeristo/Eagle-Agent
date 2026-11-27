@@ -696,4 +696,68 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       "- 核查了第 10-80 行",
     );
   });
+
+  it("supports SQL-filtered querySessions, session-scoped searchTurns, and Symbol.dispose", async () => {
+    const store = await temporaryStore();
+    await store.createSession(
+      "s-oa",
+      { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      new Date("2026-11-25T00:00:00.000Z"),
+    );
+    await store.beginTurn(
+      "s-oa",
+      "oa-t1",
+      [{ role: "user", content: "冬马和纱雪夜" }],
+      configuration,
+    );
+    await store.recordTurnOutput("s-oa", "oa-t1", {
+      status: "completed",
+      items: [
+        {
+          id: "m1",
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "钢琴独奏" }],
+        },
+      ],
+      now: new Date("2026-11-25T01:00:00.000Z"),
+    });
+
+    await store.createSession(
+      "s-gm",
+      { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
+      new Date("2026-11-26T00:00:00.000Z"),
+    );
+    await store.beginTurn(
+      "s-gm",
+      "gm-t1",
+      [{ type: "user_input", content: [{ type: "text", text: "小木曾雪菜雪夜" }] }],
+      { ...configuration, store: true },
+    );
+    await store.recordTurnOutput("s-gm", "gm-t1", {
+      status: "completed",
+      items: [
+        { type: "model_output", content: [{ type: "text", text: "机场送别" }] },
+      ],
+      now: new Date("2026-11-26T01:00:00.000Z"),
+    });
+
+    expect(
+      (await store.querySessions({ provider: "gemini" })).map((s) => s.sessionId),
+    ).toEqual(["s-gm"]);
+    expect(
+      (
+        await store.querySessions({
+          updatedAfter: "2026-11-25T12:00:00.000Z",
+        })
+      ).map((s) => s.sessionId),
+    ).toEqual(["s-gm"]);
+
+    const allHits = await store.searchTurns("雪夜");
+    expect(allHits).toHaveLength(2);
+    const scopedHits = await store.searchTurns("雪夜", { sessionId: "s-oa" });
+    expect(scopedHits.map((h) => h.turnId)).toEqual(["oa-t1"]);
+
+    store[Symbol.dispose]();
+  });
 });

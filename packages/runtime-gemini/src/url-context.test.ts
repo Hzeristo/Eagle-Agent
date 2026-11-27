@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  analyzeTurn,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
@@ -10,7 +11,6 @@ import {
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { createGeminiBackend } from "./factory.js";
-import { projectGeminiTurn } from "./projection.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 import type { buildGeminiRequest } from "./request.js";
@@ -105,8 +105,9 @@ describe("Gemini URL Context", () => {
       } else {
         expect(event.eventIndex).toBe(snapshot.metadata.lastEventIndex);
       }
-      projectGeminiTurn(
+      analyzeTurn(
         resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        "gemini",
       );
       events.push(event);
     }
@@ -132,8 +133,8 @@ describe("Gemini URL Context", () => {
       /synthetic-url|future_metadata|paywall|preserve-verbatim/,
     );
     expect(
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!)
-        .assistantMessages[0],
+      analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini")
+        .finalAnswers[0],
     ).toMatchObject({
       text: "Read source.",
       citations: [{ url: "https://example.com/source", title: "Source" }],

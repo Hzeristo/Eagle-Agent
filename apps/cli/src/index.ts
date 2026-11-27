@@ -1,22 +1,20 @@
 #!/usr/bin/env node
 
 import { createBackendRegistry } from "@mas-chat/backends";
-
 import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
 import {
-  loadConfig,
-  sessionBinding,
   conversationPolicy,
-  publicConfig,
+  loadConfig,
   parseBackend,
+  publicConfig,
+  sessionBinding,
   type AppConfig,
 } from "@mas-chat/config";
-
+import type { SessionContextInspection } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-
 import { consoleWriter, renderEvent } from "./render.js";
 
 const USAGE = `MAS Chat
@@ -29,6 +27,9 @@ Usage:
   mas-chat fork <session-id> <turn-id> <prompt>
   mas-chat attach <session-id>
   mas-chat cancel <session-id>
+  mas-chat sessions [--provider openai|gemini] [--archived] [--json]
+  mas-chat search <query> [--session <session-id>] [--archived] [--json]
+  mas-chat inspect <session-id> [--head <turn-id>] [--fold-trigger <chars|off>] [--json]
   mas-chat config
 
 Configuration:
@@ -36,6 +37,8 @@ Configuration:
   Precedence: .env > process/system environment > defaults.
   See .env.example for every supported setting.
 `;
+
+const READ_ONLY_COMMANDS = new Set(["sessions", "search", "inspect"]);
 
 function requireText(parts: string[], label: string): string {
   const text = parts.join(" ").trim();
@@ -54,8 +57,6 @@ function sessionService(
     store,
     (binding) => backends.get(binding),
     () => conversationPolicy(config),
-    undefined,
-    undefined,
   );
 }
 
@@ -79,6 +80,53 @@ function printableConfig(config: AppConfig) {
   };
 }
 
+function formatContextInspectionReport(report: SessionContextInspection): string {
+  const lines: string[] = [
+    `Session:      ${report.sessionId} (${report.binding.provider}/${report.binding.api} · ${report.binding.model})`,
+    `Head Turn:    ${report.headTurnId ?? "(empty)"}`,
+    `Instructions: ${report.systemInstructionChars.toLocaleString()} chars`,
+    `Watermark:    persisted=${report.watermark.persistedFoldedThroughTurnId ?? "none"} -> next=${report.watermark.nextFoldedThroughTurnId ?? "none"} (candidateCold=${report.watermark.candidateColdScaffoldingChars.toLocaleString()} / trigger=${report.watermark.foldTriggerChars === null ? "off" : report.watermark.foldTriggerChars.toLocaleString()})`,
+    `Totals:       turns=${report.totals.turnCount} (cold=${report.totals.coldTurnCount}, hot=${report.totals.hotTurnCount}) | rawPlain=${report.totals.rawPlainChars.toLocaleString()} -> outbound=${report.totals.outboundChars.toLocaleString()} (saved=${report.totals.savedChars.toLocaleString()}) | opaqueSignatures=${report.totals.opaqueSignatureChars.toLocaleString()} chars`,
+    "",
+  ];
+
+  for (const turn of report.turns) {
+    const m = turn.metrics;
+    lines.push(
+      `#${turn.index + 1} ${turn.turnId} [${turn.status}] zone=${turn.zone} (${turn.retentionReason})`,
+      `   chars: user=${m.userChars.toLocaleString()}, reasoning=${m.reasoningSummaryChars.toLocaleString()}, commentary=${m.commentaryChars.toLocaleString()}, tools=${m.toolPayloadChars.toLocaleString()} (${m.toolCallCount} calls), final=${m.finalAnswerChars.toLocaleString()} -> outbound=${turn.outboundChars.toLocaleString()} | opaqueSig=${m.opaqueSignatureChars.toLocaleString()}`,
+    );
+    if (turn.mechanicalToolStubs.length > 0) {
+      for (const stub of turn.mechanicalToolStubs) {
+        lines.push(`   tool:  ${stub}`);
+      }
+    }
+    if (turn.digest) {
+      lines.push(`   digest: ${turn.digest.replace(/\s+/g, " ")}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+function takeFlag(argv: string[], flag: string): boolean {
+  const idx = argv.indexOf(flag);
+  if (idx === -1) return false;
+  argv.splice(idx, 1);
+  return true;
+}
+
+function takeOption(argv: string[], flag: string): string | undefined {
+  const idx = argv.indexOf(flag);
+  if (idx === -1) return undefined;
+  const value = argv[idx + 1];
+  if (!value || value.startsWith("--")) {
+    throw new Error(`${flag} requires a value`);
+  }
+  argv.splice(idx, 2);
+  return value;
+}
+
 async function render(
   stream: AsyncIterable<Parameters<typeof renderEvent>[0]>,
 ) {
@@ -88,12 +136,13 @@ async function render(
 }
 
 async function main(argv: string[]): Promise<void> {
-  const [command, ...args] = argv;
+  const [command, ...rest] = argv;
   if (command === undefined || command === "help" || command === "--help") {
     process.stdout.write(USAGE);
     return;
   }
 
+  const args = [...rest];
   const config = loadConfig();
   if (command === "config") {
     process.stdout.write(
@@ -103,11 +152,94 @@ async function main(argv: string[]): Promise<void> {
   }
 
   const store = new SessionStore(config.dataDirectory);
+  const service = sessionService(store, config);
+
+  // Read-only diagnostic/query commands run concurrently via SQLite WAL without stealing the write lease.
+  if (READ_ONLY_COMMANDS.has(command)) {
+    try {
+      const asJson = takeFlag(args, "--json");
+      if (command === "sessions") {
+        const includeArchived = takeFlag(args, "--archived");
+        const rawProvider = takeOption(args, "--provider");
+        const items = await service.querySessions({
+          includeArchived,
+          ...(rawProvider === undefined
+            ? {}
+            : { provider: parseBackend(rawProvider) }),
+        });
+        if (asJson) {
+          process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
+        } else {
+          for (const item of items) {
+            const tag = item.archived ? "[archived] " : "";
+            const label = item.title ?? item.preview ?? "(untitled)";
+            process.stdout.write(
+              `${item.sessionId}  ${item.binding.provider}/${item.binding.model}  ${item.status}  ${item.updatedAt}  ${tag}${label}\n`,
+            );
+          }
+        }
+        return;
+      }
+
+      if (command === "search") {
+        const includeArchived = takeFlag(args, "--archived");
+        const sessionId = takeOption(args, "--session");
+        const query = requireText(args, "query");
+        const hits = await service.searchTurns(query, {
+          includeArchived,
+          ...(sessionId === undefined ? {} : { sessionId }),
+        });
+        if (asJson) {
+          process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
+        } else {
+          for (const hit of hits) {
+            const snippet = (hit.userText || hit.assistantText)
+              .replace(/\s+/g, " ")
+              .slice(0, 96);
+            process.stdout.write(
+              `${hit.sessionId}  turn=${hit.turnId}  [${hit.binding.provider}]  ${hit.title ?? ""}\n  ${snippet}\n`,
+            );
+          }
+        }
+        return;
+      }
+
+      if (command === "inspect") {
+        const headTurnId = takeOption(args, "--head");
+        const rawTrigger = takeOption(args, "--fold-trigger");
+        let foldOverride: { foldTriggerChars: number | null } | undefined;
+        if (rawTrigger !== undefined) {
+          if (["off", "none", "0", "false"].includes(rawTrigger.toLowerCase())) {
+            foldOverride = { foldTriggerChars: null };
+          } else {
+            const parsed = Number(rawTrigger);
+            if (!Number.isSafeInteger(parsed) || parsed < 1) {
+              throw new Error("--fold-trigger must be a positive integer or 'off'");
+            }
+            foldOverride = { foldTriggerChars: parsed };
+          }
+        }
+        const sessionId = requireText(args.slice(0, 1), "session-id");
+        const report = await service.inspectContext(sessionId, {
+          ...(headTurnId === undefined ? {} : { headTurnId }),
+          ...foldOverride,
+        });
+        process.stdout.write(
+          asJson
+            ? `${JSON.stringify(report, null, 2)}\n`
+            : formatContextInspectionReport(report),
+        );
+        return;
+      }
+    } finally {
+      store.close();
+    }
+  }
+
   const releaseLease = await acquireDataDirectoryLease(
     config.dataDirectory,
     () => store.ensureFormat(),
   );
-  const service = sessionService(store, config);
   let activeSessionId: string | undefined;
   const stop = () => {
     if (activeSessionId)

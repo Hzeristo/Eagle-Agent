@@ -1,3 +1,9 @@
+import {
+  analyzeTurn,
+  analyzeTurnScaffoldingOnly,
+  type ToolExchangeTurnPart,
+  type TurnPart,
+} from "./anatomy.js";
 import type {
   BackendProvider,
   JsonObject,
@@ -69,51 +75,6 @@ const GEMINI_TOOL_RESULT_TYPES = new Set([
   "code_execution_result",
 ]);
 
-function extractTextContent(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(extractTextContent).join("");
-  if (isJsonObject(value) && typeof value.text === "string") return value.text;
-  return "";
-}
-
-function extractSummaryText(summary: unknown): string {
-  if (!Array.isArray(summary)) return "";
-  return summary
-    .map((part) =>
-      isJsonObject(part) && typeof part.text === "string" ? part.text : "",
-    )
-    .filter((part) => part.length > 0)
-    .join("\n");
-}
-
-/**
- * Counts plaintext characters in structured payloads while strictly excluding
- * opaque cryptographic blobs (`signature` and `encrypted_content`).
- */
-function plainCharsExcludingSignatures(value: unknown): number {
-  if (value === null || value === undefined) return 0;
-  if (typeof value === "string") return value.length;
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value).length;
-  }
-  if (Array.isArray(value)) {
-    let total = 0;
-    for (const entry of value) {
-      total += plainCharsExcludingSignatures(entry);
-    }
-    return total;
-  }
-  if (isJsonObject(value)) {
-    let total = 0;
-    for (const [key, child] of Object.entries(value)) {
-      if (key === "signature" || key === "encrypted_content") continue;
-      total += key.length + plainCharsExcludingSignatures(child);
-    }
-    return total;
-  }
-  return 0;
-}
-
 function isGeminiToolStep(step: NativeItem): boolean {
   return (
     typeof step.type === "string" &&
@@ -122,68 +83,16 @@ function isGeminiToolStep(step: NativeItem): boolean {
   );
 }
 
-function isOpenAIHostedToolItem(item: NativeItem): boolean {
-  return (
-    typeof item.type === "string" &&
-    item.type !== "function_call" &&
-    item.type !== "function_call_output" &&
-    item.type.endsWith("_call")
-  );
-}
-
 export function measureTurnScaffolding(
   turn: Pick<ResolvedTurn, "outputItems">,
   provider: BackendProvider,
 ): TurnScaffoldingMetrics {
-  let toolCallCount = 0;
-  let toolPayloadChars = 0;
-  let thoughtAndCommentaryChars = 0;
-
-  if (provider === "openai") {
-    for (const item of turn.outputItems) {
-      if (item.type === "function_call") {
-        toolCallCount += 1;
-        toolPayloadChars +=
-          plainCharsExcludingSignatures(item.name) +
-          plainCharsExcludingSignatures(item.arguments);
-      } else if (item.type === "function_call_output") {
-        toolPayloadChars += plainCharsExcludingSignatures(item.output);
-      } else if (isOpenAIHostedToolItem(item)) {
-        toolCallCount += 1;
-        toolPayloadChars += plainCharsExcludingSignatures(item);
-      } else if (item.type === "reasoning") {
-        thoughtAndCommentaryChars += extractSummaryText(item.summary).length;
-      } else if (item.type === "message" && item.phase === "commentary") {
-        thoughtAndCommentaryChars += extractTextContent(item.content).length;
-      }
-    }
-  } else {
-    const lastToolIdx = turn.outputItems.findLastIndex(isGeminiToolStep);
-    for (let index = 0; index < turn.outputItems.length; index += 1) {
-      const step = turn.outputItems[index]!;
-      if (typeof step.type === "string" && GEMINI_TOOL_CALL_TYPES.has(step.type)) {
-        toolCallCount += 1;
-        toolPayloadChars +=
-          plainCharsExcludingSignatures(step.name) +
-          plainCharsExcludingSignatures(step.arguments);
-      } else if (
-        typeof step.type === "string" &&
-        GEMINI_TOOL_RESULT_TYPES.has(step.type)
-      ) {
-        toolPayloadChars += plainCharsExcludingSignatures(step.result);
-      } else if (step.type === "thought") {
-        thoughtAndCommentaryChars += extractSummaryText(step.summary).length;
-      } else if (step.type === "model_output" && index < lastToolIdx) {
-        thoughtAndCommentaryChars += extractTextContent(step.content).length;
-      }
-    }
-  }
-
+  const metrics = analyzeTurnScaffoldingOnly(turn, provider);
   return {
-    hasTools: toolCallCount > 0 || toolPayloadChars > 0,
-    toolCallCount,
-    toolPayloadChars,
-    scaffoldingChars: toolPayloadChars + thoughtAndCommentaryChars,
+    hasTools: metrics.hasTools,
+    toolCallCount: metrics.toolCallCount,
+    toolPayloadChars: metrics.toolPayloadChars,
+    scaffoldingChars: metrics.scaffoldingChars,
   };
 }
 
@@ -248,7 +157,9 @@ function summarizeSearchResultStub(
     const docMeta = isJsonObject(doc.document) ? doc.document : doc;
     const label =
       (typeof docMeta.title === "string" && docMeta.title.trim()) ||
+      (typeof docMeta.target === "string" && docMeta.target.trim()) ||
       (typeof docMeta.url === "string" && docMeta.url.trim()) ||
+      (typeof doc.target === "string" && doc.target.trim()) ||
       "doc";
     const lineNums: number[] = [];
     if (Array.isArray(doc.matches)) {
@@ -384,104 +295,70 @@ function formatFunctionStub(
   return `${name}(${argPreview}) -> ok`;
 }
 
+function formatToolExchangeStub(part: ToolExchangeTurnPart): string {
+  if (part.origin === "local") {
+    const resultObj = parseJsonObject(part.result);
+    return formatFunctionStub(
+      part.toolName,
+      part.arguments,
+      resultObj,
+      part.isError,
+    );
+  }
+  const queries = part.descriptor.queries ?? [];
+  if (part.toolName === "web_search" || part.toolName === "google_search") {
+    return queries.length > 0
+      ? `${part.toolName}(queries=${JSON.stringify(queries.slice(0, 3))})`
+      : `${part.toolName}()`;
+  }
+  if (part.toolName === "url_context") {
+    const urls = stringList(part.arguments?.urls);
+    return urls.length > 0
+      ? `url_context(urls=${JSON.stringify(urls.slice(0, 2))})`
+      : "url_context()";
+  }
+  if (
+    part.toolName === "code_interpreter" ||
+    part.toolName === "code_execution"
+  ) {
+    return `${part.toolName}() -> executed`;
+  }
+  return `${part.toolName}()`;
+}
+
+export function buildMechanicalToolStubsFromParts(
+  parts: readonly TurnPart[],
+): string[] {
+  return parts
+    .filter((part): part is ToolExchangeTurnPart => part.kind === "tool_exchange")
+    .map(formatToolExchangeStub);
+}
+
 /**
- * Layer 1 deterministic mechanical provenance extractor.
- * Preserves exact tool names, page/URL targets, line ranges, and search hit coordinates.
+ * Layer 1 deterministic mechanical provenance extractor backed by canonical `analyzeTurn`.
  */
 export function buildMechanicalToolStubs(
   turn: Pick<ResolvedTurn, "outputItems">,
   provider: BackendProvider,
 ): string[] {
-  const stubs: string[] = [];
-
-  if (provider === "openai") {
-    const outputsByCallId = new Map<string, JsonObject | undefined>();
-    for (const item of turn.outputItems) {
-      if (
-        item.type === "function_call_output" &&
-        typeof item.call_id === "string"
-      ) {
-        outputsByCallId.set(item.call_id, parseJsonObject(item.output));
-      }
-    }
-    for (const item of turn.outputItems) {
-      if (item.type === "function_call" && typeof item.name === "string") {
-        const callId = typeof item.call_id === "string" ? item.call_id : "";
-        const args = parseJsonObject(item.arguments);
-        const result = outputsByCallId.get(callId);
-        stubs.push(formatFunctionStub(item.name, args, result));
-      } else if (item.type === "web_search_call") {
-        const action = isJsonObject(item.action) ? item.action : undefined;
-        const queries = [
-          ...stringList(action?.queries),
-          ...(typeof action?.query === "string" && action.query.trim()
-            ? [action.query.trim()]
-            : []),
-        ];
-        const qPreview =
-          queries.length > 0
-            ? `queries=${JSON.stringify(queries.slice(0, 3))}`
-            : "completed";
-        stubs.push(`web_search(${qPreview})`);
-      } else if (item.type === "code_interpreter_call") {
-        stubs.push("code_interpreter() -> executed");
-      }
-    }
-    return stubs;
-  }
-
-  const resultsByCallId = new Map<
-    string,
-    { isError: boolean; result: JsonObject | undefined }
-  >();
-  for (const step of turn.outputItems) {
-    if (
-      typeof step.type === "string" &&
-      GEMINI_TOOL_RESULT_TYPES.has(step.type) &&
-      typeof step.call_id === "string"
-    ) {
-      resultsByCallId.set(step.call_id, {
-        isError: step.is_error === true,
-        result: parseJsonObject(step.result),
-      });
-    }
-  }
-
-  for (const step of turn.outputItems) {
-    if (step.type === "function_call" && typeof step.name === "string") {
-      const callId = typeof step.id === "string" ? step.id : "";
-      const args = parseJsonObject(step.arguments);
-      const outcome = resultsByCallId.get(callId);
-      stubs.push(
-        formatFunctionStub(
-          step.name,
-          args,
-          outcome?.result,
-          outcome?.isError ?? false,
-        ),
-      );
-    } else if (step.type === "google_search_call") {
-      const args = parseJsonObject(step.arguments);
-      const queries = stringList(args?.queries);
-      stubs.push(
-        queries.length > 0
-          ? `google_search(queries=${JSON.stringify(queries.slice(0, 3))})`
-          : "google_search()",
-      );
-    } else if (step.type === "url_context_call") {
-      const args = parseJsonObject(step.arguments);
-      const urls = stringList(args?.urls);
-      stubs.push(
-        urls.length > 0
-          ? `url_context(urls=${JSON.stringify(urls.slice(0, 2))})`
-          : "url_context()",
-      );
-    } else if (step.type === "code_execution_call") {
-      stubs.push("code_execution() -> executed");
-    }
-  }
-
-  return stubs;
+  const synthetic: ResolvedTurn = {
+    turnId: "stub",
+    startedAt: "",
+    at: "",
+    parentTurnId: null,
+    lineage: { parentTurnId: null },
+    configuration: {
+      model: "",
+      background: true,
+      stream: true,
+      store: provider === "gemini",
+      tools: [],
+    },
+    inputItems: [],
+    outputItems: turn.outputItems,
+    status: "completed",
+  };
+  return buildMechanicalToolStubsFromParts(analyzeTurn(synthetic, provider).parts);
 }
 
 export function formatFoldedToolTrace(
@@ -805,8 +682,7 @@ export function shouldPrewarmTurnDigest(
 }
 
 function collectScaffoldingExcerpts(
-  turn: Pick<ResolvedTurn, "outputItems">,
-  provider: BackendProvider,
+  parts: readonly TurnPart[],
 ): string {
   const chunks: string[] = [];
   let remaining = MAX_DIGEST_INPUT_EXCERPT_CHARS;
@@ -822,36 +698,19 @@ function collectScaffoldingExcerpts(
     remaining -= formatted.length;
   };
 
-  if (provider === "openai") {
-    for (const item of turn.outputItems) {
-      if (remaining <= 0) break;
-      if (item.type === "reasoning") {
-        pushChunk("reasoning_summary", extractSummaryText(item.summary));
-      } else if (item.type === "message" && item.phase === "commentary") {
-        pushChunk("commentary", extractTextContent(item.content));
-      } else if (
-        item.type === "function_call_output" &&
-        typeof item.output === "string"
-      ) {
-        pushChunk("tool_output", item.output);
-      }
-    }
-  } else {
-    const lastToolIdx = turn.outputItems.findLastIndex(isGeminiToolStep);
-    for (let index = 0; index < turn.outputItems.length; index += 1) {
-      if (remaining <= 0) break;
-      const step = turn.outputItems[index]!;
-      if (step.type === "thought") {
-        pushChunk("thought_summary", extractSummaryText(step.summary));
-      } else if (step.type === "model_output" && index < lastToolIdx) {
-        pushChunk("transitional_note", extractTextContent(step.content));
-      } else if (
-        typeof step.type === "string" &&
-        GEMINI_TOOL_RESULT_TYPES.has(step.type) &&
-        step.result !== undefined
-      ) {
-        pushChunk("tool_result", JSON.stringify(step.result));
-      }
+  for (const part of parts) {
+    if (remaining <= 0) break;
+    if (part.kind === "reasoning") {
+      pushChunk("reasoning_summary", part.summaryText);
+    } else if (part.kind === "commentary") {
+      pushChunk("commentary", part.text);
+    } else if (part.kind === "tool_exchange" && part.result !== undefined) {
+      pushChunk(
+        `tool_result:${part.toolName}`,
+        typeof part.result === "string"
+          ? part.result
+          : JSON.stringify(part.result),
+      );
     }
   }
 
@@ -862,12 +721,13 @@ export function buildTurnDigestPromptSlice(
   turn: ResolvedTurn,
   provider: BackendProvider,
 ): TurnDigestPromptSlice {
-  const { userText, assistantText } = extractPlainTurnText(turn, provider);
-  const mechanicalCalls = buildMechanicalToolStubs(turn, provider);
-  const scaffoldingExcerpts = collectScaffoldingExcerpts(turn, provider);
+  const anatomy = analyzeTurn(turn, provider);
+  const { assistantText } = extractPlainTurnText(turn, provider);
+  const mechanicalCalls = buildMechanicalToolStubsFromParts(anatomy.parts);
+  const scaffoldingExcerpts = collectScaffoldingExcerpts(anatomy.parts);
 
   return {
-    userText: userText.slice(0, 1_000),
+    userText: anatomy.userInput.text.slice(0, 1_000),
     mechanicalCalls,
     scaffoldingExcerpts,
     finalAnswerText: assistantText.slice(0, 4_000),

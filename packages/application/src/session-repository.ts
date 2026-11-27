@@ -4,10 +4,12 @@ import type {
   SessionBinding,
   SessionForkMetadata,
   SessionMetadata,
+  SessionQueryFilter,
   SessionSearchHit,
   SessionSummary,
   SessionTitleSource,
   StoredSessionSnapshot,
+  TurnSearchFilter,
 } from "@mas-chat/protocol";
 
 /** Minimal persistence port owned by the application layer (DIP/ISP). */
@@ -30,9 +32,14 @@ export interface SessionRepository {
   ): Promise<SessionMetadata | undefined>;
   inspectSession(sessionId: string): Promise<StoredSessionSnapshot>;
   listSessionSummaries(): Promise<SessionSummary[]>;
+  querySessions?(filter?: SessionQueryFilter): Promise<SessionSummary[]>;
   searchSessions?(
     query: string,
-    options?: { includeArchived?: boolean; limit?: number },
+    options?: TurnSearchFilter,
+  ): Promise<SessionSearchHit[]>;
+  searchTurns?(
+    query: string,
+    filter?: TurnSearchFilter,
   ): Promise<SessionSearchHit[]>;
   setSessionTitle(
     sessionId: string,

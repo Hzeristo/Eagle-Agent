@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  analyzeTurn,
   buildNativeHistory,
   resolveTurns,
   RunInterruptedError,
@@ -10,7 +11,7 @@ import {
   type NormalizedEvent,
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-import { GeminiBackend, projectGeminiTurn } from "./backend.js";
+import { GeminiBackend } from "./backend.js";
 import { createGeminiBackend } from "./factory.js";
 import { GeminiAssembler } from "./reducer.js";
 import { buildGeminiRequest } from "./request.js";
@@ -172,8 +173,9 @@ describe("Gemini native background backend", () => {
       } else {
         expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
       }
-      projectGeminiTurn(
+      analyzeTurn(
         resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        "gemini",
       );
       events.push(event);
     }
@@ -246,8 +248,8 @@ describe("Gemini native background backend", () => {
       ...next.promptInput("Recall"),
     ]);
     expect(
-      projectGeminiTurn(resolveTurns(snapshot.records)[0]!)
-        .assistantMessages[0]?.text,
+      analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini").finalAnswers[0]
+        ?.text,
     ).toBe("55");
   });
 
@@ -311,8 +313,9 @@ describe("Gemini native background backend", () => {
       session: await store.inspectSession("session"),
     })) {
       const snapshot = await store.inspectSession("session");
-      projectGeminiTurn(
+      analyzeTurn(
         resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        "gemini",
       );
     }
     expect(accept.mock.calls.map(([event]) => event)).toEqual(fixture);
@@ -341,8 +344,8 @@ describe("Gemini native background backend", () => {
     expect(first.every((event) => event.responseId === undefined)).toBe(true);
     const answer = first.find((event) => event.kind === "assistant_text")!;
     expect(answer).toMatchObject({ itemId: "turn-1:step:1", delta: "OK" });
-    const projected = projectGeminiTurn(resolveTurns(snapshot.records)[0]!);
-    expect(projected.assistantMessages[0]?.id).toBe(answer.itemId);
+    const projected = analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini");
+    expect(projected.finalAnswers[0]?.id).toBe(answer.itemId);
     await collect(
       backend.start(backend.promptInput("Again"), {
         ...options,
@@ -478,7 +481,7 @@ describe("Gemini native background backend", () => {
         backend.promptInput("Question"),
       );
       expect(
-        projectGeminiTurn(resolveTurns(records)[0]!).assistantMessages[0]?.text,
+        analyzeTurn(resolveTurns(records)[0]!, "gemini").finalAnswers[0]?.text,
       ).toBe("The answer.");
     },
   );
@@ -536,13 +539,14 @@ describe("Gemini native background backend", () => {
         buildNativeHistory(snapshot.records, "turn-1", snapshot.inflight),
       ).toThrow("active");
       if (label === "EOF") {
-        const view = projectGeminiTurn(
+        const view = analyzeTurn(
           resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+          "gemini",
         );
-        expect(view.assistantMessages[0]).toMatchObject({
+        expect(view.finalAnswers[0]).toMatchObject({
           text: "The answer.",
         });
-        expect(view.assistantMessages[0]?.citations).toHaveLength(1);
+        expect(view.finalAnswers[0]?.citations).toHaveLength(1);
       }
     },
   );
@@ -809,8 +813,10 @@ describe("Gemini native background backend", () => {
     const snapshot = await store.inspectSession("session");
     expect(snapshot.metadata.activeTurnId).toBe("turn-1");
     expect(
-      projectGeminiTurn(resolveTurns(snapshot.records, snapshot.inflight)[0]!)
-        .assistantMessages[0]?.text,
+      analyzeTurn(
+        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        "gemini",
+      ).finalAnswers[0]?.text,
     ).toBe("Streamed");
   });
 

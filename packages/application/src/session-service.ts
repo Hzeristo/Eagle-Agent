@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import {
   buildTurnDigestPromptSlice,
   classifyActiveTurn,
+  extractPlainTurnText,
+  inspectSessionContext,
+  normalizeSessionTitle,
   resolveTurns,
   RunInterruptedError,
   sanitizeGeneratedDigest,
@@ -13,15 +16,19 @@ import {
   type BackendProvider,
   type BackendRunPolicy as RunPolicy,
   type HistoricalJournalRecord,
+  type InspectSessionContextOptions,
   type NormalizedEvent,
   type ResolvedTurn,
   type RunBackend,
   type SessionBinding,
+  type SessionContextInspection,
   type SessionMetadata,
+  type SessionQueryFilter,
   type SessionSearchHit,
   type SessionSummary,
   type StoredSessionSnapshot,
   type TurnDigestPromptSlice,
+  type TurnSearchFilter,
 } from "@mas-chat/protocol";
 
 import { SessionCommandConflictError } from "./errors.js";
@@ -56,7 +63,7 @@ export interface SessionTurnDigestContext extends TurnDigestPromptSlice {
 }
 
 export interface SessionAutoTitler {
-  extractTurnText(
+  extractTurnText?(
     turn: ResolvedTurn,
     provider: BackendProvider,
   ): { assistantText: string; userText: string };
@@ -116,20 +123,70 @@ export class SessionService {
     };
   }
 
+  async inspectContext(
+    sessionId: string,
+    options: Omit<InspectSessionContextOptions, "inflight"> = {},
+  ): Promise<SessionContextInspection> {
+    const snapshot = await this.#store.inspectSession(sessionId);
+    const policy = this.#resolveRunPolicy();
+    return inspectSessionContext(snapshot.records, snapshot.metadata.binding, {
+      ...policy,
+      ...options,
+      ...(snapshot.inflight === undefined
+        ? {}
+        : { inflight: snapshot.inflight }),
+    });
+  }
+
   async listSessions(): Promise<SessionListedItem[]> {
-    const summaries = await this.#store.listSessionSummaries();
-    return summaries.map((summary) => ({
+    return this.querySessions({ includeArchived: true });
+  }
+
+  async querySessions(
+    filter: SessionQueryFilter = {},
+  ): Promise<SessionListedItem[]> {
+    const summaries = this.#store.querySessions
+      ? await this.#store.querySessions(filter)
+      : (await this.#store.listSessionSummaries()).filter((summary) => {
+          if (filter.includeArchived === false && summary.archived) return false;
+          if (filter.provider && summary.binding.provider !== filter.provider) {
+            return false;
+          }
+          if (filter.status && summary.status !== filter.status) return false;
+          if (
+            filter.updatedAfter &&
+            summary.updatedAt.localeCompare(filter.updatedAfter) <= 0
+          ) {
+            return false;
+          }
+          return true;
+        });
+    const limited =
+      filter.limit !== undefined ? summaries.slice(0, filter.limit) : summaries;
+    return limited.map((summary) => ({
       ...summary,
       locallyActive: this.#registry.has(summary.sessionId),
     }));
   }
 
+  async searchTurns(
+    query: string,
+    filter?: TurnSearchFilter,
+  ): Promise<SessionSearchHit[]> {
+    if (this.#store.searchTurns) {
+      return this.#store.searchTurns(query, filter);
+    }
+    if (this.#store.searchSessions) {
+      return this.#store.searchSessions(query, filter);
+    }
+    return [];
+  }
+
   async searchSessions(
     query: string,
-    options?: { includeArchived?: boolean; limit?: number },
+    options?: TurnSearchFilter,
   ): Promise<SessionSearchHit[]> {
-    if (!this.#store.searchSessions) return [];
-    return this.#store.searchSessions(query, options);
+    return this.searchTurns(query, options);
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
@@ -145,8 +202,8 @@ export class SessionService {
     sessionId: string,
     title: string,
   ): Promise<SessionMetadata> {
-    const clean = title.replace(/\s+/g, " ").trim();
-    if (!clean || clean.length > 120) {
+    const clean = normalizeSessionTitle(title);
+    if (!clean) {
       throw new SessionCommandConflictError(
         "Session title must be 1 to 120 characters",
       );
@@ -501,10 +558,8 @@ export class SessionService {
       if (!targetTurn) return;
 
       const provider = snapshot.metadata.binding.provider;
-      const { userText, assistantText } = autoTitler.extractTurnText(
-        targetTurn,
-        provider,
-      );
+      const extractText = autoTitler.extractTurnText ?? extractPlainTurnText;
+      const { userText, assistantText } = extractText(targetTurn, provider);
       if (!userText.trim() || !assistantText.trim()) return;
 
       const generated = await autoTitler.generateTitle({

@@ -1,3 +1,4 @@
+import { analyzeTurn } from "./anatomy.js";
 import type {
   BackendProvider,
   InflightTurnSnapshot,
@@ -7,7 +8,6 @@ import type {
   SessionForkMetadata,
   SessionMetadata,
 } from "./index.js";
-import { isJsonObject } from "./utils.js";
 
 export class TurnHistoryError extends Error {
   constructor(message: string) {
@@ -18,47 +18,37 @@ export class TurnHistoryError extends Error {
 
 export type ActiveTurnDisposition = "attachable" | "unrecoverable";
 
-function extractContentText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value)) return value.map(extractContentText).join("");
-  if (isJsonObject(value) && typeof value.text === "string") return value.text;
-  return "";
-}
-
-/** Provider-agnostic plain text extractor for FTS indexing and lightweight previews. */
+/** Provider-agnostic plain text extractor backed by canonical `analyzeTurn`. */
 export function extractPlainTurnText(
   turn: Pick<ResolvedTurn, "inputItems" | "outputItems">,
   provider: BackendProvider,
 ): { assistantText: string; userText: string } {
-  if (provider === "openai") {
-    const userText = turn.inputItems
-      .filter((item) => item.role === "user")
-      .map((item) => extractContentText(item.content))
-      .join("\n")
-      .trim();
-    const messages = turn.outputItems.filter((item) => item.type === "message");
-    const finals = messages.filter((item) => item.phase !== "commentary");
-    const chosen = finals.length > 0 ? finals : messages;
-    const assistantText = chosen
-      .map((item) => extractContentText(item.content))
+  const synthetic: ResolvedTurn = {
+    turnId: "plain",
+    startedAt: "",
+    at: "",
+    parentTurnId: null,
+    lineage: { parentTurnId: null },
+    configuration: {
+      model: "",
+      background: true,
+      stream: true,
+      store: provider === "gemini",
+      tools: [],
+    },
+    inputItems: turn.inputItems,
+    outputItems: turn.outputItems,
+    status: "completed",
+  };
+  const anatomy = analyzeTurn(synthetic, provider);
+  return {
+    userText: anatomy.userInput.text,
+    assistantText: anatomy.finalAnswers
+      .map((answer) => answer.text)
       .filter((text) => text !== "")
       .join("\n\n")
-      .trim();
-    return { userText, assistantText };
-  }
-
-  const userText = turn.inputItems
-    .filter((step) => step.type === "user_input")
-    .map((step) => extractContentText(step.content))
-    .join("\n")
-    .trim();
-  const assistantText = turn.outputItems
-    .filter((step) => step.type === "model_output")
-    .map((step) => extractContentText(step.content))
-    .filter((text) => text !== "")
-    .join("\n\n")
-    .trim();
-  return { userText, assistantText };
+      .trim(),
+  };
 }
 
 export function hiddenTransportAttempts(

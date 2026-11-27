@@ -1,10 +1,8 @@
 import type {
   BackendProvider,
-  ResolvedTurn,
   RunBackend,
   SessionBinding,
   TurnDigestPromptSlice,
-  TurnTextProjection,
 } from "@mas-chat/protocol";
 import {
   requireApiKey,
@@ -16,14 +14,12 @@ import {
   createOpenAIBackend,
   createOpenAIDigestGenerator,
   createOpenAITitleGenerator,
-  projectOpenAITurn,
   type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
   createGeminiDigestGenerator,
   createGeminiTitleGenerator,
-  projectGeminiTurn,
   type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
 
@@ -193,14 +189,4 @@ export function createBackendRegistry(
       return geminiDigester(slice, signal);
     },
   };
-}
-
-const projections = { openai: projectOpenAITurn, gemini: projectGeminiTurn };
-
-/** Reading native history never requires credentials or an SDK client. */
-export function projectTurn(
-  turn: ResolvedTurn,
-  provider: BackendProvider,
-): TurnTextProjection {
-  return projections[provider](turn);
 }

@@ -1,7 +1,7 @@
 import {
   splitReasoningHeadline,
   summarizeProcessSteps,
-} from "@mas-chat/protocol";
+} from "../dist/process-format.js";
 import { createIcon, toolIconName } from "./icons.js";
 
 function visualToolState(toolType, status) {

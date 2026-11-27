@@ -1,5 +1,5 @@
 import {
-  describeToolCall,
+  extractToolActivityDescriptor,
   isJsonObject,
   type AssistantMessagePhase,
   type JsonObject,
@@ -543,28 +543,19 @@ function applyResponseEvent(
         ...(action === undefined ? {} : { action }),
       };
       next.tools[itemId] = projection;
-      const desc = describeToolCall({
-        toolType: itemType,
-        ...(name ? { name } : {}),
-        ...(action ? { arguments: action } : {}),
-        phase:
-          status === "failed"
-            ? "failed"
-            : status === "completed"
-              ? "done"
-              : "active",
-      });
       normalized.push({
         ...base,
         kind: "tool",
         itemId,
         callId,
         toolType: itemType,
+        ...(name ? { name } : {}),
         status,
-        icon: desc.icon,
-        title: desc.title,
-        ...(desc.detail ? { detail: desc.detail } : {}),
-        ...(desc.errorText ? { errorText: desc.errorText } : {}),
+        descriptor: extractToolActivityDescriptor({
+          toolType: itemType,
+          ...(name ? { name } : {}),
+          ...(action ? { arguments: action } : {}),
+        }),
       });
     } else {
       normalized.push({ ...base, kind: "unknown", raw: event });
@@ -603,23 +594,19 @@ function applyResponseEvent(
       ...(name === undefined ? {} : { name }),
       ...(action === undefined ? {} : { action }),
     };
-    const desc = describeToolCall({
-      toolType: "function_call",
-      ...(name ? { name } : {}),
-      ...(action ? { arguments: action } : {}),
-      phase: "active",
-    });
     normalized.push({
       ...base,
       kind: "tool",
       itemId,
       callId,
       toolType: "function_call",
+      ...(name ? { name } : {}),
       status: "in_progress",
-      icon: desc.icon,
-      title: desc.title,
-      ...(desc.detail ? { detail: desc.detail } : {}),
-      ...(desc.errorText ? { errorText: desc.errorText } : {}),
+      descriptor: extractToolActivityDescriptor({
+        toolType: "function_call",
+        ...(name ? { name } : {}),
+        ...(action ? { arguments: action } : {}),
+      }),
     });
   } else if (type === "response.reasoning_summary_text.delta") {
     const itemId = stringValue(event.item_id) ?? "unknown";
@@ -688,22 +675,18 @@ function applyResponseEvent(
       status,
       ...(action === undefined ? {} : { action }),
     };
-    const desc = describeToolCall({
-      toolType: "web_search_call",
-      ...(action ? { arguments: action } : {}),
-      phase: status === "completed" ? "done" : "active",
-    });
     normalized.push({
       ...base,
       kind: "tool",
       itemId,
       callId: existing?.callId ?? itemId,
       toolType: "web_search_call",
+      name: "web_search",
       status,
-      icon: desc.icon,
-      title: desc.title,
-      ...(desc.detail ? { detail: desc.detail } : {}),
-      ...(desc.errorText ? { errorText: desc.errorText } : {}),
+      descriptor: extractToolActivityDescriptor({
+        toolType: "web_search_call",
+        ...(action ? { arguments: action } : {}),
+      }),
     });
   } else {
     const terminalStatus = statusFromTerminalType(type);

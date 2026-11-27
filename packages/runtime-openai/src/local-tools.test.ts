@@ -5,6 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 import {
+  analyzeTurn,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
@@ -16,7 +17,6 @@ import type { LocalWebTools } from "@mas-chat/web-tools";
 import { OpenAIBackend } from "./backend.js";
 import { StreamEndedWithoutTerminalError } from "./errors.js";
 import { createOpenAIBackend } from "./factory.js";
-import { projectOpenAITurn } from "./projection.js";
 import {
   createResponseProjection,
   partialItemsFromProjection,
@@ -416,18 +416,28 @@ describe("OpenAI Responses local tool continuations", () => {
       const records = await store.readJournal("session");
       expect(records).toHaveLength(3); // session.created + 2 turn.committed lines!
       const resolved = resolveTurns(records);
-      const projected = projectOpenAITurn(resolved[0]!);
-      expect(projected.processSteps).toEqual([
-        expect.objectContaining({ kind: "reasoning", title: "核对雪原原文" }),
+      const anatomy = analyzeTurn(resolved[0]!, "openai");
+      expect(anatomy.parts).toEqual([
         expect.objectContaining({
-          kind: "tool",
+          kind: "reasoning",
+          summaryText: expect.stringContaining("核对雪原原文"),
+        }),
+        expect.objectContaining({ kind: "commentary" }),
+        expect.objectContaining({
+          kind: "tool_exchange",
           status: "completed",
-          title: "细读《White Album 2/Script/3907》 第 1–189 行",
+          toolName: "baka_tsuki",
+          descriptor: expect.objectContaining({
+            startLine: 1,
+            endLine: 189,
+          }),
+        }),
+        expect.objectContaining({
+          kind: "final_answer",
+          phase: "final_answer",
         }),
       ]);
-      expect(projected.assistantMessages).toHaveLength(2);
-      expect(projected.assistantMessages[0]?.phase).toBe("commentary");
-      expect(projected.assistantMessages[1]?.phase).toBe("final_answer");
+      expect(anatomy.finalAnswers).toHaveLength(1);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

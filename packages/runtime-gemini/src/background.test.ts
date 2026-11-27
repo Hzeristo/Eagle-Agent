@@ -3,13 +3,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  analyzeTurn,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-import { GeminiBackend, projectGeminiTurn } from "./backend.js";
+import { GeminiBackend } from "./backend.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 
@@ -320,7 +321,7 @@ describe("Gemini background task lifecycle", () => {
     ]);
     const records = await reopened.readJournal("session");
     expect(
-      projectGeminiTurn(resolveTurns(records)[0]!).assistantMessages[0]?.text,
+      analyzeTurn(resolveTurns(records)[0]!, "gemini").finalAnswers[0]?.text,
     ).toBe("The answer.");
     expect(
       result
@@ -517,7 +518,7 @@ describe("Gemini background task lifecycle", () => {
         response: { errors: [{ code: "UNAUTHENTICATED" }] },
       });
       const turns = resolveTurns(snapshot.records);
-      expect(projectGeminiTurn(turns[0]!).assistantMessages[0]?.text).toBe(
+      expect(analyzeTurn(turns[0]!, "gemini").finalAnswers[0]?.text).toBe(
         "The answer.",
       );
       const committed = snapshot.records.find(

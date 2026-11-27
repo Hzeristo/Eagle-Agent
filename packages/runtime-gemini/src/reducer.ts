@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   citationFromAnnotation,
   collectCitations,
-  describeToolCall,
+  extractToolActivityDescriptor,
   isJsonObject,
   type JsonObject,
   type JsonValue,
@@ -10,7 +10,6 @@ import {
   type NormalizedEvent,
   type RunStatus,
   type TerminalStatus,
-  type ToolDisplayDescription,
   type ToolStatus,
 } from "@mas-chat/protocol";
 import {
@@ -787,20 +786,11 @@ export class GeminiAssembler {
       : isJsonObject(callStep?.arguments)
         ? callStep.arguments
         : undefined;
-    const phase =
-      status === "failed"
-        ? "failed"
-        : stepType === "function_call"
-          ? "active"
-          : status === "completed"
-            ? "done"
-            : "active";
-    const desc: ToolDisplayDescription = describeToolCall({
+    const descriptor = extractToolActivityDescriptor({
       toolType: stepType,
       ...(name ? { name } : {}),
       ...(args ? { arguments: args } : {}),
-      phase,
-      ...(isJsonObject(step.result) ? { result: step.result } : {}),
+      result: step.result,
     });
 
     return {
@@ -809,11 +799,9 @@ export class GeminiAssembler {
       itemId,
       callId,
       toolType: stepType,
+      ...(name ? { name } : {}),
       status,
-      icon: desc.icon,
-      title: desc.title,
-      ...(desc.detail ? { detail: desc.detail } : {}),
-      ...(desc.errorText ? { errorText: desc.errorText } : {}),
+      descriptor,
     };
   }
 }

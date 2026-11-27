@@ -13,18 +13,21 @@ import {
   type SessionMetadata,
   type SessionTitleSource,
   type SourceCitation,
-  type TurnProcessStep,
-  type TurnTextProjection,
 } from "@mas-chat/protocol";
 import type { SessionListedItem } from "@mas-chat/application";
 import { NotFoundError } from "./http.js";
+import {
+  projectTurnForWeb,
+  type TurnProcessStep,
+  type WebTurnProjection,
+} from "./process-format.js";
 
 export type SessionRecovery = "attachable" | "running";
 
 export type TurnProjector = (
   turn: ResolvedTurn,
   provider: BackendProvider,
-) => TurnTextProjection;
+) => WebTurnProjection;
 
 export interface TurnVersionView {
   headTurnId: string;
@@ -139,7 +142,7 @@ export function createSessionView(
   records: JournalRecord[],
   selectedHeadTurnId: string | undefined,
   locallyActive: boolean,
-  project: TurnProjector,
+  project: TurnProjector = projectTurnForWeb,
   inflight?: InflightTurnSnapshot,
 ): SessionView {
   const turns = resolveTurns(records, inflight);

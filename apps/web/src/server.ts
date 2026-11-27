@@ -6,7 +6,7 @@ import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
-import { createBackendRegistry, projectTurn } from "@mas-chat/backends";
+import { createBackendRegistry } from "@mas-chat/backends";
 import {
   conversationPolicy,
   loadConfig,
@@ -32,6 +32,7 @@ import {
   summarizeSession,
   type SessionView,
 } from "./session-view.js";
+import { projectTurnForWeb } from "./process-format.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
@@ -88,17 +89,6 @@ async function main(): Promise<void> {
     undefined,
     undefined,
     {
-      extractTurnText(turn, provider) {
-        const projected = projectTurn(turn, provider);
-        const finals = projected.assistantMessages.filter(
-          (msg) => msg.phase !== "commentary",
-        );
-        const chosen = finals.length > 0 ? finals : projected.assistantMessages;
-        return {
-          userText: projected.userText,
-          assistantText: chosen.map((msg) => msg.text).join("\n\n"),
-        };
-      },
       generateTitle({ provider, userText, assistantText }, signal) {
         return backends.generateTitle(
           provider,
@@ -131,7 +121,7 @@ async function main(): Promise<void> {
       records,
       selectedHeadTurnId,
       locallyActive,
-      projectTurn,
+      projectTurnForWeb,
       inflight,
     );
   }

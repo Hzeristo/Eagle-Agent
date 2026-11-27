@@ -11,7 +11,6 @@ export type {
   GeminiTitleGeneratorConfig,
   TitlePromptSlice as GeminiTitlePromptSlice,
 } from "./title.js";
-export { projectGeminiTurn } from "./projection.js";
 export type {
   GeminiRunStore,
   GeminiTurnCheckpoint,

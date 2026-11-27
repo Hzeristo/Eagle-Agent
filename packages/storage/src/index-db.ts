@@ -4,39 +4,12 @@ import {
   type RunStatus,
   type SessionBinding,
   type SessionForkMetadata,
+  type SessionQueryFilter,
   type SessionSearchHit,
-  type SessionSummary,
   type SessionTitleSource,
+  type TurnSearchFilter,
 } from "@mas-chat/protocol";
-
-export interface IndexedSessionRow {
-  activeTurnId?: string;
-  archived: boolean;
-  binding: SessionBinding;
-  createdAt: string;
-  fork?: SessionForkMetadata;
-  hasInflight: boolean;
-  interactionIndex?: number;
-  journalMtimeMs: number;
-  journalSize: number;
-  lastEventIndex: number;
-  lastSequenceNumber: number;
-  preview?: string;
-  providerEventId?: string;
-  responseId?: string;
-  sessionId: string;
-  status: RunStatus;
-  title?: string;
-  titleSource?: SessionTitleSource;
-  updatedAt: string;
-}
-
-export interface IndexedTurnText {
-  assistantText: string;
-  sessionId: string;
-  turnId: string;
-  userText: string;
-}
+import type { IndexedTurnText, SessionIndexEntry } from "./metadata.js";
 
 interface RawSessionDbRow {
   active_turn_id: string | null;
@@ -77,64 +50,52 @@ interface RawSearchDbRow {
 
 const INDEX_VERSION = `${JOURNAL_SCHEMA_VERSION}.1`;
 
-function toBinding(provider: string, api: string, model: string): SessionBinding {
-  if (provider === "openai") {
-    return { provider: "openai", api: "responses", model };
-  }
-  return { provider: "gemini", api: "interactions", model };
+function toBinding(
+  provider: string,
+  _api: string,
+  model: string,
+): SessionBinding {
+  return provider === "openai"
+    ? { provider: "openai", api: "responses", model }
+    : { provider: "gemini", api: "interactions", model };
 }
 
-function rowToIndexedSession(row: RawSessionDbRow): IndexedSessionRow {
+function dbRowToEntry(row: RawSessionDbRow): SessionIndexEntry {
   const fork =
     row.fork_json === null
       ? undefined
       : (JSON.parse(row.fork_json) as SessionForkMetadata);
-  void row.api;
   return {
-    sessionId: row.session_id,
     archived: row.archived === 1,
-    binding: toBinding(row.provider, row.api, row.model),
-    status: row.status as RunStatus,
-    ...(row.active_turn_id === null ? {} : { activeTurnId: row.active_turn_id }),
-    ...(row.interaction_index === null
-      ? {}
-      : { interactionIndex: row.interaction_index }),
-    lastEventIndex: row.last_event_index,
-    lastSequenceNumber: row.last_sequence_number,
-    ...(row.provider_event_id === null
-      ? {}
-      : { providerEventId: row.provider_event_id }),
-    ...(row.response_id === null ? {} : { responseId: row.response_id }),
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-    ...(row.title === null ? {} : { title: row.title }),
-    ...(row.title_source === null
-      ? {}
-      : { titleSource: row.title_source as SessionTitleSource }),
-    ...(row.preview === null ? {} : { preview: row.preview }),
-    ...(fork === undefined ? {} : { fork }),
+    hasInflight: row.has_inflight === 1,
     journalMtimeMs: row.journal_mtime_ms,
     journalSize: row.journal_size,
-    hasInflight: row.has_inflight === 1,
-  };
-}
-
-export function indexedRowToSummary(row: IndexedSessionRow): SessionSummary {
-  return {
-    sessionId: row.sessionId,
-    archived: row.archived,
-    binding: row.binding,
-    status: row.status,
-    ...(row.activeTurnId === undefined
-      ? {}
-      : { activeTurnId: row.activeTurnId }),
-    ...(row.responseId === undefined ? {} : { responseId: row.responseId }),
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    ...(row.title === undefined ? {} : { title: row.title }),
-    ...(row.titleSource === undefined ? {} : { titleSource: row.titleSource }),
-    ...(row.preview === undefined ? {} : { preview: row.preview }),
-    ...(row.fork === undefined ? {} : { fork: row.fork }),
+    ...(row.preview === null ? {} : { preview: row.preview }),
+    metadata: {
+      schemaVersion: JOURNAL_SCHEMA_VERSION,
+      sessionId: row.session_id,
+      binding: toBinding(row.provider, row.api, row.model),
+      status: row.status as RunStatus,
+      ...(row.active_turn_id === null
+        ? {}
+        : { activeTurnId: row.active_turn_id }),
+      ...(row.interaction_index === null
+        ? {}
+        : { interactionIndex: row.interaction_index }),
+      lastEventIndex: row.last_event_index,
+      lastSequenceNumber: row.last_sequence_number,
+      ...(row.provider_event_id === null
+        ? {}
+        : { providerEventId: row.provider_event_id }),
+      ...(row.response_id === null ? {} : { responseId: row.response_id }),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      ...(row.title === null ? {} : { title: row.title }),
+      ...(row.title_source === null
+        ? {}
+        : { titleSource: row.title_source as SessionTitleSource }),
+      ...(fork === undefined ? {} : { fork }),
+    },
   };
 }
 
@@ -242,27 +203,53 @@ export class SessionIndexDb {
     `);
   }
 
-  getSession(sessionId: string): IndexedSessionRow | undefined {
+  getSession(sessionId: string): SessionIndexEntry | undefined {
     const row = this.#open()
       .prepare("SELECT * FROM sessions WHERE session_id = ?")
       .get(sessionId) as RawSessionDbRow | undefined;
-    return row ? rowToIndexedSession(row) : undefined;
+    return row ? dbRowToEntry(row) : undefined;
   }
 
-  listSessions(): IndexedSessionRow[] {
+  queryEntries(filter: SessionQueryFilter = {}): SessionIndexEntry[] {
+    const clauses: string[] = [];
+    const params: Array<number | string> = [];
+
+    if (filter.includeArchived === false) {
+      clauses.push("archived = 0");
+    }
+    if (filter.provider !== undefined) {
+      clauses.push("provider = ?");
+      params.push(filter.provider);
+    }
+    if (filter.status !== undefined) {
+      clauses.push("status = ?");
+      params.push(filter.status);
+    }
+    if (filter.updatedAfter !== undefined) {
+      clauses.push("updated_at > ?");
+      params.push(filter.updatedAfter);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limitSql =
+      filter.limit !== undefined && filter.limit > 0 ? "LIMIT ?" : "";
+    if (limitSql) {
+      params.push(Math.min(filter.limit!, 1_000));
+    }
+
     const rows = this.#open()
       .prepare(
-        "SELECT * FROM sessions ORDER BY updated_at DESC, session_id ASC",
+        `SELECT * FROM sessions ${whereSql} ORDER BY updated_at DESC, session_id ASC ${limitSql}`,
       )
-      .all() as unknown as RawSessionDbRow[];
-    return rows.map(rowToIndexedSession);
+      .all(...params) as unknown as RawSessionDbRow[];
+    return rows.map(dbRowToEntry);
   }
 
-  upsertSession(row: IndexedSessionRow, newTurn?: IndexedTurnText): void {
+  upsertSession(entry: SessionIndexEntry, newTurn?: IndexedTurnText): void {
     const db = this.#open();
     db.exec("BEGIN IMMEDIATE");
     try {
-      this.#upsertSessionStmt(db, row);
+      this.#upsertSessionStmt(db, entry);
       if (newTurn) {
         this.#insertTurnFts(db, newTurn);
       }
@@ -273,17 +260,17 @@ export class SessionIndexDb {
     }
   }
 
-  replaceSession(row: IndexedSessionRow, turns: readonly IndexedTurnText[]): void {
+  replaceSession(
+    entry: SessionIndexEntry,
+    turns: readonly IndexedTurnText[],
+  ): void {
     const db = this.#open();
     db.exec("BEGIN IMMEDIATE");
     try {
-      db.prepare("DELETE FROM turns_indexed WHERE session_id = ?").run(
-        row.sessionId,
-      );
-      db.prepare("DELETE FROM turns_fts WHERE session_id = ?").run(
-        row.sessionId,
-      );
-      this.#upsertSessionStmt(db, row);
+      const sid = entry.metadata.sessionId;
+      db.prepare("DELETE FROM turns_indexed WHERE session_id = ?").run(sid);
+      db.prepare("DELETE FROM turns_fts WHERE session_id = ?").run(sid);
+      this.#upsertSessionStmt(db, entry);
       for (const turn of turns) {
         this.#insertTurnFts(db, turn);
       }
@@ -320,7 +307,7 @@ export class SessionIndexDb {
 
   rebuildAll(
     entries: ReadonlyArray<{
-      row: IndexedSessionRow;
+      entry: SessionIndexEntry;
       turns: readonly IndexedTurnText[];
     }>,
   ): void {
@@ -332,9 +319,9 @@ export class SessionIndexDb {
         DELETE FROM turns_indexed;
         DELETE FROM sessions;
       `);
-      for (const entry of entries) {
-        this.#upsertSessionStmt(db, entry.row);
-        for (const turn of entry.turns) {
+      for (const item of entries) {
+        this.#upsertSessionStmt(db, item.entry);
+        for (const turn of item.turns) {
           this.#insertTurnFts(db, turn);
         }
       }
@@ -345,19 +332,27 @@ export class SessionIndexDb {
     }
   }
 
-  search(
-    query: string,
-    options: { includeArchived?: boolean; limit?: number } = {},
-  ): SessionSearchHit[] {
+  searchTurns(query: string, options: TurnSearchFilter = {}): SessionSearchHit[] {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.max(1, Math.min(options.limit ?? 50, 200));
-    const archiveClause = options.includeArchived ? "" : "AND s.archived = 0";
-    const db = this.#open();
 
-    // FTS5 trigram indexes >= 3-character sequences; shorter queries (e.g. 2-char CJK) use LIKE.
+    const extraClauses: string[] = [];
+    const filterParams: Array<number | string> = [];
+    if (!options.includeArchived) {
+      extraClauses.push("s.archived = 0");
+    }
+    if (options.sessionId !== undefined) {
+      extraClauses.push("f.session_id = ?");
+      filterParams.push(options.sessionId);
+    }
+    const extraWhere =
+      extraClauses.length > 0 ? `AND ${extraClauses.join(" AND ")}` : "";
+
+    const db = this.#open();
     const charCount = [...trimmed].length;
     let rows: RawSearchDbRow[];
+
     if (charCount >= 3) {
       rows = db
         .prepare(
@@ -375,12 +370,16 @@ export class SessionIndexDb {
             s.updated_at
           FROM turns_fts f
           JOIN sessions s ON s.session_id = f.session_id
-          WHERE turns_fts MATCH ? ${archiveClause}
+          WHERE turns_fts MATCH ? ${extraWhere}
           ORDER BY s.updated_at DESC
           LIMIT ?
         `,
         )
-        .all(escapeFtsPhrase(trimmed), limit) as unknown as RawSearchDbRow[];
+        .all(
+          escapeFtsPhrase(trimmed),
+          ...filterParams,
+          limit,
+        ) as unknown as RawSearchDbRow[];
     } else {
       const pattern = escapeLikeSubstring(trimmed);
       rows = db
@@ -400,12 +399,17 @@ export class SessionIndexDb {
           FROM turns_fts f
           JOIN sessions s ON s.session_id = f.session_id
           WHERE (f.user_text LIKE ? ESCAPE '\\' OR f.assistant_text LIKE ? ESCAPE '\\')
-            ${archiveClause}
+            ${extraWhere}
           ORDER BY s.updated_at DESC
           LIMIT ?
         `,
         )
-        .all(pattern, pattern, limit) as unknown as RawSearchDbRow[];
+        .all(
+          pattern,
+          pattern,
+          ...filterParams,
+          limit,
+        ) as unknown as RawSearchDbRow[];
     }
 
     return rows.map((row) => ({
@@ -420,7 +424,8 @@ export class SessionIndexDb {
     }));
   }
 
-  #upsertSessionStmt(db: DatabaseSync, row: IndexedSessionRow): void {
+  #upsertSessionStmt(db: DatabaseSync, entry: SessionIndexEntry): void {
+    const { metadata } = entry;
     db.prepare(
       `
       INSERT INTO sessions (
@@ -459,27 +464,27 @@ export class SessionIndexDb {
         has_inflight = excluded.has_inflight
     `,
     ).run(
-      row.sessionId,
-      row.archived ? 1 : 0,
-      row.binding.provider,
-      row.binding.api,
-      row.binding.model,
-      row.status,
-      row.activeTurnId ?? null,
-      row.interactionIndex ?? null,
-      row.lastEventIndex,
-      row.lastSequenceNumber,
-      row.providerEventId ?? null,
-      row.responseId ?? null,
-      row.createdAt,
-      row.updatedAt,
-      row.title ?? null,
-      row.titleSource ?? null,
-      row.preview ?? null,
-      row.fork === undefined ? null : JSON.stringify(row.fork),
-      row.journalMtimeMs,
-      row.journalSize,
-      row.hasInflight ? 1 : 0,
+      metadata.sessionId,
+      entry.archived ? 1 : 0,
+      metadata.binding.provider,
+      metadata.binding.api,
+      metadata.binding.model,
+      metadata.status,
+      metadata.activeTurnId ?? null,
+      metadata.interactionIndex ?? null,
+      metadata.lastEventIndex,
+      metadata.lastSequenceNumber,
+      metadata.providerEventId ?? null,
+      metadata.responseId ?? null,
+      metadata.createdAt,
+      metadata.updatedAt,
+      metadata.title ?? null,
+      metadata.titleSource ?? null,
+      entry.preview ?? null,
+      metadata.fork === undefined ? null : JSON.stringify(metadata.fork),
+      entry.journalMtimeMs,
+      entry.journalSize,
+      entry.hasInflight ? 1 : 0,
     );
   }
 

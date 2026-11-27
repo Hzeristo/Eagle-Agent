@@ -1,3 +1,4 @@
+import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
 
 export type JsonPrimitive = boolean | number | string | null;
@@ -47,14 +48,6 @@ export type TerminalStatus = Extract<
 export type AssistantMessagePhase = "commentary" | "final_answer" | "unknown";
 
 export type ToolStatus = "in_progress" | "searching" | "completed" | "failed";
-
-export type ToolIconKind =
-  | "search"
-  | "index"
-  | "book"
-  | "globe"
-  | "code"
-  | "tool";
 
 export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
@@ -194,6 +187,20 @@ export interface SessionSummary {
   updatedAt: string;
 }
 
+export interface SessionQueryFilter {
+  includeArchived?: boolean;
+  limit?: number;
+  provider?: BackendProvider;
+  status?: RunStatus;
+  updatedAfter?: string;
+}
+
+export interface TurnSearchFilter {
+  includeArchived?: boolean;
+  limit?: number;
+  sessionId?: string;
+}
+
 export interface SessionSearchHit {
   archived: boolean;
   assistantText: string;
@@ -234,13 +241,11 @@ export interface AssistantTextNormalizedEvent extends NormalizedEventBase {
 
 export interface ToolNormalizedEvent extends NormalizedEventBase {
   callId?: string;
-  detail?: string;
-  errorText?: string;
-  icon?: ToolIconKind;
+  descriptor?: ToolActivityDescriptor;
   itemId: string;
   kind: "tool";
+  name?: string;
   status: ToolStatus;
-  title?: string;
   toolType: string;
 }
 
@@ -317,36 +322,6 @@ export type BackendRunPolicy = Omit<
   "session" | "signal" | "parentTurnId" | "fork"
 >;
 
-export type TurnProcessStep =
-  | {
-      expandable: boolean;
-      id: string;
-      kind: "reasoning";
-      text: string;
-      title: string;
-    }
-  | {
-      detail?: string;
-      errorText?: string;
-      icon?: ToolIconKind;
-      id: string;
-      kind: "tool";
-      status: ToolStatus;
-      title: string;
-      toolType: string;
-    };
-
-export interface TurnTextProjection {
-  assistantMessages: Array<{
-    citations?: SourceCitation[];
-    id: string;
-    phase: AssistantMessagePhase;
-    text: string;
-  }>;
-  processSteps?: TurnProcessStep[];
-  userText: string;
-}
-
 /** Only native protocol implementations depend on vendor SDKs. */
 export interface RunBackend {
   attach?(
@@ -379,7 +354,8 @@ export interface ResolvedTurn {
 }
 
 export * from "./turns.js";
+export * from "./anatomy.js";
 export * from "./folding.js";
 export * from "./citations.js";
-export * from "./process-format.js";
+export * from "./sidecar.js";
 export * from "./utils.js";

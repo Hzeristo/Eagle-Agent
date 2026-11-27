@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 
 import {
+  analyzeTurn,
   buildNativeHistory,
   resolveTurns,
   type JsonObject,
@@ -22,7 +23,6 @@ import {
   ForegroundResponseNotResumableError,
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
-import { projectOpenAITurn } from "./projection.js";
 import * as streamBoundary from "./reducer.js";
 import type { ResponsesTransport } from "./transport.js";
 
@@ -162,8 +162,9 @@ describe("OpenAIBackend", () => {
       { session: await store.inspectSession("session-1") },
     )) {
       const snapshot = await store.inspectSession("session-1");
-      projectOpenAITurn(
+      analyzeTurn(
         resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+        "openai",
       );
     }
     expect(accept.mock.calls.map(([, event]) => event)).toEqual(fixture);

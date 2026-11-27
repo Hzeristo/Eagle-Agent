@@ -1,9 +1,22 @@
 import {
-  isJsonObject,
-  type JsonObject,
-  type JsonValue,
-  type ToolIconKind,
-} from "./index.js";
+  analyzeTurn,
+  type AssistantMessagePhase,
+  type BackendProvider,
+  type ResolvedTurn,
+  type SourceCitation,
+  type ToolActivityDescriptor,
+  type ToolStatus,
+} from "@mas-chat/protocol";
+
+export type ToolIconKind =
+  | "search"
+  | "index"
+  | "book"
+  | "globe"
+  | "code"
+  | "tool";
+
+export type ToolDisplayPhase = "active" | "done" | "failed";
 
 export interface SplitReasoningResult {
   expandable: boolean;
@@ -11,21 +24,48 @@ export interface SplitReasoningResult {
   title: string;
 }
 
-export type ToolDisplayPhase = "active" | "done" | "failed";
-
-export interface DescribeToolOptions {
-  arguments?: JsonObject;
-  name?: string;
-  phase: ToolDisplayPhase;
-  result?: JsonObject;
-  toolType: string;
-}
-
 export interface ToolDisplayDescription {
   detail?: string;
   errorText?: string;
   icon: ToolIconKind;
   title: string;
+}
+
+export interface DescribeToolActivityOptions {
+  descriptor?: ToolActivityDescriptor;
+  name?: string;
+  phase: ToolDisplayPhase;
+  toolType: string;
+}
+
+export type TurnProcessStep =
+  | {
+      expandable: boolean;
+      id: string;
+      kind: "reasoning";
+      text: string;
+      title: string;
+    }
+  | {
+      detail?: string;
+      errorText?: string;
+      icon?: ToolIconKind;
+      id: string;
+      kind: "tool";
+      status: ToolStatus;
+      title: string;
+      toolType: string;
+    };
+
+export interface WebTurnProjection {
+  assistantMessages: Array<{
+    citations?: SourceCitation[];
+    id: string;
+    phase: AssistantMessagePhase;
+    text: string;
+  }>;
+  processSteps?: TurnProcessStep[];
+  userText: string;
 }
 
 function clampText(text: string, maxChars: number): string {
@@ -57,11 +97,16 @@ function extractFirstClause(text: string, maxChars: number): string {
   return clampText(clean, maxChars);
 }
 
-/**
- * Splits a reasoning/thought block into a compact 1-line headline and optional body.
- * Only Gemini native `thought` blocks set `allowBodyExpand = true` for level-2 CoT expansion;
- * OpenAI encrypted reasoning summaries stay single-level (`expandable: false`).
- */
+export function visualToolPhase(
+  toolType: string,
+  status: string,
+): ToolDisplayPhase {
+  if (status === "failed") return "failed";
+  if (toolType === "function_call") return "active";
+  if (status === "completed") return "done";
+  return "active";
+}
+
 export function splitReasoningHeadline(
   raw: string,
   allowBodyExpand: boolean,
@@ -75,9 +120,8 @@ export function splitReasoningHeadline(
     };
   }
 
-  const boldHeadingMatch = /^\*\*([^*\n]{1,96})\*\*[ \t:：—-]*(?:\r?\n+)?([\s\S]*)$/.exec(
-    trimmed,
-  );
+  const boldHeadingMatch =
+    /^\*\*([^*\n]{1,96})\*\*[ \t:：—-]*(?:\r?\n+)?([\s\S]*)$/.exec(trimmed);
   if (boldHeadingMatch) {
     const rawHeadline = stripInlineMarkdown(boldHeadingMatch[1] ?? "");
     const remainder = (boldHeadingMatch[2] ?? "").trim();
@@ -127,14 +171,6 @@ export function splitReasoningHeadline(
     text: "",
     expandable: false,
   };
-}
-
-function stringArray(value: JsonValue | undefined): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((item): item is string => typeof item === "string")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
 }
 
 function formatWorkPageTitle(raw: string): string {
@@ -193,58 +229,25 @@ function formatQueriesPreview(queries: readonly string[]): string {
   return queries.length > 2 ? `${preview} 等 ${queries.length} 词` : preview;
 }
 
-function formatLineSpan(
-  args: JsonObject | undefined,
-  result: JsonObject | undefined,
-): string {
-  if (
-    result &&
-    typeof result.start_line === "number" &&
-    typeof result.end_line === "number"
-  ) {
-    return result.start_line === result.end_line
-      ? `第 ${result.start_line} 行`
-      : `第 ${result.start_line}–${result.end_line} 行`;
+function formatLineSpan(d: ToolActivityDescriptor | undefined): string {
+  if (!d) return "";
+  if (d.startLine !== undefined && d.endLine !== undefined) {
+    return d.startLine === d.endLine
+      ? `第 ${d.startLine} 行`
+      : `第 ${d.startLine}–${d.endLine} 行`;
   }
-  if (result && Array.isArray(result.lines) && result.lines.length > 0) {
-    const first = result.lines[0];
-    const last = result.lines.at(-1);
-    const startLine =
-      isJsonObject(first) && typeof first.line === "number"
-        ? first.line
-        : undefined;
-    const endLine =
-      isJsonObject(last) && typeof last.line === "number"
-        ? last.line
-        : undefined;
-    if (startLine !== undefined && endLine !== undefined) {
-      return startLine === endLine
-        ? `第 ${startLine} 行`
-        : `第 ${startLine}–${endLine} 行`;
-    }
-  }
-  const start =
-    typeof args?.start_line === "number" ? args.start_line : undefined;
-  const end = typeof args?.end_line === "number" ? args.end_line : undefined;
-  if (start !== undefined && end !== undefined) {
-    return start === end ? `第 ${start} 行` : `第 ${start}–${end} 行`;
-  }
-  if (start !== undefined && start > 1) {
-    return `自第 ${start} 行起`;
+  if (d.startLine !== undefined && d.startLine > 1) {
+    return `自第 ${d.startLine} 行起`;
   }
   return "";
 }
 
-function summarizeFailure(result: JsonObject | undefined): {
+function summarizeFailure(d: ToolActivityDescriptor | undefined): {
   detail: string;
   errorText: string;
 } {
-  const errObj = result && isJsonObject(result.error) ? result.error : undefined;
-  const code = typeof errObj?.code === "string" ? errObj.code : undefined;
-  const rawMsg =
-    typeof errObj?.message === "string" && errObj.message.trim()
-      ? errObj.message.trim()
-      : undefined;
+  const code = d?.errorCode;
+  const rawMsg = d?.errorMessage;
 
   if (code === "tool_budget_exceeded") {
     return {
@@ -280,20 +283,14 @@ function summarizeFailure(result: JsonObject | undefined): {
     };
   }
 
-  if (result && Array.isArray(result.errors) && result.errors.length > 0) {
-    const failedTargets = result.errors
-      .map((entry) =>
-        isJsonObject(entry) && typeof entry.target === "string"
-          ? formatWorkPageTitle(entry.target)
-          : undefined,
-      )
-      .filter((t): t is string => Boolean(t));
+  if (d?.failedCount !== undefined && d.failedCount > 0) {
+    const failedTargets = (d.failedTargets ?? []).map(formatWorkPageTitle);
     const targetPreview =
       failedTargets.length > 0
         ? `${failedTargets.slice(0, 5).join("、")}${failedTargets.length > 5 ? ` 等 ${failedTargets.length} 篇` : ""}`
-        : `${result.errors.length} 处目标`;
+        : `${d.failedCount} 处目标`;
     return {
-      detail: `${result.errors.length} 篇未能读取`,
+      detail: `${d.failedCount} 篇未能读取`,
       errorText: `未能读取以下请求条目（通常为空号章节或源站不可达）：${targetPreview}。`,
     };
   }
@@ -310,64 +307,42 @@ function summarizeFailure(result: JsonObject | undefined): {
   };
 }
 
-function summarizeSearchMatches(result: JsonObject | undefined): {
+function summarizeSearchMatches(d: ToolActivityDescriptor | undefined): {
   detail?: string;
   errorText?: string;
 } {
-  if (!result || !Array.isArray(result.results)) return {};
-  let matchCount = 0;
-  for (const docResult of result.results) {
-    if (!isJsonObject(docResult)) continue;
-    if (Array.isArray(docResult.matches)) {
-      for (const block of docResult.matches) {
-        if (isJsonObject(block) && Array.isArray(block.match_lines)) {
-          matchCount += block.match_lines.length;
-        } else {
-          matchCount += 1;
-        }
-      }
-    } else if (Array.isArray(docResult.links)) {
-      matchCount += docResult.links.length;
-    }
-  }
-  const hitDocs = result.results.length;
+  if (!d || d.matchCount === undefined) return {};
+  const hitDocs = d.hitDocCount ?? 0;
   const baseDetail =
-    matchCount === 0
+    d.matchCount === 0
       ? "未见直接命中"
       : hitDocs > 1
-        ? `在 ${hitDocs} 篇中命中 ${matchCount} 处`
-        : `命中 ${matchCount} 处`;
+        ? `在 ${hitDocs} 篇中命中 ${d.matchCount} 处`
+        : `命中 ${d.matchCount} 处`;
 
-  const batchErrors = Array.isArray(result.errors) ? result.errors : [];
-  if (batchErrors.length === 0) {
+  const skippedCount = d.failedCount ?? 0;
+  if (skippedCount === 0) {
     return { detail: baseDetail };
   }
 
-  const skippedTargets = batchErrors
-    .map((entry) =>
-      isJsonObject(entry) && typeof entry.target === "string"
-        ? formatWorkPageTitle(entry.target)
-        : undefined,
-    )
-    .filter((t): t is string => Boolean(t));
+  const skippedTargets = (d.failedTargets ?? []).map(formatWorkPageTitle);
   const preview =
     skippedTargets.length > 0
       ? `${skippedTargets.slice(0, 6).join("、")}${skippedTargets.length > 6 ? ` 等 ${skippedTargets.length} 篇` : ""}`
-      : `${batchErrors.length} 项`;
+      : `${skippedCount} 项`;
   return {
-    detail: `${baseDetail}（跳过 ${batchErrors.length} 篇空号）`,
-    errorText: `批量寻检中有 ${batchErrors.length} 个请求页面不存在或无法读取，已自动跳过：${preview}。`,
+    detail: `${baseDetail}（跳过 ${skippedCount} 篇空号）`,
+    errorText: `批量寻检中有 ${skippedCount} 个请求页面不存在或无法读取，已自动跳过：${preview}。`,
   };
 }
 
 function describeBakaTsuki(
-  args: JsonObject | undefined,
+  d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
-  result: JsonObject | undefined,
 ): ToolDisplayDescription {
-  const action = typeof args?.action === "string" ? args.action : undefined;
+  const action = d?.action;
   if (!action) {
-    const failure = phase === "failed" ? summarizeFailure(result) : undefined;
+    const failure = phase === "failed" ? summarizeFailure(d) : undefined;
     return {
       icon: "book",
       title:
@@ -381,21 +356,18 @@ function describeBakaTsuki(
   }
 
   if (action === "search") {
-    const query =
-      typeof args?.query === "string" && args.query.trim()
-        ? clampText(args.query, 28)
-        : "相关书目";
+    const query = d?.query ? clampText(d.query, 28) : "相关书目";
     if (phase === "failed") {
       return {
         icon: "search",
         title: `查找书目《${query}》未果`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
     const detail =
-      phase === "done" && Array.isArray(result?.results)
-        ? result.results.length > 0
-          ? `找到 ${result.results.length} 条书目`
+      phase === "done" && d?.resultCount !== undefined
+        ? d.resultCount > 0
+          ? `找到 ${d.resultCount} 条书目`
           : "未见匹配书目"
         : undefined;
     return {
@@ -409,23 +381,20 @@ function describeBakaTsuki(
   }
 
   if (action === "index") {
-    const page =
-      typeof args?.page === "string" && args.page.trim()
-        ? formatWorkPageTitle(args.page)
-        : "作品主页";
+    const page = d?.page ? formatWorkPageTitle(d.page) : "作品主页";
     if (phase === "failed") {
       return {
         icon: "index",
         title: `翻看《${page}》目录受阻`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
     let detail: string | undefined;
-    if (phase === "done" && result) {
-      if (Array.isArray(result.subpages) && result.subpages.length > 0) {
-        detail = `收录 ${result.subpages.length} 篇子页`;
-      } else if (Array.isArray(result.sections) && result.sections.length > 0) {
-        detail = `共 ${result.sections.length} 节目录`;
+    if (phase === "done" && d) {
+      if (d.subpageCount && d.subpageCount > 0) {
+        detail = `收录 ${d.subpageCount} 篇子页`;
+      } else if (d.sectionCount && d.sectionCount > 0) {
+        detail = `共 ${d.sectionCount} 节目录`;
       }
     }
     return {
@@ -438,9 +407,9 @@ function describeBakaTsuki(
     };
   }
 
-  const pages = stringArray(args?.pages);
-  const queries = stringArray(args?.queries);
-  const view = typeof args?.view === "string" ? args.view : "content";
+  const pages = d?.pages ?? [];
+  const queries = d?.queries ?? [];
+  const view = d?.view ?? "content";
 
   if (queries.length > 0) {
     const qPreview = formatQueriesPreview(queries);
@@ -454,10 +423,10 @@ function describeBakaTsuki(
       return {
         icon: "search",
         title: `在${scope.startsWith("《") ? scope : ` ${scope}`}中寻检「${qPreview}」受阻`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
-    const outcome = phase === "done" ? summarizeSearchMatches(result) : {};
+    const outcome = phase === "done" ? summarizeSearchMatches(d) : {};
     const spacePrefix = scope.startsWith("《") ? scope : ` ${scope}`;
     return {
       icon: "search",
@@ -476,7 +445,7 @@ function describeBakaTsuki(
     return {
       icon: /scriptchart/i.test(rawPage) || view !== "content" ? "index" : "book",
       title: `细读《${pageLabel}》受阻`,
-      ...summarizeFailure(result),
+      ...summarizeFailure(d),
     };
   }
 
@@ -499,7 +468,7 @@ function describeBakaTsuki(
     };
   }
 
-  const span = formatLineSpan(args, result);
+  const span = formatLineSpan(d);
   if (/scriptchart/i.test(rawPage)) {
     return {
       icon: "index",
@@ -521,13 +490,12 @@ function describeBakaTsuki(
 }
 
 function describeReadWeb(
-  args: JsonObject | undefined,
+  d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
-  result: JsonObject | undefined,
 ): ToolDisplayDescription {
-  const urls = stringArray(args?.urls);
-  const queries = stringArray(args?.queries);
-  const view = typeof args?.view === "string" ? args.view : "content";
+  const urls = d?.urls ?? [];
+  const queries = d?.queries ?? [];
+  const view = d?.view ?? "content";
 
   if (queries.length > 0) {
     const qPreview = formatQueriesPreview(queries);
@@ -541,10 +509,10 @@ function describeReadWeb(
       return {
         icon: "search",
         title: `在${scope}中寻检「${qPreview}」受阻`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
-    const outcome = phase === "done" ? summarizeSearchMatches(result) : {};
+    const outcome = phase === "done" ? summarizeSearchMatches(d) : {};
     return {
       icon: "search",
       title:
@@ -556,20 +524,14 @@ function describeReadWeb(
     };
   }
 
-  const docTitle =
-    result &&
-    isJsonObject(result.document) &&
-    typeof result.document.title === "string" &&
-    result.document.title.trim()
-      ? clampText(result.document.title, 36)
-      : undefined;
+  const docTitle = d?.documentTitle ? clampText(d.documentTitle, 36) : undefined;
   const label = docTitle ?? (urls[0] ? formatUrlLabel(urls[0]) : "参考网页");
 
   if (phase === "failed") {
     return {
       icon: view !== "content" ? "index" : "book",
       title: `阅读网页〈${label}〉受阻`,
-      ...summarizeFailure(result),
+      ...summarizeFailure(d),
     };
   }
   if (view === "links") {
@@ -590,7 +552,7 @@ function describeReadWeb(
           : `浏览网页〈${label}〉的章节大纲`,
     };
   }
-  const span = formatLineSpan(args, result);
+  const span = formatLineSpan(d);
   return {
     icon: "book",
     title:
@@ -603,18 +565,16 @@ function describeReadWeb(
 
 function describeLegacySnapshotTools(
   name: string,
-  args: JsonObject | undefined,
+  d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
-  result: JsonObject | undefined,
 ): ToolDisplayDescription {
   if (name === "fetch_page") {
-    const rawUrl = typeof args?.url === "string" ? args.url : "";
-    const label = rawUrl ? formatWorkPageTitle(rawUrl) : "参考页面";
+    const label = d?.url ? formatWorkPageTitle(d.url) : "参考页面";
     if (phase === "failed") {
       return {
         icon: "book",
         title: `获取《${label}》快照受阻`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
     return {
@@ -626,19 +586,19 @@ function describeLegacySnapshotTools(
     };
   }
 
-  const queries = stringArray(args?.queries);
-  const docIds = stringArray(args?.document_ids);
+  const queries = d?.queries ?? [];
+  const docCount = d?.documentIdCount ?? 0;
   if (queries.length > 0) {
     const qPreview = formatQueriesPreview(queries);
-    const scope = docIds.length > 1 ? ` ${docIds.length} 份快照` : "已缓存篇章";
+    const scope = docCount > 1 ? ` ${docCount} 份快照` : "已缓存篇章";
     if (phase === "failed") {
       return {
         icon: "search",
         title: `在${scope}中寻检「${qPreview}」受阻`,
-        ...summarizeFailure(result),
+        ...summarizeFailure(d),
       };
     }
-    const outcome = phase === "done" ? summarizeSearchMatches(result) : {};
+    const outcome = phase === "done" ? summarizeSearchMatches(d) : {};
     return {
       icon: "search",
       title:
@@ -650,12 +610,12 @@ function describeLegacySnapshotTools(
     };
   }
 
-  const span = formatLineSpan(args, result);
+  const span = formatLineSpan(d);
   if (phase === "failed") {
     return {
       icon: "book",
       title: "细读已缓存篇章受阻",
-      ...summarizeFailure(result),
+      ...summarizeFailure(d),
     };
   }
   return {
@@ -668,31 +628,21 @@ function describeLegacySnapshotTools(
 }
 
 /**
- * Formats provider-hosted and local reading tools into natural, literary Chinese labels.
+ * Presentation-layer literary Chinese formatter consuming structured `ToolActivityDescriptor`.
  */
-export function describeToolCall(
-  options: DescribeToolOptions,
+export function describeToolActivity(
+  options: DescribeToolActivityOptions,
 ): ToolDisplayDescription {
-  const { toolType, name, arguments: args, phase, result } = options;
+  const { toolType, name, phase, descriptor } = options;
 
-  if (
-    name === "baka_tsuki" ||
-    (toolType === "function_call" && name === "baka_tsuki") ||
-    (toolType === "function_result" && name === "baka_tsuki")
-  ) {
-    return describeBakaTsuki(args, phase, result);
+  if (name === "baka_tsuki") {
+    return describeBakaTsuki(descriptor, phase);
   }
-
-  if (
-    name === "read_web" ||
-    (toolType === "function_call" && name === "read_web") ||
-    (toolType === "function_result" && name === "read_web")
-  ) {
-    return describeReadWeb(args, phase, result);
+  if (name === "read_web") {
+    return describeReadWeb(descriptor, phase);
   }
-
   if (name === "fetch_page" || name === "read_document") {
-    return describeLegacySnapshotTools(name, args, phase, result);
+    return describeLegacySnapshotTools(name, descriptor, phase);
   }
 
   if (
@@ -701,12 +651,11 @@ export function describeToolCall(
     toolType === "web_search_call"
   ) {
     const queries = [
-      ...stringArray(args?.queries),
-      ...(typeof args?.query === "string" && args.query.trim()
-        ? [args.query.trim()]
-        : []),
+      ...(descriptor?.queries ?? []),
+      ...(descriptor?.query ? [descriptor.query] : []),
     ];
-    const hint = queries.length > 0 ? `「${formatQueriesPreview(queries)}」` : "";
+    const hint =
+      queries.length > 0 ? `「${formatQueriesPreview(queries)}」` : "";
     if (phase === "failed") {
       return {
         icon: "globe",
@@ -716,9 +665,7 @@ export function describeToolCall(
       };
     }
     const sourcesCount =
-      phase === "done" && Array.isArray(args?.sources)
-        ? args.sources.length
-        : 0;
+      phase === "done" && descriptor?.sourceCount ? descriptor.sourceCount : 0;
     return {
       icon: "globe",
       title:
@@ -730,8 +677,8 @@ export function describeToolCall(
   }
 
   if (toolType === "url_context_call" || toolType === "url_context_result") {
-    const urls = stringArray(args?.urls);
-    const hint = urls[0] ? `〈${formatUrlLabel(urls[0])}〉` : "";
+    const firstUrl = descriptor?.urls?.[0];
+    const hint = firstUrl ? `〈${formatUrlLabel(firstUrl)}〉` : "";
     if (phase === "failed") {
       return {
         icon: "globe",
@@ -787,7 +734,7 @@ export function describeToolCall(
           : phase === "failed"
             ? `调用阅读工具${label}受阻`
             : `调用阅读工具${label}`,
-      ...(phase === "failed" ? summarizeFailure(result) : {}),
+      ...(phase === "failed" ? summarizeFailure(descriptor) : {}),
     };
   }
 
@@ -797,50 +744,8 @@ export function describeToolCall(
       phase === "active"
         ? `正在执行 ${name ?? toolType}…`
         : `执行 ${name ?? toolType}`,
-    ...(phase === "failed" ? summarizeFailure(result) : {}),
+    ...(phase === "failed" ? summarizeFailure(descriptor) : {}),
   };
-}
-
-export const SESSION_TITLE_INSTRUCTIONS = [
-  "请根据用户的提问与助手的回答，为这段对话拟定一个简练、贴切的会话标题。",
-  "要求：",
-  "- 使用与用户提问相同的语言（中文控制在 6～18 个字以内；英文控制在 3～7 个词）。",
-  "- 聚焦具体作品、人物或核心议题，避免“关于……的讨论”等空泛套话。",
-  "- 只输出标题本身，不要加引号、“标题：”前缀、换行或句末句号。",
-].join("\n");
-
-export function sanitizeGeneratedTitle(raw: string): string | undefined {
-  const firstLine = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstLine) return undefined;
-
-  let cleaned = stripInlineMarkdown(firstLine)
-    .replace(/^(?:标题|Title|主题)\s*[:：]\s*/i, "")
-    .trim();
-
-  const wrapperPairs: ReadonlyArray<readonly [string, string]> = [
-    ['"', '"'],
-    ["'", "'"],
-    ["“", "”"],
-    ["‘", "’"],
-    ["「", "」"],
-    ["『", "』"],
-  ];
-  for (const [open, close] of wrapperPairs) {
-    if (
-      cleaned.startsWith(open) &&
-      cleaned.endsWith(close) &&
-      cleaned.length > open.length + close.length
-    ) {
-      cleaned = cleaned.slice(open.length, -close.length).trim();
-    }
-  }
-
-  cleaned = cleaned.replace(/[。！？.!?；;，,]+$/u, "").replace(/\s+/g, " ").trim();
-  if (!cleaned) return undefined;
-  return clampText(cleaned, 40);
 }
 
 export function summarizeProcessSteps(
@@ -868,4 +773,74 @@ export function summarizeProcessSteps(
     return `经过 ${thoughtCount} 步思考`;
   }
   return "阅读过程";
+}
+
+/**
+ * Pure Layer-2 presentation mapping from canonical `TurnAnatomy` into Web UI view-model.
+ */
+export function projectTurnForWeb(
+  turn: ResolvedTurn,
+  provider: BackendProvider,
+): WebTurnProjection {
+  const anatomy = analyzeTurn(turn, provider);
+  const processSteps: TurnProcessStep[] = [];
+  const assistantMessages: WebTurnProjection["assistantMessages"] = [];
+
+  for (const part of anatomy.parts) {
+    if (part.kind === "reasoning") {
+      if (!part.summaryText) continue;
+      const split = splitReasoningHeadline(part.summaryText, part.expandable);
+      processSteps.push({
+        kind: "reasoning",
+        id: part.id,
+        title: split.title,
+        text: split.text,
+        expandable: split.expandable,
+      });
+    } else if (part.kind === "tool_exchange") {
+      const phase: ToolDisplayPhase =
+        part.status === "failed"
+          ? "failed"
+          : part.status === "completed"
+            ? "done"
+            : "active";
+      const explicitName =
+        part.origin === "local" ? part.toolName : undefined;
+      const desc = describeToolActivity({
+        toolType: part.toolType,
+        ...(explicitName ? { name: explicitName } : {}),
+        phase,
+        descriptor: part.descriptor,
+      });
+      processSteps.push({
+        kind: "tool",
+        id: part.id,
+        toolType: part.toolType,
+        status: part.status,
+        icon: desc.icon,
+        title: desc.title,
+        ...(desc.detail ? { detail: desc.detail } : {}),
+        ...(desc.errorText ? { errorText: desc.errorText } : {}),
+      });
+    } else if (part.kind === "commentary") {
+      assistantMessages.push({
+        id: part.id,
+        phase: provider === "openai" ? "commentary" : "unknown",
+        text: part.text,
+      });
+    } else if (part.kind === "final_answer") {
+      assistantMessages.push({
+        id: part.id,
+        phase: part.phase,
+        text: part.text,
+        citations: part.citations,
+      });
+    }
+  }
+
+  return {
+    userText: anatomy.userInput.text,
+    assistantMessages,
+    ...(processSteps.length > 0 ? { processSteps } : {}),
+  };
 }

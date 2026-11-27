@@ -30,7 +30,7 @@ export function renderEvent(event: NormalizedEvent, writer: OutputWriter): void 
       }
       return;
     case "tool":
-      writer.error(`\n[${event.toolType}: ${event.status}]\n`);
+      writer.error(`\n[${event.name ?? event.toolType}: ${event.status}]\n`);
       return;
     case "terminal":
       writer.write("\n");

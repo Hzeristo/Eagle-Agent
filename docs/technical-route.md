@@ -3,7 +3,18 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（可逆上下文折叠 Context Folding、顶层指令恒定化与存储 v3）
+最近更新：2026-11-26（严格三层语义解剖与展示剥离、存储模块化清理与无 SQL 标准查询/诊断接口）
+
+### 2026-11-26：严格三层切分（原生落盘 / 强类型 `TurnAnatomy` / 展示层文案剥离）、存储模块化与标准查询接口
+
+消除早期将中文文学 UI 展示文案侵入底层 `@mas-chat/protocol` 与双运行时流式归约器造成的分层污染（及由此引发的全仓 4 套重复原生 JSON 解析），同时清偿 `packages/storage` 单体类与冗余 DTO 债务：
+
+- **三层严格分离（Native Storage → Canonical `TurnAnatomy` → Web Presentation）**：
+  1. **Layer 0（磁盘真源 `turns.jsonl`）**：保持 100% 原生异构 SDK 对象落盘，绝不做跨厂商有损压平。
+  2. **Layer 1（`@mas-chat/protocol/src/anatomy.ts` 强类型领域解剖层）**：提供全仓唯一的原生条目解析器 `analyzeTurn(turn, provider)`（输出判别联合 `TurnPart = reasoning | commentary | tool_exchange | final_answer` 及精确明文/密文签名字符账本）与会话级 `inspectSessionContext`（输出冷热分区 `zone`、留存原因 `retentionReason`、水位线推进与出站净省字节）；实时流 `ToolNormalizedEvent` 改为携带白名单结构化遥测 `ToolActivityDescriptor`（零中文 UI 话术、零图标枚举、不泄露原始代码或数万字正文）；FTS 全文提取与 `folding.ts` 统一构建在 `analyzeTurn` 之上；移除 `runtime-openai/projection.ts`、`runtime-gemini/projection.ts` 与 `backends.projectTurn`。
+  3. **Layer 2（`apps/web/src/process-format.ts` 人类阅读展示层）**：`ToolIconKind`、`TurnProcessStep`、`describeToolActivity`、`splitReasoningHeadline`、`projectTurnForWeb` 全部回迁至 `apps/web`，统一服务服务端历史视图（`session-view.ts`）与浏览器实时 SSE 流（`app.js` / `process.js`）。
+- **`@mas-chat/storage` 单一职责拆解与单次启动对账**：将原 1,570 行 `journal.ts` 拆分为 `fs-atomic.ts`（原子写与目录格式锁）、`metadata.ts`（纯元数据归约与统一 `SessionIndexEntry`）、`index-db.ts`（参数化 SQLite 查询与 FTS5）、`session-store.ts`（薄协调器 + 单一 `#syncIndexEntry` 写同步出口 + `[Symbol.dispose]`），复用单一 `isValidRunConfig` 与 `normalizeSessionTitle` 校验；将原本每次刷会话列表/搜索都触发的全目录 `readdir + 2N stat` 收敛为实例生命周期首次加载（或显式 `rebuildIndex`）单次对账，运行期查询降为纯内存级 $O(1)$ SQLite 读取。
+- **零 SQL 标准查询与免抢锁维护 CLI**：`SessionService` 暴露 `querySessions(filter)`、`searchTurns(query, filter)` 与 `inspectContext(sessionId, options)`；`mas-chat` CLI 新增只读命令 `sessions`、`search`、`inspect [--head] [--fold-trigger] [--json]`，依托 SQLite WAL 在 `pnpm web` 运行期间无需争抢排他写锁即可并发诊断会话上下文。
 
 ### 2026-11-26：可逆上下文折叠（Context Folding）、前缀缓存对齐与轮末异步事实札记
 

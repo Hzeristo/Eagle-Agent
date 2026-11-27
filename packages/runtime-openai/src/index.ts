@@ -12,7 +12,6 @@ export type {
   OpenAITitlePromptSlice,
 } from "./title.js";
 export { derivePromptCacheKey } from "./request.js";
-export { projectOpenAITurn } from "./projection.js";
 export type {
   OpenAIRunStore,
   OpenAITurnCheckpoint,

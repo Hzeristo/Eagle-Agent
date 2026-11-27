@@ -1,0 +1,240 @@
+import { describe, expect, it } from "vitest";
+import {
+  analyzeTurn,
+  inspectSessionContext,
+  JOURNAL_SCHEMA_VERSION,
+  type JournalRecord,
+  type ResolvedTurn,
+  type RunConfigurationSnapshot,
+} from "./index.js";
+
+const openaiConfig: RunConfigurationSnapshot = {
+  model: "gpt-6-astra",
+  background: true,
+  stream: true,
+  store: false,
+  tools: [],
+};
+
+describe("Canonical TurnAnatomy and SessionContextInspection", () => {
+  it("parses OpenAI and Gemini native items into strongly-typed UI-free TurnPart unions", () => {
+    const openaiTurn: ResolvedTurn = {
+      turnId: "oa-1",
+      parentTurnId: null,
+      lineage: { parentTurnId: null },
+      startedAt: "2026-11-26T00:00:00.000Z",
+      at: "2026-11-26T00:00:05.000Z",
+      status: "completed",
+      configuration: openaiConfig,
+      inputItems: [{ role: "user", content: "核对 3907" }],
+      digest: "- 已核对全章 792 行。",
+      outputItems: [
+        {
+          id: "rs_1",
+          type: "reasoning",
+          encrypted_content: "E".repeat(50_000),
+          summary: [{ type: "summary_text", text: "先定位场次" }],
+        },
+        {
+          id: "msg_c",
+          type: "message",
+          role: "assistant",
+          phase: "commentary",
+          content: [{ type: "output_text", text: "正在读取台本" }],
+        },
+        {
+          id: "fc_1",
+          type: "function_call",
+          call_id: "call_1",
+          name: "baka_tsuki",
+          arguments: JSON.stringify({
+            action: "read",
+            pages: ["White_Album_2:Script/3907"],
+          }),
+        },
+        {
+          type: "function_call_output",
+          call_id: "call_1",
+          output: JSON.stringify({
+            ok: true,
+            start_line: 1,
+            end_line: 792,
+            document: { title: "White_Album_2:Script/3907", line_count: 792 },
+            content: "正文内容",
+          }),
+        },
+        {
+          id: "msg_f",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "终章收束在雪夜机场。" }],
+        },
+      ],
+    };
+
+    const oa = analyzeTurn(openaiTurn, "openai");
+    expect(oa.userInput).toEqual({ text: "核对 3907", chars: 7 });
+    expect(oa.digest).toBe("- 已核对全章 792 行。");
+    expect(oa.parts.map((p) => p.kind)).toEqual([
+      "reasoning",
+      "commentary",
+      "tool_exchange",
+      "final_answer",
+    ]);
+    expect(oa.metrics.opaqueSignatureChars).toBe(50_000);
+    expect(oa.metrics.reasoningSummaryChars).toBe("先定位场次".length);
+    expect(oa.metrics.toolCallCount).toBe(1);
+    expect(oa.parts[2]).toMatchObject({
+      kind: "tool_exchange",
+      origin: "local",
+      toolName: "baka_tsuki",
+      status: "completed",
+      isError: false,
+      descriptor: {
+        action: "read",
+        startLine: 1,
+        endLine: 792,
+        lineCount: 792,
+        documentTitle: "White_Album_2:Script/3907",
+      },
+    });
+    expect(oa.finalAnswers[0]?.text).toBe("终章收束在雪夜机场。");
+  });
+
+  it("inspects full session context breakdown with cold/hot zones and retention reasons", () => {
+    const binding = {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+    } as const;
+    const gemCfg: RunConfigurationSnapshot = {
+      model: "gemini-4-argon",
+      background: true,
+      stream: true,
+      store: true,
+      tools: [],
+    };
+    const records: JournalRecord[] = [
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        sessionId: "s-inspect",
+        at: "2026-11-26T00:00:00.000Z",
+        binding,
+      },
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-inspect",
+        turnId: "t1",
+        startedAt: "2026-11-26T00:00:01.000Z",
+        at: "2026-11-26T00:00:02.000Z",
+        lineage: { parentTurnId: null },
+        configuration: gemCfg,
+        status: "completed",
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q1" }] }],
+        outputItems: [
+          {
+            type: "thought",
+            signature: "S".repeat(30_000),
+            summary: [{ type: "text", text: "T1 thought" }],
+          },
+          {
+            type: "function_call",
+            id: "c1",
+            name: "baka_tsuki",
+            arguments: { action: "read", pages: ["P1"] },
+          },
+          {
+            type: "function_result",
+            call_id: "c1",
+            name: "baka_tsuki",
+            result: { ok: true, start_line: 1, end_line: 100, content: "x".repeat(5_000) },
+          },
+          { type: "model_output", content: [{ type: "text", text: "A1" }] },
+        ],
+      },
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.digest",
+        sessionId: "s-inspect",
+        turnId: "t1",
+        at: "2026-11-26T00:00:03.000Z",
+        digest: "- 核查了 P1 前 100 行。",
+      },
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-inspect",
+        turnId: "t2",
+        startedAt: "2026-11-26T00:00:04.000Z",
+        at: "2026-11-26T00:00:05.000Z",
+        lineage: { parentTurnId: "t1" },
+        configuration: gemCfg,
+        status: "completed",
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q2" }] }],
+        outputItems: [
+          {
+            type: "function_call",
+            id: "c2",
+            name: "baka_tsuki",
+            arguments: { action: "read", pages: ["P2"] },
+          },
+          {
+            type: "function_result",
+            call_id: "c2",
+            name: "baka_tsuki",
+            result: { ok: true, start_line: 1, end_line: 800, content: "y".repeat(25_000) },
+          },
+          { type: "model_output", content: [{ type: "text", text: "A2" }] },
+        ],
+      },
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-inspect",
+        turnId: "t3",
+        startedAt: "2026-11-26T00:00:06.000Z",
+        at: "2026-11-26T00:00:07.000Z",
+        lineage: { parentTurnId: "t2" },
+        configuration: gemCfg,
+        status: "completed",
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q3" }] }],
+        outputItems: [{ type: "model_output", content: [{ type: "text", text: "A3" }] }],
+      },
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-inspect",
+        turnId: "t4",
+        startedAt: "2026-11-26T00:00:08.000Z",
+        at: "2026-11-26T00:00:09.000Z",
+        lineage: { parentTurnId: "t3" },
+        configuration: gemCfg,
+        status: "completed",
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q4" }] }],
+        outputItems: [{ type: "model_output", content: [{ type: "text", text: "A4" }] }],
+      },
+    ];
+
+    const report = inspectSessionContext(records, binding, {
+      developerPrompt: "System prompt",
+      sessionFollowingInstruction: "Follow cue",
+      foldTriggerChars: 4_000,
+    });
+
+    expect(report.systemInstructionChars).toBe("System prompt\n\nFollow cue".length);
+    expect(report.watermark.nextFoldedThroughTurnId).toBe("t1");
+    expect(report.totals.coldTurnCount).toBe(1);
+    expect(report.totals.hotTurnCount).toBe(3);
+    expect(report.totals.opaqueSignatureChars).toBe(30_000);
+    expect(report.totals.savedChars).toBeGreaterThan(4_000);
+    expect(report.turns.map((t) => [t.turnId, t.zone, t.retentionReason])).toEqual([
+      ["t1", "cold", "folded"],
+      ["t2", "hot", "heavy_working_set_anchor"],
+      ["t3", "hot", "hot_tail"],
+      ["t4", "hot", "hot_tail"],
+    ]);
+  });
+});
