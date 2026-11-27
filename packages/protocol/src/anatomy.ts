@@ -46,7 +46,6 @@ import { buildSessionInstructions, isJsonObject } from "./utils.js";
  */
 export interface ToolActivityDescriptor {
   action?: string;
-  artifactId?: string;
   category?: string;
   documentTitle?: string;
   endLine?: number;
@@ -54,7 +53,6 @@ export interface ToolActivityDescriptor {
   errorMessage?: string;
   failedCount?: number;
   failedTargets?: string[];
-  hasMore?: boolean;
   hitDocCount?: number;
   jobId?: string;
   lineCount?: number;
@@ -70,7 +68,6 @@ export interface ToolActivityDescriptor {
   resultCount?: number;
   scope?: string;
   sectionCount?: number;
-  skillId?: string;
   sourceCount?: number;
   spilledChars?: number;
   startLine?: number;

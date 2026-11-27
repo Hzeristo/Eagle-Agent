@@ -1,6 +1,12 @@
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import type { JsonObject, ToolActorKind } from "@mas-chat/protocol";
+import type {
+  EntityRef,
+  JsonObject,
+  SessionSearchHit,
+  ToolActorKind,
+  TurnSearchFilter,
+} from "@mas-chat/protocol";
 import { MemorySandboxError } from "./errors.js";
 import {
   extractMarkdownHeadings,
@@ -12,6 +18,8 @@ import {
   sanitizeNoteSlug,
   validateNeutralMemoryIndex,
   type InboxCategory,
+  type ParsedInboxNoteMetadata,
+  type ParsedTopicMetadata,
   type TopicKind,
 } from "./frontmatter.js";
 import {
@@ -46,6 +54,67 @@ export type TranscriptSearchPort = (
   queries: readonly string[],
   limit: number,
 ) => Promise<readonly TranscriptSearchCard[]> | readonly TranscriptSearchCard[];
+
+/**
+ * Pure adapter converting a `TurnRunStore` / `SessionStore` FTS turn-search function
+ * into a deduplicated `TranscriptSearchPort` for `MemoryStore`.
+ */
+export function createTranscriptSearchPort(
+  searchTurns:
+    | ((
+        query: string,
+        filter?: TurnSearchFilter,
+      ) => Promise<SessionSearchHit[]>)
+    | undefined,
+): TranscriptSearchPort | undefined {
+  if (!searchTurns) return undefined;
+
+  return async (
+    queries: readonly string[],
+    limit: number,
+  ): Promise<readonly TranscriptSearchCard[]> => {
+    const byTurnKey = new Map<
+      string,
+      { hit: SessionSearchHit; matchedQueries: Set<string> }
+    >();
+
+    for (const query of queries) {
+      const hits = await searchTurns(query, { includeArchived: true, limit });
+      for (const hit of hits) {
+        const key = `${hit.sessionId}/${hit.turnId}`;
+        let entry = byTurnKey.get(key);
+        if (!entry) {
+          entry = { hit, matchedQueries: new Set() };
+          byTurnKey.set(key, entry);
+        }
+        entry.matchedQueries.add(query);
+      }
+    }
+
+    return [...byTurnKey.values()]
+      .slice(0, limit)
+      .map(({ hit, matchedQueries }) => {
+        const combined = `${hit.userText} — ${hit.assistantText}`
+          .replace(/\s+/g, " ")
+          .trim();
+        const chars = [...combined];
+        const excerpt =
+          chars.length <= 160
+            ? combined
+            : `${chars.slice(0, 159).join("")}…`;
+        return {
+          source: "transcript" as const,
+          ref: `turn:${hit.sessionId}/${hit.turnId}`,
+          sessionId: hit.sessionId,
+          turnId: hit.turnId,
+          ...(hit.title ? { title: hit.title } : {}),
+          excerpt,
+          matchedQueries: [...matchedQueries],
+          updatedAt: hit.updatedAt,
+        };
+      });
+  };
+}
 
 export interface MemoryRecallTelemetryEvent {
   readonly actor: ToolActorKind;
@@ -82,6 +151,7 @@ export interface InboxIndexEntry {
   readonly lineCount: number;
   readonly path: string;
   readonly ref: string;
+  readonly sourceTurnRef?: EntityRef;
   readonly summary: string;
 }
 
@@ -119,7 +189,90 @@ const DEFAULT_USER_PROFILE = `# User Profile & Collaboration Notes
 （暂无已归并的固定个人画像条目；实时对话产生的新线索先经 \`memory.note\` 记入 \`inbox/\`，由手动 \`Dream\` 审阅归并。）
 `;
 
+const SAFE_MD_STEM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/;
 const DEFAULT_MAX_READ_LINES = 200;
+
+interface ScannedMemoryDiskFile {
+  readonly absolutePath: string;
+  readonly layer: "index" | "user" | "topic" | "inbox";
+  readonly mtimeMs: number;
+  readonly relPath: string;
+  readonly size: number;
+}
+
+function buildIndexedTopicRecord(
+  relPath: string,
+  raw: string,
+  parsed: ParsedTopicMetadata,
+  mtimeMs: number,
+  size: number,
+): IndexedMemoryDocument {
+  return {
+    relPath,
+    entityRef: `mem:${relPath}`,
+    kind: parsed.kind,
+    summary: parsed.summary,
+    headings: parsed.headings,
+    relatedRefs: parsed.relatedRefs,
+    lineCount: parsed.lineCount,
+    updatedAt: parsed.updatedAt,
+    mtimeMs,
+    size,
+    bodyText: parsed.body,
+    rawContent: raw,
+  };
+}
+
+function buildIndexedInboxRecord(
+  relPath: string,
+  raw: string,
+  parsed: ParsedInboxNoteMetadata,
+  mtimeMs: number,
+  size: number,
+): IndexedMemoryDocument {
+  const isoMtime = new Date(mtimeMs).toISOString().slice(0, 10);
+  return {
+    relPath,
+    entityRef: `mem:${relPath}`,
+    kind: "inbox",
+    summary: parsed.summary,
+    headings: extractMarkdownHeadings(parsed.body),
+    relatedRefs: parsed.relatedRefs,
+    lineCount: parsed.lineCount,
+    updatedAt: parsed.createdAt || isoMtime,
+    mtimeMs,
+    size,
+    bodyText: parsed.body,
+    rawContent: raw,
+  };
+}
+
+function buildIndexedTopRecord(
+  relPath: "MEMORY.md" | "user.md",
+  layer: "index" | "user",
+  raw: string,
+  mtimeMs: number,
+  size: number,
+): IndexedMemoryDocument {
+  const isoMtime = new Date(mtimeMs).toISOString().slice(0, 10);
+  return {
+    relPath,
+    entityRef: `mem:${relPath}`,
+    kind: layer,
+    summary:
+      layer === "user"
+        ? "Personal profile, durable preferences, and collaboration boundaries."
+        : "Top-level neutral memory routing directory.",
+    headings: extractMarkdownHeadings(raw),
+    relatedRefs: extractRelatedEntityRefs(raw, `mem:${relPath}`),
+    lineCount: countLines(raw),
+    updatedAt: isoMtime,
+    mtimeMs,
+    size,
+    bodyText: raw,
+    rawContent: raw,
+  };
+}
 
 export class MemoryStore {
   static closeAll(): void {
@@ -136,7 +289,6 @@ export class MemoryStore {
   #initialized = false;
   #initPromise: Promise<void> | undefined;
   #opQueue: Promise<unknown> = Promise.resolve();
-  readonly #dirtyPaths = new Set<string>();
   #forceFullResync = false;
 
   constructor(options: MemoryStoreOptions) {
@@ -161,8 +313,8 @@ export class MemoryStore {
   }
 
   /**
-   * Idempotently initializes `memory/`, `topics/`, `inbox/`, `.dream/`,
-   * neutral `MEMORY.md`, `user.md`, and seed `topics/reading-craft.md` (never overwriting user edits).
+   * Explicit write-side initializer: creates `memory/{topics,inbox,.dream}` and seeds
+   * `MEMORY.md`, `user.md`, and `topics/reading-craft.md` without overwriting user files.
    */
   async initialize(): Promise<void> {
     if (this.#initialized) return;
@@ -203,7 +355,6 @@ export class MemoryStore {
       await stat(memoryMd.absolutePath);
     } catch (error) {
       if (!isErrnoCode(error, "ENOENT")) throw error;
-      validateNeutralMemoryIndex(DEFAULT_NEUTRAL_MEMORY_INDEX);
       await writeTextAtomically(
         memoryMd.absolutePath,
         DEFAULT_NEUTRAL_MEMORY_INDEX,
@@ -221,47 +372,68 @@ export class MemoryStore {
     this.#initialized = true;
   }
 
-  async #ensureIndexDb(): Promise<MemoryIndexDb> {
-    await this.initialize();
-    if (!this.#indexDb) {
-      const dbPath = await resolveContainedSandboxPath(this.memoryRoot, [
-        ".dream",
-        "memory-index.sqlite",
-      ]);
-      this.#indexDb = new MemoryIndexDb(dbPath);
+  async #memoryRootExists(): Promise<boolean> {
+    try {
+      const rootStat = await lstat(this.memoryRoot);
+      if (rootStat.isSymbolicLink()) {
+        throw new MemorySandboxError(
+          "path_escape",
+          "Symbolic links are forbidden for managed sandbox roots",
+        );
+      }
+      return rootStat.isDirectory();
+    } catch (error) {
+      if (error instanceof MemorySandboxError) throw error;
+      if (isErrnoCode(error, "ENOENT")) return false;
+      throw error;
     }
-    return this.#indexDb;
   }
 
-  async #scanDiskFiles(): Promise<
-    Array<{
-      absolutePath: string;
-      layer: "index" | "user" | "topic" | "inbox";
-      mtimeMs: number;
-      relPath: string;
-      size: number;
-    }>
-  > {
-    await this.initialize();
-    const found: Array<{
-      absolutePath: string;
-      layer: "index" | "user" | "topic" | "inbox";
-      mtimeMs: number;
-      relPath: string;
-      size: number;
-    }> = [];
+  /**
+   * Reads the built-in `reading-craft.md` seed purely in memory when `memory/` has not been
+   * materialized on disk yet, preserving read-only CQS (`zero mkdir / zero file writes`).
+   */
+  async #readVirtualSeedCraftIfUninitialized(): Promise<string | undefined> {
+    if (!this.#seedReadingCraftPath) return undefined;
+    if (await this.#memoryRootExists()) return undefined;
+    try {
+      return normalizeNewlines(
+        await readFile(this.#seedReadingCraftPath, "utf8"),
+      );
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) return undefined;
+      throw error;
+    }
+  }
+
+  /**
+   * Pure CQS disk scanner: never calls `initialize()` or `mkdir`, and performs at most
+   * one `stat` per verified regular `.md` file inside `topics/` and `inbox/`.
+   */
+  async #scanDiskFiles(options?: {
+    onlyLayers?: ReadonlySet<"index" | "user" | "topic" | "inbox">;
+  }): Promise<ScannedMemoryDiskFile[]> {
+    if (!(await this.#memoryRootExists())) {
+      return [];
+    }
+
+    const filter = options?.onlyLayers;
+    const found: ScannedMemoryDiskFile[] = [];
 
     for (const top of [
-      { relPath: "MEMORY.md", layer: "index" as const },
-      { relPath: "user.md", layer: "user" as const },
+      { relPath: "MEMORY.md" as const, layer: "index" as const },
+      { relPath: "user.md" as const, layer: "user" as const },
     ]) {
-      const target = await resolveMemoryFileTarget(this.memoryRoot, top.relPath);
+      if (filter && !filter.has(top.layer)) continue;
+      const filePath = await resolveContainedSandboxPath(this.memoryRoot, [
+        top.relPath,
+      ]);
       try {
-        const info = await stat(target.absolutePath);
+        const info = await stat(filePath);
         if (info.isFile()) {
           found.push({
             relPath: top.relPath,
-            absolutePath: target.absolutePath,
+            absolutePath: filePath,
             layer: top.layer,
             mtimeMs: Math.trunc(info.mtimeMs),
             size: info.size,
@@ -273,9 +445,10 @@ export class MemoryStore {
     }
 
     for (const sub of [
-      { dir: "topics", layer: "topic" as const },
-      { dir: "inbox", layer: "inbox" as const },
+      { dir: "topics" as const, layer: "topic" as const },
+      { dir: "inbox" as const, layer: "inbox" as const },
     ]) {
+      if (filter && !filter.has(sub.layer)) continue;
       const dirPath = await resolveContainedSandboxPath(this.memoryRoot, [
         sub.dir,
       ]);
@@ -287,13 +460,15 @@ export class MemoryStore {
         throw error;
       }
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        // `Dirent.isFile()` uses lstat semantics, rejecting symlinks without extra syscalls.
         if (!entry.isFile() || !entry.name.endsWith(".md")) continue;
-        const relPath = `${sub.dir}/${entry.name}`;
-        const target = await resolveMemoryFileTarget(this.memoryRoot, relPath);
-        const info = await stat(target.absolutePath);
+        const stem = entry.name.slice(0, -3);
+        if (!SAFE_MD_STEM_RE.test(stem)) continue;
+        const absolutePath = path.join(dirPath, entry.name);
+        const info = await stat(absolutePath);
         found.push({
-          relPath,
-          absolutePath: target.absolutePath,
+          relPath: `${sub.dir}/${entry.name}`,
+          absolutePath,
           layer: sub.layer,
           mtimeMs: Math.trunc(info.mtimeMs),
           size: info.size,
@@ -304,12 +479,30 @@ export class MemoryStore {
     return found;
   }
 
+  async #openOrCreateIndexDb(): Promise<MemoryIndexDb> {
+    if (!this.#indexDb) {
+      const dreamDir = await resolveContainedSandboxPath(this.memoryRoot, [
+        ".dream",
+      ]);
+      await mkdir(dreamDir, { recursive: true });
+      const dbPath = await resolveContainedSandboxPath(this.memoryRoot, [
+        ".dream",
+        "memory-index.sqlite",
+      ]);
+      this.#indexDb = new MemoryIndexDb(dbPath);
+    }
+    return this.#indexDb;
+  }
+
   async syncIndex(): Promise<MemoryIndexDb> {
-    return this.#serialized(() => this.#syncIndexUnlocked());
+    return this.#serialized(async () => {
+      await this.initialize();
+      return this.#syncIndexUnlocked();
+    });
   }
 
   async #syncIndexUnlocked(): Promise<MemoryIndexDb> {
-    const db = await this.#ensureIndexDb();
+    const db = await this.#openOrCreateIndexDb();
     const diskFiles = await this.#scanDiskFiles();
     const watermarks = db.inspectWatermarks();
     const diskSet = new Set(diskFiles.map((f) => f.relPath));
@@ -327,9 +520,8 @@ export class MemoryStore {
 
     for (const file of diskFiles) {
       const prev = watermarks.get(file.relPath);
-      const isDirty = forceAll || this.#dirtyPaths.delete(file.relPath);
       if (
-        !isDirty &&
+        !forceAll &&
         prev &&
         prev.mtimeMs === file.mtimeMs &&
         prev.size === file.size
@@ -341,55 +533,36 @@ export class MemoryStore {
 
       if (file.layer === "topic") {
         const parsed = parseTopicDocumentLenient(raw, file.relPath, isoMtime);
-        upserts.push({
-          relPath: file.relPath,
-          entityRef: `mem:${file.relPath}`,
-          kind: parsed.kind,
-          summary: parsed.summary,
-          headings: parsed.headings,
-          relatedRefs: parsed.relatedRefs,
-          lineCount: parsed.lineCount,
-          updatedAt: parsed.updatedAt,
-          mtimeMs: file.mtimeMs,
-          size: file.size,
-          bodyText: parsed.body,
-          rawContent: raw,
-        });
+        upserts.push(
+          buildIndexedTopicRecord(
+            file.relPath,
+            raw,
+            parsed,
+            file.mtimeMs,
+            file.size,
+          ),
+        );
       } else if (file.layer === "inbox") {
         const parsed = parseInboxNoteDocument(raw, file.relPath);
-        upserts.push({
-          relPath: file.relPath,
-          entityRef: `mem:${file.relPath}`,
-          kind: "inbox",
-          summary: parsed.summary,
-          headings: extractMarkdownHeadings(parsed.body),
-          relatedRefs: parsed.relatedRefs,
-          lineCount: parsed.lineCount,
-          updatedAt: parsed.createdAt || isoMtime,
-          mtimeMs: file.mtimeMs,
-          size: file.size,
-          bodyText: parsed.body,
-          rawContent: raw,
-        });
+        upserts.push(
+          buildIndexedInboxRecord(
+            file.relPath,
+            raw,
+            parsed,
+            file.mtimeMs,
+            file.size,
+          ),
+        );
       } else {
-        const headings = extractMarkdownHeadings(raw);
-        upserts.push({
-          relPath: file.relPath,
-          entityRef: `mem:${file.relPath}`,
-          kind: file.layer,
-          summary:
-            file.layer === "user"
-              ? "Personal profile, durable preferences, and collaboration boundaries."
-              : "Top-level neutral memory routing directory.",
-          headings,
-          relatedRefs: extractRelatedEntityRefs(raw, `mem:${file.relPath}`),
-          lineCount: countLines(raw),
-          updatedAt: isoMtime,
-          mtimeMs: file.mtimeMs,
-          size: file.size,
-          bodyText: raw,
-          rawContent: raw,
-        });
+        upserts.push(
+          buildIndexedTopRecord(
+            file.relPath as "MEMORY.md" | "user.md",
+            file.layer,
+            raw,
+            file.mtimeMs,
+            file.size,
+          ),
+        );
       }
     }
 
@@ -398,9 +571,10 @@ export class MemoryStore {
   }
 
   /**
-   * `memory.index`: returns structured overview of `MEMORY.md`, `user.md`, `topics/*.md`, and `inbox/*.md`.
+   * Pure CQS `memory.index`: never mutates disk or creates directories.
    */
   async inspectIndex(): Promise<MemoryIndexOverview> {
+    await this.#opQueue;
     const diskFiles = await this.#scanDiskFiles();
     let memoryIndex = {
       path: "MEMORY.md" as const,
@@ -459,6 +633,31 @@ export class MemoryStore {
             parsed.createdAt || new Date(file.mtimeMs).toISOString(),
           summary: parsed.summary,
           lineCount: parsed.lineCount,
+          ...(parsed.sourceTurnRef
+            ? { sourceTurnRef: parsed.sourceTurnRef }
+            : {}),
+        });
+      }
+    }
+
+    if (topics.length === 0) {
+      const virtualSeed = await this.#readVirtualSeedCraftIfUninitialized();
+      if (virtualSeed !== undefined) {
+        const parsed = parseTopicDocumentLenient(
+          virtualSeed,
+          "topics/reading-craft.md",
+          "2026-11-27",
+        );
+        topics.push({
+          path: "topics/reading-craft.md",
+          ref: "mem:topics/reading-craft.md",
+          kind: parsed.kind,
+          frontmatterValid: parsed.frontmatterValid,
+          summary: parsed.summary,
+          headings: parsed.headings,
+          lineCount: parsed.lineCount,
+          updatedAt: parsed.updatedAt,
+          relatedRefs: parsed.relatedRefs,
         });
       }
     }
@@ -467,9 +666,7 @@ export class MemoryStore {
   }
 
   /**
-   * `memory.read`: reads numbered line ranges from a managed memory/rubric file.
-   * Enforces strict Worker persona isolation (`actor === "worker"` can ONLY read `kind: "rubric"`
-   * files explicitly listed in `allowedRefs`).
+   * Pure CQS `memory.read`: never mutates disk or creates directories.
    */
   async readSpan(
     rawPath: string,
@@ -480,24 +677,28 @@ export class MemoryStore {
       startLine?: number;
     } = {},
   ): Promise<JsonObject> {
-    await this.initialize();
+    await this.#opQueue;
     const cleanedPath = rawPath.startsWith("mem:")
       ? rawPath.slice(4)
       : rawPath;
     const target = await resolveMemoryFileTarget(this.memoryRoot, cleanedPath);
     const actor = options.actor ?? "bot";
 
-    let raw: string;
+    let raw: string | undefined;
     try {
       raw = normalizeNewlines(await readFile(target.absolutePath, "utf8"));
     } catch (error) {
-      if (isErrnoCode(error, "ENOENT")) {
-        throw new MemorySandboxError(
-          "not_found",
-          `Memory file '${target.relPath}' does not exist`,
-        );
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+      if (target.relPath === "topics/reading-craft.md") {
+        raw = await this.#readVirtualSeedCraftIfUninitialized();
       }
-      throw error;
+    }
+
+    if (raw === undefined) {
+      throw new MemorySandboxError(
+        "not_found",
+        `Memory file '${target.relPath}' does not exist`,
+      );
     }
 
     let docKind: string = target.layer;
@@ -530,8 +731,9 @@ export class MemoryStore {
       }
     }
 
-    const allLines =
-      raw.endsWith("\n") ? raw.slice(0, -1).split("\n") : raw.split("\n");
+    const allLines = raw.endsWith("\n")
+      ? raw.slice(0, -1).split("\n")
+      : raw.split("\n");
     const totalLines = raw.length === 0 ? 0 : allLines.length;
     const startLine = Math.max(1, Math.trunc(options.startLine ?? 1));
     const requestedEnd =
@@ -578,6 +780,7 @@ export class MemoryStore {
 
   /**
    * `memory.search`: broad panorama search across `memory-index.sqlite` and optional `turns_fts`.
+   * On an untouched uninitialized directory (`memory/` absent), performs zero `mkdir` / SQLite creation.
    */
   async search(
     queries: readonly string[],
@@ -606,8 +809,11 @@ export class MemoryStore {
 
     let memoryHits: MemorySearchPanoramaCard[] = [];
     if (scope === "memory" || scope === "all") {
-      const db = await this.syncIndex();
-      memoryHits = db.searchPanorama(cleanQueries, limit);
+      await this.#opQueue;
+      if (await this.#memoryRootExists()) {
+        const db = await this.#serialized(() => this.#syncIndexUnlocked());
+        memoryHits = db.searchPanorama(cleanQueries, limit);
+      }
     }
 
     let transcriptHits: readonly TranscriptSearchCard[] = [];
@@ -627,7 +833,8 @@ export class MemoryStore {
 
   /**
    * `memory.note`: live append-only inbox note writer (`memory/inbox/YYYY-MM-DD-<slug>.md`).
-   * Never modifies or overwrites `MEMORY.md`, `user.md`, or `topics/*.md`.
+   * Trusts the validated note payload directly when updating open `memory-index.sqlite`
+   * without re-scanning directories or re-reading the file from disk.
    */
   async appendInboxNote(options: {
     category: InboxCategory;
@@ -666,10 +873,24 @@ export class MemoryStore {
         const relPath = `inbox/${fileStem}.md`;
         const target = await resolveMemoryFileTarget(this.memoryRoot, relPath);
         try {
-          await writeTextExclusiveNew(target.absolutePath, markdown);
-          this.#dirtyPaths.add(relPath);
+          const { byteLength, mtimeMs } = await writeTextExclusiveNew(
+            target.absolutePath,
+            markdown,
+          );
           if (this.#indexDb?.isOpen) {
-            await this.#syncIndexUnlocked();
+            const parsed = parseInboxNoteDocument(markdown, relPath);
+            this.#indexDb.applyDiff({
+              removedPaths: [],
+              upserts: [
+                buildIndexedInboxRecord(
+                  relPath,
+                  markdown,
+                  parsed,
+                  mtimeMs,
+                  byteLength,
+                ),
+              ],
+            });
           }
           return {
             path: relPath,
@@ -691,10 +912,14 @@ export class MemoryStore {
   }
 
   /**
-   * Controlled consolidation API (for manual User edits & Slice 3 `DreamRunner` ONLY;
-   * never exposed on the live Bot `memory` tool).
+   * Controlled consolidation API (for manual User edits & Slice 3 `DreamRunner` ONLY):
+   * validates once, writes atomically, and updates open `memory-index.sqlite` directly
+   * from the validated in-memory parse result without re-scanning or re-parsing disk.
    */
-  async writeManagedFile(relPath: string, rawContent: string): Promise<{
+  async writeManagedFile(
+    relPath: string,
+    rawContent: string,
+  ): Promise<{
     byteLength: number;
     lineCount: number;
     path: string;
@@ -703,24 +928,53 @@ export class MemoryStore {
     return this.#serialized(async () => {
       await this.initialize();
       const target = await resolveMemoryFileTarget(this.memoryRoot, relPath);
+      const normalized = normalizeNewlines(rawContent);
+      const finalRaw = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
+
+      let parsedTopic: ParsedTopicMetadata | undefined;
       if (target.layer === "index") {
-        validateNeutralMemoryIndex(rawContent);
+        validateNeutralMemoryIndex(finalRaw);
       } else if (target.layer === "topic") {
-        parseTopicDocument(rawContent, target.relPath);
+        parsedTopic = parseTopicDocument(finalRaw, target.relPath);
       }
 
-      const { byteLength } = await writeTextAtomically(
+      const { byteLength, mtimeMs } = await writeTextAtomically(
         target.absolutePath,
-        rawContent,
+        finalRaw,
       );
-      this.#dirtyPaths.add(target.relPath);
+
       if (this.#indexDb?.isOpen) {
-        await this.#syncIndexUnlocked();
+        const doc =
+          target.layer === "topic"
+            ? buildIndexedTopicRecord(
+                target.relPath,
+                finalRaw,
+                parsedTopic!,
+                mtimeMs,
+                byteLength,
+              )
+            : target.layer === "inbox"
+              ? buildIndexedInboxRecord(
+                  target.relPath,
+                  finalRaw,
+                  parseInboxNoteDocument(finalRaw, target.relPath),
+                  mtimeMs,
+                  byteLength,
+                )
+              : buildIndexedTopRecord(
+                  target.relPath as "MEMORY.md" | "user.md",
+                  target.layer,
+                  finalRaw,
+                  mtimeMs,
+                  byteLength,
+                );
+        this.#indexDb.applyDiff({ removedPaths: [], upserts: [doc] });
       }
+
       return {
         path: target.relPath,
         ref: target.entityRef,
-        lineCount: countLines(rawContent),
+        lineCount: parsedTopic ? parsedTopic.lineCount : countLines(finalRaw),
         byteLength,
       };
     });
@@ -737,17 +991,20 @@ export class MemoryStore {
         );
       }
       await rm(target.absolutePath, { force: true });
-      this.#dirtyPaths.delete(target.relPath);
       if (this.#indexDb?.isOpen) {
-        await this.#syncIndexUnlocked();
+        this.#indexDb.applyDiff({
+          removedPaths: [target.relPath],
+          upserts: [],
+        });
       }
     });
   }
 
   createSnapshot(snapshotId?: string) {
-    return this.#serialized(() =>
-      createMemorySnapshotBackup(this.memoryRoot, snapshotId),
-    );
+    return this.#serialized(async () => {
+      await this.initialize();
+      return createMemorySnapshotBackup(this.memoryRoot, snapshotId);
+    });
   }
 
   async restoreSnapshot(snapshotId: string): Promise<void> {
@@ -761,28 +1018,44 @@ export class MemoryStore {
   }
 
   /**
-   * Builds the byte-frozen epoch memory instruction snapshot (`agent-memory-design.md` §3.1):
-   * `MEMORY.md` + up to `maxInboxLines` (default 15) unmerged `inbox/` header bullets.
+   * Pure CQS epoch memory instruction snapshot (`agent-memory-design.md` §3.1):
+   * reads `MEMORY.md` once and scans only `inbox/*.md` without touching `user.md` or `topics/*.md`.
    */
   async buildEpochMemorySnapshot(maxInboxLines = 15): Promise<string> {
-    const overview = await this.inspectIndex();
-    const memoryTarget = await resolveMemoryFileTarget(
-      this.memoryRoot,
-      "MEMORY.md",
-    );
-    const memoryText = normalizeNewlines(
-      await readFile(memoryTarget.absolutePath, "utf8"),
-    ).trim();
+    await this.#opQueue;
+    let memoryText = DEFAULT_NEUTRAL_MEMORY_INDEX.trim();
+    if (await this.#memoryRootExists()) {
+      const memoryTarget = await resolveContainedSandboxPath(this.memoryRoot, [
+        "MEMORY.md",
+      ]);
+      try {
+        memoryText = normalizeNewlines(
+          await readFile(memoryTarget, "utf8"),
+        ).trim();
+      } catch (error) {
+        if (!isErrnoCode(error, "ENOENT")) throw error;
+      }
+    }
 
-    if (overview.inbox.length === 0 || maxInboxLines <= 0) {
+    if (maxInboxLines <= 0) {
       return `<memory_index>\n${memoryText}\n</memory_index>`;
     }
 
-    const recentInbox = overview.inbox.slice(-maxInboxLines);
-    const inboxLines = recentInbox.map(
-      (item) => `- [${item.category}] \`${item.path}\`: ${item.summary}`,
-    );
-    const omitted = overview.inbox.length - recentInbox.length;
+    const inboxFiles = await this.#scanDiskFiles({
+      onlyLayers: new Set(["inbox"]),
+    });
+    if (inboxFiles.length === 0) {
+      return `<memory_index>\n${memoryText}\n</memory_index>`;
+    }
+
+    const recentFiles = inboxFiles.slice(-maxInboxLines);
+    const inboxLines: string[] = [];
+    for (const file of recentFiles) {
+      const raw = normalizeNewlines(await readFile(file.absolutePath, "utf8"));
+      const parsed = parseInboxNoteDocument(raw, file.relPath);
+      inboxLines.push(`- [${parsed.category}] \`${file.relPath}\`: ${parsed.summary}`);
+    }
+    const omitted = inboxFiles.length - recentFiles.length;
     if (omitted > 0) {
       inboxLines.push(`- (... +${omitted} earlier inbox notes via memory.index)`);
     }

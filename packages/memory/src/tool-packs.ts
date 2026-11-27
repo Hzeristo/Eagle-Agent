@@ -175,8 +175,6 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
             );
           }
           return await store.readSpan(args.path, {
-            actor: context.actor,
-            ...(context.allowedRefs ? { allowedRefs: context.allowedRefs } : {}),
             ...(typeof args.start_line === "number"
               ? { startLine: args.start_line }
               : {}),
@@ -291,9 +289,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
         const baseRevision =
           typeof args.base_revision === "number"
             ? args.base_revision
-            : typeof args.baseRevision === "number"
-              ? args.baseRevision
-              : undefined;
+            : undefined;
 
         if (action === "patch") {
           const outcome = await board.patch({
@@ -306,14 +302,10 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
               : {}),
             ...(typeof args.section_content === "string"
               ? { sectionContent: args.section_content }
-              : typeof args.sectionContent === "string"
-                ? { sectionContent: args.sectionContent }
-                : {}),
+              : {}),
             ...(typeof args.delete_section === "string"
               ? { deleteSection: args.delete_section }
-              : typeof args.deleteSection === "string"
-                ? { deleteSection: args.deleteSection }
-                : {}),
+              : {}),
             ...(context.actorId
               ? { author: context.actorId }
               : { author: context.actor }),
@@ -352,9 +344,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
           const summaryNote =
             typeof args.summary_note === "string"
               ? args.summary_note
-              : typeof args.summaryNote === "string"
-                ? args.summaryNote
-                : undefined;
+              : undefined;
 
           const archived = await board.archiveSection({
             section,

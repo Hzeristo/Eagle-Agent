@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
-  buildNativeHistory,
+  buildFoldedHistoryFromTurns,
   composeLocalToolHost,
   resolveTurns,
   RunInterruptedError,
@@ -411,7 +411,14 @@ describe("Gemini local tool continuations", () => {
     store.close();
     const reopened = new SessionStore(store.rootDirectory);
     const snapshot = await reopened.inspectSession("session");
-    expect(buildNativeHistory(snapshot.records)).toEqual([
+    expect(
+      buildFoldedHistoryFromTurns(
+        resolveTurns(snapshot.records),
+        "gemini",
+        undefined,
+        null,
+      ).history,
+    ).toEqual([
       ...backend.promptInput("Read the complete page"),
       ...final.outputItems,
     ]);

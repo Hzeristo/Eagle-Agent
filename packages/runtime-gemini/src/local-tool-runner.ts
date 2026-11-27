@@ -1,7 +1,9 @@
 import {
+  coerceTerminalStatus,
   DEFAULT_PREEMPT_FALLBACK_NOTE,
   executeSandboxedToolBatches,
   isJsonObject,
+  isTurnOwnershipLostError,
   normalizeSteerNativeItems,
   TOOL_BUDGET_EXCEEDED_CODE,
   TOOL_CALLS_PER_ROUND,
@@ -58,7 +60,7 @@ export async function advanceGeminiInteraction(
   ctx: TurnExecutionController,
   deps: Pick<GeminiLocalToolStepDeps, "idleTimeoutMs" | "openCreate" | "store">,
   options: { preempted?: boolean } = {},
-): Promise<() => Promise<AsyncIterable<JsonObject>>> {
+): Promise<"terminated" | (() => Promise<AsyncIterable<JsonObject>>)> {
   const preempted = options.preempted === true;
   const preemptedInteraction = run.interactionIndex;
 
@@ -81,17 +83,27 @@ export async function advanceGeminiInteraction(
     ...run.request,
     input: nextSubmittedInput as ReturnType<typeof buildGeminiRequest>["input"],
   };
-  const metadata = await deps.store.beginInteraction(
-    run.sessionId,
-    run.turnId,
-    run.interactionIndex,
-    run.prefix,
-    snapshotGeminiRequest(
-      request,
-      deps.idleTimeoutMs,
-      run.foldedThroughTurnId,
-    ),
-  );
+  let metadata;
+  try {
+    metadata = await deps.store.beginInteraction(
+      run.sessionId,
+      run.turnId,
+      run.interactionIndex,
+      run.prefix,
+      snapshotGeminiRequest(
+        request,
+        deps.idleTimeoutMs,
+        run.foldedThroughTurnId,
+      ),
+    );
+  } catch (error) {
+    if (isTurnOwnershipLostError(error)) {
+      const latest = await deps.store.getMetadata(run.sessionId);
+      ctx.machine.markTerminal(coerceTerminalStatus(latest.status));
+      return "terminated";
+    }
+    throw error;
+  }
   run.eventIndex = metadata.lastEventIndex;
   run.request = request;
   run.cursor = undefined;

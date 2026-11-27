@@ -400,13 +400,17 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     ).toHaveLength(1);
   });
 
-  it("lists sessions in most recently updated order without creating missing directories", async () => {
-    const empty = await temporaryStore();
+  it("lists and searches sessions in pure CQS read mode without creating directories or format.json", async () => {
+    const parent = await mkdtemp(path.join(tmpdir(), "mas-chat-cqs-"));
+    temporaryDirectories.push(parent);
+    const untouchedRoot = path.join(parent, "uninitialized-data-dir");
+    const empty = new SessionStore(untouchedRoot);
+
     expect(await empty.listSessionSummaries()).toEqual([]);
-    await expect(stat(empty.sessionsDirectory)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    await expect(stat(empty.archivedDirectory)).rejects.toMatchObject({
+    expect(await empty.querySessions()).toEqual([]);
+    expect(await empty.searchTurns("anything")).toEqual([]);
+    // Pure CQS: read queries must NOT create rootDirectory, format.json, or index.sqlite!
+    await expect(stat(untouchedRoot)).rejects.toMatchObject({
       code: "ENOENT",
     });
 
@@ -422,14 +426,14 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       new Date("2026-09-21T00:00:00Z"),
     );
 
-    const sessions = await store.listSessions();
+    const sessions = await store.listSessionSummaries();
     expect(sessions.map((session) => session.sessionId)).toEqual([
       "newer",
       "older",
     ]);
     expect(sessions[0]).toMatchObject({
       status: "idle",
-      lastSequenceNumber: -1,
+      archived: false,
     });
   });
 

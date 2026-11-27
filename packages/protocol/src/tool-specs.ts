@@ -108,18 +108,6 @@ export function extractToolActivityDescriptor(options: {
   }
   if (typeof args?.job_id === "string" && args.job_id.trim()) {
     descriptor.jobId = args.job_id.trim();
-  } else if (typeof args?.jobId === "string" && args.jobId.trim()) {
-    descriptor.jobId = args.jobId.trim();
-  }
-  if (typeof args?.artifact_id === "string" && args.artifact_id.trim()) {
-    descriptor.artifactId = args.artifact_id.trim();
-  } else if (typeof args?.artifactId === "string" && args.artifactId.trim()) {
-    descriptor.artifactId = args.artifactId.trim();
-  }
-  if (typeof args?.skill_id === "string" && args.skill_id.trim()) {
-    descriptor.skillId = args.skill_id.trim();
-  } else if (typeof args?.skillId === "string" && args.skillId.trim()) {
-    descriptor.skillId = args.skillId.trim();
   }
 
   const refs = stringList(args?.refs);
@@ -160,15 +148,10 @@ export function extractToolActivityDescriptor(options: {
   }
 
   if (typeof result.ok === "boolean") descriptor.ok = result.ok;
-  if (typeof result.has_more === "boolean") descriptor.hasMore = result.has_more;
-  if (typeof result.spilledChars === "number") {
-    descriptor.spilledChars = result.spilledChars;
-  } else if (typeof result.spilled_chars === "number") {
+  if (typeof result.spilled_chars === "number") {
     descriptor.spilledChars = result.spilled_chars;
   }
-  if (typeof result.jobId === "string" && result.jobId.trim()) {
-    descriptor.jobId = result.jobId.trim();
-  } else if (typeof result.job_id === "string" && result.job_id.trim()) {
+  if (typeof result.job_id === "string" && result.job_id.trim()) {
     descriptor.jobId = result.job_id.trim();
   }
   if (typeof result.ref === "string" && result.ref.trim()) {
@@ -176,9 +159,6 @@ export function extractToolActivityDescriptor(options: {
   }
   if (typeof result.path === "string" && result.path.trim()) {
     descriptor.path = result.path.trim();
-  }
-  if (typeof result.artifactId === "string" && result.artifactId.trim()) {
-    descriptor.artifactId = result.artifactId.trim();
   }
   if (typeof result.start_line === "number") {
     descriptor.startLine = result.start_line;
@@ -390,11 +370,6 @@ function formatStandardFieldFallback(
     "ref",
     "path",
     "job_id",
-    "jobId",
-    "artifact_id",
-    "artifactId",
-    "skill_id",
-    "skillId",
     "query",
     "slug",
   ] as const) {
@@ -423,11 +398,7 @@ function formatStandardFieldFallback(
   }
 
   const spilled =
-    typeof result?.spilledChars === "number"
-      ? result.spilledChars
-      : typeof result?.spilled_chars === "number"
-        ? result.spilled_chars
-        : 0;
+    typeof result?.spilled_chars === "number" ? result.spilled_chars : 0;
   if (spilled > 0) {
     return `${head} -> ok (+${spilled} chars spilled)`;
   }
@@ -585,8 +556,7 @@ export const PROTOCOL_TOOL_SPECS: Readonly<Record<string, ProtocolToolSpec>> = {
       const action =
         typeof args?.action === "string" ? args.action.trim() : "status";
       const jobId =
-        (typeof rawResult?.jobId === "string" && rawResult.jobId) ||
-        (typeof args?.jobId === "string" && args.jobId) ||
+        (typeof rawResult?.job_id === "string" && rawResult.job_id) ||
         (typeof args?.job_id === "string" && args.job_id) ||
         "";
       const label = jobId ? `job=${JSON.stringify(jobId)}` : "";
@@ -610,8 +580,8 @@ export const PROTOCOL_TOOL_SPECS: Readonly<Record<string, ProtocolToolSpec>> = {
         return `recall(ref=${JSON.stringify(ref)}${offsetClause}) -> ${describeErrorOutcome(rawResult)}`;
       }
       const spilled =
-        typeof rawResult?.spilledChars === "number"
-          ? rawResult.spilledChars
+        typeof rawResult?.spilled_chars === "number"
+          ? rawResult.spilled_chars
           : 0;
       return spilled > 0
         ? `recall(ref=${JSON.stringify(ref)}${offsetClause}) -> ok (+${spilled} chars spilled)`

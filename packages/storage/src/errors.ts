@@ -6,9 +6,13 @@ export class InvalidSessionIdError extends Error {
 }
 
 export class SessionStateError extends Error {
-  constructor(message: string) {
+  readonly code?: string;
+  constructor(message: string, code?: string) {
     super(message);
     this.name = "SessionStateError";
+    if (code !== undefined) {
+      this.code = code;
+    }
   }
 }
 

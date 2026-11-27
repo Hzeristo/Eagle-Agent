@@ -121,8 +121,9 @@
 | `MemoryStoreOptions.onRecallHit` | `memory/src/memory-store.ts` | `MemoryStore.readSpan` 触发遥测回调 | `BotSupervisor` / 内核总线写入 `state.sqlite` `friction_events(kind='recall_hit')` 供 `Dream` 修剪死重记忆 | 🟡 **Reserved → Slice 3** |
 | `BackendStartOptions.{toolHost, toolContext, maxToolRounds}` | `protocol/src/index.ts` | 单测已覆盖；生产由 `BotSupervisor (6)` / `WorkerPoolScheduler (24)` 注入 | `OpenAIBackend` / `GeminiBackend` | 🟡 **Reserved → Slice 3**（双引擎消费端已 Live） |
 | `ToolInvocationContext.{actor, actorId, allowedCapabilities, allowedRefs}` | `protocol/src/tool-host.ts` | `WorkerPoolScheduler` 注入 `JobBrief` 的 `refs ∪ rubricRefs` 闭包 | `composeLocalToolHost`（已 Live）与 `recall` `ToolPack` 越权守卫 | 🟡 **Reserved → Slice 3** |
-| `formatInlineAndSpill` & `ToolActivityDescriptor.spilledChars` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `recall` `ToolPack` | 常驻 Bot 上下文注入与 `apps/web` 内嵌折叠卡片 | 🟡 **Reserved → Slice 3 & 5** |
-| `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` & `EntityRef`: `turn:` / `job:` / `doc:` / `snap:` | `protocol/src/{tool-host,entities}.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（链式召回） | 🟡 **Reserved → Slice 3** |
+| `InboxIndexEntry.sourceTurnRef` | `memory/src/{frontmatter,memory-store}.ts` | `memory.note` (`sourceSessionId` + `sourceTurnId` 组装 `turn:` 指针) | `memory.index`、`memory.search` 一跳 `relatedRefs` 与 Slice 3 `DreamRunner` | 🟢 **Live（Slice 3 前溯源合龙）** |
+| `formatInlineAndSpill` & `ToolActivityDescriptor.{jobId, refs, spilledChars}` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `recall` `ToolPack`（Slice 3） | `apps/web/src/process-format.ts`（已接线）与常驻 Bot 上下文注入 | 🟡 **Reserved → Slice 3**（Web 消费端已 Live） |
+| `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` & `EntityRef`: `turn:` / `job:` / `doc:` | `protocol/src/{tool-host,entities}.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（链式召回） | 🟡 **Reserved → Slice 3** |
 | 远期非代码工具槽：`local_vault_ro` / `academic_api` / `sandbox_artifact` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `artifact:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 5 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 5 按需启用）** |
 
 ---

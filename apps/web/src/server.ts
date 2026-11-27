@@ -14,7 +14,7 @@ import {
   publicConfig,
   sessionBinding,
 } from "@mas-chat/config";
-import { isJsonObject } from "@mas-chat/protocol";
+import { isJsonObject, normalizeSessionTitle } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 
 import {
@@ -200,13 +200,13 @@ async function main(): Promise<void> {
         if (!isJsonObject(body) || typeof body.title !== "string") {
           throw new BadRequestError("Request body must contain a title string");
         }
-        const trimmed = body.title.trim();
-        if (!trimmed || trimmed.length > 120) {
+        const normalizedTitle = normalizeSessionTitle(body.title);
+        if (!normalizedTitle) {
           throw new BadRequestError(
             "Session title must be 1 to 120 characters",
           );
         }
-        const metadata = await service.renameSession(sessionId, trimmed);
+        const metadata = await service.renameSession(sessionId, normalizedTitle);
         sendJson(response, 200, {
           sessionId,
           title: metadata.title,

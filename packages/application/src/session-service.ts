@@ -5,6 +5,7 @@ import {
   classifyActiveTurn,
   extractPlainTurnText,
   inspectSessionContext,
+  JOURNAL_SCHEMA_VERSION,
   normalizeSessionTitle,
   resolveTurns,
   RunInterruptedError,
@@ -313,6 +314,7 @@ export class SessionService {
     const sourceHandle = this.#registry.claim(sourceSessionId);
     let sessionId: string;
     let binding: SessionBinding;
+    let forkedSnapshot: StoredSessionSnapshot;
     try {
       const snapshot = await this.#store.inspectSession(sourceSessionId);
       if (snapshot.metadata.activeTurnId !== undefined) {
@@ -341,12 +343,28 @@ export class SessionService {
       );
       sessionId = this.#ids();
       binding = snapshot.metadata.binding;
-      await this.#store.createSessionFromHistory(
+      const forkMeta = { sourceSessionId, sourceTurnId };
+      const metadata = await this.#store.createSessionFromHistory(
         sessionId,
         history,
-        { sourceSessionId, sourceTurnId },
+        forkMeta,
         binding,
       );
+      forkedSnapshot = {
+        metadata,
+        archived: false,
+        records: [
+          {
+            schemaVersion: JOURNAL_SCHEMA_VERSION,
+            kind: "session.created",
+            binding,
+            sessionId,
+            at: metadata.createdAt,
+            fork: forkMeta,
+          },
+          ...history.map((record) => ({ ...record, sessionId })),
+        ],
+      };
     } finally {
       sourceHandle.release();
     }
@@ -354,7 +372,7 @@ export class SessionService {
     const events = await this.#ownedStream(sessionId, async (signal) =>
       backend.start(backend.promptInput(prompt), {
         ...this.#resolveRunPolicy(),
-        session: await this.#store.inspectSession(sessionId),
+        session: forkedSnapshot,
         signal,
         parentTurnId: sourceTurnId,
       }),
@@ -641,13 +659,14 @@ export class SessionService {
         userText,
         assistantText,
       });
-      const rawTitle =
-        typeof generated === "string" ? generated : (generated?.text ?? "");
+      const clean =
+        typeof generated === "string"
+          ? sanitizeGeneratedTitle(generated)
+          : generated?.text;
       const usage =
         typeof generated === "object" && generated !== null
           ? generated.usage
           : undefined;
-      const clean = sanitizeGeneratedTitle(rawTitle);
       if (!clean) return;
 
       await this.#store.setSessionTitle(sessionId, clean, "auto", {
@@ -681,13 +700,14 @@ export class SessionService {
 
       const slice = buildTurnDigestPromptSlice(targetTurn, provider);
       const generated = await generateDigest({ provider, ...slice });
-      const rawDigest =
-        typeof generated === "string" ? generated : (generated?.text ?? "");
+      const clean =
+        typeof generated === "string"
+          ? sanitizeGeneratedDigest(generated)
+          : generated?.text;
       const usage =
         typeof generated === "object" && generated !== null
           ? generated.usage
           : undefined;
-      const clean = sanitizeGeneratedDigest(rawDigest);
       if (!clean) return;
 
       await setTurnDigest(sessionId, targetTurn.turnId, clean, {

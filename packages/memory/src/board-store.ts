@@ -1,14 +1,14 @@
 import { mkdir, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import {
-  buildBoardDelta,
-  mergeBoardThreeWay,
+  buildBoardDeltaFromDocs,
+  mergeParsedBoardThreeWay,
   parseBoardMarkdown,
-  serializeBoardDocument,
   slugifyBoardHeading,
   validateBoardCapacity,
   type BoardSection,
   type BoardSectionConflict,
+  type ParsedBoardDocument,
 } from "./board-merge.js";
 import { MemorySandboxError } from "./errors.js";
 import {
@@ -24,6 +24,7 @@ const DEFAULT_BOARD_CONTENT = `# Working Board
 （记录当前桌面正在推进的活跃议题、核实结论 \`[verified: <ref>]\` 与阶段性假说 \`[hypothesis: @bot]\`；完结议题请调用 \`board.archive\` 移入归档。）
 `;
 
+const DEFAULT_EPOCH_TIMESTAMP = "1970-01-01T00:00:00.000Z";
 const MAX_RETAINED_BOARD_REVISIONS = 32;
 
 interface BoardRevisionEntry {
@@ -115,7 +116,6 @@ export class BoardStore {
     }
 
     if (!boardExists) {
-      validateBoardCapacity(DEFAULT_BOARD_CONTENT);
       await writeTextAtomically(boardPath, DEFAULT_BOARD_CONTENT);
     }
 
@@ -139,7 +139,86 @@ export class BoardStore {
     }
   }
 
-  async #loadStateUnlocked(): Promise<{
+  /**
+   * Pure CQS read-only state inspector:
+   * - Never calls `mkdir`, never creates `BOARD.md` or `.revisions.json`, and never mutates disk;
+   * - Never throws `capacity_exceeded` so oversized hand-edited files remain readable for repair;
+   * - Detects external manual edits on disk and projects `effectiveRevision = currentRevision + 1` in memory.
+   */
+  async #inspectStateUnlocked(): Promise<{
+    content: string;
+    effectiveRevision: number;
+    history: readonly BoardRevisionEntry[];
+    updatedAt: string;
+  }> {
+    const boardPath = await resolveContainedSandboxPath(this.boardRoot, [
+      "BOARD.md",
+    ]);
+    let diskContent: string;
+    let boardMtimeIso: string;
+    try {
+      const info = await stat(boardPath);
+      boardMtimeIso = new Date(info.mtimeMs).toISOString();
+      diskContent = normalizeNewlines(await readFile(boardPath, "utf8"));
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+      return {
+        content: DEFAULT_BOARD_CONTENT,
+        effectiveRevision: 0,
+        updatedAt: DEFAULT_EPOCH_TIMESTAMP,
+        history: [],
+      };
+    }
+
+    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
+      ".revisions.json",
+    ]);
+    try {
+      const state = JSON.parse(
+        await readFile(revPath, "utf8"),
+      ) as BoardRevisionStateFile;
+      const latestEntry = state.history.at(-1);
+      if (!latestEntry || latestEntry.content.trim() !== diskContent.trim()) {
+        const nextRev = state.currentRevision + 1;
+        return {
+          content: diskContent,
+          effectiveRevision: nextRev,
+          updatedAt: boardMtimeIso,
+          history: [
+            ...state.history,
+            {
+              revision: nextRev,
+              content: diskContent,
+              updatedAt: boardMtimeIso,
+              author: "external",
+            },
+          ].slice(-MAX_RETAINED_BOARD_REVISIONS),
+        };
+      }
+      return {
+        content: diskContent,
+        effectiveRevision: state.currentRevision,
+        updatedAt: latestEntry.updatedAt,
+        history: state.history,
+      };
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+      return {
+        content: diskContent,
+        effectiveRevision: 0,
+        updatedAt: boardMtimeIso,
+        history: [
+          {
+            revision: 0,
+            content: diskContent,
+            updatedAt: boardMtimeIso,
+          },
+        ],
+      };
+    }
+  }
+
+  async #loadWritableStateUnlocked(): Promise<{
     boardPath: string;
     diskContent: string;
     revPath: string;
@@ -158,24 +237,22 @@ export class BoardStore {
       await readFile(revPath, "utf8"),
     ) as BoardRevisionStateFile;
 
-    // Detect external manual edits to BOARD.md (e.g. user saved in editor) and advance revision!
     const latestEntry = state.history.at(-1);
     if (!latestEntry || latestEntry.content.trim() !== diskContent.trim()) {
       validateBoardCapacity(diskContent);
       const nextRev = state.currentRevision + 1;
       const nowIso = new Date().toISOString();
-      const updatedHistory = [
-        ...state.history,
-        {
-          revision: nextRev,
-          content: diskContent,
-          updatedAt: nowIso,
-          author: "external",
-        },
-      ].slice(-MAX_RETAINED_BOARD_REVISIONS);
       state = {
         currentRevision: nextRev,
-        history: updatedHistory,
+        history: [
+          ...state.history,
+          {
+            revision: nextRev,
+            content: diskContent,
+            updatedAt: nowIso,
+            author: "external",
+          },
+        ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
       await writeTextAtomically(revPath, JSON.stringify(state, null, 2));
     }
@@ -183,28 +260,40 @@ export class BoardStore {
     return { boardPath, revPath, diskContent, state };
   }
 
-  async read(): Promise<BoardSnapshot> {
-    return this.#serialized(async () => {
-      const { diskContent, state } = await this.#loadStateUnlocked();
-      const parsed = parseBoardMarkdown(diskContent);
-      const latest = state.history.at(-1);
-      return {
-        content: diskContent,
-        revision: state.currentRevision,
-        updatedAt: latest?.updatedAt ?? new Date().toISOString(),
-        lineCount: countLines(diskContent),
-        byteLength: Buffer.byteLength(diskContent, "utf8"),
-        sections: parsed.sections,
-      };
-    });
+  #resolveBaseRevisionEntry(
+    state: BoardRevisionStateFile,
+    baseRevision: number | undefined,
+  ): BoardRevisionEntry | undefined {
+    if (baseRevision === undefined) {
+      return state.history.at(-1)!;
+    }
+    if (
+      !Number.isInteger(baseRevision) ||
+      baseRevision < 0 ||
+      baseRevision > state.currentRevision
+    ) {
+      throw new MemorySandboxError(
+        "invalid_arguments",
+        `Invalid baseRevision ${baseRevision} (current head revision is ${state.currentRevision})`,
+      );
+    }
+    return state.history.find((h) => h.revision === baseRevision);
   }
 
-  /**
-   * Patches `BOARD.md` using either:
-   * 1. Section-targeted upsert/delete (`section` + `sectionContent`, or `deleteSection`); or
-   * 2. Full Markdown replacement (`content`),
-   * automatically applying deterministic 3-way section merge when `baseRevision < headRevision`.
-   */
+  async read(): Promise<BoardSnapshot> {
+    await this.#writeQueue;
+    const inspected = await this.#inspectStateUnlocked();
+    const parsed = parseBoardMarkdown(inspected.content, { lenient: true });
+    return {
+      content: inspected.content,
+      revision: inspected.effectiveRevision,
+      updatedAt: inspected.updatedAt,
+      lineCount: countLines(inspected.content),
+      byteLength: Buffer.byteLength(inspected.content, "utf8"),
+      sections: parsed.sections,
+    };
+  }
+
   async patch(options: {
     author?: string;
     baseRevision?: number;
@@ -215,53 +304,45 @@ export class BoardStore {
   }): Promise<BoardPatchOutcome> {
     return this.#serialized(async () => {
       const { boardPath, revPath, diskContent, state } =
-        await this.#loadStateUnlocked();
+        await this.#loadWritableStateUnlocked();
       const headRev = state.currentRevision;
 
-      let baseEntry: BoardRevisionEntry;
-      if (options.baseRevision === undefined) {
-        baseEntry = state.history.at(-1)!;
-      } else {
-        if (
-          !Number.isInteger(options.baseRevision) ||
-          options.baseRevision < 0 ||
-          options.baseRevision > headRev
-        ) {
-          throw new MemorySandboxError(
-            "invalid_arguments",
-            `Invalid baseRevision ${options.baseRevision} (current head revision is ${headRev})`,
-          );
-        }
-        const foundBase = state.history.find(
-          (h) => h.revision === options.baseRevision,
-        );
-        if (!foundBase) {
-          return {
-            ok: false,
-            headRevision: headRev,
-            headContent: diskContent,
-            conflicts: [
-              {
-                slug: "_evicted_base",
-                heading: "(Base Revision Evicted)",
-                ref: "board#_evicted_base",
-                baseContent: null,
-                headContent: diskContent,
-                candidateContent: null,
-              },
-            ],
-          };
-        }
-        baseEntry = foundBase;
+      const baseEntry = this.#resolveBaseRevisionEntry(
+        state,
+        options.baseRevision,
+      );
+      if (!baseEntry) {
+        return {
+          ok: false,
+          headRevision: headRev,
+          headContent: diskContent,
+          conflicts: [
+            {
+              slug: "_evicted_base",
+              heading: "(Base Revision Evicted)",
+              ref: "board#_evicted_base",
+              baseContent: null,
+              headContent: diskContent,
+              candidateContent: null,
+            },
+          ],
+        };
       }
-      const baseContent = baseEntry.content;
 
-      let candidateRaw: string;
+      const headDoc = parseBoardMarkdown(diskContent);
+      const baseDoc =
+        baseEntry.content === diskContent
+          ? headDoc
+          : parseBoardMarkdown(baseEntry.content);
+
+      let candDoc: ParsedBoardDocument;
       if (typeof options.content === "string") {
-        candidateRaw = options.content;
-      } else if (typeof options.deleteSection === "string" && options.deleteSection.trim()) {
+        candDoc = parseBoardMarkdown(options.content);
+      } else if (
+        typeof options.deleteSection === "string" &&
+        options.deleteSection.trim()
+      ) {
         const targetSlug = slugifyBoardHeading(options.deleteSection);
-        const baseDoc = parseBoardMarkdown(baseContent);
         const filtered = baseDoc.sections.filter((s) => s.slug !== targetSlug);
         if (filtered.length === baseDoc.sections.length) {
           throw new MemorySandboxError(
@@ -269,17 +350,16 @@ export class BoardStore {
             `Section '${options.deleteSection}' (slug '${targetSlug}') not found on BOARD.md`,
           );
         }
-        candidateRaw = serializeBoardDocument({
-          preamble: baseDoc.preamble,
-          sections: filtered,
-        });
-      } else if (typeof options.section === "string" && options.section.trim()) {
+        candDoc = { preamble: baseDoc.preamble, sections: filtered };
+      } else if (
+        typeof options.section === "string" &&
+        options.section.trim()
+      ) {
         const cleanHeading = options.section.replace(/^#+\s*/, "").trim();
         const targetSlug = slugifyBoardHeading(cleanHeading);
         const rawSecBody = normalizeNewlines(options.sectionContent ?? "")
           .replace(/^##\s+.+?\n+/, "")
           .trim();
-        const baseDoc = parseBoardMarkdown(baseContent);
         const idx = baseDoc.sections.findIndex((s) => s.slug === targetSlug);
         const nextSection: BoardSection = {
           slug: targetSlug,
@@ -291,10 +371,7 @@ export class BoardStore {
           idx >= 0
             ? baseDoc.sections.map((s, i) => (i === idx ? nextSection : s))
             : [...baseDoc.sections, nextSection];
-        candidateRaw = serializeBoardDocument({
-          preamble: baseDoc.preamble,
-          sections: nextSections,
-        });
+        candDoc = { preamble: baseDoc.preamble, sections: nextSections };
       } else {
         throw new MemorySandboxError(
           "invalid_arguments",
@@ -302,7 +379,7 @@ export class BoardStore {
         );
       }
 
-      const merged = mergeBoardThreeWay(baseContent, diskContent, candidateRaw);
+      const merged = mergeParsedBoardThreeWay(baseDoc, headDoc, candDoc);
       if (!merged.ok) {
         return {
           ok: false,
@@ -312,7 +389,7 @@ export class BoardStore {
         };
       }
 
-      if (merged.content.trim() === diskContent.trim()) {
+      if (merged.changedSections.length === 0 && merged.doc.preamble === headDoc.preamble) {
         return {
           ok: true,
           revision: headRev,
@@ -347,14 +424,11 @@ export class BoardStore {
         merged: merged.merged,
         changedSections: merged.changedSections,
         content: merged.content,
-        delta: buildBoardDelta(diskContent, merged.content, headRev, nextRev),
+        delta: buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev),
       };
     });
   }
 
-  /**
-   * Moves a completed `## <section>` out of active `BOARD.md` into `board/archive/YYYY-MM.md`.
-   */
   async archiveSection(options: {
     author?: string;
     baseRevision?: number;
@@ -364,7 +438,7 @@ export class BoardStore {
   }): Promise<BoardArchiveOutcome> {
     return this.#serialized(async () => {
       const { boardPath, revPath, diskContent, state } =
-        await this.#loadStateUnlocked();
+        await this.#loadWritableStateUnlocked();
       const headDoc = parseBoardMarkdown(diskContent);
       const targetSlug = slugifyBoardHeading(options.section);
       const targetSec = headDoc.sections.find((s) => s.slug === targetSlug);
@@ -375,43 +449,28 @@ export class BoardStore {
         );
       }
 
-      let baseEntry: BoardRevisionEntry;
-      if (options.baseRevision === undefined) {
-        baseEntry = state.history.at(-1)!;
-      } else {
-        if (
-          !Number.isInteger(options.baseRevision) ||
-          options.baseRevision < 0 ||
-          options.baseRevision > state.currentRevision
-        ) {
-          throw new MemorySandboxError(
-            "invalid_arguments",
-            `Invalid baseRevision ${options.baseRevision} (current head revision is ${state.currentRevision})`,
-          );
-        }
-        const foundBase = state.history.find(
-          (h) => h.revision === options.baseRevision,
+      const baseEntry = this.#resolveBaseRevisionEntry(
+        state,
+        options.baseRevision,
+      );
+      if (!baseEntry) {
+        throw new MemorySandboxError(
+          "board_conflict",
+          `Base revision ${options.baseRevision} has rolled out of the retention ring (current head revision is ${state.currentRevision}); re-read BOARD.md first`,
+          { headRevision: state.currentRevision },
         );
-        if (!foundBase) {
-          throw new MemorySandboxError(
-            "board_conflict",
-            `Base revision ${options.baseRevision} has rolled out of the retention ring (current head revision is ${state.currentRevision}); re-read BOARD.md first`,
-            { headRevision: state.currentRevision },
-          );
-        }
-        baseEntry = foundBase;
       }
-      const baseDoc = parseBoardMarkdown(baseEntry.content);
-      const candidateWithoutSection = serializeBoardDocument({
+
+      const baseDoc =
+        baseEntry.content === diskContent
+          ? headDoc
+          : parseBoardMarkdown(baseEntry.content);
+      const candDoc: ParsedBoardDocument = {
         preamble: baseDoc.preamble,
         sections: baseDoc.sections.filter((s) => s.slug !== targetSlug),
-      });
+      };
 
-      const merged = mergeBoardThreeWay(
-        baseEntry.content,
-        diskContent,
-        candidateWithoutSection,
-      );
+      const merged = mergeParsedBoardThreeWay(baseDoc, headDoc, candDoc);
       if (!merged.ok) {
         throw new MemorySandboxError(
           "board_conflict",
@@ -476,24 +535,23 @@ export class BoardStore {
   }
 
   /**
-   * Computes `<board_delta rev="seen->head">` in sub-millisecond time when `seenRevision < currentRevision`.
+   * Pure CQS `<board_delta rev="seen->head">` computation (zero disk writes).
    */
   async computeDeltaSince(seenRevision: number): Promise<string | null> {
-    return this.#serialized(async () => {
-      const { diskContent, state } = await this.#loadStateUnlocked();
-      if (seenRevision >= state.currentRevision) return null;
+    await this.#writeQueue;
+    const inspected = await this.#inspectStateUnlocked();
+    if (seenRevision >= inspected.effectiveRevision) return null;
 
-      const seenEntry = state.history.find((h) => h.revision === seenRevision);
-      if (seenEntry) {
-        return buildBoardDelta(
-          seenEntry.content,
-          diskContent,
-          seenRevision,
-          state.currentRevision,
-        );
-      }
-      return `<board_delta rev="${seenRevision}->${state.currentRevision}">\n${diskContent.trim()}\n</board_delta>`;
-    });
+    const seenEntry = inspected.history.find((h) => h.revision === seenRevision);
+    if (seenEntry) {
+      return buildBoardDeltaFromDocs(
+        parseBoardMarkdown(seenEntry.content, { lenient: true }),
+        parseBoardMarkdown(inspected.content, { lenient: true }),
+        seenRevision,
+        inspected.effectiveRevision,
+      );
+    }
+    return `<board_delta rev="${seenRevision}->${inspected.effectiveRevision}">\n${inspected.content.trim()}\n</board_delta>`;
   }
 
   async buildEpochBoardSnapshot(): Promise<{

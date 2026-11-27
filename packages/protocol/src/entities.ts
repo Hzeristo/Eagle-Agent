@@ -214,8 +214,8 @@ function cleanSliceBoundary(text: string, start: number, maxEnd: number): number
 export function formatInlineAndSpill(
   input: InlineAndSpillInput,
 ): InlineAndSpillEnvelope {
-  const ref = assertEntityRef(input.ref);
-  const relatedRefs = [...new Set((input.relatedRefs ?? []).map(assertEntityRef))];
+  const ref = input.ref;
+  const relatedRefs = [...new Set(input.relatedRefs ?? [])];
   const budget = Math.max(64, Math.trunc(input.inlineBudgetChars ?? DEFAULT_INLINE_CHAR_BUDGET));
   const totalChars = input.content.length;
   const offset = Math.min(totalChars, Math.max(0, Math.trunc(input.offset ?? 0)));

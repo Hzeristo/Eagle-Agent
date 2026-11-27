@@ -1,23 +1,38 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  buildNativeHistory,
+  buildFoldedHistoryFromTurns,
   buildSessionInstructions,
-  buildTurnPath,
   classifyActiveTurn,
   deriveSessionPreview,
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
-  latestCompletedTurnId,
+  latestCompletedTurnIdFromTurns,
   normalizeSessionTitle,
   resolveTurns,
   sanitizeGeneratedTitle,
   TurnHistoryError,
+  turnPathFromTurns,
+  type BackendProvider,
   type InflightTurnSnapshot,
   type JournalRecord,
   type RunConfigurationSnapshot,
   type SessionMetadata,
 } from "./index.js";
+
+function replayHistory(
+  records: readonly JournalRecord[],
+  headTurnId?: string | null,
+  inflight?: InflightTurnSnapshot,
+  provider: BackendProvider = "openai",
+) {
+  return buildFoldedHistoryFromTurns(
+    resolveTurns(records, inflight),
+    provider,
+    headTurnId,
+    null,
+  ).history;
+}
 
 const base = {
   schemaVersion: JOURNAL_SCHEMA_VERSION,
@@ -79,9 +94,11 @@ describe("stateless history replay and turn classification", () => {
 
       expect(resolveTurns(records).at(-1)?.parentTurnId).toBeNull();
       expect(
-        buildTurnPath(records, "replacement").map((turn) => turn.turnId),
+        turnPathFromTurns(resolveTurns(records), "replacement").map(
+          (turn) => turn.turnId,
+        ),
       ).toEqual(["replacement"]);
-      expect(buildNativeHistory(records, "replacement")).toEqual([
+      expect(replayHistory(records, "replacement")).toEqual([
         { role: "user", content: "replacement question" },
         { type: "message", role: "assistant", content: "replacement answer" },
       ]);
@@ -133,7 +150,7 @@ describe("stateless history replay and turn classification", () => {
       },
     ];
 
-    expect(buildNativeHistory(records)).toEqual([
+    expect(replayHistory(records)).toEqual([
       { type: "message", role: "user", content: "Question" },
       reasoning,
       search,
@@ -168,8 +185,10 @@ describe("stateless history replay and turn classification", () => {
       toolResults: [],
     };
 
-    expect(latestCompletedTurnId(records, inflight)).toBeNull();
-    expect(() => buildNativeHistory(records, undefined, inflight)).toThrow(
+    expect(
+      latestCompletedTurnIdFromTurns(resolveTurns(records, inflight)),
+    ).toBeNull();
+    expect(() => replayHistory(records, undefined, inflight)).toThrow(
       TurnHistoryError,
     );
   });
@@ -198,7 +217,7 @@ describe("stateless history replay and turn classification", () => {
       },
     ];
 
-    expect(buildNativeHistory(records)).toEqual([]);
+    expect(replayHistory(records)).toEqual([]);
   });
 
   it("replays only the selected completed branch", () => {
@@ -272,18 +291,18 @@ describe("stateless history replay and turn classification", () => {
       },
     ];
 
-    expect(buildNativeHistory(records, "retry")).toEqual([
+    expect(replayHistory(records, "retry")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Try this" },
       { type: "message", role: "assistant", content: "Retry answer" },
     ]);
-    expect(buildNativeHistory(records, "failed")).toEqual([
+    expect(replayHistory(records, "failed")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Try this" },
     ]);
-    expect(buildNativeHistory(records, "edit")).toEqual([
+    expect(replayHistory(records, "edit")).toEqual([
       { type: "message", role: "user", content: "Root" },
       { type: "message", role: "assistant", content: "Root answer" },
       { type: "message", role: "user", content: "Edited question" },
@@ -418,7 +437,9 @@ describe("stateless history replay and turn classification", () => {
     ];
     const turns = resolveTurns(records);
     expect(turns).toHaveLength(1);
-    expect(buildNativeHistory(records)).toHaveLength(2);
+    expect(replayHistory(records, undefined, undefined, "gemini")).toHaveLength(
+      2,
+    );
     expect(extractPlainTurnText(turns[0]!, "gemini")).toEqual({
       userText: "Hi",
       assistantText: "Hello",

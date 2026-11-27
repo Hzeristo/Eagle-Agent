@@ -108,7 +108,42 @@ describe("Web presentation process-format", () => {
         { kind: "tool", status: "failed" },
         { kind: "reasoning" },
       ]),
-    ).toBe("翻阅了 2 处文本 · 经过 1 步思考 · 1 处受阻");
+    ).toBe("调用了 2 次工具 · 经过 1 步思考 · 1 处受阻");
+
+    expect(
+      describeToolActivity({
+        toolType: "function_result",
+        name: "recall",
+        phase: "done",
+        descriptor: extractToolActivityDescriptor({
+          toolType: "function_result",
+          name: "recall",
+          arguments: { refs: ["job:j_1", "doc:3907"] },
+          result: { ok: true, spilled_chars: 1800 },
+        }),
+      }),
+    ).toEqual({
+      icon: "book",
+      title: "召回了〈job:j_1 等 2 项〉",
+      detail: "尚余 1800 字可续读",
+    });
+
+    expect(
+      describeToolActivity({
+        toolType: "function_result",
+        name: "worker",
+        phase: "done",
+        descriptor: extractToolActivityDescriptor({
+          toolType: "function_result",
+          name: "worker",
+          arguments: { action: "spawn" },
+          result: { ok: true, job_id: "job_42" },
+        }),
+      }),
+    ).toEqual({
+      icon: "tool",
+      title: "已调度后台任务 (spawn) · job_42",
+    });
 
     expect(
       describeToolActivity({

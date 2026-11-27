@@ -48,11 +48,11 @@ export async function writeJsonAtomically(
   await rename(temporaryPath, filePath);
 }
 
-export async function ensureDataDirectoryFormat(
+export async function verifyDataDirectoryFormat(
   rootDirectory: string,
   sessionsDirectory: string,
   archivedDirectory: string,
-): Promise<void> {
+): Promise<"ready" | "empty"> {
   const marker = path.join(rootDirectory, "format.json");
   try {
     const format = JSON.parse(await readFile(marker, "utf8")) as {
@@ -63,7 +63,7 @@ export async function ensureDataDirectoryFormat(
         "Unsupported data format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
       );
     }
-    return;
+    return "ready";
   } catch (error) {
     if (!isErrnoCode(error, "ENOENT")) throw error;
   }
@@ -83,7 +83,23 @@ export async function ensureDataDirectoryFormat(
     }
   }
 
+  return "empty";
+}
+
+export async function ensureDataDirectoryFormat(
+  rootDirectory: string,
+  sessionsDirectory: string,
+  archivedDirectory: string,
+): Promise<void> {
+  const state = await verifyDataDirectoryFormat(
+    rootDirectory,
+    sessionsDirectory,
+    archivedDirectory,
+  );
+  if (state === "ready") return;
+
   await mkdir(rootDirectory, { recursive: true });
+  const marker = path.join(rootDirectory, "format.json");
   try {
     const file = await open(marker, "wx");
     try {

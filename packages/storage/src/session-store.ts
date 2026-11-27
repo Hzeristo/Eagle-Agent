@@ -44,6 +44,7 @@ import {
   ensureDataDirectoryFormat,
   isErrorCode,
   SAFE_ID,
+  verifyDataDirectoryFormat,
   writeJsonAtomically,
 } from "./fs-atomic.js";
 import { SessionIndexDb } from "./index-db.js";
@@ -56,11 +57,7 @@ import {
   type IndexedTurnText,
   type SessionIndexEntry,
 } from "./metadata.js";
-import {
-  isValidRunConfig,
-  parseInflight,
-  parseJournal,
-} from "./parse-journal.js";
+import { isValidRunConfig, parseInflight, parseJournal } from "./parse-journal.js";
 
 interface ActiveTurnEntry {
   archived: boolean;
@@ -439,7 +436,9 @@ export class SessionStore implements TurnRunStore {
           knownTurnIds,
         )
       ) {
-        throw new SessionStateError("Invalid persisted request configuration");
+        throw new SessionStateError(
+          "Invalid request configuration for session provider",
+        );
       }
 
       const resolvedLineage: TurnLineage =
@@ -475,12 +474,14 @@ export class SessionStore implements TurnRunStore {
         snapshot: inflight,
       });
 
-      const allTurns = resolveTurns(snapshot.records, inflight);
-      const preview = deriveSessionPreview(
-        allTurns,
-        snapshot.metadata.binding.provider,
-        snapshot.metadata.fork,
-      );
+      const existingPreview = this.#db().getSession(sessionId)?.preview;
+      const preview =
+        existingPreview ??
+        deriveSessionPreview(
+          resolveTurns(snapshot.records, inflight),
+          snapshot.metadata.binding.provider,
+          snapshot.metadata.fork,
+        );
       const metadata = overlayInflightMetadata(snapshot.metadata, inflight);
       this.#syncIndexEntry(metadata, {
         archived: location.archived,
@@ -852,13 +853,13 @@ export class SessionStore implements TurnRunStore {
   }
 
   /**
-   * SQL-backed O(1) session query (disk directory scan runs once at store bootstrap
-   * rather than re-statting 2N files on every query).
+   * Pure CQS SQL-backed O(1) session query: never creates directories or format markers on read.
    */
   async querySessions(
     filter: SessionQueryFilter = {},
   ): Promise<SessionSummary[]> {
-    await this.ensureFormat();
+    const formatState = await this.#verifyReadableFormat();
+    if (formatState === "empty") return [];
     const ready = await this.#ensureIndexSynced();
     if (!ready) return [];
 
@@ -886,26 +887,12 @@ export class SessionStore implements TurnRunStore {
     return this.querySessions({ includeArchived: true });
   }
 
-  async listSessions(): Promise<SessionMetadata[]> {
-    await this.ensureFormat();
-    const ready = await this.#ensureIndexSynced();
-    if (!ready) return [];
-    return this.#db()
-      .queryEntries({ includeArchived: true })
-      .map((entry) => {
-        const active = this.#activeTurns.get(entry.metadata.sessionId);
-        return active
-          ? overlayInflightMetadata(active.baseMetadata, active.snapshot)
-          : entry.metadata;
-      })
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
-  }
-
   async searchTurns(
     query: string,
     filter: TurnSearchFilter = {},
   ): Promise<SessionSearchHit[]> {
-    await this.ensureFormat();
+    const formatState = await this.#verifyReadableFormat();
+    if (formatState === "empty") return [];
     const ready = await this.#ensureIndexSynced();
     if (!ready) return [];
     return this.#db().searchTurns(query, filter);
@@ -977,6 +964,18 @@ export class SessionStore implements TurnRunStore {
       this.archivedDirectory,
     );
     return this.#formatReady;
+  }
+
+  async #verifyReadableFormat(): Promise<"ready" | "empty"> {
+    if (this.#formatReady !== undefined) {
+      await this.#formatReady;
+      return "ready";
+    }
+    return verifyDataDirectoryFormat(
+      this.rootDirectory,
+      this.sessionsDirectory,
+      this.archivedDirectory,
+    );
   }
 
   async #sealTurn(
@@ -1065,6 +1064,7 @@ export class SessionStore implements TurnRunStore {
     if (!entry || entry.snapshot.turnId !== turnId) {
       throw new SessionStateError(
         `Turn ${turnId} is not active for session ${sessionId}`,
+        "turn_ownership_lost",
       );
     }
     return entry;
@@ -1088,8 +1088,7 @@ export class SessionStore implements TurnRunStore {
   }
 
   async #getMetadataUnlocked(sessionId: string): Promise<SessionMetadata> {
-    assertSafeId(sessionId);
-    await this.ensureFormat();
+    await this.#verifyReadableFormat();
     const active = this.#activeTurns.get(sessionId);
     if (active) {
       return overlayInflightMetadata(active.baseMetadata, active.snapshot);
@@ -1101,22 +1100,26 @@ export class SessionStore implements TurnRunStore {
       }
     }
     const location = await this.#locateSession(sessionId);
-    const indexed = this.#db().getSession(sessionId);
-    if (
-      indexed &&
-      indexed.archived === location.archived &&
-      indexed.journalMtimeMs === location.journalMtimeMs &&
-      indexed.journalSize === location.journalSize &&
-      indexed.hasInflight === location.inflightExists &&
-      !location.inflightExists
-    ) {
-      return indexed.metadata;
+    if (this.#indexDb.isOpen) {
+      const indexed = this.#db().getSession(sessionId);
+      if (
+        indexed &&
+        indexed.archived === location.archived &&
+        indexed.journalMtimeMs === location.journalMtimeMs &&
+        indexed.journalSize === location.journalSize &&
+        indexed.hasInflight === location.inflightExists &&
+        !location.inflightExists
+      ) {
+        return indexed.metadata;
+      }
     }
     const loaded = await this.#loadSessionFromLocation({
       sessionId,
       ...location,
     });
-    this.#replaceSingleSessionIndex(sessionId, loaded);
+    if (this.#indexDb.isOpen) {
+      this.#replaceSingleSessionIndex(sessionId, loaded);
+    }
     return loaded.snapshot.metadata;
   }
 
@@ -1125,8 +1128,7 @@ export class SessionStore implements TurnRunStore {
     location: DiskSessionLocation;
     snapshot: StoredSessionSnapshot;
   }> {
-    assertSafeId(sessionId);
-    await this.ensureFormat();
+    await this.#verifyReadableFormat();
     const location = await this.#locateSession(sessionId);
     return this.#loadSessionFromLocation({ sessionId, ...location });
   }
@@ -1160,9 +1162,6 @@ export class SessionStore implements TurnRunStore {
           baseMetadata.binding.provider,
           committedIds,
         );
-        if (inflight === undefined) {
-          await rm(target.inflightPath, { force: true });
-        }
       } catch (error) {
         if (!isErrorCode(error, "ENOENT")) throw error;
       }

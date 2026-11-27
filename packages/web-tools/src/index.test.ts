@@ -12,7 +12,6 @@ import {
   downloadPage,
   publicAddress,
   resolveWebToolDefinitions,
-  webToolDefinitions,
   type WebToolsSettings,
 } from "./index.js";
 import { snapshotId } from "./model.js";
@@ -87,11 +86,12 @@ const bakaTsukiNovelHtml = `<div class="mw-parser-output">
 
 describe("dehydrated write-through read_web and baka_tsuki contract", () => {
   it("exposes clean schemas without start_character and includes natural-language usage landmarks", () => {
-    expect(webToolDefinitions.map((tool) => tool.name)).toEqual([
+    const allTools = resolveWebToolDefinitions();
+    expect(allTools.map((tool) => tool.name)).toEqual([
       "read_web",
       "baka_tsuki",
     ]);
-    for (const tool of webToolDefinitions) {
+    for (const tool of allTools) {
       expect(Array.isArray(tool.parameters.required)).toBe(true);
       expect((tool.parameters.required as string[]).length).toBeGreaterThan(0);
       expect(tool.parameters.additionalProperties).toBe(false);
@@ -99,7 +99,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
         tool.parameters.properties as Record<string, unknown>,
       ).not.toHaveProperty("start_character");
     }
-    expect(webToolDefinitions[1]!.description).toContain("White Album 2");
+    expect(allTools[1]!.description).toContain("White Album 2");
     expect(
       resolveWebToolDefinitions({ generalWeb: true, bakaTsuki: false }).map(
         (t) => t.name,

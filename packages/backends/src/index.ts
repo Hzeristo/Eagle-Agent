@@ -27,8 +27,8 @@ import {
   BoardStore,
   createBoardToolPack,
   createMemoryToolPack,
+  createTranscriptSearchPort,
   MemoryStore,
-  type TranscriptSearchCard,
 } from "@mas-chat/memory";
 import {
   createOpenAIBackend,
@@ -107,6 +107,11 @@ export interface RoleToolHostOptions extends ComposeToolHostOptions {
   readonly provider: BackendProvider;
 }
 
+export interface BackendRegistryStores {
+  readonly boardStore?: BoardStore;
+  readonly memoryStore?: MemoryStore;
+}
+
 const DEFAULT_WORKER_CAPABILITIES: readonly ToolCapabilityScope[] = [
   "public_web",
   "graph_recall",
@@ -144,54 +149,6 @@ function stripWebToolsProfile<
   return rest;
 }
 
-function buildTranscriptSearchPort(store: BackendRunStore) {
-  const searchFn = store.searchTurns?.bind(store);
-  if (!searchFn) return undefined;
-
-  return async (
-    queries: readonly string[],
-    limit: number,
-  ): Promise<readonly TranscriptSearchCard[]> => {
-    const byTurnKey = new Map<
-      string,
-      { hit: SessionSearchHit; matchedQueries: Set<string> }
-    >();
-
-    for (const query of queries) {
-      const hits = await searchFn(query, { includeArchived: true, limit });
-      for (const hit of hits) {
-        const key = `${hit.sessionId}/${hit.turnId}`;
-        let entry = byTurnKey.get(key);
-        if (!entry) {
-          entry = { hit, matchedQueries: new Set() };
-          byTurnKey.set(key, entry);
-        }
-        entry.matchedQueries.add(query);
-      }
-    }
-
-    return [...byTurnKey.values()].slice(0, limit).map(({ hit, matchedQueries }) => {
-      const combined = `${hit.userText} — ${hit.assistantText}`
-        .replace(/\s+/g, " ")
-        .trim();
-      const excerpt =
-        [...combined].length <= 160
-          ? combined
-          : `${[...combined].slice(0, 159).join("")}…`;
-      return {
-        source: "transcript" as const,
-        ref: `turn:${hit.sessionId}/${hit.turnId}`,
-        sessionId: hit.sessionId,
-        turnId: hit.turnId,
-        ...(hit.title ? { title: hit.title } : {}),
-        excerpt,
-        matchedQueries: [...matchedQueries],
-        updatedAt: hit.updatedAt,
-      };
-    });
-  };
-}
-
 /** Readonly configuration in; no SDK construction or environment reads here. */
 export function createBackendRegistry(
   store: BackendRunStore,
@@ -199,19 +156,27 @@ export function createBackendRegistry(
   implementations: BackendFactories = factories,
   observers: BackendRequestObservers = {},
   extraToolPacks: readonly ToolPack[] = [],
+  stores?: BackendRegistryStores,
 ) {
   const profiles = config.providers;
   const cached = new Map<string, RunBackend>();
   const webPacks = new Map<string, ToolPack>();
-  const transcriptSearch = buildTranscriptSearchPort(store);
-  const memoryStore = new MemoryStore({
-    dataDirectory: config.dataDirectory,
-    seedReadingCraftPath: SEED_READING_CRAFT_TOPIC_PATH,
-    ...(transcriptSearch ? { transcriptSearch } : {}),
-  });
-  const boardStore = new BoardStore({
-    dataDirectory: config.dataDirectory,
-  });
+  const ownsMemoryStore = stores?.memoryStore === undefined;
+  const transcriptSearch = createTranscriptSearchPort(
+    store.searchTurns?.bind(store),
+  );
+  const memoryStore =
+    stores?.memoryStore ??
+    new MemoryStore({
+      dataDirectory: config.dataDirectory,
+      seedReadingCraftPath: SEED_READING_CRAFT_TOPIC_PATH,
+      ...(transcriptSearch ? { transcriptSearch } : {}),
+    });
+  const boardStore =
+    stores?.boardStore ??
+    new BoardStore({
+      dataDirectory: config.dataDirectory,
+    });
   const memoryPack = createMemoryToolPack(memoryStore);
   const boardPack = createBoardToolPack(boardStore);
 
@@ -270,7 +235,9 @@ export function createBackendRegistry(
     memoryStore,
 
     close(): void {
-      memoryStore.close();
+      if (ownsMemoryStore) {
+        memoryStore.close();
+      }
     },
 
     createToolHostForRole(
@@ -298,7 +265,6 @@ export function createBackendRegistry(
           {
             ...stripWebToolsProfile(openai),
             model: binding.model,
-            ...(toolHost ? { localToolDefinitions: toolHost.definitions } : {}),
           },
           {
             store,
@@ -321,7 +287,6 @@ export function createBackendRegistry(
           {
             ...stripWebToolsProfile(gemini),
             model: binding.model,
-            ...(toolHost ? { localToolDefinitions: toolHost.definitions } : {}),
           },
           {
             store,

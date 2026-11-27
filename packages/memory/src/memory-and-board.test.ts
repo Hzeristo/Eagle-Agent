@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -408,6 +408,56 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
     );
     expect((await store.search(["TokenAAA"], { scope: "memory" })).memoryHits).toHaveLength(0);
     expect((await store.search(["TokenBBB"], { scope: "memory" })).memoryHits).toHaveLength(1);
+  });
+
+  it("enforces strict CQS on uninitialized directories (zero mkdir/writes on read) and wires inbox sourceTurnRef provenance", async () => {
+    const emptyDataDir = await makeTempDir();
+    const roMemory = new MemoryStore({
+      dataDirectory: emptyDataDir,
+      seedReadingCraftPath: SEED_CRAFT_PATH,
+    });
+    const roBoard = new BoardStore({ dataDirectory: emptyDataDir });
+
+    const overview = await roMemory.inspectIndex();
+    expect(overview.memoryIndex.exists).toBe(false);
+    expect(overview.topics).toHaveLength(1);
+    expect(overview.topics[0]?.path).toBe("topics/reading-craft.md");
+    expect(
+      await roMemory.readSpan("topics/reading-craft.md", {
+        startLine: 1,
+        endLine: 5,
+      }),
+    ).toMatchObject({ ok: true, path: "topics/reading-craft.md" });
+    expect(
+      (await roMemory.search(["白描"], { scope: "memory" })).memoryHits,
+    ).toEqual([]);
+    expect(await roMemory.buildEpochMemorySnapshot()).toContain(
+      "<memory_index>",
+    );
+
+    expect(await roBoard.read()).toMatchObject({ revision: 0 });
+    expect(await roBoard.computeDeltaSince(0)).toBeNull();
+    expect((await roBoard.buildEpochBoardSnapshot()).revision).toBe(0);
+
+    // Pure CQS proof: zero directories or files created inside emptyDataDir!
+    expect(await readdir(emptyDataDir)).toEqual([]);
+
+    // Provenance closure: sourceSessionId + sourceTurnId -> turn:<sessionId>/<turnId>
+    await roMemory.appendInboxNote({
+      category: "project",
+      slug: "provenance-check",
+      content: "核对收件箱便签自动关联来源轮次指针。",
+      sourceSessionId: "sess-1",
+      sourceTurnId: "turn-9",
+    });
+    const postNoteIndex = await roMemory.inspectIndex();
+    expect(postNoteIndex.inbox[0]?.sourceTurnRef).toBe("turn:sess-1/turn-9");
+    const searchHits = await roMemory.search(["来源轮次指针"], {
+      scope: "memory",
+    });
+    expect(searchHits.memoryHits[0]?.relatedRefs).toContain(
+      "turn:sess-1/turn-9",
+    );
   });
 });
 

@@ -3,9 +3,11 @@ import type {
   ResponseInputItem,
 } from "openai/resources/responses/responses";
 import {
+  coerceTerminalStatus,
   DEFAULT_PREEMPT_FALLBACK_NOTE,
   executeSandboxedToolBatches,
   isJsonObject,
+  isTurnOwnershipLostError,
   normalizeSteerNativeItems,
   TOOL_BUDGET_EXCEEDED_CODE,
   TOOL_CALLS_PER_ROUND,
@@ -73,7 +75,7 @@ export async function advanceOpenAIInteraction(
     "openContinuation" | "requestFromSnapshot" | "store"
   >,
   options: { preempted?: boolean } = {},
-): Promise<AsyncIterable<JsonObject>> {
+): Promise<"terminated" | AsyncIterable<JsonObject>> {
   const preempted = options.preempted === true;
   const preemptedInteraction = run.interactionIndex;
 
@@ -104,13 +106,23 @@ export async function advanceOpenAIInteraction(
     nextRequest,
     run.configuration.foldedThroughTurnId,
   );
-  const metadata = await deps.store.beginInteraction(
-    run.sessionId,
-    run.turnId,
-    run.interactionIndex,
-    run.prefix,
-    nextConfiguration,
-  );
+  let metadata;
+  try {
+    metadata = await deps.store.beginInteraction(
+      run.sessionId,
+      run.turnId,
+      run.interactionIndex,
+      run.prefix,
+      nextConfiguration,
+    );
+  } catch (error) {
+    if (isTurnOwnershipLostError(error)) {
+      const latest = await deps.store.getMetadata(run.sessionId);
+      ctx.machine.markTerminal(coerceTerminalStatus(latest.status));
+      return "terminated";
+    }
+    throw error;
+  }
   run.eventIndex = metadata.lastEventIndex;
   run.configuration = nextConfiguration;
   run.projection = createResponseProjection();

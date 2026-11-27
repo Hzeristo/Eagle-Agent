@@ -202,7 +202,7 @@ describe("two-level smooth accordion & Option B semantic process icons", () => {
     expect(summaryShell.dataset.visible).toBe("true");
     expect(collapseShell.dataset.open).toBe("false");
     expect(collapseShell.inert).toBe(true);
-    expect(summaryLabel.textContent).toBe("翻阅了 1 处文本 · 经过 2 步思考");
+    expect(summaryLabel.textContent).toBe("调用了 1 次工具 · 经过 2 步思考");
 
     // Level 1 click: smoothly opens step list; Gemini CoT body shell remains data-open="false"!
     summaryToggle.click();
@@ -238,7 +238,7 @@ describe("two-level smooth accordion & Option B semantic process icons", () => {
       errorText: "已触及单轮本地工具翻阅预算上限，请直接作答。",
     });
     expect(summaryLabel.textContent).toBe(
-      "翻阅了 2 处文本 · 经过 2 步思考 · 1 处受阻",
+      "调用了 2 次工具 · 经过 2 步思考 · 1 处受阻",
     );
     const failedToolStep = stepList.children[3]!;
     expect(failedToolStep.dataset.expandable).toBe("true");

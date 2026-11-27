@@ -47,6 +47,7 @@ export {
 } from "./memory-index-db.js";
 
 export {
+  createTranscriptSearchPort,
   MemoryStore,
   type InboxIndexEntry,
   type MemoryIndexOverview,
@@ -59,9 +60,11 @@ export {
 
 export {
   buildBoardDelta,
+  buildBoardDeltaFromDocs,
   MAX_BOARD_BYTES,
   MAX_BOARD_LINES,
   mergeBoardThreeWay,
+  mergeParsedBoardThreeWay,
   parseBoardMarkdown,
   serializeBoardDocument,
   slugifyBoardHeading,

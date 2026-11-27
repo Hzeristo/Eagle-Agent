@@ -463,7 +463,9 @@ export class GeminiBackend implements RunBackend {
           return { kind: "completed" };
         }
         if (ctx.phase() === "PREEMPTING_STEP") {
-          open = await this.#preemptActiveStreamStep(run, ctx);
+          const nextOpen = await this.#preemptActiveStreamStep(run, ctx);
+          if (nextOpen === "terminated") return { kind: "completed" };
+          open = nextOpen;
           stage = "request";
           failures = 0;
           continue;
@@ -508,7 +510,9 @@ export class GeminiBackend implements RunBackend {
                 await ctx.channel.emit(ev);
               }
               if (accepted.continueWithSteer) {
-                open = await this.#continueWithSteerOnly(run, ctx);
+                const nextOpen = await this.#continueWithSteerOnly(run, ctx);
+                if (nextOpen === "terminated") return { kind: "completed" };
+                open = nextOpen;
                 stage = "request";
                 failures = 0;
                 break;
@@ -548,7 +552,9 @@ export class GeminiBackend implements RunBackend {
           stage = "stream";
           const pollContinue = await this.#pollSnapshot(run, ctx);
           if (pollContinue === "continue_steer") {
-            open = await this.#continueWithSteerOnly(run, ctx);
+            const nextOpen = await this.#continueWithSteerOnly(run, ctx);
+            if (nextOpen === "terminated") return { kind: "completed" };
+            open = nextOpen;
             stage = "request";
             failures = 0;
             continue;
@@ -581,7 +587,9 @@ export class GeminiBackend implements RunBackend {
             return { kind: "completed" };
           }
           if (ctx.phase() === "PREEMPTING_STEP") {
-            open = await this.#preemptActiveStreamStep(run, ctx);
+            const nextOpen = await this.#preemptActiveStreamStep(run, ctx);
+            if (nextOpen === "terminated") return { kind: "completed" };
+            open = nextOpen;
             stage = "request";
             failures = 0;
             continue;
@@ -743,7 +751,7 @@ export class GeminiBackend implements RunBackend {
   async #preemptActiveStreamStep(
     run: ActiveGeminiRun,
     ctx: TurnExecutionController,
-  ): Promise<() => Promise<AsyncIterable<JsonObject>>> {
+  ): Promise<"terminated" | (() => Promise<AsyncIterable<JsonObject>>)> {
     const responseId = run.assembler.responseId;
     if (responseId) {
       try {
@@ -783,7 +791,7 @@ export class GeminiBackend implements RunBackend {
   async #continueWithSteerOnly(
     run: ActiveGeminiRun,
     ctx: TurnExecutionController,
-  ): Promise<() => Promise<AsyncIterable<JsonObject>>> {
+  ): Promise<"terminated" | (() => Promise<AsyncIterable<JsonObject>>)> {
     return advanceGeminiInteraction(run, run.assembler.output(), ctx, {
       store: this.#store,
       idleTimeoutMs: this.#settings.idleTimeoutMs,

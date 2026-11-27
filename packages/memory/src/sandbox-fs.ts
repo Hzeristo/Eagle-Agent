@@ -49,16 +49,52 @@ function isInsideRoot(canonicalRoot: string, candidatePath: string): boolean {
   );
 }
 
+async function resolveCanonicalRootWithoutCreate(
+  rootDir: string,
+): Promise<string> {
+  const absRoot = path.resolve(rootDir);
+  try {
+    const rootStat = await lstat(absRoot);
+    if (rootStat.isSymbolicLink()) {
+      throw new MemorySandboxError(
+        "path_escape",
+        "Symbolic links are forbidden for managed sandbox roots",
+      );
+    }
+    return await realpath(absRoot);
+  } catch (error) {
+    if (error instanceof MemorySandboxError) throw error;
+    if (!isErrnoCode(error, "ENOENT")) throw error;
+  }
+
+  const trailing: string[] = [];
+  let probe = absRoot;
+  while (true) {
+    const parent = path.dirname(probe);
+    if (parent === probe) {
+      return absRoot;
+    }
+    trailing.push(path.basename(probe));
+    probe = parent;
+    try {
+      const realAncestor = await realpath(probe);
+      return path.join(realAncestor, ...trailing.reverse());
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+    }
+  }
+}
+
 /**
- * Verifies that `rootDir` (created if needed) and every existing segment under `segments`
- * contains zero symbolic links and resolves strictly inside `realpath(rootDir)`.
+ * Pure side-effect-free path resolver (never calls `mkdir`):
+ * verifies that `rootDir` and every existing segment under `segments`
+ * contains zero symbolic links and resolves strictly inside `canonicalRoot`.
  */
 export async function resolveContainedSandboxPath(
   rootDir: string,
   segments: readonly string[],
 ): Promise<string> {
-  await mkdir(rootDir, { recursive: true });
-  const canonicalRoot = await realpath(rootDir);
+  const canonicalRoot = await resolveCanonicalRootWithoutCreate(rootDir);
 
   let current = canonicalRoot;
   for (const segment of segments) {

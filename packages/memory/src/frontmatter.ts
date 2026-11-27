@@ -1,4 +1,4 @@
-import { isValidEntityRef } from "@mas-chat/protocol";
+import { isValidEntityRef, type EntityRef } from "@mas-chat/protocol";
 import { MemorySandboxError } from "./errors.js";
 import { countLines, normalizeNewlines } from "./sandbox-fs.js";
 
@@ -35,8 +35,7 @@ export interface ParsedInboxNoteMetadata {
   readonly createdAt: string;
   readonly lineCount: number;
   readonly relatedRefs: readonly string[];
-  readonly sourceSessionId?: string;
-  readonly sourceTurnId?: string;
+  readonly sourceTurnRef?: EntityRef;
   readonly summary: string;
 }
 
@@ -398,18 +397,27 @@ export function parseInboxNoteDocument(
       ? firstLine
       : `${[...firstLine].slice(0, MAX_TOPIC_SUMMARY_CHARS - 1).join("")}…`;
 
+  const candidateTurnRef =
+    parsed?.fields.sourceSessionId && parsed?.fields.sourceTurnId
+      ? `turn:${parsed.fields.sourceSessionId}/${parsed.fields.sourceTurnId}`
+      : undefined;
+  const sourceTurnRef =
+    candidateTurnRef && isValidEntityRef(candidateTurnRef)
+      ? candidateTurnRef
+      : undefined;
+  const bodyRefs = extractRelatedEntityRefs(body, `mem:${relPath}`);
+  const relatedRefs =
+    sourceTurnRef && !bodyRefs.includes(sourceTurnRef)
+      ? [sourceTurnRef, ...bodyRefs]
+      : bodyRefs;
+
   return {
     category,
     createdAt,
     body,
     summary,
     lineCount: countLines(raw),
-    relatedRefs: extractRelatedEntityRefs(body, `mem:${relPath}`),
-    ...(parsed?.fields.sourceSessionId
-      ? { sourceSessionId: parsed.fields.sourceSessionId }
-      : {}),
-    ...(parsed?.fields.sourceTurnId
-      ? { sourceTurnId: parsed.fields.sourceTurnId }
-      : {}),
+    relatedRefs,
+    ...(sourceTurnRef ? { sourceTurnRef } : {}),
   };
 }

@@ -875,6 +875,7 @@ describe("SessionService", () => {
     expect(forkedTurns.find((t) => t.turnId === "turn-1")?.digest).toBe(
       "- 差量札记：第 312 行提到机场送别时间。",
     );
+    await service.flushSidecars();
   });
 
   it("binds TurnExecution on attach() so inspectLiveTurn and steerSession work on reattached background turns", async () => {

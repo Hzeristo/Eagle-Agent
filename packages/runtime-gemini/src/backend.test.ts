@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
-  buildNativeHistory,
+  buildFoldedHistoryFromTurns,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
@@ -477,9 +477,14 @@ describe("Gemini native background backend", () => {
       expect((await store.getMetadata("session")).status).toBe(
         terminal === "budget_exceeded" ? "incomplete" : terminal,
       );
-      expect(buildNativeHistory(records, "turn-1")).toEqual(
-        backend.promptInput("Question"),
-      );
+      expect(
+        buildFoldedHistoryFromTurns(
+          resolveTurns(records),
+          "gemini",
+          "turn-1",
+          null,
+        ).history,
+      ).toEqual(backend.promptInput("Question"));
       expect(
         analyzeTurn(resolveTurns(records)[0]!, "gemini").finalAnswers[0]?.text,
       ).toBe("The answer.");
@@ -536,7 +541,12 @@ describe("Gemini native background backend", () => {
         snapshot.records.some((record) => record.kind === "turn.committed"),
       ).toBe(false);
       expect(() =>
-        buildNativeHistory(snapshot.records, "turn-1", snapshot.inflight),
+        buildFoldedHistoryFromTurns(
+          resolveTurns(snapshot.records, snapshot.inflight),
+          "gemini",
+          "turn-1",
+          null,
+        ),
       ).toThrow("active");
       if (label === "EOF") {
         const view = analyzeTurn(

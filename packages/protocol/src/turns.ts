@@ -3,7 +3,6 @@ import type {
   BackendProvider,
   InflightTurnSnapshot,
   JournalRecord,
-  NativeItem,
   ResolvedTurn,
   SessionForkMetadata,
   SessionMetadata,
@@ -169,13 +168,6 @@ export function latestCompletedTurnIdFromTurns(
   );
 }
 
-export function latestCompletedTurnId(
-  records: readonly JournalRecord[],
-  inflight?: InflightTurnSnapshot,
-): string | null {
-  return latestCompletedTurnIdFromTurns(resolveTurns(records, inflight));
-}
-
 export function turnPathFromTurns(
   turns: readonly ResolvedTurn[],
   headTurnId: string,
@@ -191,54 +183,6 @@ export function turnPathFromTurns(
   }
 
   return reversePath.reverse();
-}
-
-export function buildTurnPath(
-  records: readonly JournalRecord[],
-  headTurnId: string,
-  inflight?: InflightTurnSnapshot,
-): ResolvedTurn[] {
-  return turnPathFromTurns(resolveTurns(records, inflight), headTurnId);
-}
-
-/** Both APIs replay native objects from the selected committed ancestry. */
-export function buildNativeHistoryFromTurns(
-  turns: readonly ResolvedTurn[],
-  headTurnId?: string | null,
-): NativeItem[] {
-  let head = headTurnId;
-  if (head === undefined) {
-    const latest = turns.at(-1);
-    head =
-      latest?.status === "completed" ||
-      latest?.status === "queued" ||
-      latest?.status === "in_progress"
-        ? latest.turnId
-        : (latest?.parentTurnId ?? null);
-  }
-  if (head === null) return [];
-  return turnPathFromTurns(turns, head).flatMap((turn) => {
-    if (turn.status === "queued" || turn.status === "in_progress") {
-      throw new TurnHistoryError(
-        `Turn ${turn.turnId} is still active and cannot be replayed`,
-      );
-    }
-    return [
-      ...turn.inputItems,
-      ...(turn.status === "completed" ? turn.outputItems : []),
-    ];
-  });
-}
-
-export function buildNativeHistory(
-  records: readonly JournalRecord[],
-  headTurnId?: string | null,
-  inflight?: InflightTurnSnapshot,
-): NativeItem[] {
-  return buildNativeHistoryFromTurns(
-    resolveTurns(records, inflight),
-    headTurnId,
-  );
 }
 
 /**

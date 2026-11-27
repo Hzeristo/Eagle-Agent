@@ -67,7 +67,6 @@ export interface LocalToolDefinition {
   readonly mutability: ToolMutability;
   readonly name: string;
   readonly parameters: JsonObject;
-  readonly timeoutMs?: number;
 }
 
 export type ToolSchemaDefinition = Pick<
@@ -265,6 +264,22 @@ export function partitionToolCallsByMutability<T>(
   return batches;
 }
 
+export function isTurnOwnershipLostError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error as { readonly code?: unknown }).code === "turn_ownership_lost"
+  );
+}
+
+export function coerceTerminalStatus(status: unknown): TerminalStatus {
+  return status === "completed" ||
+    status === "failed" ||
+    status === "incomplete" ||
+    status === "cancelled"
+    ? status
+    : "cancelled";
+}
+
 export type ParsedToolCallArguments =
   | { readonly args: JsonObject; readonly ok: true }
   | { readonly ok: false; readonly result: JsonObject };
@@ -439,20 +454,25 @@ export async function executeSandboxedToolBatches<TCall>(
     }
 
     for (const { call, parsedArgs, result } of evaluated) {
-      const checkMeta = await store.getMetadata(sessionId);
-      if (checkMeta.activeTurnId !== turnId) {
-        ctx.machine.markTerminal(checkMeta.status as TerminalStatus);
-        return "terminated";
-      }
       const callId = getCallId(call);
       const outputItem = buildOutputItem(call, result);
-      const metadata = await store.recordToolResult(
-        sessionId,
-        turnId,
-        interactionIndex,
-        callId,
-        outputItem,
-      );
+      let metadata: Awaited<ReturnType<TurnRunStore["recordToolResult"]>>;
+      try {
+        metadata = await store.recordToolResult(
+          sessionId,
+          turnId,
+          interactionIndex,
+          callId,
+          outputItem,
+        );
+      } catch (error) {
+        if (isTurnOwnershipLostError(error)) {
+          const latest = await store.getMetadata(sessionId);
+          ctx.machine.markTerminal(coerceTerminalStatus(latest.status));
+          return "terminated";
+        }
+        throw error;
+      }
       onEventIndex(metadata.lastEventIndex);
       toolResults.set(callId, outputItem);
 
@@ -483,11 +503,6 @@ export async function executeSandboxedToolBatches<TCall>(
   }
   if (ctx.callerSignal?.aborted) {
     return await onCallerAborted();
-  }
-  const postToolsMeta = await store.getMetadata(sessionId);
-  if (postToolsMeta.activeTurnId !== turnId) {
-    ctx.machine.markTerminal(postToolsMeta.status as TerminalStatus);
-    return "terminated";
   }
 
   return "completed";

@@ -24,7 +24,6 @@ export {
   bakaTsukiToolDefinition,
   readWebToolDefinition,
   resolveWebToolDefinitions,
-  webToolDefinitions,
   WEB_TOOL_TIMEOUT_MS,
   type WebToolDefinition,
   type WebToolSelection,

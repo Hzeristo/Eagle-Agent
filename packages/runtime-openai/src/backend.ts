@@ -654,7 +654,14 @@ export class OpenAIBackend implements RunBackend {
           return { kind: "completed" };
         }
         if (ctx.phase() === "PREEMPTING_STEP") {
-          stream = await this.#preemptActiveStreamStep(run, ctx);
+          const nextPreemptStream = await this.#preemptActiveStreamStep(
+            run,
+            ctx,
+          );
+          if (nextPreemptStream === "terminated") {
+            return { kind: "completed" };
+          }
+          stream = nextPreemptStream;
           continue;
         }
 
@@ -668,11 +675,15 @@ export class OpenAIBackend implements RunBackend {
               run.terminal.status === "completed" &&
               ctx.machine.pendingSteerCount > 0
             ) {
-              stream = await this.#continueWithSteerOnly(
+              const nextSteerStream = await this.#continueWithSteerOnly(
                 run,
                 run.terminal.items,
                 ctx,
               );
+              if (nextSteerStream === "terminated") {
+                return { kind: "completed" };
+              }
+              stream = nextSteerStream;
               continue;
             }
             await this.#store.recordTurnOutput(run.sessionId, run.turnId, {
@@ -947,7 +958,14 @@ export class OpenAIBackend implements RunBackend {
             return { kind: "completed" };
           }
           if (ctx.phase() === "PREEMPTING_STEP") {
-            stream = await this.#preemptActiveStreamStep(run, ctx);
+            const nextPreemptStream = await this.#preemptActiveStreamStep(
+              run,
+              ctx,
+            );
+            if (nextPreemptStream === "terminated") {
+              return { kind: "completed" };
+            }
+            stream = nextPreemptStream;
             continue;
           }
           throw streamErr;
@@ -964,7 +982,14 @@ export class OpenAIBackend implements RunBackend {
           return { kind: "completed" };
         }
         if (ctx.phase() === "PREEMPTING_STEP") {
-          stream = await this.#preemptActiveStreamStep(run, ctx);
+          const nextPreemptStream = await this.#preemptActiveStreamStep(
+            run,
+            ctx,
+          );
+          if (nextPreemptStream === "terminated") {
+            return { kind: "completed" };
+          }
+          stream = nextPreemptStream;
           continue;
         }
 
@@ -1120,7 +1145,7 @@ export class OpenAIBackend implements RunBackend {
   async #preemptActiveStreamStep(
     run: ActiveOpenAIRun,
     ctx: TurnExecutionController,
-  ): Promise<AsyncIterable<JsonObject>> {
+  ): Promise<"terminated" | AsyncIterable<JsonObject>> {
     const responseId = run.projection.responseId;
     if (responseId !== undefined && run.background) {
       try {
@@ -1161,7 +1186,7 @@ export class OpenAIBackend implements RunBackend {
     run: ActiveOpenAIRun,
     completedStepItems: readonly NativeItem[],
     ctx: TurnExecutionController,
-  ): Promise<AsyncIterable<JsonObject>> {
+  ): Promise<"terminated" | AsyncIterable<JsonObject>> {
     return advanceOpenAIInteraction(run, completedStepItems, ctx, {
       store: this.#store,
       requestFromSnapshot,

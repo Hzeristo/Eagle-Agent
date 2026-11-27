@@ -54,12 +54,13 @@ const INDEX_VERSION = `${JOURNAL_SCHEMA_VERSION}.1`;
 
 function toBinding(
   provider: string,
-  _api: string,
+  api: string,
   model: string,
 ): SessionBinding {
-  return provider === "openai"
-    ? { provider: "openai", api: "responses", model }
-    : { provider: "gemini", api: "interactions", model };
+  if (provider === "openai" && api === "responses") {
+    return { provider: "openai", api: "responses", model };
+  }
+  return { provider: "gemini", api: "interactions", model };
 }
 
 function dbRowToEntry(row: RawSessionDbRow): SessionIndexEntry {

@@ -29,6 +29,7 @@ export type BoardThreeWayMergeResult =
   | {
       readonly changedSections: readonly string[];
       readonly content: string;
+      readonly doc: ParsedBoardDocument;
       readonly merged: boolean;
       readonly ok: true;
     }
@@ -74,8 +75,13 @@ export function validateBoardCapacity(raw: string): {
 
 /**
  * Parses `BOARD.md` into a top-level preamble (before first `## `) and ordered `## <Heading>` sections.
+ * When `options.lenient` is true (read-only inspection of hand-edited files), duplicate slugs are
+ * disambiguated rather than throwing.
  */
-export function parseBoardMarkdown(raw: string): ParsedBoardDocument {
+export function parseBoardMarkdown(
+  raw: string,
+  options: { lenient?: boolean } = {},
+): ParsedBoardDocument {
   const normalized = normalizeNewlines(raw);
   const lines = normalized.split("\n");
   const preambleLines: string[] = [];
@@ -88,12 +94,20 @@ export function parseBoardMarkdown(raw: string): ParsedBoardDocument {
 
   const flushSection = () => {
     if (currentHeading === undefined) return;
-    const slug = slugifyBoardHeading(currentHeading);
+    const baseSlug = slugifyBoardHeading(currentHeading);
+    let slug = baseSlug;
     if (seenSlugs.has(slug)) {
-      throw new MemorySandboxError(
-        "invalid_arguments",
-        `Duplicate '##' section heading slug '${slug}' in BOARD.md`,
-      );
+      if (!options.lenient) {
+        throw new MemorySandboxError(
+          "invalid_arguments",
+          `Duplicate '##' section heading slug '${slug}' in BOARD.md`,
+        );
+      }
+      let suffix = 2;
+      while (seenSlugs.has(`${baseSlug}-${suffix}`)) {
+        suffix += 1;
+      }
+      slug = `${baseSlug}-${suffix}`;
     }
     seenSlugs.add(slug);
     sections.push({
@@ -144,15 +158,44 @@ export function serializeBoardDocument(doc: ParsedBoardDocument): string {
   return blocks.length === 0 ? "# Working Board\n" : `${blocks.join("\n\n")}\n`;
 }
 
-/**
- * Attempts a deterministic line-level 3-way merge inside a single `##` section body
- * when both `head` and `candidate` modified that section concurrently:
- * - Pure additive bullet/line appends (`headRemoved === 0 && candRemoved === 0` with preserved
- *   relative order of `base` lines) merge cleanly;
- * - Any concurrent line deletion, rewrite, or base-line reordering inside the same section returns `null`
- *   so the caller surfaces an explicit `BoardSectionConflict` (preventing orphaned premises when
- *   one side deletes a hypothesis while the other appends a dependent conclusion).
- */
+function sameParsedBoard(
+  a: ParsedBoardDocument,
+  b: ParsedBoardDocument,
+): boolean {
+  if (a.preamble !== b.preamble || a.sections.length !== b.sections.length) {
+    return false;
+  }
+  return a.sections.every((sec, idx) => {
+    const other = b.sections[idx]!;
+    return (
+      sec.slug === other.slug &&
+      sec.heading === other.heading &&
+      sec.body === other.body
+    );
+  });
+}
+
+function diffSectionSlugs(
+  prevDoc: ParsedBoardDocument,
+  nextDoc: ParsedBoardDocument,
+): string[] {
+  const prevMap = new Map(prevDoc.sections.map((s) => [s.slug, s]));
+  const nextMap = new Map(nextDoc.sections.map((s) => [s.slug, s]));
+  const changed: string[] = [];
+  for (const [slug, sec] of nextMap) {
+    const prev = prevMap.get(slug);
+    if (!prev || prev.body !== sec.body || prev.heading !== sec.heading) {
+      changed.push(slug);
+    }
+  }
+  for (const slug of prevMap.keys()) {
+    if (!nextMap.has(slug)) {
+      changed.push(slug);
+    }
+  }
+  return changed;
+}
+
 function tryMergeSectionBodyLines(
   baseBody: string,
   headBody: string,
@@ -168,7 +211,6 @@ function tryMergeSectionBodyLines(
   const headLines = splitNonEmpty(headBody);
   const candLines = splitNonEmpty(candBody);
 
-  // Reject silent merge if any side contains duplicate identical lines (ambiguous anchors).
   if (
     new Set(baseLines).size !== baseLines.length ||
     new Set(headLines).size !== headLines.length ||
@@ -183,14 +225,10 @@ function tryMergeSectionBodyLines(
 
   const headRemoved = baseLines.filter((l) => !headSet.has(l));
   const candRemoved = baseLines.filter((l) => !candSet.has(l));
-
-  // Soundness rule: if EITHER side deleted or modified an existing base line in this section
-  // while the other side also touched this section, surface an explicit conflict!
   if (headRemoved.length > 0 || candRemoved.length > 0) {
     return null;
   }
 
-  // Verify both sides preserved the relative order of baseLines
   const headBaseOrder = headLines.filter((l) => baseSet.has(l));
   const candBaseOrder = candLines.filter((l) => baseSet.has(l));
   if (
@@ -224,64 +262,40 @@ function formatSectionSnapshot(sec: BoardSection | undefined): string | null {
 }
 
 /**
- * Sub-millisecond deterministic 3-way Markdown merger (`daemon-architecture-design.md` §2.4):
- * - Orthogonal `##` section updates, additions, and deletions merge automatically;
- * - Orthogonal bullet additions inside the same `##` section merge automatically;
- * - Overlapping semantic overwrites return structured `conflicts` without clobbering `head`.
+ * AST-level deterministic 3-way merger accepting pre-parsed board documents directly
+ * so callers never re-parse or serialize-then-reparse Markdown strings.
  */
-export function mergeBoardThreeWay(
-  baseRaw: string,
-  headRaw: string,
-  candidateRaw: string,
+export function mergeParsedBoardThreeWay(
+  baseDoc: ParsedBoardDocument,
+  headDoc: ParsedBoardDocument,
+  candDoc: ParsedBoardDocument,
 ): BoardThreeWayMergeResult {
-  const normBase = normalizeNewlines(baseRaw);
-  const normHead = normalizeNewlines(headRaw);
-  const normCand = normalizeNewlines(candidateRaw);
-
-  const candDoc = parseBoardMarkdown(normCand);
-
-  if (normCand.trim() === normHead.trim()) {
-    validateBoardCapacity(normHead);
+  if (sameParsedBoard(candDoc, headDoc)) {
+    const content = serializeBoardDocument(headDoc);
+    validateBoardCapacity(content);
     return {
       ok: true,
       merged: false,
-      content: serializeBoardDocument(parseBoardMarkdown(normHead)),
+      doc: headDoc,
+      content,
       changedSections: [],
     };
   }
 
-  if (normBase.trim() === normHead.trim()) {
-    const serialized = serializeBoardDocument(candDoc);
-    validateBoardCapacity(serialized);
-    const headBySlug = new Map(
-      parseBoardMarkdown(normHead).sections.map((s) => [s.slug, s]),
-    );
-    const changed: string[] = [];
-    for (const sec of candDoc.sections) {
-      const prev = headBySlug.get(sec.slug);
-      if (!prev || prev.body !== sec.body || prev.heading !== sec.heading) {
-        changed.push(sec.slug);
-      }
-    }
-    for (const slug of headBySlug.keys()) {
-      if (!candDoc.sections.some((s) => s.slug === slug)) {
-        changed.push(slug);
-      }
-    }
+  if (sameParsedBoard(baseDoc, headDoc)) {
+    const content = serializeBoardDocument(candDoc);
+    validateBoardCapacity(content);
     return {
       ok: true,
       merged: false,
-      content: serialized,
-      changedSections: changed,
+      doc: candDoc,
+      content,
+      changedSections: diffSectionSlugs(headDoc, candDoc),
     };
   }
 
-  const baseDoc = parseBoardMarkdown(normBase);
-  const headDoc = parseBoardMarkdown(normHead);
-
   const conflicts: BoardSectionConflict[] = [];
 
-  // 1. Merge Preamble
   let mergedPreamble = headDoc.preamble;
   if (candDoc.preamble !== baseDoc.preamble) {
     if (
@@ -301,7 +315,6 @@ export function mergeBoardThreeWay(
     }
   }
 
-  // 2. Build ordered section slug sequence preserving `head` order + new `candidate` sections
   const baseMap = new Map(baseDoc.sections.map((s) => [s.slug, s]));
   const headMap = new Map(headDoc.sections.map((s) => [s.slug, s]));
   const candMap = new Map(candDoc.sections.map((s) => [s.slug, s]));
@@ -326,19 +339,19 @@ export function mergeBoardThreeWay(
   }
 
   const mergedSections: BoardSection[] = [];
+  const sameSec = (
+    a: BoardSection | undefined,
+    b: BoardSection | undefined,
+  ) => {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return a.heading === b.heading && a.body === b.body;
+  };
+
   for (const slug of orderedSlugs) {
     const baseSec = baseMap.get(slug);
     const headSec = headMap.get(slug);
     const candSec = candMap.get(slug);
-
-    const sameSec = (
-      a: BoardSection | undefined,
-      b: BoardSection | undefined,
-    ) => {
-      if (!a && !b) return true;
-      if (!a || !b) return false;
-      return a.heading === b.heading && a.body === b.body;
-    };
 
     if (sameSec(candSec, baseSec)) {
       if (headSec) mergedSections.push(headSec);
@@ -353,7 +366,6 @@ export function mergeBoardThreeWay(
       continue;
     }
 
-    // Both head and candidate diverged from base on the same section!
     if (headSec && candSec) {
       const mergedBody = tryMergeSectionBodyLines(
         baseSec?.body ?? "",
@@ -387,48 +399,43 @@ export function mergeBoardThreeWay(
     return { ok: false, conflicts };
   }
 
-  const serialized = serializeBoardDocument({
+  const finalDoc: ParsedBoardDocument = {
     preamble: mergedPreamble,
     sections: mergedSections,
-  });
+  };
+  const serialized = serializeBoardDocument(finalDoc);
   validateBoardCapacity(serialized);
-
-  const changedSections: string[] = [];
-  const finalMap = new Map(mergedSections.map((s) => [s.slug, s]));
-  for (const [slug, sec] of finalMap) {
-    const prev = headMap.get(slug);
-    if (!prev || prev.body !== sec.body || prev.heading !== sec.heading) {
-      changedSections.push(slug);
-    }
-  }
-  for (const slug of headMap.keys()) {
-    if (!finalMap.has(slug)) {
-      changedSections.push(slug);
-    }
-  }
 
   return {
     ok: true,
     merged: true,
+    doc: finalDoc,
     content: serialized,
-    changedSections,
+    changedSections: diffSectionSlugs(headDoc, finalDoc),
   };
 }
 
-/**
- * Generates a compact `<board_delta rev="from->to">` envelope containing only changed/removed
- * sections so mid-epoch turns receive state updates on the input tail without invalidating
- * byte-frozen top-level `instructions` (`daemon-architecture-design.md` §2.3).
- */
-export function buildBoardDelta(
-  fromRaw: string,
-  toRaw: string,
+export function mergeBoardThreeWay(
+  baseRaw: string,
+  headRaw: string,
+  candidateRaw: string,
+): BoardThreeWayMergeResult {
+  const headDoc = parseBoardMarkdown(headRaw);
+  const baseDoc =
+    normalizeNewlines(baseRaw).trim() === normalizeNewlines(headRaw).trim()
+      ? headDoc
+      : parseBoardMarkdown(baseRaw);
+  const candDoc = parseBoardMarkdown(candidateRaw);
+  return mergeParsedBoardThreeWay(baseDoc, headDoc, candDoc);
+}
+
+export function buildBoardDeltaFromDocs(
+  fromDoc: ParsedBoardDocument,
+  toDoc: ParsedBoardDocument,
   fromRev: number,
   toRev: number,
 ): string | null {
   if (fromRev >= toRev) return null;
-  const fromDoc = parseBoardMarkdown(fromRaw);
-  const toDoc = parseBoardMarkdown(toRaw);
 
   const fromMap = new Map(fromDoc.sections.map((s) => [s.slug, s]));
   const toMap = new Map(toDoc.sections.map((s) => [s.slug, s]));
@@ -451,11 +458,28 @@ export function buildBoardDelta(
 
   for (const prev of fromDoc.sections) {
     if (!toMap.has(prev.slug)) {
-      deltaBlocks.push(`[archived/removed section: ## ${prev.heading} (${prev.ref})]`);
+      deltaBlocks.push(
+        `[archived/removed section: ## ${prev.heading} (${prev.ref})]`,
+      );
     }
   }
 
   if (deltaBlocks.length === 0) return null;
 
   return `<board_delta rev="${fromRev}->${toRev}">\n${deltaBlocks.join("\n\n")}\n</board_delta>`;
+}
+
+export function buildBoardDelta(
+  fromRaw: string,
+  toRaw: string,
+  fromRev: number,
+  toRev: number,
+): string | null {
+  if (fromRev >= toRev) return null;
+  return buildBoardDeltaFromDocs(
+    parseBoardMarkdown(fromRaw, { lenient: true }),
+    parseBoardMarkdown(toRaw, { lenient: true }),
+    fromRev,
+    toRev,
+  );
 }

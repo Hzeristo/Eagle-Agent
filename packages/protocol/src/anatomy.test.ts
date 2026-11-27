@@ -287,7 +287,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       isError: false,
       arguments: { ref: "job:j_7f2", offset: 0 },
       descriptor: { ref: "job:j_7f2", spilledChars: 1400 },
-      result: { ok: true, spilledChars: 1400 },
+      result: { ok: true, spilled_chars: 1400 },
     });
     expect(recallStub).toBe(
       'recall(ref="job:j_7f2", offset=0) -> ok (+1400 chars spilled)',
@@ -299,7 +299,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       isError: false,
       arguments: { action: "open", ref: "vault:lit/stale.pdf" },
       descriptor: { action: "open", ref: "vault:lit/stale.pdf" },
-      result: { ok: true, spilledChars: 800 },
+      result: { ok: true, spilled_chars: 800 },
     });
     expect(futurePackStub).toBe(
       'vault.open(ref="vault:lit/stale.pdf") -> ok (+800 chars spilled)',

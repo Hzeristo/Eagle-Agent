@@ -451,7 +451,7 @@ describe("native SDK through application entry points", () => {
           request.body.store === true && request.body.background === true,
       ),
     ).toBe(true);
-    expect(await store.listSessions()).toHaveLength(2);
+    expect(await store.listSessionSummaries()).toHaveLength(2);
   }, 20_000);
 
   it("serves Gemini HTTP/SSE, projects history without signatures, and stops the current connection", async () => {
@@ -558,7 +558,7 @@ describe("native SDK through application entry points", () => {
     ).rejects.toThrow();
     expect(endpoint.requests).toHaveLength(1);
     expect(
-      (await new SessionStore(context.data).listSessions())[0]?.status,
+      (await new SessionStore(context.data).listSessionSummaries())[0]?.status,
     ).toBe("failed");
   });
 
@@ -689,7 +689,7 @@ describe("native SDK through application entry points", () => {
     expect(stderr).toContain("[stream");
     expect(endpoint.requests.filter((request) => request.url === "/v1beta/interactions")).toHaveLength(1);
     const store = new SessionStore(context.data);
-    const session = (await store.listSessions())[0]!;
+    const session = (await store.listSessionSummaries())[0]!;
     expect(session.status).toBe("in_progress");
     expect(session.activeTurnId).toBeDefined();
     expect(session.responseId).toBe("interaction-1");
@@ -753,7 +753,7 @@ describe("native SDK through application entry points", () => {
       child.kill("SIGINT");
       await exited;
       expect(
-        (await new SessionStore(context.data).listSessions())[0]?.status,
+        (await new SessionStore(context.data).listSessionSummaries())[0]?.status,
       ).toBe("cancelled");
     },
   );

@@ -450,7 +450,7 @@ function describeBakaTsuki(
   const pageLabel = rawPage ? formatWorkPageTitle(rawPage) : "章节原文";
   if (phase === "failed") {
     return {
-      icon: /scriptchart/i.test(rawPage) || view !== "content" ? "index" : "book",
+      icon: view !== "content" ? "index" : "book",
       title: `细读《${pageLabel}》受阻`,
       ...summarizeFailure(d),
     };
@@ -683,21 +683,29 @@ function describeRecallTool(
   d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
 ): ToolDisplayDescription {
-  const ref = d?.ref ? clampText(d.ref, 36) : "上下文引用";
+  const refLabel = d?.ref
+    ? clampText(d.ref, 36)
+    : d?.refs && d.refs.length > 0
+      ? `${clampText(d.refs[0]!, 28)}${d.refs.length > 1 ? ` 等 ${d.refs.length} 项` : ""}`
+      : "上下文引用";
+  const spillDetail =
+    phase === "done" && d?.spilledChars && d.spilledChars > 0
+      ? `尚余 ${d.spilledChars} 字可续读`
+      : undefined;
   return {
     icon: "book",
     title:
       phase === "active"
-        ? `正在链式召回〈${ref}〉…`
+        ? `正在链式召回〈${refLabel}〉…`
         : phase === "failed"
-          ? `召回〈${ref}〉受阻`
-          : `召回了〈${ref}〉`,
+          ? `召回〈${refLabel}〉受阻`
+          : `召回了〈${refLabel}〉`,
+    ...(spillDetail ? { detail: spillDetail } : {}),
     ...(phase === "failed" ? summarizeFailure(d) : {}),
   };
 }
 
-function describeBoardOrWorkerTool(
-  label: string,
+function describeBoardTool(
   d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
 ): ToolDisplayDescription {
@@ -706,10 +714,28 @@ function describeBoardOrWorkerTool(
     icon: "tool",
     title:
       phase === "active"
-        ? `正在更新${label}${action}…`
+        ? `正在更新工作白板${action}…`
         : phase === "failed"
-          ? `更新${label}${action}受阻`
-          : `已同步${label}${action}`,
+          ? `更新工作白板${action}受阻`
+          : `已同步工作白板${action}`,
+    ...(phase === "failed" ? summarizeFailure(d) : {}),
+  };
+}
+
+function describeWorkerTool(
+  d: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const action = d?.action ? ` (${d.action})` : "";
+  const jobSuffix = d?.jobId ? ` · ${clampText(d.jobId, 24)}` : "";
+  return {
+    icon: "tool",
+    title:
+      phase === "active"
+        ? `正在调度后台任务${action}${jobSuffix}…`
+        : phase === "failed"
+          ? `调度后台任务${action}${jobSuffix}受阻`
+          : `已调度后台任务${action}${jobSuffix}`,
     ...(phase === "failed" ? summarizeFailure(d) : {}),
   };
 }
@@ -722,8 +748,8 @@ const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
   read_web: describeReadWeb,
   memory: describeMemoryTool,
   recall: describeRecallTool,
-  board: (d, phase) => describeBoardOrWorkerTool("工作白板", d, phase),
-  worker: (d, phase) => describeBoardOrWorkerTool("后台任务", d, phase),
+  board: describeBoardTool,
+  worker: describeWorkerTool,
   web_search: renderExternalSearch,
   google_search: renderExternalSearch,
   url_context: renderUrlContext,
@@ -732,7 +758,7 @@ const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
 };
 
 /**
- * Presentation-layer literary Chinese formatter consuming structured `ToolActivityDescriptor`.
+ * Presentation-layer Chinese formatter consuming structured `ToolActivityDescriptor`.
  */
 export function describeToolActivity(
   options: DescribeToolActivityOptions,
@@ -748,18 +774,18 @@ export function describeToolActivity(
     const label = name ? ` ${name}` : "";
     if (!name) {
       return {
-        icon: "book",
-        title: phase === "active" ? "正在翻阅参考资料…" : "翻阅参考资料",
+        icon: "tool",
+        title: phase === "active" ? "正在调用本地工具…" : "调用本地工具",
       };
     }
     return {
       icon: "tool",
       title:
         phase === "active"
-          ? `正在调用阅读工具${label}…`
+          ? `正在调用工具${label}…`
           : phase === "failed"
-            ? `调用阅读工具${label}受阻`
-            : `调用阅读工具${label}`,
+            ? `调用工具${label}受阻`
+            : `调用工具${label}`,
       ...(phase === "failed" ? summarizeFailure(descriptor) : {}),
     };
   }
@@ -790,15 +816,15 @@ export function summarizeProcessSteps(
   }
   const suffix = failedCount > 0 ? ` · ${failedCount} 处受阻` : "";
   if (toolCount > 0 && thoughtCount > 0) {
-    return `翻阅了 ${toolCount} 处文本 · 经过 ${thoughtCount} 步思考${suffix}`;
+    return `调用了 ${toolCount} 次工具 · 经过 ${thoughtCount} 步思考${suffix}`;
   }
   if (toolCount > 0) {
-    return `翻阅了 ${toolCount} 处文本${suffix}`;
+    return `调用了 ${toolCount} 次工具${suffix}`;
   }
   if (thoughtCount > 0) {
     return `经过 ${thoughtCount} 步思考`;
   }
-  return "阅读过程";
+  return "执行过程";
 }
 
 /**

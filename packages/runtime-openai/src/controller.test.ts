@@ -8,7 +8,7 @@ import type { ResponseCreateParamsStreaming } from "openai/resources/responses/r
 
 import {
   analyzeTurn,
-  buildNativeHistory,
+  buildFoldedHistoryFromTurns,
   resolveTurns,
   type JsonObject,
   type NativeItem,
@@ -429,7 +429,10 @@ describe("OpenAIBackend", () => {
       status: "completed",
       lastSequenceNumber: 1,
     });
-    expect(buildNativeHistory(records).at(-1)).toMatchObject({
+    expect(
+      buildFoldedHistoryFromTurns(resolveTurns(records), "openai", undefined, null)
+        .history.at(-1),
+    ).toMatchObject({
       id: "msg-bootstrap",
       content: [{ type: "output_text", text: "Recovered", annotations: [] }],
     });
@@ -520,7 +523,12 @@ describe("OpenAIBackend", () => {
     const metadata = await store.getMetadata("session-1");
     expect(metadata.activeTurnId).toBeUndefined();
     expect(metadata.status).toBe("completed");
-    const history = buildNativeHistory(await store.readJournal("session-1"));
+    const history = buildFoldedHistoryFromTurns(
+      resolveTurns(await store.readJournal("session-1")),
+      "openai",
+      undefined,
+      null,
+    ).history;
     expect(history).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -583,7 +591,12 @@ describe("OpenAIBackend", () => {
     expect(turns[0]!.inputItems).toEqual([{ role: "user", content: "First" }]);
     expect(turns[1]!.inputItems).toEqual([{ role: "user", content: "Second" }]);
     expect(
-      buildNativeHistory(records).some((item) => item.role === "developer"),
+      buildFoldedHistoryFromTurns(
+        resolveTurns(records),
+        "openai",
+        undefined,
+        null,
+      ).history.some((item) => item.role === "developer"),
     ).toBe(false);
   });
 
@@ -640,9 +653,14 @@ describe("OpenAIBackend", () => {
     const metadata = await store.getMetadata("session-1");
     expect(metadata.status).toBe("failed");
     expect(metadata.activeTurnId).toBeUndefined();
-    expect(buildNativeHistory(await store.readJournal("session-1"))).toEqual(
-      [],
-    );
+    expect(
+      buildFoldedHistoryFromTurns(
+        resolveTurns(await store.readJournal("session-1")),
+        "openai",
+        undefined,
+        null,
+      ).history,
+    ).toEqual([]);
   });
 
   it("falls back once to foreground only for an explicit unsupported-background error", async () => {
@@ -748,9 +766,14 @@ describe("OpenAIBackend", () => {
       status: "failed",
       responseId: "resp_fixture",
     });
-    expect(buildNativeHistory(await store.readJournal("session-1"))).toEqual(
-      [],
-    );
+    expect(
+      buildFoldedHistoryFromTurns(
+        resolveTurns(await store.readJournal("session-1")),
+        "openai",
+        undefined,
+        null,
+      ).history,
+    ).toEqual([]);
   });
 
   it("rejects attach and server cancellation for an active foreground turn", async () => {
