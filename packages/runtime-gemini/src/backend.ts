@@ -167,9 +167,13 @@ export class GeminiBackend implements RunBackend {
   }
 
   start(input: NativeItem[], options: BackendStartOptions): TurnExecution {
-    const machine = new TurnStateMachine({ phase: "PREPARING" });
+    const initialTurnId = this.#ids();
+    const machine = new TurnStateMachine({
+      phase: "PREPARING",
+      turnId: initialTurnId,
+    });
     return createTurnExecutionController(machine, options.signal, (ctx) =>
-      this.#driveStart(input, options, ctx),
+      this.#driveStart(input, options, ctx, initialTurnId),
     ).execution;
   }
 
@@ -270,6 +274,7 @@ export class GeminiBackend implements RunBackend {
     initialInput: NativeItem[],
     options: BackendStartOptions,
     ctx: TurnExecutionController,
+    initialTurnId: string,
   ): Promise<void> {
     const {
       metadata: { sessionId },
@@ -306,7 +311,7 @@ export class GeminiBackend implements RunBackend {
       parentTurnId: head,
       ...(options.fork ? { fork: options.fork } : {}),
     };
-    let preallocatedTurnId: string | undefined;
+    let preallocatedTurnId: string | undefined = initialTurnId;
 
     while (true) {
       if (

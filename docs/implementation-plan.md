@@ -10,8 +10,8 @@
 | 切片 | 核心交付范围 | 当前状态 | 验证基线 | 封板阻塞项 |
 | --- | --- | --- | --- | --- |
 | **Slice 1** | Runtime Infra 换代（`TurnStateMachine` / `TurnExecution` / `ToolPack` / Gear 1–4 抢占 / `<steer_update>` 折叠保真）与提示词体系切换 | 🟢 **已清债验收封板** | 29 test files / 276 tests 通过，`build` & `typecheck` 零错误 | 无（6 项实现期技术债已全部清零） |
-| **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已实现并清债验收** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
-| **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）与 `@mas-chat/daemon-core`（`BotSupervisor` / `WorkerPoolScheduler` / `recall` / `DreamRunner`） | ⚪ 待启动 | — | 依赖 Slice 1–2 封板；回收 §2.3 过渡接缝 B1–B4 |
+| **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已清债验收封板** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
+| **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）与 `@mas-chat/daemon-core`（`BotSupervisor` / `WorkerPoolScheduler` / `recall` / `DreamRunner`） | 🟢 **已清债验收封板** | 33 test files / 296 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 单实例守护进程 + 多路复用 SSE）与无锁薄客户端 `apps/cli` | ⚪ 待启动 | — | 依赖 Slice 3 封板 |
 | **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台 | ⚪ 待启动 | — | 依赖 Slice 4 封板 |
 
@@ -85,18 +85,48 @@
 
 ---
 
+### 2.2c Slice 3 SWE 审阅与实现期技术债清单（Category A — 已在封板前全部清零）
+
+对 Slice 3 初版代码按六项刚性准则（零死代码、CQS、闭包信任、DRY/SRP、单出口 RAII、规格对齐）走查抓出的 8 项实现期缺陷，均已在提交前原地清零并补齐回归单测：
+
+- [x] **S3-A1 [P1 · DRY 违背 + 写后重读磁盘 + 幂等漂移] 下沉共享 `JournalTurnEngine`**
+  - **落地**：新增 `packages/storage/src/journal-turn-engine.ts` 统一承载 v3 `SessionStore` 与 v4 `RunJournalStore` 的单 key 互斥锁、inflight 槽位累加、纯内存封账推导与 `setTurnDigest` 冷水位校验；彻底消除 `RunJournalStore` 封账后重读整份 `turns.jsonl` 的自不信任 I/O 与 `recordToolResult` 重复 `callId` 漂移。
+
+- [x] **S3-A2 [P1 · 热路径冗余 I/O 与写后自检] 全链路模块间闭包信任加固**
+  - **落地**：消除 `BotSupervisor.say` 首轮双读 `BOARD.md`、同函数双读 `readPrompt()` 及第 2..N 轮双调 `inspectRun`；`WorkerPoolScheduler` 步间未缓存预算熔断改为读取 `RunJournalStore.getActiveInflightUsages` 纯内存活跃槽位（步间磁盘读取降为 0）；`StateStore` 的 `createEpoch` / `updateEpoch` / `createJob` / `updateJob` / `updateBotState` 直接信任内存闭包构造返回值，移除写后冗余 `SELECT *`。
+
+- [x] **S3-A3 [P1 · 因果图谱脏边 + 召回遥测断路] 修正真实 `delivers_to` 边并打通全命名空间 `recall_hit`**
+  - **落地**：移除 `WorkerPoolScheduler` 误将 Worker 自身 `turnId` 拼入 `turn:<botId>/<workerTurnId>` 的悬空边，改由 `BotSupervisor` 在真正排空信号注入目标 Bot Turn 时绑定真实 `turn:<botId>/<botTurnId>`；在 `createRecallToolPack` 对非 `mem:` 命名空间补记 `recall_hit`（与 `MemoryStore.onRecallHit` 精确互补、零双重计数）。
+
+- [x] **S3-A4 [P1 · 规格对齐] 接线运行中 `STEP_BOUNDARY` 动态注入与 Dream 白板归档采集**
+  - **落地**：在 `DaemonKernel` 正式挂载 `TriggerBatcher.onBotWake` 与 `#handleBoardMutation`，对运行中 Resident Bot 通过 `steer()` 在下一个 `STEP_BOUNDARY` 实时注入 `<trigger_batch>` 与 `<board_delta>`（收尾态拒收时无损回退信号队列）；`DreamRunner` 补齐 `board/archive/*.md` 增量采集与只读 `read_board_archive` 工具。
+
+- [x] **S3-A5 [P2 · 分层纯度] 移除 `DreamRunner` 对旧版 v3 `SessionStore` 及重复 SDK 构造的跨代依赖**
+  - **落地**：在 `RunJournalStore` 提供 `registerEphemeralRun` 临时运行目录挂载，使 `DreamRunner` 直接复用内核级 `journalStore` 与单一 `BackendRegistry`（零 v3 `index.sqlite` 产物，零重复创建 OpenAI/Gemini 客户端）。
+
+- [x] **S3-A6 [P2 · RAII 并发收口] 纳管全部异步协程并在 `DaemonKernel.close()` 严格保序收尾**
+  - **落地**：孤儿重连流消费协程、Worker 执行协程、范围路由任务及感知源摄取任务全部纳入受控集合，`close()` 先中止活跃轮次、再 `await Promise.allSettled` 等待全部后台任务落定后才关闭 `stateStore` SQLite 连接。
+
+- [x] **S3-A7 [P2 · 时钟确定性] 贯穿 `now: () => Date` 消除真实墙钟泄漏**
+  - **落地**：将测试/内核时钟闭包统一注入 `StateStore`、`WorkerPoolScheduler`、`KernelWatchdog`、`KernelEventBus`，确保跨 UTC 零点日预算熔断重置（\$2.00 上限）100% 确定可测。
+
+- [x] **S3-A8 [P3 · 零死方法] 删除 3 个零调用裸句柄读取器**
+  - **落地**：删除 `SubscriptionRouter.getActiveJob`、`BotSupervisor.getLiveExecution`、`WorkerPoolScheduler.getLiveExecution`，保持 `TurnExecution` 严格封装于监督器内部。
+
+---
+
 ### 2.3 跨切片架构过渡接缝登记表（Category B — 职责明确归属 Slice 2–5，当前严禁越界硬改）
 
 以下“表面不对称之处”均系 v3 单会话架构向 v4 常驻多 Bot 守护进程演进的**受控过渡接缝**，有明确的下游切片回收计划：
 
 | 编号 | 当前过渡形态 | 为何不在 Slice 1 强改 | 计划回收切片与验收判据 |
 | --- | --- | --- | --- |
-| **B1** | `RunBackend` 并存 `cancel(session)` 与 `cancelOrphaned(session)`；`SessionService.cancel` 仍走 `backend.cancel(snapshot)` | `packages/application`（`SessionService`）属于 v3 单会话壳，现有测试集锁定其离线 `TurnStoppedByUser` 契约，且整个包将在 Slice 3 退役 | **Slice 3**：`@mas-chat/daemon-core` 上线后，在线运行统一由 `BotSupervisor` / `WorkerPoolScheduler` 调 `execution.interrupt({ kind: "abort_turn" })`，`cancelOrphaned` 专供 `KernelWatchdog` 冷启动扫尾，退役 `packages/application` |
-| **B2** | Provider 级默认 `DEFAULT_MAX_TOOL_ROUNDS = 24`，而 `DEFAULT_BOT_MAX_TOOL_ROUNDS = 6` 仅导出常量与按运行 `maxToolRounds` 覆盖口 | v3 单会话模式尚无后台 `Worker` 分流通道，若直接把单会话默认砍至 `6` 会损伤过渡期长文本阅读能力 | **Slice 3**：`BotSupervisor` 启动前台轮次固定注入 `maxToolRounds = 6`，`WorkerPoolScheduler` 启动后台作业固定注入 `maxToolRounds = 24` |
-| **B3** | `PROTOCOL_TOOL_SPECS` 与 `apps/web/src/process-format.ts` 预置了 `worker` / `recall` 机械摘要规格（`memory` 与 `board` 已在 Slice 2 正式挂载） | `worker` 与 `recall` 执行体依赖 Slice 3 内核调度器 | **Slice 3** 挂载 `worker` 与 `recall` `ToolPack` |
-| **B4** | Gear 1 `coalesce` 与 Gear 3 `preempt_step` 仅完成运行时流控制，尚未写入 `friction_events` 表 | Layer 2 Runtime 严禁耦合 SQLite 业务表；摩擦信号属于内核级观测职责 | **Slice 3**：`BotSupervisor` 在调度 `TurnExecution.interrupt` 并收到 `coalesced` / `preempted_step` 结果时自动写入 `state.sqlite` 的 `friction_events` 表 |
+| **B1** | ✅ **已在 `daemon-core` 回收（Slice 3）**：在线运行统一走 `TurnExecution.interrupt`，冷启动扫尾由 `KernelWatchdog` 专调 `cancelOrphaned`；仅保留隔离的 `packages/application` 支撑尚未切流的 v3 `apps/cli` 与 `apps/web` | `apps/cli`（Slice 4）与 `apps/web`（Slice 5）分阶段切向 `apps/daemon` | **Slice 5**：`apps/web` 切换至 `apps/daemon` 后物理删除 `packages/application` 与 `RunBackend.cancel` |
+| **B2** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 注入 `DEFAULT_BOT_MAX_TOOL_ROUNDS = 6`，`WorkerPoolScheduler` 注入 `DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24` | — | **已完成（Slice 3）** |
+| **B3** | ✅ **已在 Slice 3 回收**：`worker` 与 `recall` `ToolPack` 已在 `@mas-chat/daemon-core` 正式实现并挂载至 `BackendRegistry` | — | **已完成（Slice 3）** |
+| **B4** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 与 `WorkerPoolScheduler` 在触发 Gear 1 `coalesce` / Gear 3 `preempt_step` 时自动写入 `state.sqlite` `friction_events` | — | **已完成（Slice 3）** |
 | **B5** | ✅ **已在 Slice 2 回收**：`MemoryStore.initialize` 消费 `SEED_READING_CRAFT_TOPIC_PATH` 幂等物化 `memory/topics/reading-craft.md` | — | **已完成（Slice 2）** |
-| **B6** | `BoardStore` 当前将最近 32 版修订环持久化在 `board/.revisions.json`，尚未迁入 `state.sqlite` 的 `board_revisions` 表 | Schema v4 单写者内核库 `state.sqlite` 归属 Slice 3 `@mas-chat/storage` 升级范围 | **Slice 3**：`state.sqlite` 落地后将修订历史与 `board_state` 统一纳入内核事务，并平滑读取/迁移既有 `BOARD.md` |
+| **B6** | ✅ **已在 Slice 3 回收**：`BoardStore` 通过 `BoardRevisionBackend` 将修订环与头状态落入 `state.sqlite`（`board_state` + `board_revisions`），并自动记录 `board_user_override` 摩擦信号 | — | **已完成（Slice 3）** |
 
 ---
 
@@ -106,24 +136,27 @@
 
 | 协议字段 / 端口槽位 | 定义位置 | 生产写入方（Producer） | 消费读取方（Consumer） | 当前状态与合龙切片 |
 | --- | --- | --- | --- | --- |
-| `TurnRunStore` (`TurnCheckpoint` / `TurnOutputCommit`) | `protocol/src/index.ts` | `@mas-chat/storage` `SessionStore`；Slice 3 起由 `BotSupervisor` / `WorkerPoolScheduler` 共享实现 | `OpenAIBackend` / `GeminiBackend` | 🟢 **Live（Slice 3 前收口合龙）** |
-| `executeSandboxedToolBatches` | `protocol/src/tool-host.ts` | `executeOpenAILocalToolStep` / `executeGeminiLocalToolStep` | 双引擎本地工具轮次驱动（读写并行批次、抢占/预算闭合、归属权校验） | 🟢 **Live（Slice 3 前收口合龙）** |
-| `TurnExecution.{inspectState, steer, interrupt, turnId}` | `protocol/src/turn-execution.ts` | `OpenAIBackend` / `GeminiBackend` | `SessionService`（v3）；Slice 3 起由 `BotSupervisor` / `WorkerPoolScheduler` 消费 | 🟢 **Live** |
-| `InterruptOutcome.turnId` (`kind: "coalesced"`) | `protocol/src/turn-state-machine.ts` | 双引擎 `#driveStart` 预分配器 | 单测与上层会话控制器；Slice 3 起写入 `friction_events` | 🟢 **Live** |
-| `SteerTurnPart` & `<steer_update>` | `protocol/src/{anatomy,folding}.ts` | 双引擎 `STEP_BOUNDARY` 注入器 | `analyzeTurn`、`180k` 冷折叠保真器与 Web 过程卡片 | 🟢 **Live** |
-| `LocalToolDefinition.{capability, mutability}` | `protocol/src/tool-host.ts` | `createWebToolPack` 及后续 `ToolPack` | `composeLocalToolHost`（白名单过滤）与 `partitionToolCallsByMutability`（`Promise.all` 并行批次） | 🟢 **Live** |
+| `TurnRunStore` (`TurnCheckpoint` / `TurnOutputCommit`) | `protocol/src/index.ts` | `@mas-chat/storage` `SessionStore` & `RunJournalStore` | `OpenAIBackend` / `GeminiBackend` | 🟢 **Live** |
+| `executeSandboxedToolBatches` | `protocol/src/tool-host.ts` | `executeOpenAILocalToolStep` / `executeGeminiLocalToolStep` | 双引擎本地工具轮次驱动（读写并行批次、抢占/预算闭合、锁权威归属权校验） | 🟢 **Live** |
+| `TurnExecution.{inspectState, steer, interrupt, turnId}` | `protocol/src/turn-execution.ts` | `OpenAIBackend` / `GeminiBackend` | `BotSupervisor`、`WorkerPoolScheduler`、`SubscriptionRouter` 与 `KernelWatchdog` | 🟢 **Live（Slice 3 全面合龙）** |
+| `InterruptOutcome.turnId` (`kind: "coalesced"`) | `protocol/src/turn-state-machine.ts` | 双引擎 `#driveStart` 预分配器 | `BotSupervisor.interrupt` 写入 `state.sqlite` `friction_events` | 🟢 **Live（Slice 3 合龙）** |
+| `SteerTurnPart` & `<steer_update>` | `protocol/src/{anatomy,folding}.ts` | 双引擎 `STEP_BOUNDARY` 注入器 | `analyzeTurn`、`180k` 冷折叠保真器、`DreamRunner` 脱水器与 Web 过程卡片 | 🟢 **Live** |
+| `LocalToolDefinition.{capability, mutability}` | `protocol/src/tool-host.ts` | `web-tools` / `memory` / `board` / `worker` / `recall` `ToolPack` | `composeLocalToolHost`（白名单过滤）与 `partitionToolCallsByMutability`（`Promise.all` 并行批次） | 🟢 **Live** |
 | `LocalToolHost.specs` & `customSpecs` | `protocol/src/{tool-host,tool-specs}.ts` | 各 `ToolPack.specs` | `formatToolMechanicalStub` / `buildMechanicalToolStubsFromParts` | 🟢 **Live** |
-| `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` `MemoryStore.initialize`（由 `createBackendRegistry` 注入） | 🟢 **Live（Slice 2 合龙）** |
-| `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `createBackendRegistry.createToolHostForRole`（Bot 默认开启，Worker 自动剥离） | 🟢 **Live（Slice 2 合龙）** |
-| `EntityRef` 命名空间：`mem:` / `board#` / `archive:` | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` | `memory.search` 全景卡片、`board.archive` 与 Slice 3 `recall` / `entity_edges` | 🟢 **Live（Slice 2 生产 & 检索已合龙，Slice 3 接入 `recall`）** |
-| `MemoryStore.buildEpochMemorySnapshot` & `BoardStore.buildEpochBoardSnapshot` | `memory/src/{memory-store,board-store}.ts` | `@mas-chat/memory`（单测已验证） | `BotSupervisor` 在新开 Epoch 首轮组装并逐字节冻结顶层 `instructions` | 🟡 **Reserved → Slice 3**（v3 `SessionService` 暂不改写单会话 Prompt） |
-| `BoardStore.computeDeltaSince(seenRevision)` | `memory/src/board-store.ts` | `@mas-chat/memory`（单测已验证） | `BotSupervisor` 在新轮起点与 `STEP_BOUNDARY` 比对 `seenBoardRev` 注入尾部 `<board_delta>` | 🟡 **Reserved → Slice 3** |
-| `MemoryStoreOptions.onRecallHit` | `memory/src/memory-store.ts` | `MemoryStore.readSpan` 触发遥测回调 | `BotSupervisor` / 内核总线写入 `state.sqlite` `friction_events(kind='recall_hit')` 供 `Dream` 修剪死重记忆 | 🟡 **Reserved → Slice 3** |
-| `BackendStartOptions.{toolHost, toolContext, maxToolRounds}` | `protocol/src/index.ts` | 单测已覆盖；生产由 `BotSupervisor (6)` / `WorkerPoolScheduler (24)` 注入 | `OpenAIBackend` / `GeminiBackend` | 🟡 **Reserved → Slice 3**（双引擎消费端已 Live） |
-| `ToolInvocationContext.{actor, actorId, allowedCapabilities, allowedRefs}` | `protocol/src/tool-host.ts` | `WorkerPoolScheduler` 注入 `JobBrief` 的 `refs ∪ rubricRefs` 闭包 | `composeLocalToolHost`（已 Live）与 `recall` `ToolPack` 越权守卫 | 🟡 **Reserved → Slice 3** |
-| `InboxIndexEntry.sourceTurnRef` | `memory/src/{frontmatter,memory-store}.ts` | `memory.note` (`sourceSessionId` + `sourceTurnId` 组装 `turn:` 指针) | `memory.index`、`memory.search` 一跳 `relatedRefs` 与 Slice 3 `DreamRunner` | 🟢 **Live（Slice 3 前溯源合龙）** |
-| `formatInlineAndSpill` & `ToolActivityDescriptor.{jobId, refs, spilledChars}` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `recall` `ToolPack`（Slice 3） | `apps/web/src/process-format.ts`（已接线）与常驻 Bot 上下文注入 | 🟡 **Reserved → Slice 3**（Web 消费端已 Live） |
-| `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` & `EntityRef`: `turn:` / `job:` / `doc:` | `protocol/src/{tool-host,entities}.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（链式召回） | 🟡 **Reserved → Slice 3** |
+| `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` `MemoryStore.initialize`（由 `DaemonKernel` / `createBackendRegistry` 注入） | 🟢 **Live** |
+| `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `DaemonKernel` / `createBackendRegistry`（Bot 开启，Worker 剥离） | 🟢 **Live** |
+| `EntityRef` 命名空间：`mem:` / `board#` / `archive:` / `turn:` / `epoch:` / `job:` / `group:` / `doc:` | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` / `BotSupervisor` / `WorkerPoolScheduler` | `createRecallToolPack`、`StateStore.entity_edges` 与 `memory.search` 全景卡片 | 🟢 **Live（Slice 3 全图合龙）** |
+| `MemoryStore.buildEpochMemorySnapshot` & `BoardStore.buildEpochBoardSnapshot` | `memory/src/{memory-store,board-store}.ts` | `@mas-chat/memory` | `BotSupervisor.say` 在新开 Epoch 首轮组装并逐字节冻结 `epochs.frozen_instructions` | 🟢 **Live（Slice 3 合龙）** |
+| `BoardStore.computeDeltaSince(seenRevision)` | `memory/src/board-store.ts` | `@mas-chat/memory` | `BotSupervisor.say` 与 `DaemonKernel.#handleBoardMutation` 注入 `<board_delta>` | 🟢 **Live（Slice 3 合龙）** |
+| `MemoryStoreOptions.onRecallHit` | `memory/src/memory-store.ts` | `MemoryStore.readSpan` 触发遥测回调 | `DaemonKernel` 写入 `state.sqlite` `friction_events(kind='recall_hit')`，由 `DreamRunner` 统计 | 🟢 **Live（Slice 3 合龙）** |
+| `BackendStartOptions.{toolHost, toolContext, maxToolRounds}` | `protocol/src/index.ts` | `BotSupervisor (6)` / `WorkerPoolScheduler (24)` / `DreamRunner` | `OpenAIBackend` / `GeminiBackend` | 🟢 **Live（Slice 3 合龙）** |
+| `ToolInvocationContext.{actor, actorId, allowedCapabilities, allowedRefs}` | `protocol/src/tool-host.ts` | `WorkerPoolScheduler` 注入 `JobBrief` 的 `refs ∪ rubricRefs` 闭包 | `composeLocalToolHost` 与 `createRecallToolPack` 越权守卫 | 🟢 **Live（Slice 3 合龙）** |
+| `InboxIndexEntry.sourceTurnRef` | `memory/src/{frontmatter,memory-store}.ts` | `memory.note` (`sourceSessionId` + `sourceTurnId` 组装 `turn:` 指针) | `memory.index`、`memory.search` 一跳 `relatedRefs` 与 `DreamRunner` 简报 | 🟢 **Live** |
+| `formatInlineAndSpill` & `assertEntityRef` & `ToolActivityDescriptor.{jobId, refs, spilledChars}` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `createRecallToolPack` | `apps/web/src/process-format.ts` 与常驻 Bot `<trigger_batch>` 注入 | 🟢 **Live（Slice 3 合龙）** |
+| `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` | `protocol/src/tool-host.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（受限链式召回） | 🟢 **Live（Slice 3 合龙）** |
+| `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events?afterSeq=` SSE 流 | 🟡 **Reserved → Slice 4 合龙** |
+| `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/cli` 与 `apps/web`（静默卡片提升、采纳/驳回摩擦打点、跨模型一键无偏盲审） | 🟡 **Reserved → Slice 4 / Slice 5 合龙** |
+| `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 5 按需挂载）** |
 | 远期非代码工具槽：`local_vault_ro` / `academic_api` / `sandbox_artifact` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `artifact:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 5 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 5 按需启用）** |
 
 ---
@@ -139,14 +172,14 @@
 - **准出门禁**：并发写合并单测、中性索引守门拒绝越界写入单测、Windows/macOS/Linux 路径逃逸拦截单测全绿。
 
 ### Slice 3 — Storage v4 微秒级 SQLite 内核与 `@mas-chat/daemon-core`
-- [ ] `@mas-chat/storage` 升级至 Schema v4（单写者 `state.sqlite`：`bots`、`epochs`、`jobs`、`board_state`、`board_revisions`、`signals`、`subscriptions`、`entity_edges`、`friction_events`、`turns_fts`、`usage_ledger`），实现 `.chat-runtime-v2` v3 单会话无损显式迁移器（绝不静默改写未标记目录）。
-- [ ] 新建 `@mas-chat/daemon-core`（正式替代并移除 `packages/application`）：
+- [x] `@mas-chat/storage` 升级至 Schema v4（单写者 `state.sqlite`：`bots`、`epochs`、`jobs`、`board_state`、`board_revisions`、`signals`、`subscriptions`、`entity_edges`、`friction_events`、`turns_fts`、`usage_ledger`），实现 `.chat-runtime-v2` v3 单会话无损显式迁移器（绝不静默改写未标记目录）。
+- [x] 新建 `@mas-chat/daemon-core`：
   - `TriggerSourceAdapter`、`TriggerBatcher`、`SubscriptionRouter`（M:N 范围订阅 Fast Path 直通 Worker）；
   - `BotSupervisor`（`maxToolRounds = 6`、Epoch 顶层指令冻结、`<board_delta>` 尾部注入、Gear 1–4 摩擦信号自动落库）；
   - `WorkerPoolScheduler`（`depth = 1`、`maxToolRounds = 24`、`groupId` 同组双盲隔离、`blocked` 结构化升级、轮数/Token/日消费硬熔断、`worker.steer` 空中纠偏）；
   - 能力闭包锁定的 `recall` `ToolPack`（`refs ∪ rubricRefs` + `Inline & Spill` 2,400 字符内联与游标分页）；
-  - `KernelWatchdog` 冷启动孤儿恢复与消费 `friction_events` 执行显式/隐式级联失效裁决的手动 `DreamRunner`。
-- **准出门禁**：回收 §2.3 接缝 B1–B4；v3→v4 迁移回放测试、Worker 越权 `recall` 拦截测试、预算熔断与孤儿恢复测试全绿。
+  - `KernelWatchdog` 冷启动孤儿恢复 / 重复调用熔断与消费 `friction_events` 执行显式/隐式级联失效裁决的手动 `DreamRunner`。
+- **准出门禁**：回收 §2.3 接缝 B1–B4 & B6，§2.4 Slice 3 预留字段全部翻转 `Live`；v3→v4 迁移回放测试、Worker 越权 `recall` 拦截测试、预算熔断与孤儿恢复测试全绿。
 
 ### Slice 4 — `apps/daemon` 常驻守护进程与无锁薄客户端 `apps/cli`
 - [ ] 新建 `apps/daemon`：`127.0.0.1` 单实例守护进程（端口锁/鉴权令牌、HTTP `POST` 控制面、单连接多路复用 SSE `Last-Event-ID` 断点续传、系统休眠唤醒自愈）。

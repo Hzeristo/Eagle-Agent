@@ -326,7 +326,9 @@ async function main(): Promise<void> {
   });
   const shutdown = () => {
     server.close(() => {
-      void releaseLeaseOnce();
+      void releaseLeaseOnce().finally(() => {
+        process.exit(0);
+      });
     });
     server.closeIdleConnections();
     server.closeAllConnections();

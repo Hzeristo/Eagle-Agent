@@ -138,6 +138,34 @@ importers:
         specifier: workspace:*
         version: link:../protocol
 
+  packages/daemon-core:
+    dependencies:
+      '@mas-chat/backends':
+        specifier: workspace:*
+        version: link:../backends
+      '@mas-chat/config':
+        specifier: workspace:*
+        version: link:../config
+      '@mas-chat/memory':
+        specifier: workspace:*
+        version: link:../memory
+      '@mas-chat/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@mas-chat/storage':
+        specifier: workspace:*
+        version: link:../storage
+      '@mas-chat/web-tools':
+        specifier: workspace:*
+        version: link:../web-tools
+    devDependencies:
+      '@mas-chat/runtime-gemini':
+        specifier: workspace:*
+        version: link:../runtime-gemini
+      '@mas-chat/runtime-openai':
+        specifier: workspace:*
+        version: link:../runtime-openai
+
   packages/memory:
     dependencies:
       '@mas-chat/protocol':

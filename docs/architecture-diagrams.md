@@ -9,20 +9,20 @@
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–2），虚线节点为 Slice 3–4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+实线节点为当前已落地包（Slice 1–3），虚线节点为 Slice 4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
 
 ```mermaid
 flowchart TB
   subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态）"]
     PROTO["@mas-chat/protocol (Pure FSM / EntityRef / ToolPack Port / Folding)"]
-    CFG["@mas-chat/config (Dual-Provider Env & Versioned Prompt Loader)"]
+    CFG["@mas-chat/config (Dual-Provider Env, Daemon Guardrails & Prompt Loader)"]
     CFG --> PROTO
   end
 
   subgraph L1["Layer 1 — 沙箱工具包与持久化存储（零厂商 SDK）"]
-    WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web & baka_tsuki ToolPack)"]
+    WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
-    STORE["@mas-chat/storage (turns.jsonl + inflight.json + node:sqlite Index)"]
+    STORE["@mas-chat/storage (Schema v4 state.sqlite + RunJournalStore + v3->v4 Migrator)"]
   end
 
   subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
@@ -35,8 +35,8 @@ flowchart TB
   end
 
   subgraph L4["Layer 4 — 应用编排与常驻微内核（零厂商 SDK）"]
-    APP["@mas-chat/application (v3 Single-Session Bridge — retires in Slice 3)"]
-    CORE["@mas-chat/daemon-core [Slice 3] (BotSupervisor / WorkerPool / recall / DreamRunner)"]
+    APP["@mas-chat/application (Quarantined v3 CLI/Web Bridge — deletes in Slice 5)"]
+    CORE["@mas-chat/daemon-core (DaemonKernel / BotSupervisor / WorkerPool / recall / DreamRunner)"]
   end
 
   subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
@@ -60,11 +60,12 @@ flowchart TB
   BACKENDS --> RTGM
 
   APP --> PROTO
-  CORE -.-> PROTO
-  CORE -.-> CFG
-  CORE -.-> MEM
-  CORE -.-> STORE
-  CORE -.-> BACKENDS
+  CORE --> PROTO
+  CORE --> CFG
+  CORE --> WEBTOOLS
+  CORE --> MEM
+  CORE --> STORE
+  CORE --> BACKENDS
 
   CLI --> APP
   CLI --> BACKENDS
@@ -79,7 +80,6 @@ flowchart TB
   WEB -.->|"Slice 4-5 HTTP/SSE"| DAEMON
   CLI -.->|"Slice 4 HTTP/SSE"| DAEMON
 
-  style CORE stroke-dasharray: 5 5
   style DAEMON stroke-dasharray: 5 5
 ```
 
@@ -207,10 +207,10 @@ sequenceDiagram
 flowchart LR
   subgraph Inputs["输入与外部信号源"]
     USER["User (Web Workbench / CLI)"]
-    ADAPTER["TriggerSourceAdapter [Slice 3] ( Cron / File / Webhook )"]
+    ADAPTER["TriggerSourceAdapter [Live] (Sensor / Cron / File / Webhook)"]
   end
 
-  subgraph Kernel["@mas-chat/daemon-core + state.sqlite [Slice 3]"]
+  subgraph Kernel["@mas-chat/daemon-core + state.sqlite [Live]"]
     ROUTER["TriggerBatcher & SubscriptionRouter"]
     BOT_A["Resident Bot A (e.g. gpt-6-astra, maxToolRounds=6)"]
     BOT_B["Resident Bot B (e.g. gemini-4-argon, maxToolRounds=6)"]
@@ -223,8 +223,8 @@ flowchart LR
     MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Live]"]
     TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Live]"]
     MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama) [Live]"]
-    SQLITE["state.sqlite (jobs / entity_edges / friction_events / turns_fts) [Slice 3]"]
-    JOURNALS["sessions/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
+    SQLITE["state.sqlite (bots / epochs / jobs / signals / entity_edges / friction_events / turns_fts / usage_ledger) [Live]"]
+    JOURNALS["bots/*/epochs/*/turns.jsonl & jobs/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
   end
 
   USER -->|"Say / Gear 1-4 Steer & Preempt"| BOT_A
@@ -234,27 +234,21 @@ flowchart LR
   ROUTER -->|"Fast-Path M:N Scope Subscription"| WPOOL
   ROUTER -->|"<trigger_batch> Envelope"| BOT_A
 
-  BOT_A -->|"worker.dispatch(JobBrief: refs + rubricRefs)"| WPOOL
+  BOT_A -->|"worker.spawn(JobBrief: refs + rubricRefs)"| WPOOL
   WPOOL -->|"Capability-Locked recall(refs U rubricRefs) + web-tools"| TOPICS
   WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
-  WPOOL -->|"Persist Full Trace & Artifacts"| SQLITE
+  WPOOL -->|"Persist Full Trace & Deliverable"| SQLITE
 
-  BOT_A <-->|"board read/patch/archive + tail <board_delta> (Frozen Top Instructions)"| BOARD
+  BOT_A <-->|"board patch/archive + tail <board_delta> (Frozen Top Instructions)"| BOARD
   BOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
 
   BOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
   MEM_IDX --- TOPICS
-  TOPICS -->|"Lazy (mtimeMs, size) + dirtyPaths Sync"| MEM_FTS
+  TOPICS -->|"Direct In-Memory Diff + Lazy Sync"| MEM_FTS
   BOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
-  BOT_A -->|"coalesce / preempt / user_correction"| SQLITE
+  BOT_A -->|"coalesce / preempt / override / recall_hit"| SQLITE
   SQLITE -->|"friction_events + entity_edges"| DREAM
-  DREAM -->|"Explicit User Review / Snapshot Backup"| TOPICS
-
-  style ADAPTER stroke-dasharray: 5 5
-  style ROUTER stroke-dasharray: 5 5
-  style WPOOL stroke-dasharray: 5 5
-  style DREAM stroke-dasharray: 5 5
-  style SQLITE stroke-dasharray: 5 5
+  DREAM -->|"Snapshot Backup + Neutral Router Gate"| TOPICS
 ```
 
 ---

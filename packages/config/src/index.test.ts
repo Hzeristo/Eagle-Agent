@@ -339,4 +339,47 @@ describe("peer backend configuration", () => {
       loadConfig({ cwd: dir, promptFilePath: path.join(dir, "missing.md") }),
     ).rejects.toThrow(ConfigError);
   });
+
+  it("loads daemon, worker, rollover, and dream runtime guardrails with strict validation", async () => {
+    const dir = await cwd();
+    const defaults = loadConfig({ cwd: dir, env: {} });
+    expect(defaults.daemon).toEqual({
+      autoDream: "manual",
+      botMaxToolRounds: DEFAULT_BOT_MAX_TOOL_ROUNDS,
+      workerMaxToolRounds: DEFAULT_WORKER_MAX_TOOL_ROUNDS,
+      maxConcurrentWorkers: 2,
+      dailyWorkerBudgetUsd: 2.0,
+      epochIdleRolloverMs: 7_200_000,
+      epochCeilingChars: 240_000,
+      workerUncachedTokenLimit: 400_000,
+    });
+
+    const custom = loadConfig({
+      cwd: dir,
+      env: {
+        MAS_CHAT_AUTO_DREAM: "auto",
+        MAS_CHAT_BOT_MAX_TOOL_ROUNDS: "8",
+        MAS_CHAT_WORKER_MAX_TOOL_ROUNDS: "30",
+        MAS_CHAT_MAX_CONCURRENT_WORKERS: "4",
+        MAS_CHAT_DAILY_WORKER_BUDGET_USD: "off",
+        MAS_CHAT_EPOCH_IDLE_ROLLOVER_MS: "3600000",
+        MAS_CHAT_EPOCH_CEILING_CHARS: "200000",
+        MAS_CHAT_WORKER_UNCACHED_TOKEN_LIMIT: "250000",
+      },
+    });
+    expect(custom.daemon).toEqual({
+      autoDream: "auto",
+      botMaxToolRounds: 8,
+      workerMaxToolRounds: 30,
+      maxConcurrentWorkers: 4,
+      dailyWorkerBudgetUsd: null,
+      epochIdleRolloverMs: 3_600_000,
+      epochCeilingChars: 200_000,
+      workerUncachedTokenLimit: 250_000,
+    });
+    expect(publicConfig(custom).daemon).toEqual(custom.daemon);
+    expect(() =>
+      loadConfig({ cwd: dir, env: { MAS_CHAT_DAILY_WORKER_BUDGET_USD: "-1" } }),
+    ).toThrow(ConfigError);
+  });
 });

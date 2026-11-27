@@ -263,9 +263,13 @@ export class OpenAIBackend implements RunBackend {
   }
 
   start(items: NativeItem[], options: BackendStartOptions): TurnExecution {
-    const machine = new TurnStateMachine({ phase: "PREPARING" });
+    const initialTurnId = this.#turnId();
+    const machine = new TurnStateMachine({
+      phase: "PREPARING",
+      turnId: initialTurnId,
+    });
     return createTurnExecutionController(machine, options.signal, (ctx) =>
-      this.#driveStart(items, options, ctx),
+      this.#driveStart(items, options, ctx, initialTurnId),
     ).execution;
   }
 
@@ -412,6 +416,7 @@ export class OpenAIBackend implements RunBackend {
     initialItems: NativeItem[],
     options: BackendStartOptions,
     ctx: TurnExecutionController,
+    initialTurnId: string,
   ): Promise<void> {
     const { metadata, records } = options.session;
     const { sessionId } = metadata;
@@ -463,7 +468,7 @@ export class OpenAIBackend implements RunBackend {
       parentTurnId,
       ...(options.fork === undefined ? {} : { fork: options.fork }),
     };
-    let preallocatedTurnId: string | undefined;
+    let preallocatedTurnId: string | undefined = initialTurnId;
 
     while (true) {
       if (

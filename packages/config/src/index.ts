@@ -28,8 +28,26 @@ export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
 export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
 export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
+export const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
+export const DEFAULT_DAILY_WORKER_BUDGET_USD = 2.0;
+export const DEFAULT_EPOCH_IDLE_ROLLOVER_MS = 2 * 60 * 60 * 1000;
+export const DEFAULT_EPOCH_CEILING_CHARS = 240_000;
+export const DEFAULT_WORKER_UNCACHED_TOKEN_LIMIT = 400_000;
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
+
+export type AutoDreamMode = "manual" | "auto" | "off";
+
+export interface DaemonRuntimeConfig {
+  readonly autoDream: AutoDreamMode;
+  readonly botMaxToolRounds: number;
+  readonly dailyWorkerBudgetUsd: number | null;
+  readonly epochCeilingChars: number;
+  readonly epochIdleRolloverMs: number;
+  readonly maxConcurrentWorkers: number;
+  readonly workerMaxToolRounds: number;
+  readonly workerUncachedTokenLimit: number;
+}
 
 export type ApiKeySource = ".env" | "environment" | "missing";
 
@@ -85,6 +103,7 @@ export type ProviderConfig = OpenAIConfig | GeminiConfig;
 export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
+  readonly daemon: DaemonRuntimeConfig;
   readonly dataDirectory: string;
   readonly foldTriggerChars: number | null;
   readonly promptFilePath: string;
@@ -196,6 +215,23 @@ function optionalIntegerValue(
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 1 || value > max) {
     throw new ConfigError(`${name} must be an integer from 1 to ${max}`);
+  }
+  return value;
+}
+
+function dailyBudgetUsdValue(values: Record<string, string>): number | null {
+  const raw = values.MAS_CHAT_DAILY_WORKER_BUDGET_USD?.trim();
+  if (!raw || ["auto", "default"].includes(raw.toLowerCase())) {
+    return DEFAULT_DAILY_WORKER_BUDGET_USD;
+  }
+  if (["off", "none", "unlimited"].includes(raw.toLowerCase())) {
+    return null;
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 10_000) {
+    throw new ConfigError(
+      "MAS_CHAT_DAILY_WORKER_BUDGET_USD must be a number from 0 to 10000 or 'off'",
+    );
   }
   return value;
 }
@@ -449,9 +485,55 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     workerPromptFilePath,
     (message) => new ConfigError(message),
   );
+  const daemon: DaemonRuntimeConfig = {
+    autoDream: enumValue(
+      values,
+      "MAS_CHAT_AUTO_DREAM",
+      ["manual", "auto", "off"] as const,
+      "manual",
+    ),
+    botMaxToolRounds: integerValue(
+      values,
+      "MAS_CHAT_BOT_MAX_TOOL_ROUNDS",
+      DEFAULT_BOT_MAX_TOOL_ROUNDS,
+      100,
+    ),
+    workerMaxToolRounds: integerValue(
+      values,
+      "MAS_CHAT_WORKER_MAX_TOOL_ROUNDS",
+      DEFAULT_WORKER_MAX_TOOL_ROUNDS,
+      100,
+    ),
+    maxConcurrentWorkers: integerValue(
+      values,
+      "MAS_CHAT_MAX_CONCURRENT_WORKERS",
+      DEFAULT_MAX_CONCURRENT_WORKERS,
+      16,
+    ),
+    dailyWorkerBudgetUsd: dailyBudgetUsdValue(values),
+    epochIdleRolloverMs: integerValue(
+      values,
+      "MAS_CHAT_EPOCH_IDLE_ROLLOVER_MS",
+      DEFAULT_EPOCH_IDLE_ROLLOVER_MS,
+      86_400_000,
+    ),
+    epochCeilingChars: integerValue(
+      values,
+      "MAS_CHAT_EPOCH_CEILING_CHARS",
+      DEFAULT_EPOCH_CEILING_CHARS,
+      MAX_FOLD_TRIGGER_CHARS,
+    ),
+    workerUncachedTokenLimit: integerValue(
+      values,
+      "MAS_CHAT_WORKER_UNCACHED_TOKEN_LIMIT",
+      DEFAULT_WORKER_UNCACHED_TOKEN_LIMIT,
+      50_000_000,
+    ),
+  };
   return {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
+    daemon,
     dataDirectory,
     foldTriggerChars,
     promptFilePath,
@@ -507,6 +589,7 @@ export function publicConfig(config: AppConfig) {
   return {
     selectedBackend: config.selectedBackend ?? null,
     foldTriggerChars: config.foldTriggerChars,
+    daemon: config.daemon,
     providers: {
       openai: redact(config.providers.openai),
       gemini: redact(config.providers.gemini),

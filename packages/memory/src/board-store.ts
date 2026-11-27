@@ -25,18 +25,34 @@ const DEFAULT_BOARD_CONTENT = `# Working Board
 `;
 
 const DEFAULT_EPOCH_TIMESTAMP = "1970-01-01T00:00:00.000Z";
-const MAX_RETAINED_BOARD_REVISIONS = 32;
+export const MAX_RETAINED_BOARD_REVISIONS = 32;
 
-interface BoardRevisionEntry {
+export interface BoardRevisionEntry {
   readonly author?: string;
   readonly content: string;
   readonly revision: number;
   readonly updatedAt: string;
 }
 
-interface BoardRevisionStateFile {
+export interface BoardRevisionState {
   readonly currentRevision: number;
   readonly history: readonly BoardRevisionEntry[];
+}
+
+export interface BoardRevisionBackend {
+  /** Pure CQS read: returns persisted state or undefined when uninitialized. */
+  readState(): BoardRevisionState | undefined | Promise<BoardRevisionState | undefined>;
+  /** Command: atomically persists head state and bounded revision history. */
+  writeState(state: BoardRevisionState): void | Promise<void>;
+}
+
+export interface BoardMutationEvent {
+  readonly author?: string;
+  readonly changedSections: readonly string[];
+  readonly delta: string | null;
+  readonly fromRevision: number;
+  readonly kind: "patch" | "archive" | "external_sync";
+  readonly toRevision: number;
 }
 
 export interface BoardSnapshot {
@@ -76,14 +92,22 @@ export interface BoardArchiveOutcome {
 export interface BoardStoreOptions {
   /** Root `<MAS_CHAT_DATA_DIR>` (working board lives at `<dataDirectory>/board/`). */
   readonly dataDirectory: string;
+  /** Optional mutation observer for fast-path kernel subscription routing & friction telemetry. */
+  readonly onMutation?: (event: BoardMutationEvent) => void;
+  /** Optional SQLite-backed revision ring (defaults to `<boardRoot>/.revisions.json`). */
+  readonly revisionBackend?: BoardRevisionBackend;
 }
 
 export class BoardStore {
   readonly boardRoot: string;
+  readonly #onMutation: ((event: BoardMutationEvent) => void) | undefined;
+  readonly #revisionBackend: BoardRevisionBackend | undefined;
   #writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: BoardStoreOptions) {
     this.boardRoot = path.resolve(options.dataDirectory, "board");
+    this.#onMutation = options.onMutation;
+    this.#revisionBackend = options.revisionBackend;
   }
 
   #serialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -95,6 +119,35 @@ export class BoardStore {
     return next;
   }
 
+  async #readPersistedRevisionsUnlocked(): Promise<BoardRevisionState | undefined> {
+    if (this.#revisionBackend) {
+      const fromBackend = await this.#revisionBackend.readState();
+      if (fromBackend) return fromBackend;
+    }
+    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
+      ".revisions.json",
+    ]);
+    try {
+      return JSON.parse(await readFile(revPath, "utf8")) as BoardRevisionState;
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) return undefined;
+      throw error;
+    }
+  }
+
+  async #writePersistedRevisionsUnlocked(
+    state: BoardRevisionState,
+  ): Promise<void> {
+    if (this.#revisionBackend) {
+      await this.#revisionBackend.writeState(state);
+      return;
+    }
+    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
+      ".revisions.json",
+    ]);
+    await writeTextAtomically(revPath, JSON.stringify(state, null, 2));
+  }
+
   async initialize(): Promise<void> {
     const archiveDir = await resolveContainedSandboxPath(this.boardRoot, [
       "archive",
@@ -102,9 +155,6 @@ export class BoardStore {
     await mkdir(archiveDir, { recursive: true });
     const boardPath = await resolveContainedSandboxPath(this.boardRoot, [
       "BOARD.md",
-    ]);
-    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
-      ".revisions.json",
     ]);
 
     let boardExists = true;
@@ -119,13 +169,11 @@ export class BoardStore {
       await writeTextAtomically(boardPath, DEFAULT_BOARD_CONTENT);
     }
 
-    try {
-      await stat(revPath);
-    } catch (error) {
-      if (!isErrnoCode(error, "ENOENT")) throw error;
+    const existingState = await this.#readPersistedRevisionsUnlocked();
+    if (!existingState) {
       const diskContent = normalizeNewlines(await readFile(boardPath, "utf8"));
       const nowIso = new Date().toISOString();
-      const initialState: BoardRevisionStateFile = {
+      const initialState: BoardRevisionState = {
         currentRevision: 0,
         history: [
           {
@@ -135,7 +183,13 @@ export class BoardStore {
           },
         ],
       };
-      await writeTextAtomically(revPath, JSON.stringify(initialState, null, 2));
+      await this.#writePersistedRevisionsUnlocked(initialState);
+    } else if (this.#revisionBackend) {
+      // Ensure pre-existing `.revisions.json` state is migrated into the SQLite backend on initialize.
+      const backendDirect = await this.#revisionBackend.readState();
+      if (!backendDirect) {
+        await this.#revisionBackend.writeState(existingState);
+      }
     }
   }
 
@@ -162,6 +216,18 @@ export class BoardStore {
       diskContent = normalizeNewlines(await readFile(boardPath, "utf8"));
     } catch (error) {
       if (!isErrnoCode(error, "ENOENT")) throw error;
+      const backendOnly = this.#revisionBackend
+        ? await this.#revisionBackend.readState()
+        : undefined;
+      const latestBackend = backendOnly?.history.at(-1);
+      if (backendOnly && latestBackend) {
+        return {
+          content: latestBackend.content,
+          effectiveRevision: backendOnly.currentRevision,
+          updatedAt: latestBackend.updatedAt,
+          history: backendOnly.history,
+        };
+      }
       return {
         content: DEFAULT_BOARD_CONTENT,
         effectiveRevision: 0,
@@ -170,39 +236,8 @@ export class BoardStore {
       };
     }
 
-    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
-      ".revisions.json",
-    ]);
-    try {
-      const state = JSON.parse(
-        await readFile(revPath, "utf8"),
-      ) as BoardRevisionStateFile;
-      const latestEntry = state.history.at(-1);
-      if (!latestEntry || latestEntry.content.trim() !== diskContent.trim()) {
-        const nextRev = state.currentRevision + 1;
-        return {
-          content: diskContent,
-          effectiveRevision: nextRev,
-          updatedAt: boardMtimeIso,
-          history: [
-            ...state.history,
-            {
-              revision: nextRev,
-              content: diskContent,
-              updatedAt: boardMtimeIso,
-              author: "external",
-            },
-          ].slice(-MAX_RETAINED_BOARD_REVISIONS),
-        };
-      }
-      return {
-        content: diskContent,
-        effectiveRevision: state.currentRevision,
-        updatedAt: latestEntry.updatedAt,
-        history: state.history,
-      };
-    } catch (error) {
-      if (!isErrnoCode(error, "ENOENT")) throw error;
+    const state = await this.#readPersistedRevisionsUnlocked();
+    if (!state) {
       return {
         content: diskContent,
         effectiveRevision: 0,
@@ -216,32 +251,58 @@ export class BoardStore {
         ],
       };
     }
+    const latestEntry = state.history.at(-1);
+    if (!latestEntry || latestEntry.content.trim() !== diskContent.trim()) {
+      const nextRev = state.currentRevision + 1;
+      return {
+        content: diskContent,
+        effectiveRevision: nextRev,
+        updatedAt: boardMtimeIso,
+        history: [
+          ...state.history,
+          {
+            revision: nextRev,
+            content: diskContent,
+            updatedAt: boardMtimeIso,
+            author: "external",
+          },
+        ].slice(-MAX_RETAINED_BOARD_REVISIONS),
+      };
+    }
+    return {
+      content: diskContent,
+      effectiveRevision: state.currentRevision,
+      updatedAt: latestEntry.updatedAt,
+      history: state.history,
+    };
   }
 
   async #loadWritableStateUnlocked(): Promise<{
     boardPath: string;
     diskContent: string;
-    revPath: string;
-    state: BoardRevisionStateFile;
+    state: BoardRevisionState;
   }> {
     await this.initialize();
     const boardPath = await resolveContainedSandboxPath(this.boardRoot, [
       "BOARD.md",
     ]);
-    const revPath = await resolveContainedSandboxPath(this.boardRoot, [
-      ".revisions.json",
-    ]);
 
     const diskContent = normalizeNewlines(await readFile(boardPath, "utf8"));
-    let state = JSON.parse(
-      await readFile(revPath, "utf8"),
-    ) as BoardRevisionStateFile;
+    let state = (await this.#readPersistedRevisionsUnlocked()) ?? {
+      currentRevision: 0,
+      history: [{ revision: 0, content: diskContent, updatedAt: new Date().toISOString() }],
+    };
 
     const latestEntry = state.history.at(-1);
     if (!latestEntry || latestEntry.content.trim() !== diskContent.trim()) {
       validateBoardCapacity(diskContent);
-      const nextRev = state.currentRevision + 1;
+      const prevRev = state.currentRevision;
+      const nextRev = prevRev + 1;
       const nowIso = new Date().toISOString();
+      const prevDoc = latestEntry
+        ? parseBoardMarkdown(latestEntry.content, { lenient: true })
+        : { preamble: "", sections: [] };
+      const curDoc = parseBoardMarkdown(diskContent, { lenient: true });
       state = {
         currentRevision: nextRev,
         history: [
@@ -254,14 +315,27 @@ export class BoardStore {
           },
         ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
-      await writeTextAtomically(revPath, JSON.stringify(state, null, 2));
+      await this.#writePersistedRevisionsUnlocked(state);
+      const delta = buildBoardDeltaFromDocs(prevDoc, curDoc, prevRev, nextRev);
+      const prevMap = new Map(prevDoc.sections.map((s) => [s.slug, s.body]));
+      const changedSections = curDoc.sections
+        .filter((s) => prevMap.get(s.slug) !== s.body)
+        .map((s) => s.slug);
+      this.#onMutation?.({
+        kind: "external_sync",
+        author: "external",
+        fromRevision: prevRev,
+        toRevision: nextRev,
+        changedSections,
+        delta,
+      });
     }
 
-    return { boardPath, revPath, diskContent, state };
+    return { boardPath, diskContent, state };
   }
 
   #resolveBaseRevisionEntry(
-    state: BoardRevisionStateFile,
+    state: BoardRevisionState,
     baseRevision: number | undefined,
   ): BoardRevisionEntry | undefined {
     if (baseRevision === undefined) {
@@ -303,7 +377,7 @@ export class BoardStore {
     sectionContent?: string;
   }): Promise<BoardPatchOutcome> {
     return this.#serialized(async () => {
-      const { boardPath, revPath, diskContent, state } =
+      const { boardPath, diskContent, state } =
         await this.#loadWritableStateUnlocked();
       const headRev = state.currentRevision;
 
@@ -404,7 +478,7 @@ export class BoardStore {
       const nowIso = new Date().toISOString();
       await writeTextAtomically(boardPath, merged.content);
 
-      const nextState: BoardRevisionStateFile = {
+      const nextState: BoardRevisionState = {
         currentRevision: nextRev,
         history: [
           ...state.history,
@@ -416,7 +490,16 @@ export class BoardStore {
           },
         ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
-      await writeTextAtomically(revPath, JSON.stringify(nextState, null, 2));
+      await this.#writePersistedRevisionsUnlocked(nextState);
+      const delta = buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev);
+      this.#onMutation?.({
+        kind: "patch",
+        ...(options.author ? { author: options.author } : {}),
+        fromRevision: headRev,
+        toRevision: nextRev,
+        changedSections: merged.changedSections,
+        delta,
+      });
 
       return {
         ok: true,
@@ -424,7 +507,7 @@ export class BoardStore {
         merged: merged.merged,
         changedSections: merged.changedSections,
         content: merged.content,
-        delta: buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev),
+        delta,
       };
     });
   }
@@ -437,7 +520,7 @@ export class BoardStore {
     summaryNote?: string;
   }): Promise<BoardArchiveOutcome> {
     return this.#serialized(async () => {
-      const { boardPath, revPath, diskContent, state } =
+      const { boardPath, diskContent, state } =
         await this.#loadWritableStateUnlocked();
       const headDoc = parseBoardMarkdown(diskContent);
       const targetSlug = slugifyBoardHeading(options.section);
@@ -507,9 +590,10 @@ export class BoardStore {
         await handle.close();
       }
 
-      const nextRev = state.currentRevision + 1;
+      const headRev = state.currentRevision;
+      const nextRev = headRev + 1;
       await writeTextAtomically(boardPath, merged.content);
-      const nextState: BoardRevisionStateFile = {
+      const nextState: BoardRevisionState = {
         currentRevision: nextRev,
         history: [
           ...state.history,
@@ -521,7 +605,16 @@ export class BoardStore {
           },
         ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
-      await writeTextAtomically(revPath, JSON.stringify(nextState, null, 2));
+      await this.#writePersistedRevisionsUnlocked(nextState);
+      const delta = buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev);
+      this.#onMutation?.({
+        kind: "archive",
+        ...(options.author ? { author: options.author } : {}),
+        fromRevision: headRev,
+        toRevision: nextRev,
+        changedSections: [targetSlug],
+        delta,
+      });
 
       return {
         ok: true,

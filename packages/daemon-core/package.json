@@ -1,0 +1,28 @@
+{
+  "name": "@mas-chat/daemon-core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@mas-chat/backends": "workspace:*",
+    "@mas-chat/config": "workspace:*",
+    "@mas-chat/memory": "workspace:*",
+    "@mas-chat/protocol": "workspace:*",
+    "@mas-chat/storage": "workspace:*",
+    "@mas-chat/web-tools": "workspace:*"
+  },
+  "devDependencies": {
+    "@mas-chat/runtime-gemini": "workspace:*",
+    "@mas-chat/runtime-openai": "workspace:*"
+  }
+}

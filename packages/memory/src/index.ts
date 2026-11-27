@@ -77,8 +77,13 @@ export {
 
 export {
   BoardStore,
+  MAX_RETAINED_BOARD_REVISIONS,
   type BoardArchiveOutcome,
+  type BoardMutationEvent,
   type BoardPatchOutcome,
+  type BoardRevisionBackend,
+  type BoardRevisionEntry,
+  type BoardRevisionState,
   type BoardSnapshot,
   type BoardStoreOptions,
 } from "./board-store.js";

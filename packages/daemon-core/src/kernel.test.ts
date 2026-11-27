@@ -1,0 +1,1202 @@
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadConfig } from "@mas-chat/config";
+import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
+import { createOpenAIBackend } from "@mas-chat/runtime-openai";
+import { createGeminiBackend } from "@mas-chat/runtime-gemini";
+import { StateStore } from "@mas-chat/storage";
+import { DaemonKernel, DaemonKernelError } from "./index.js";
+
+const tempDirs: string[] = [];
+const activeKernels: DaemonKernel[] = [];
+
+async function makeWorkspace(
+  envOverrides: Record<string, string> = {},
+): Promise<{ dir: string; config: ReturnType<typeof loadConfig> }> {
+  const dir = await mkdtemp(path.join(tmpdir(), "mas-chat-daemon-core-"));
+  tempDirs.push(dir);
+  const config = loadConfig({
+    cwd: dir,
+    envFileName: ".nonexistent.env",
+    env: {
+      MAS_CHAT_DATA_DIR: path.join(dir, ".chat-runtime-v2"),
+      OPENAI_API_KEY: "test-openai-key",
+      GEMINI_API_KEY: "test-gemini-key",
+      OPENAI_TITLE_MODEL: "off",
+      GEMINI_TITLE_MODEL: "off",
+      ...envOverrides,
+    },
+  });
+  return { dir, config };
+}
+
+async function drainEvents(
+  events: AsyncIterable<NormalizedEvent>,
+): Promise<NormalizedEvent[]> {
+  const collected: NormalizedEvent[] = [];
+  for await (const ev of events) {
+    collected.push(ev);
+  }
+  return collected;
+}
+
+function extractUserTexts(input: unknown): string {
+  if (!Array.isArray(input)) return "";
+  return input
+    .map((item) =>
+      item &&
+      typeof item === "object" &&
+      typeof (item as { content?: unknown }).content === "string"
+        ? ((item as { content: string }).content)
+        : "",
+    )
+    .filter((s) => s.length > 0)
+    .join("\n");
+}
+
+function openAITextEvents(
+  responseId: string,
+  text: string,
+  usage = {
+    input_tokens: 400,
+    input_tokens_details: { cached_tokens: 200 },
+    output_tokens: 80,
+    output_tokens_details: { reasoning_tokens: 20 },
+    total_tokens: 480,
+  },
+): JsonObject[] {
+  const msg = {
+    id: `msg_${responseId}`,
+    type: "message",
+    role: "assistant",
+    phase: "final_answer",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  };
+  return [
+    {
+      type: "response.created",
+      sequence_number: 0,
+      response: { id: responseId, status: "in_progress", output: [] },
+    },
+    {
+      type: "response.output_text.delta",
+      sequence_number: 1,
+      output_index: 0,
+      item_id: `msg_${responseId}`,
+      delta: text,
+    },
+    {
+      type: "response.output_item.done",
+      sequence_number: 2,
+      output_index: 0,
+      item: msg,
+    },
+    {
+      type: "response.completed",
+      sequence_number: 3,
+      response: {
+        id: responseId,
+        status: "completed",
+        output: [msg],
+        usage,
+      },
+    },
+  ];
+}
+
+function openAIFunctionCallEvents(
+  responseId: string,
+  calls: ReadonlyArray<{ args: JsonObject; callId: string; name: string }>,
+  usage?: JsonObject,
+): JsonObject[] {
+  const items = calls.map((c, idx) => ({
+    id: `fc_${responseId}_${idx}`,
+    type: "function_call",
+    call_id: c.callId,
+    name: c.name,
+    arguments: JSON.stringify(c.args),
+    status: "completed",
+  }));
+  return [
+    {
+      type: "response.created",
+      sequence_number: 0,
+      response: { id: responseId, status: "in_progress", output: [] },
+    },
+    ...items.map((item, idx) => ({
+      type: "response.output_item.done",
+      sequence_number: idx + 1,
+      output_index: idx,
+      item,
+    })),
+    {
+      type: "response.completed",
+      sequence_number: items.length + 1,
+      response: {
+        id: responseId,
+        status: "completed",
+        output: items,
+        ...(usage ? { usage } : {}),
+      },
+    },
+  ];
+}
+
+afterEach(async () => {
+  for (const k of activeKernels.splice(0)) {
+    await k.close();
+  }
+  StateStore.closeAll();
+  await Promise.all(
+    tempDirs
+      .splice(0)
+      .map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 3)", () => {
+  it("keeps inspectStatus CQS-pure before init, freezes Epoch top-level instructions across turns, injects <board_delta>, and rolls over idle epochs", async () => {
+    let clockMs = Date.parse("2026-11-27T08:00:00.000Z");
+    const { config } = await makeWorkspace({
+      MAS_CHAT_EPOCH_IDLE_ROLLOVER_MS: "3600000", // 1h
+    });
+
+    const capturedRequests: JsonObject[] = [];
+    let reqSeq = 0;
+
+    const kernel = new DaemonKernel(config, {
+      now: () => new Date(clockMs),
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                capturedRequests.push(req as unknown as JsonObject);
+                const id = `resp_${++reqSeq}`;
+                return (async function* () {
+                  for (const ev of openAITextEvents(id, `回复 #${reqSeq}`)) {
+                    yield ev;
+                  }
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel() {
+                throw new Error("unused");
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+
+    // Pure CQS check: inspectStatus before initialize() creates zero files/directories!
+    expect(kernel.inspectStatus()).toEqual({
+      boardRevision: 0,
+      bots: [],
+      jobs: [],
+      dailyBackgroundCostUsd: 0,
+      usageByRole: [],
+      latestEventSeq: 0,
+    });
+    expect(existsSync(config.dataDirectory)).toBe(false);
+
+    await kernel.initialize();
+    await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+
+    // Turn 1 of Epoch 1: freezes instructions at board rev="0"
+    const turn1 = await kernel.botSupervisor.say("astra", "第一轮设定");
+    await drainEvents(turn1.events);
+    const epoch1Instructions = capturedRequests[0]!.instructions as string;
+    expect(epoch1Instructions).toContain('<working_board rev="0">');
+    expect(epoch1Instructions).toContain("<memory_index>");
+
+    // User updates BOARD.md -> records `board_user_override` friction + advances board to rev=1
+    await kernel.boardStore.patch({
+      author: "user",
+      section: "研究假设",
+      sectionContent: "- [user] 改用双盲对照核验引文",
+    });
+    expect(
+      kernel.stateStore
+        .listUnconsumedFrictionEvents()
+        .some((f) => f.kind === "board_user_override"),
+    ).toBe(true);
+
+    // Turn 2 (5 minutes later, same Epoch 1): top-level `instructions` is 100% byte-identical,
+    // while `<board_delta rev="0->1">` arrives on the input tail!
+    clockMs += 5 * 60 * 1000;
+    const turn2 = await kernel.botSupervisor.say("astra", "继续推进第二轮");
+    expect(turn2.epochId).toBe(turn1.epochId);
+    await drainEvents(turn2.events);
+    expect(capturedRequests[1]!.instructions).toBe(epoch1Instructions);
+    const turn2UserText = (
+      capturedRequests[1]!.input as Array<{ content?: unknown; role?: string }>
+    )
+      .filter((i) => i.role === "user" && typeof i.content === "string")
+      .map((i) => i.content as string)
+      .join("\n");
+    expect(turn2UserText).toContain('<board_delta rev="0->1">');
+    expect(turn2UserText).toContain("改用双盲对照核验引文");
+
+    // Advance 2 hours + board edit -> triggers automatic Idle Epoch Rollover (`epoch_2`)!
+    clockMs += 2 * 60 * 60 * 1000;
+    await kernel.boardStore.patch({
+      author: "user",
+      section: "研究假设",
+      sectionContent: "- [user] 改用双盲对照核验引文\n- [user] 新增第 3908 节核查",
+    });
+
+    const turn3 = await kernel.botSupervisor.say("astra", "两小时后回来继续");
+    expect(turn3.epochId).not.toBe(turn1.epochId);
+    await drainEvents(turn3.events);
+
+    // Epoch 2 refreshed frozen top-level instructions to rev="2" and carried over prior turn cushion!
+    expect(capturedRequests[2]!.instructions).toContain(
+      '<working_board rev="2">',
+    );
+    expect(extractUserTexts(capturedRequests[2]!.input)).toContain(
+      `<prior_epoch_cushion ref="epoch:${turn1.epochId}">`,
+    );
+  });
+
+  it("enforces Bot maxToolRounds=6, Worker depth=1 & refs∪rubricRefs recall closure, and Inline & Spill deliverables", async () => {
+    const { config } = await makeWorkspace();
+    const capturedToolNamesByRole = new Map<"bot" | "worker", string[]>();
+    let stepCounter = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const rawTools = (req.tools ?? []) as Array<{
+                  name?: string;
+                  type: string;
+                }>;
+                const fnNames = rawTools
+                  .filter((t) => t.type === "function" && t.name)
+                  .map((t) => t.name!);
+                const isWorkerReq = String(req.instructions ?? "").includes(
+                  "<job_brief",
+                );
+                capturedToolNamesByRole.set(
+                  isWorkerReq ? "worker" : "bot",
+                  fnNames,
+                );
+
+                const inputStr = JSON.stringify(req.input);
+                const userTexts = extractUserTexts(req.input);
+                const id = `resp_w_${++stepCounter}`;
+
+                // Worker behavior:
+                if (isWorkerReq) {
+                  // Round 1: Worker attempts unauthorized `mem:user.md`, authorized rubric `mem:topics/reading-craft.md`, and authorized `doc:snap3907#L1-L2`!
+                  if (!inputStr.includes("function_call_output")) {
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: "c_unauth",
+                        name: "recall",
+                        args: { ref: "mem:user.md" },
+                      },
+                      {
+                        callId: "c_rubric",
+                        name: "recall",
+                        args: { ref: "mem:topics/reading-craft.md", limit: 400 },
+                      },
+                      {
+                        callId: "c_doc",
+                        name: "recall",
+                        args: { ref: "doc:snap3907#L1-L2" },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+
+                  // Verify Worker received ref_not_authorized on user.md and succeeded on rubric + doc!
+                  expect(inputStr).toContain("ref_not_authorized");
+                  expect(inputStr).toContain("冬馬かずさは雪原を歩いた");
+
+                  const longReport = `核查结论：第 3907 节第 1-2 行证实了雪原独行 [verified: doc:snap3907#L1-L2]。\n\n${"详细逐行对照证据段落。\n".repeat(300)}`;
+                  const events = openAITextEvents(id, longReport);
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Follow-up Bot turn: recalls spilled job tail!
+                if (userTexts.includes("<trigger_batch")) {
+                  if (!inputStr.includes('"call_id":"c_recall_spill"')) {
+                    const match = /recall\("(job:[^"]+)", offset=(\d+)\)/.exec(
+                      userTexts,
+                    );
+                    expect(match).not.toBeNull();
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: "c_recall_spill",
+                        name: "recall",
+                        args: {
+                          ref: match![1]!,
+                          offset: Number(match![2]!),
+                        },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  const events = openAITextEvents(
+                    id,
+                    "已审阅完整后台报告并收口。",
+                  );
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Resident Bot Turn 1: spawns Worker
+                if (userTexts.includes("请派后台任务核查")) {
+                  if (!inputStr.includes("function_call_output")) {
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: "c_spawn",
+                        name: "worker",
+                        args: {
+                          action: "spawn",
+                          objective: "核查 doc:snap3907 雪原台词",
+                          refs: ["doc:snap3907"],
+                          rubric_refs: ["mem:topics/reading-craft.md"],
+                        },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  const events = openAITextEvents(id, "已派发后台核查任务。");
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                const events = openAITextEvents(id, "已审阅完整后台报告并收口。");
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel() {
+                throw new Error("unused");
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    // Seed a cached document in `web-documents` (`doc:snap3907`) and sensitive personal `user.md`
+    await kernel.snapshotStore.save({
+      document_id: "snap3907",
+      source: "baka_tsuki",
+      source_url: "https://www.baka-tsuki.org/project/index.php?title=WA2/3907",
+      final_url: "https://www.baka-tsuki.org/project/index.php?title=WA2/3907",
+      fetched_at: "2026-11-27T08:00:00.000Z",
+      content_type: "text/html",
+      source_bytes: 512,
+      sha256: "abc",
+      title: "WA2 Script 3907",
+      headings: [],
+      links: [],
+      lines: [
+        { text: "冬馬かずさは雪原を歩いた。" },
+        { text: "白い息が空に溶けていく。" },
+      ],
+    });
+    await kernel.memoryStore.writeManagedFile(
+      "user.md",
+      "# User Profile\n- Private preference that Workers must NEVER see.\n",
+    );
+
+    // Reject smuggling `mem:user.md` as a `rubricRef`!
+    await expect(
+      kernel.workerPool.dispatchJob({
+        objective: "Attempt invalid rubric",
+        refs: [],
+        rubricRefs: ["mem:user.md"],
+      }),
+    ).rejects.toMatchObject({ code: "invalid_brief" });
+
+    const bot = await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    expect(bot.maxToolRounds).toBe(6);
+
+    // Bot Turn 1 spawns Worker
+    const t1 = await kernel.botSupervisor.say("astra", "请派后台任务核查");
+    await drainEvents(t1.events);
+
+    await kernel.workerPool.waitForAllSettled();
+    const jobs = kernel.stateStore.listJobs();
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]!.status).toBe("completed");
+    expect(jobs[0]!.deliverableSpilledChars).toBeGreaterThan(0);
+
+    // Verify Worker tool host NEVER exposed `worker`, `memory`, or `board` (depth = 1), whereas Bot gets all 6!
+    expect(capturedToolNamesByRole.get("worker")).toEqual([
+      "read_web",
+      "baka_tsuki",
+      "recall",
+    ]);
+    expect(capturedToolNamesByRole.get("bot")).toEqual(
+      expect.arrayContaining([
+        "read_web",
+        "baka_tsuki",
+        "memory",
+        "board",
+        "recall",
+        "worker",
+      ]),
+    );
+
+    // Verify `recall_hit` telemetry recorded across both `mem:*` and `doc:*` without double-counting!
+    expect(
+      kernel.stateStore.getRecallHitCounts().get("mem:topics/reading-craft.md"),
+    ).toBe(1);
+    expect(kernel.stateStore.getRecallHitCounts().get("doc:snap3907")).toBe(1);
+
+    // Before Bot drains `<trigger_batch>`, no fake `delivers_to` edge exists yet!
+    const jobRef = `job:${jobs[0]!.jobId}` as const;
+    expect(
+      kernel.stateStore
+        .getOneHopRelatedRefs(jobRef)
+        .filter((r) => r.startsWith("turn:")),
+    ).toEqual([`turn:astra/${t1.turnId}`]);
+
+    // Bot Turn 2 receives `<trigger_batch>` with Inline & Spill `<worker_deliverable>` and recalls spilled offset!
+    const t2 = await kernel.botSupervisor.say("astra", "查看刚才的核查交付");
+    await drainEvents(t2.events);
+
+    // Verify `delivers_to` now points strictly to the REAL consuming Bot turn `turn:astra/${t2.turnId}`, and `job:*` recall_hit incremented!
+    expect(kernel.stateStore.getOneHopRelatedRefs(jobRef)).toEqual(
+      expect.arrayContaining([
+        `turn:astra/${t1.turnId}`,
+        `turn:astra/${t2.turnId}`,
+      ]),
+    );
+    expect(kernel.stateStore.getRecallHitCounts().get(jobRef)).toBe(1);
+  });
+
+  it("routes M:N board#<slug> updates fast-path to running Workers, isolates double-blind twin jobs, and escalates [BLOCKED]", async () => {
+    const { config } = await makeWorkspace();
+    let releaseWorkerStep1!: () => void;
+    const workerStep1Blocked = new Promise<void>((r) => {
+      releaseWorkerStep1 = r;
+    });
+    let workerStarted!: () => void;
+    const workerStartedPromise = new Promise<void>((r) => {
+      workerStarted = r;
+    });
+    const workerContinuationInputs: string[] = [];
+    const twinLiveStates: string[] = [];
+    let callSeq = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_m_${++callSeq}`;
+                const inputJson = JSON.stringify(req.input);
+                const userTexts = extractUserTexts(req.input);
+
+                // Double-blind twin job check
+                if (userTexts.includes("双盲核验任务")) {
+                  twinLiveStates.push(userTexts);
+                  const events = openAITextEvents(id, "双盲独立结论。");
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Blocked job check
+                if (userTexts.includes("超出授权范围的任务")) {
+                  const events = openAITextEvents(
+                    id,
+                    "[BLOCKED: 缺少 vault:lit/unpublished.pdf 挂载权限]",
+                  );
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Subscribed running worker: Round 1 calls recall, pauses so board#focus mutates mid-step!
+                if (!inputJson.includes("function_call_output")) {
+                  workerStarted();
+                  const events = openAIFunctionCallEvents(id, [
+                    {
+                      callId: "c_wait",
+                      name: "recall",
+                      args: { ref: "board#focus" },
+                    },
+                  ]);
+                  return (async function* () {
+                    yield events[0]!;
+                    await workerStep1Blocked;
+                    for (const ev of events.slice(1)) yield ev;
+                  })();
+                }
+
+                workerContinuationInputs.push(userTexts);
+                const events = openAITextEvents(id, "已对齐新前提完成核查。");
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+    await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+
+    await kernel.boardStore.patch({
+      author: "astra",
+      section: "Focus",
+      sectionContent: "- [hypothesis: @astra] 初始假设 A",
+    });
+
+    const subscribedJob = await kernel.workerPool.dispatchJob({
+      ownerBotId: "astra",
+      objective: "依据 board#focus 推进查证",
+      refs: ["board#focus"],
+    });
+    await workerStartedPromise;
+
+    // Mutate `board#focus` while Worker is in-flight -> Fast-Path SubscriptionRouter injects `<scope_event scope="board#focus">` directly into Worker without waking Bot!
+    await kernel.boardStore.patch({
+      author: "user",
+      section: "Focus",
+      sectionContent: "- [user] 推翻假设 A，改为核查方向 B",
+    });
+    releaseWorkerStep1();
+
+    const finishedSubJob = await kernel.workerPool.waitForJob(
+      subscribedJob.jobId,
+    );
+    expect(finishedSubJob.status).toBe("completed");
+    expect(workerContinuationInputs[0]).toContain('scope="board#focus"');
+    expect(workerContinuationInputs[0]).toContain("改为核查方向 B");
+
+    // Blocked escalation test
+    const blockedJob = await kernel.workerPool.dispatchJob({
+      ownerBotId: "astra",
+      objective: "超出授权范围的任务",
+      refs: [],
+    });
+    const finishedBlocked = await kernel.workerPool.waitForJob(
+      blockedJob.jobId,
+    );
+    expect(finishedBlocked.status).toBe("blocked");
+    expect(finishedBlocked.blockedReason).toContain("unpublished.pdf");
+    expect(
+      kernel.stateStore
+        .listSignals({ targetKind: "bot", targetId: "astra", status: "pending" })
+        .some((s) => s.kind === "worker_blocked"),
+    ).toBe(true);
+
+    // Double-blind `groupId` + `visibility: "isolated"` twin jobs
+    const [twinA, twinB] = await Promise.all([
+      kernel.workerPool.dispatchJob({
+        jobId: "twin-a",
+        objective: "双盲核验任务",
+        groupId: "blind-pair-1",
+        visibility: "isolated",
+        refs: [],
+      }),
+      kernel.workerPool.dispatchJob({
+        jobId: "twin-b",
+        objective: "双盲核验任务",
+        groupId: "blind-pair-1",
+        visibility: "isolated",
+        refs: [],
+      }),
+    ]);
+    await Promise.all([
+      kernel.workerPool.waitForJob(twinA.jobId),
+      kernel.workerPool.waitForJob(twinB.jobId),
+    ]);
+    expect(twinLiveStates).toHaveLength(2);
+    const stateA = twinLiveStates.find((s) => s.includes('job="twin-a"'))!;
+    const stateB = twinLiveStates.find((s) => s.includes('job="twin-b"'))!;
+    expect(stateA).toContain('<live_state mode="isolated" job="twin-a" />');
+    expect(stateA).not.toContain("twin-b");
+    expect(stateB).toContain('<live_state mode="isolated" job="twin-b" />');
+    expect(stateB).not.toContain("twin-a");
+  });
+
+  it("enforces triple Worker circuit breakers (uncached tokens, loop breaker, daily USD cap + UTC midnight reset) and Watchdog orphan recovery", async () => {
+    let clockMs = Date.parse("2026-11-27T23:50:00.000Z");
+    const { config } = await makeWorkspace({
+      MAS_CHAT_DAILY_WORKER_BUDGET_USD: "0.05",
+    });
+    let seq = 0;
+
+    const cancelMock = vi.fn(async (responseId: string) => ({
+      id: responseId,
+      status: "cancelled",
+      output: [],
+    }));
+
+    const kernel = new DaemonKernel(config, {
+      now: () => new Date(clockMs),
+      customRates: {
+        "gpt-6-astra": {
+          uncachedInputPerMillionUsd: 100.0, // high test rate so small tokens trip $0.05 cleanly
+          cachedInputPerMillionUsd: 0.0,
+          outputPerMillionUsd: 0.0,
+        },
+      },
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_cb_${++seq}`;
+                const inputJson = JSON.stringify(req.input);
+
+                // 1. Loop-breaker test: repeats identical recall call 4 times!
+                if (inputJson.includes("死循环测试任务")) {
+                  const events = openAIFunctionCallEvents(
+                    id,
+                    [
+                      {
+                        callId: `loop_${seq}`,
+                        name: "recall",
+                        args: { ref: "board#missing" },
+                      },
+                    ],
+                    { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+                  );
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // 2. Uncached token budget test: reports 600 uncached input tokens > 500 budget!
+                if (inputJson.includes("超额未缓存预算任务")) {
+                  if (!inputJson.includes("Uncached input token budget reached")) {
+                    const events = openAIFunctionCallEvents(
+                      id,
+                      [
+                        {
+                          callId: `tok_${seq}`,
+                          name: "recall",
+                          args: { ref: "board#missing" },
+                        },
+                      ],
+                      {
+                        input_tokens: 600,
+                        input_tokens_details: { cached_tokens: 0 },
+                        output_tokens: 20,
+                        total_tokens: 620,
+                      },
+                    );
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  const events = openAITextEvents(
+                    id,
+                    "阶段性交付：未缓存预算触顶后收束总结。",
+                    {
+                      input_tokens: 50,
+                      input_tokens_details: { cached_tokens: 0 },
+                      output_tokens: 10,
+                      output_tokens_details: { reasoning_tokens: 0 },
+                      total_tokens: 60,
+                    },
+                  );
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                const events = openAITextEvents(id, "前台常驻回答正常。", {
+                  input_tokens: 50,
+                  input_tokens_details: { cached_tokens: 0 },
+                  output_tokens: 10,
+                  output_tokens_details: { reasoning_tokens: 0 },
+                  total_tokens: 60,
+                });
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              cancel: cancelMock,
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+    await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+
+    // 1. Identical tool-call loop breaker aborts at streak === 4!
+    const loopJob = await kernel.workerPool.dispatchJob({
+      objective: "死循环测试任务",
+      refs: ["board#missing"],
+    });
+    const settledLoop = await kernel.workerPool.waitForJob(loopJob.jobId);
+    expect(settledLoop.status).toBe("cancelled");
+
+    // 2. Uncached token budget ceiling seals job as `incomplete` AND spends $0.06 >= $0.05 daily cap!
+    const heavyJob = await kernel.workerPool.dispatchJob({
+      objective: "超额未缓存预算任务",
+      refs: ["board#missing"],
+      uncachedTokenBudget: 500,
+    });
+    const settledHeavy = await kernel.workerPool.waitForJob(heavyJob.jobId);
+    expect(settledHeavy.status).toBe("incomplete");
+
+    // 3. Daily background spend circuit breaker trips on next Worker dispatch, while foreground Bot still works!
+    await expect(
+      kernel.workerPool.dispatchJob({
+        objective: "超日预算的新任务",
+        refs: [],
+      }),
+    ).rejects.toThrow(DaemonKernelError);
+
+    // Advance simulated clock across UTC midnight -> daily Worker budget resets deterministically!
+    clockMs = Date.parse("2026-11-28T00:05:00.000Z");
+    const nextDayJob = await kernel.workerPool.dispatchJob({
+      objective: "跨 UTC 零点后的新任务",
+      refs: [],
+    });
+    const settledNextDay = await kernel.workerPool.waitForJob(nextDayJob.jobId);
+    expect(settledNextDay.status).toBe("completed");
+
+    const fgTurn = await kernel.botSupervisor.say("astra", "前台仍然可用吗？");
+    const fgEvents = await drainEvents(fgTurn.events);
+    expect(fgEvents.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+
+    // 4. Cold-start orphan reconciliation (`cancelOrphaned` + `failTurnIfActive`)
+    const activeEpochId = kernel.stateStore.getBot("astra")!.activeEpochId!;
+    await kernel.journalStore.beginTurn(
+      activeEpochId,
+      "orphan-bg-turn",
+      [{ role: "user", content: "crashed mid-stream" }],
+      {
+        model: "gpt-6-astra",
+        stream: true,
+        store: false,
+        background: true,
+        tools: [],
+      },
+    );
+    await kernel.journalStore.checkpointTurn(activeEpochId, "orphan-bg-turn", {
+      responseId: "resp-orphan-99",
+      status: "in_progress",
+      flush: true,
+    });
+
+    const reconciled = await kernel.reconcileOrphans("cancel_all");
+    expect(reconciled.cancelledBackgroundRuns).toEqual([activeEpochId]);
+    expect(cancelMock).toHaveBeenCalledWith("resp-orphan-99");
+  });
+
+  it("captures Gear 1/3 friction events, consolidates via manual DreamRunner, and rolls back snapshot on Dream failure", async () => {
+    const { config } = await makeWorkspace();
+    let holdPhase0!: () => void;
+    const phase0Gate = new Promise<void>((r) => {
+      holdPhase0 = r;
+    });
+    let createdPhase0!: () => void;
+    const phase0Ready = new Promise<void>((r) => {
+      createdPhase0 = r;
+    });
+    let dreamShouldFail = false;
+    let callIdx = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req, signal) {
+                const id = `resp_d_${++callIdx}`;
+                const instructions = String(req.instructions ?? "");
+                const inputJson = JSON.stringify(req.input);
+
+                // Dream maintenance run
+                if (instructions.includes("Cascading State Adjudication")) {
+                  expect(inputJson).toContain("turn_coalesced");
+                  if (dreamShouldFail) {
+                    if (!inputJson.includes("function_call_output")) {
+                      const events = openAIFunctionCallEvents(id, [
+                        {
+                          callId: "d_corrupt",
+                          name: "write_memory_file",
+                          args: {
+                            path: "user.md",
+                            content: "# Mutated Before Crash\n- Temporary edit\n",
+                          },
+                        },
+                      ]);
+                      return (async function* () {
+                        for (const ev of events) yield ev;
+                      })();
+                    }
+                    throw new Error("Simulated provider failure mid-Dream");
+                  }
+
+                  if (!inputJson.includes("function_call_output")) {
+                    // Extract inbox note path from Dream brief
+                    const inboxMatch = /- (inbox\/[^\s[]+\.md)/.exec(inputJson);
+                    const calls: Array<{
+                      args: JsonObject;
+                      callId: string;
+                      name: string;
+                    }> = [
+                      {
+                        callId: "d_user",
+                        name: "write_memory_file",
+                        args: {
+                          path: "user.md",
+                          content:
+                            "# User Profile\n\n- 偏好平实白描，2026-11-27 明确排斥心理学套话标签。\n",
+                        },
+                      },
+                      {
+                        callId: "d_router",
+                        name: "write_memory_file",
+                        args: {
+                          path: "MEMORY.md",
+                          content:
+                            "# Memory Router\n\n- `topics/reading-craft.md`: 文本顺读核查与白描标尺。\n- `user.md`: 长期协作边界索引。\n",
+                        },
+                      },
+                    ];
+                    if (inboxMatch) {
+                      calls.push({
+                        callId: "d_rm_inbox",
+                        name: "remove_inbox_note",
+                        args: { path: inboxMatch[1]! },
+                      });
+                    }
+                    const events = openAIFunctionCallEvents(id, calls);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+
+                  const events = openAITextEvents(id, "Dream consolidation completed.");
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Foreground Bot: first attempt blocks at Phase 0 (visibleChars === 0) so Gear 1 coalesce fires!
+                if (
+                  inputJson.includes("初始未想好提问") &&
+                  !inputJson.includes("补充：请用平实白描")
+                ) {
+                  return (async function* () {
+                    yield {
+                      type: "response.created",
+                      sequence_number: 0,
+                      response: { id, status: "queued", output: [] },
+                    };
+                    createdPhase0();
+                    await new Promise<void>((resolve, reject) => {
+                      signal?.addEventListener(
+                        "abort",
+                        () => reject(new Error("aborted")),
+                        { once: true },
+                      );
+                      void phase0Gate.then(resolve);
+                    });
+                  })();
+                }
+
+                const events = openAITextEvents(id, "合流后的精准回答。");
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+    await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+
+    // Append an inbox note + trigger Gear 1 `coalesce` on live Bot!
+    await kernel.memoryStore.appendInboxNote({
+      category: "feedback",
+      slug: "no-psych-jargon",
+      content: "不要贴依恋类型标签。",
+      sourceSessionId: "astra",
+      sourceTurnId: "t-prev",
+    });
+
+    const liveSay = await kernel.botSupervisor.say("astra", "初始未想好提问");
+    const consuming = drainEvents(liveSay.events);
+    await phase0Ready;
+
+    const coalesceOutcome = await kernel.botSupervisor.interrupt("astra", {
+      kind: "coalesce",
+      mergedPrompt: "初始未想好提问（补充：请用平实白描）",
+    });
+    holdPhase0();
+    expect(coalesceOutcome.kind).toBe("coalesced");
+    await consuming;
+
+    expect(
+      kernel.stateStore
+        .listUnconsumedFrictionEvents()
+        .some((f) => f.kind === "turn_coalesced"),
+    ).toBe(true);
+
+    // 1. Test snapshot rollback when Dream fails mid-flight after mutating `user.md`!
+    const originalUserMd = (await kernel.memoryStore.readSpan("user.md")).content;
+    dreamShouldFail = true;
+    await expect(
+      kernel.dreamRunner.runDream({
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      }),
+    ).rejects.toThrow("Simulated provider failure");
+    expect((await kernel.memoryStore.readSpan("user.md")).content).toBe(
+      originalUserMd,
+    );
+    // Friction events remain unconsumed after rollback!
+    expect(
+      kernel.stateStore.listUnconsumedFrictionEvents().length,
+    ).toBeGreaterThan(0);
+
+    // 2. Successful manual Dream run consolidates inbox, updates user.md + MEMORY.md, consumes friction, & writes ledger.jsonl!
+    dreamShouldFail = false;
+    const dreamOutcome = await kernel.dreamRunner.runDream({
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    expect(dreamOutcome.modifiedFiles).toEqual(
+      expect.arrayContaining(["user.md", "MEMORY.md"]),
+    );
+    expect(dreamOutcome.removedInboxNotes).toHaveLength(1);
+    expect(dreamOutcome.consumedFrictionCount).toBeGreaterThanOrEqual(1);
+    expect((await kernel.memoryStore.inspectIndex()).inbox).toEqual([]);
+    expect(kernel.stateStore.listUnconsumedFrictionEvents()).toEqual([]);
+
+    const ledgerRaw = await readFile(
+      path.join(kernel.memoryStore.memoryRoot, ".dream", "ledger.jsonl"),
+      "utf8",
+    );
+    expect(JSON.parse(ledgerRaw.trim())).toMatchObject({
+      dreamId: dreamOutcome.dreamId,
+      snapshotId: dreamOutcome.snapshotId,
+    });
+  });
+
+  it("injects <trigger_batch> and <board_delta> mid-turn at STEP_BOUNDARY and harvests board/archive/*.md during Dream", async () => {
+    const clock = () => new Date("2026-11-27T12:00:00.000Z");
+    const { config } = await makeWorkspace();
+    let releaseBotStep1!: () => void;
+    const botStep1Gate = new Promise<void>((r) => {
+      releaseBotStep1 = r;
+    });
+    let botStep1Started!: () => void;
+    const botStep1Ready = new Promise<void>((r) => {
+      botStep1Started = r;
+    });
+    const botContinuationUserTexts: string[] = [];
+    const dreamInputs: string[] = [];
+    let reqIdx = 0;
+
+    const kernel = new DaemonKernel(config, {
+      now: clock,
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_mid_${++reqIdx}`;
+                const instructions = String(req.instructions ?? "");
+                const inputJson = JSON.stringify(req.input);
+                const userTexts = extractUserTexts(req.input);
+
+                // Dream run inspecting archived board section via `read_board_archive`
+                if (instructions.includes("Cascading State Adjudication")) {
+                  dreamInputs.push(userTexts);
+                  if (!inputJson.includes("function_call_output")) {
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: "d_arch",
+                        name: "read_board_archive",
+                        args: { month: "2026-11" },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  expect(inputJson).toContain("阶段一已完成归档");
+                  const events = openAITextEvents(id, "Archived board reviewed.");
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Resident Bot multi-step turn: pauses during Round 1 tool step so mid-turn steers arrive!
+                if (!inputJson.includes("function_call_output")) {
+                  const events = openAIFunctionCallEvents(id, [
+                    {
+                      callId: "b_idx",
+                      name: "memory",
+                      args: { action: "index" },
+                    },
+                  ]);
+                  return (async function* () {
+                    yield events[0]!;
+                    botStep1Started();
+                    await botStep1Gate;
+                    for (const ev of events.slice(1)) yield ev;
+                  })();
+                }
+
+                botContinuationUserTexts.push(userTexts);
+                const events = openAITextEvents(
+                  id,
+                  "已在步间合并最新白板与后台通知。",
+                );
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+    await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+
+    const liveTurn = await kernel.botSupervisor.say("astra", "执行多步检视");
+    const draining = drainEvents(liveTurn.events);
+    await botStep1Ready;
+
+    // While Astra is mid-turn: (1) enqueue a `notify` worker signal, (2) patch BOARD.md!
+    kernel.triggerBatcher.enqueueBotSignal({
+      source: "worker",
+      kind: "worker_deliverable",
+      targetBotId: "astra",
+      deliveryPolicy: "notify",
+      ref: "job:mid-flight-1",
+      payload: {
+        jobId: "mid-flight-1",
+        formattedBlock:
+          '<worker_deliverable job="mid-flight-1" status="completed">中途送达结论</worker_deliverable>',
+      },
+    });
+    await kernel.boardStore.patch({
+      author: "user",
+      section: "阶段结论",
+      sectionContent: "- [user] 阶段一已完成归档",
+    });
+
+    releaseBotStep1();
+    await draining;
+
+    // Both `<trigger_batch>` and `<board_delta>` landed mid-turn at STEP_BOUNDARY, and `delivers_to` bound to `liveTurn.turnId`!
+    expect(botContinuationUserTexts).toHaveLength(1);
+    expect(botContinuationUserTexts[0]).toContain("<trigger_batch");
+    expect(botContinuationUserTexts[0]).toContain("中途送达结论");
+    expect(botContinuationUserTexts[0]).toContain("<board_delta");
+    expect(botContinuationUserTexts[0]).toContain("阶段一已完成归档");
+    expect(kernel.stateStore.getOneHopRelatedRefs("job:mid-flight-1")).toContain(
+      `turn:astra/${liveTurn.turnId}`,
+    );
+    expect(
+      kernel.stateStore.getEpoch(liveTurn.epochId)?.seenBoardRev,
+    ).toBe(kernel.stateStore.getCurrentBoardRevision());
+
+    // Archive the board section and verify Dream harvests `board/archive/2026-11.md` without creating any v3 `index.sqlite`!
+    await kernel.boardStore.archiveSection({
+      section: "阶段结论",
+      author: "astra",
+      now: clock(),
+    });
+    await kernel.dreamRunner.runDream({
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    expect(dreamInputs[0]).toContain("archive:2026-11");
+    expect(dreamInputs[0]).toContain("阶段结论");
+    expect(existsSync(path.join(config.dataDirectory, "index.sqlite"))).toBe(
+      false,
+    );
+  });
+});

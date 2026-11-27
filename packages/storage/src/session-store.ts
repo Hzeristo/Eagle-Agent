@@ -1,22 +1,17 @@
-import { mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   deriveSessionPreview,
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
-  latestCompletedTurnIdFromTurns,
   normalizeSessionTitle,
   resolveTurns,
-  stripRedundantResponseItems,
-  summarizeTurnUsage,
-  turnPathFromTurns,
   type HistoricalJournalRecord,
   type InflightTurnSnapshot,
   type JournalRecord,
   type JsonObject,
   type NativeItem,
   type RunConfigurationSnapshot,
-  type RunStatus,
   type SessionBinding,
   type SessionCreatedRecord,
   type SessionForkMetadata,
@@ -27,11 +22,8 @@ import {
   type SessionTitledRecord,
   type SessionTitleSource,
   type StoredSessionSnapshot,
-  type TerminalStatus,
   type TokenUsage,
   type TurnCheckpoint,
-  type TurnCommittedRecord,
-  type TurnDigestRecord,
   type TurnLineage,
   type TurnOutputCommit,
   type TurnRunStore,
@@ -45,9 +37,9 @@ import {
   isErrorCode,
   SAFE_ID,
   verifyDataDirectoryFormat,
-  writeJsonAtomically,
 } from "./fs-atomic.js";
 import { SessionIndexDb } from "./index-db.js";
+import { JournalTurnEngine } from "./journal-turn-engine.js";
 import {
   extractIndexedTurns,
   initialMetadata,
@@ -57,15 +49,12 @@ import {
   type IndexedTurnText,
   type SessionIndexEntry,
 } from "./metadata.js";
-import { isValidRunConfig, parseInflight, parseJournal } from "./parse-journal.js";
+import { parseInflight, parseJournal } from "./parse-journal.js";
 
-interface ActiveTurnEntry {
+interface ActiveSessionContext {
   archived: boolean;
-  baseMetadata: SessionMetadata;
-  dirty: boolean;
   journalMtimeMs: number;
   journalSize: number;
-  snapshot: InflightTurnSnapshot;
 }
 
 interface DiskSessionLocation {
@@ -94,10 +83,8 @@ export class SessionStore implements TurnRunStore {
   readonly indexPath: string;
   #formatReady: Promise<void> | undefined;
   #indexReconciled = false;
-  readonly #locks = new Map<string, Promise<void>>();
-  // Zero idle session RAM: only actively streaming in-process turns live here.
-  readonly #activeTurns = new Map<string, ActiveTurnEntry>();
   readonly #indexDb: SessionIndexDb;
+  readonly #engine: JournalTurnEngine<ActiveSessionContext>;
 
   constructor(rootDirectory: string) {
     this.rootDirectory = path.resolve(rootDirectory);
@@ -105,6 +92,117 @@ export class SessionStore implements TurnRunStore {
     this.archivedDirectory = path.join(this.rootDirectory, "archive");
     this.indexPath = path.join(this.rootDirectory, "index.sqlite");
     this.#indexDb = new SessionIndexDb(this.indexPath);
+
+    this.#engine = new JournalTurnEngine<ActiveSessionContext>({
+      loadUnlocked: async (sessionId) => {
+        const loaded = await this.#loadSessionUnlocked(sessionId);
+        return {
+          archived: loaded.archived,
+          context: {
+            archived: loaded.archived,
+            journalMtimeMs: loaded.location.journalMtimeMs,
+            journalSize: loaded.location.journalSize,
+          },
+          inflightPath: loaded.location.inflightPath,
+          journalPath: loaded.location.journalPath,
+          snapshot: loaded.snapshot,
+        };
+      },
+      resolvePathsFromContext: (sessionId, ctx) => ({
+        archived: ctx.archived,
+        inflightPath: this.inflightPath(sessionId, ctx.archived),
+        journalPath: this.journalPath(sessionId, ctx.archived),
+      }),
+      onTurnBegun: ({ id, context, inflight, metadata, records }) => {
+        const existingPreview = this.#db().getSession(id)?.preview;
+        const preview =
+          existingPreview ??
+          deriveSessionPreview(
+            resolveTurns(records, inflight),
+            metadata.binding.provider,
+            metadata.fork,
+          );
+        this.#syncIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: true,
+          journalMtimeMs: context.journalMtimeMs,
+          journalSize: context.journalSize,
+          preview,
+        });
+      },
+      onInflightFlushed: ({ context, metadata }) => {
+        this.#syncIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: true,
+          journalMtimeMs: context.journalMtimeMs,
+          journalSize: context.journalSize,
+          preserveExistingPreview: true,
+        });
+      },
+      onTurnSealed: ({
+        id,
+        context,
+        committed,
+        metadata,
+        journalMtimeMs,
+        journalSize,
+      }) => {
+        let preview = this.#db().getSession(id)?.preview;
+        const turnText = extractPlainTurnText(
+          committed,
+          metadata.binding.provider,
+        );
+        if (
+          preview === undefined &&
+          committed.lineage.fork?.kind !== "transport_fallback"
+        ) {
+          const cleanUser = turnText.userText.replace(/\s+/g, " ").trim();
+          if (cleanUser) preview = cleanUser.slice(0, 96);
+        }
+        this.#syncIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: false,
+          journalMtimeMs,
+          journalSize,
+          preview,
+          ...(turnText.userText || turnText.assistantText
+            ? {
+                newTurn: {
+                  sessionId: id,
+                  turnId: committed.turnId,
+                  userText: turnText.userText,
+                  assistantText: turnText.assistantText,
+                },
+              }
+            : {}),
+        });
+      },
+      onDigestAppended: ({
+        id,
+        active,
+        loaded,
+        journalMtimeMs,
+        journalSize,
+        turns,
+      }) => {
+        if (active) {
+          active.context.journalMtimeMs = journalMtimeMs;
+          active.context.journalSize = journalSize;
+        }
+        const fallbackPreview = deriveSessionPreview(
+          turns,
+          loaded.snapshot.metadata.binding.provider,
+          loaded.snapshot.metadata.fork,
+        );
+        this.#syncIndexEntry(loaded.snapshot.metadata, {
+          archived: loaded.archived,
+          hasInflight: loaded.snapshot.metadata.activeTurnId !== undefined,
+          journalMtimeMs,
+          journalSize,
+          preview: this.#db().getSession(id)?.preview ?? fallbackPreview,
+        });
+      },
+    });
   }
 
   close(): void {
@@ -131,8 +229,8 @@ export class SessionStore implements TurnRunStore {
       journalMtimeMs: number;
       journalSize: number;
       newTurn?: IndexedTurnText;
-      preview?: string | undefined;
       preserveExistingPreview?: boolean;
+      preview?: string | undefined;
     },
   ): void {
     const preview = options.preserveExistingPreview
@@ -241,7 +339,7 @@ export class SessionStore implements TurnRunStore {
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
+    return this.#engine.withLock(sessionId, async () => {
       const inspected = await this.#loadSessionUnlocked(sessionId);
       if (inspected.archived) return inspected.snapshot.metadata;
       if (inspected.snapshot.metadata.activeTurnId !== undefined) {
@@ -284,7 +382,7 @@ export class SessionStore implements TurnRunStore {
     if (!clean) {
       throw new SessionStateError("Session title must be 1 to 120 characters");
     }
-    return this.withLock(sessionId, async () => {
+    return this.#engine.withLock(sessionId, async () => {
       const current = await this.#getMetadataUnlocked(sessionId);
       if (options.onlyIfNotUserTitled && current.titleSource === "user") {
         return current;
@@ -303,15 +401,15 @@ export class SessionStore implements TurnRunStore {
         ...(options.usage === undefined ? {} : { usage: options.usage }),
       };
       const { mtimeMs, size } = await appendAndSync(location.journalPath, record);
-      const active = this.#activeTurns.get(sessionId);
+      const active = this.#engine.getActiveEntry(sessionId);
       if (active) {
         active.baseMetadata = {
           ...active.baseMetadata,
           title: clean,
           titleSource: source,
         };
-        active.journalMtimeMs = mtimeMs;
-        active.journalSize = size;
+        active.context.journalMtimeMs = mtimeMs;
+        active.context.journalSize = size;
       }
       const nextMeta: SessionMetadata = {
         ...current,
@@ -335,71 +433,7 @@ export class SessionStore implements TurnRunStore {
     digest: string,
     options: { now?: Date; usage?: TokenUsage } = {},
   ): Promise<boolean> {
-    const clean = digest.trim();
-    if (!clean || clean.length > 4000) {
-      throw new SessionStateError(
-        "Turn digest must be 1 to 4000 non-empty characters",
-      );
-    }
-    return this.withLock(sessionId, async () => {
-      const loaded = await this.#loadSessionUnlocked(sessionId);
-      if (loaded.archived) return false;
-
-      const turns = resolveTurns(
-        loaded.snapshot.records,
-        loaded.snapshot.inflight,
-      );
-      const target = turns.find((turn) => turn.turnId === turnId);
-      if (
-        !target ||
-        target.status !== "completed" ||
-        target.digest !== undefined
-      ) {
-        return false;
-      }
-
-      for (const turn of turns) {
-        const watermarkId = turn.configuration.foldedThroughTurnId;
-        if (typeof watermarkId === "string") {
-          const foldedPath = turnPathFromTurns(turns, watermarkId);
-          if (foldedPath.some((entry) => entry.turnId === turnId)) {
-            return false;
-          }
-        }
-      }
-
-      const record: TurnDigestRecord = {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.digest",
-        sessionId,
-        turnId,
-        at: (options.now ?? new Date()).toISOString(),
-        digest: clean,
-        ...(options.usage === undefined ? {} : { usage: options.usage }),
-      };
-      const { mtimeMs, size } = await appendAndSync(
-        loaded.location.journalPath,
-        record,
-      );
-      const active = this.#activeTurns.get(sessionId);
-      if (active) {
-        active.journalMtimeMs = mtimeMs;
-        active.journalSize = size;
-      }
-      const fallbackPreview = deriveSessionPreview(
-        turns,
-        loaded.snapshot.metadata.binding.provider,
-        loaded.snapshot.metadata.fork,
-      );
-      this.#syncIndexEntry(loaded.snapshot.metadata, {
-        archived: loaded.archived,
-        hasInflight: loaded.snapshot.metadata.activeTurnId !== undefined,
-        journalMtimeMs: mtimeMs,
-        journalSize: size,
-        preview: this.#db().getSession(sessionId)?.preview ?? fallbackPreview,
-      });
-      return true;
-    });
+    return this.#engine.setTurnDigest(sessionId, turnId, digest, options);
   }
 
   async beginTurn(
@@ -410,88 +444,14 @@ export class SessionStore implements TurnRunStore {
     lineage?: TurnLineage,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const loaded = await this.#loadSessionUnlocked(sessionId);
-      const { snapshot, location } = loaded;
-      if (snapshot.metadata.activeTurnId !== undefined) {
-        throw new SessionStateError(
-          `Session ${sessionId} already has active turn ${snapshot.metadata.activeTurnId}`,
-        );
-      }
-      const turns = resolveTurns(snapshot.records);
-      const knownTurnIds = new Set(turns.map((turn) => turn.turnId));
-      if (
-        lineage !== undefined &&
-        lineage.parentTurnId !== null &&
-        !knownTurnIds.has(lineage.parentTurnId)
-      ) {
-        throw new SessionStateError(
-          `Turn ${turnId} references an unknown parent`,
-        );
-      }
-      if (
-        !isValidRunConfig(
-          configuration,
-          snapshot.metadata.binding.provider,
-          knownTurnIds,
-        )
-      ) {
-        throw new SessionStateError(
-          "Invalid request configuration for session provider",
-        );
-      }
-
-      const resolvedLineage: TurnLineage =
-        lineage ?? {
-          parentTurnId: latestCompletedTurnIdFromTurns(turns),
-        };
-      const startedAt = now.toISOString();
-      const inflight: InflightTurnSnapshot = {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        sessionId,
-        turnId,
-        startedAt,
-        updatedAt: startedAt,
-        lineage: resolvedLineage,
-        configuration,
-        inputItems: items,
-        interactionIndex: 0,
-        status: "queued",
-        eventIndex: -1,
-        lastSequenceNumber: -1,
-        prefix: [],
-        reducedItems: [],
-        toolResults: [],
-      };
-
-      await writeJsonAtomically(location.inflightPath, inflight);
-      this.#activeTurns.set(sessionId, {
-        archived: location.archived,
-        baseMetadata: snapshot.metadata,
-        dirty: false,
-        journalMtimeMs: location.journalMtimeMs,
-        journalSize: location.journalSize,
-        snapshot: inflight,
-      });
-
-      const existingPreview = this.#db().getSession(sessionId)?.preview;
-      const preview =
-        existingPreview ??
-        deriveSessionPreview(
-          resolveTurns(snapshot.records, inflight),
-          snapshot.metadata.binding.provider,
-          snapshot.metadata.fork,
-        );
-      const metadata = overlayInflightMetadata(snapshot.metadata, inflight);
-      this.#syncIndexEntry(metadata, {
-        archived: location.archived,
-        hasInflight: true,
-        journalMtimeMs: location.journalMtimeMs,
-        journalSize: location.journalSize,
-        preview,
-      });
-      return metadata;
-    });
+    return this.#engine.beginTurn(
+      sessionId,
+      turnId,
+      items,
+      configuration,
+      lineage,
+      now,
+    );
   }
 
   async checkpointTurn(
@@ -500,112 +460,14 @@ export class SessionStore implements TurnRunStore {
     checkpoint: TurnCheckpoint,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#requireActiveTurn(sessionId, turnId);
-      const current = entry.snapshot;
-      if (
-        checkpoint.interactionIndex !== undefined &&
-        checkpoint.interactionIndex !== current.interactionIndex
-      ) {
-        throw new SessionStateError("Provider event lost interaction ownership");
-      }
-
-      const nextResponseId = checkpoint.responseId ?? current.responseId;
-      const acquiredResponseId =
-        current.responseId === undefined && nextResponseId !== undefined;
-      const nextSequence =
-        checkpoint.sequenceNumber === undefined
-          ? current.lastSequenceNumber
-          : Math.max(current.lastSequenceNumber, checkpoint.sequenceNumber);
-      const nextProviderEventId =
-        checkpoint.providerEventId ?? current.providerEventId;
-
-      let nextInteractionUsages = current.interactionUsages;
-      if (checkpoint.usage !== undefined) {
-        const slots = [...(current.interactionUsages ?? [])];
-        while (slots.length < current.interactionIndex) {
-          slots.push(null);
-        }
-        slots[current.interactionIndex] = checkpoint.usage;
-        nextInteractionUsages = slots;
-      }
-
-      const updated: InflightTurnSnapshot = {
-        ...current,
-        status:
-          checkpoint.status === "idle" ? current.status : checkpoint.status,
-        eventIndex: current.eventIndex + 1,
-        lastSequenceNumber: nextSequence,
-        ...(nextResponseId === undefined ? {} : { responseId: nextResponseId }),
-        ...(nextProviderEventId === undefined
-          ? {}
-          : { providerEventId: nextProviderEventId }),
-        ...(nextInteractionUsages === undefined
-          ? {}
-          : { interactionUsages: nextInteractionUsages }),
-        ...(checkpoint.reducedItems === undefined
-          ? {}
-          : { reducedItems: checkpoint.reducedItems }),
-        ...(checkpoint.providerState === undefined
-          ? {}
-          : { providerState: checkpoint.providerState }),
-        ...(checkpoint.diagnostic === undefined
-          ? {}
-          : { diagnostic: checkpoint.diagnostic }),
-        updatedAt: now.toISOString(),
-      };
-
-      entry.snapshot = updated;
-      const metadata = overlayInflightMetadata(entry.baseMetadata, updated);
-
-      if (acquiredResponseId || checkpoint.flush === true) {
-        await writeJsonAtomically(
-          this.inflightPath(sessionId, entry.archived),
-          updated,
-        );
-        entry.dirty = false;
-        this.#syncIndexEntry(metadata, {
-          archived: entry.archived,
-          hasInflight: true,
-          journalMtimeMs: entry.journalMtimeMs,
-          journalSize: entry.journalSize,
-          preserveExistingPreview: true,
-        });
-      } else {
-        entry.dirty = true;
-      }
-
-      return metadata;
-    });
+    return this.#engine.checkpointTurn(sessionId, turnId, checkpoint, now);
   }
 
   async flushTurn(
     sessionId: string,
     turnId: string,
   ): Promise<SessionMetadata | undefined> {
-    return this.withLock(sessionId, async () => {
-      const entry = this.#activeTurns.get(sessionId);
-      if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      const metadata = overlayInflightMetadata(
-        entry.baseMetadata,
-        entry.snapshot,
-      );
-      if (entry.dirty) {
-        await writeJsonAtomically(
-          this.inflightPath(sessionId, entry.archived),
-          entry.snapshot,
-        );
-        entry.dirty = false;
-        this.#syncIndexEntry(metadata, {
-          archived: entry.archived,
-          hasInflight: true,
-          journalMtimeMs: entry.journalMtimeMs,
-          journalSize: entry.journalSize,
-          preserveExistingPreview: true,
-        });
-      }
-      return metadata;
-    });
+    return this.#engine.flushTurn(sessionId, turnId);
   }
 
   async beginInteraction(
@@ -615,49 +477,13 @@ export class SessionStore implements TurnRunStore {
     prefix: NativeItem[],
     configuration: RunConfigurationSnapshot,
   ): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#requireActiveTurn(sessionId, turnId);
-      const current = entry.snapshot;
-      if (interactionIndex !== current.interactionIndex + 1) {
-        throw new SessionStateError(
-          "Interaction continuation lost turn ownership",
-        );
-      }
-      const {
-        responseId: _oldResponseId,
-        providerEventId: _oldProviderEventId,
-        providerState: _oldProviderState,
-        diagnostic: _oldDiagnostic,
-        ...stable
-      } = current;
-      const updated: InflightTurnSnapshot = {
-        ...stable,
-        interactionIndex,
-        configuration,
-        prefix,
-        reducedItems: [],
-        toolResults: [],
-        lastSequenceNumber: -1,
-        eventIndex: current.eventIndex + 1,
-        status: "queued",
-        updatedAt: new Date().toISOString(),
-      };
-      entry.snapshot = updated;
-      entry.dirty = false;
-      await writeJsonAtomically(
-        this.inflightPath(sessionId, entry.archived),
-        updated,
-      );
-      const metadata = overlayInflightMetadata(entry.baseMetadata, updated);
-      this.#syncIndexEntry(metadata, {
-        archived: entry.archived,
-        hasInflight: true,
-        journalMtimeMs: entry.journalMtimeMs,
-        journalSize: entry.journalSize,
-        preserveExistingPreview: true,
-      });
-      return metadata;
-    });
+    return this.#engine.beginInteraction(
+      sessionId,
+      turnId,
+      interactionIndex,
+      prefix,
+      configuration,
+    );
   }
 
   async recordToolResult(
@@ -667,29 +493,13 @@ export class SessionStore implements TurnRunStore {
     callId: string,
     item: NativeItem,
   ): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#requireActiveTurn(sessionId, turnId);
-      const current = entry.snapshot;
-      if (current.interactionIndex !== interactionIndex) {
-        throw new SessionStateError("Tool result lost turn ownership");
-      }
-      if (current.toolResults.some((existing) => existing.callId === callId)) {
-        return overlayInflightMetadata(entry.baseMetadata, current);
-      }
-      const updated: InflightTurnSnapshot = {
-        ...current,
-        eventIndex: current.eventIndex + 1,
-        toolResults: [...current.toolResults, { callId, item }],
-        updatedAt: new Date().toISOString(),
-      };
-      entry.snapshot = updated;
-      entry.dirty = false;
-      await writeJsonAtomically(
-        this.inflightPath(sessionId, entry.archived),
-        updated,
-      );
-      return overlayInflightMetadata(entry.baseMetadata, updated);
-    });
+    return this.#engine.recordToolResult(
+      sessionId,
+      turnId,
+      interactionIndex,
+      callId,
+      item,
+    );
   }
 
   async recordTurnOutput(
@@ -697,73 +507,13 @@ export class SessionStore implements TurnRunStore {
     turnId: string,
     output: TurnOutputCommit,
   ): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#requireActiveTurn(sessionId, turnId);
-      const current = entry.snapshot;
-      if (
-        output.interactionIndex !== undefined &&
-        output.interactionIndex !== current.interactionIndex
-      ) {
-        throw new SessionStateError("Output commit lost interaction ownership");
-      }
-      const responseId = output.responseId ?? current.responseId;
-      const slimResponse = stripRedundantResponseItems(output.response);
-      return this.#sealTurn(
-        sessionId,
-        entry,
-        {
-          schemaVersion: JOURNAL_SCHEMA_VERSION,
-          kind: "turn.committed",
-          sessionId,
-          turnId,
-          startedAt: current.startedAt,
-          at: (output.now ?? new Date()).toISOString(),
-          lineage: current.lineage,
-          configuration: current.configuration,
-          inputItems: current.inputItems,
-          status: output.status,
-          outputItems: output.items,
-          ...(responseId === undefined ? {} : { responseId }),
-          ...(slimResponse === undefined ? {} : { response: slimResponse }),
-          ...(current.diagnostic === undefined
-            ? {}
-            : { error: current.diagnostic }),
-        },
-        output.usage,
-      );
-    });
+    return this.#engine.recordTurnOutput(sessionId, turnId, output);
   }
 
   async stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#findActiveTurn(sessionId);
-      if (!entry || entry.snapshot.turnId !== turnId) {
-        return this.#getMetadataUnlocked(sessionId);
-      }
-      const current = entry.snapshot;
-      const partialItems = [
-        ...current.prefix,
-        ...current.reducedItems,
-        ...current.toolResults.map((tool) => tool.item),
-      ];
-      return this.#sealTurn(sessionId, entry, {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.committed",
-        sessionId,
-        turnId,
-        startedAt: current.startedAt,
-        at: new Date().toISOString(),
-        lineage: current.lineage,
-        configuration: current.configuration,
-        inputItems: current.inputItems,
-        status: "cancelled",
-        outputItems: partialItems,
-        response: { localStop: true },
-        ...(current.responseId === undefined
-          ? {}
-          : { responseId: current.responseId }),
-      });
-    });
+    return this.#engine.stopTurn(sessionId, turnId, () =>
+      this.#getMetadataUnlocked(sessionId),
+    );
   }
 
   async abortTurnIfActive(
@@ -772,31 +522,7 @@ export class SessionStore implements TurnRunStore {
     error: JsonObject,
     now = new Date(),
   ): Promise<SessionMetadata | undefined> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#findActiveTurn(sessionId);
-      if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      const current = entry.snapshot;
-      if (current.responseId !== undefined) {
-        throw new SessionStateError(
-          `Cannot abort ${turnId} after response ${current.responseId} was created`,
-        );
-      }
-      return this.#sealTurn(sessionId, entry, {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.committed",
-        sessionId,
-        turnId,
-        startedAt: current.startedAt,
-        at: now.toISOString(),
-        lineage: current.lineage,
-        configuration: current.configuration,
-        inputItems: current.inputItems,
-        status: "failed",
-        outputItems: [],
-        error,
-        aborted: true,
-      });
-    });
+    return this.#engine.abortTurnIfActive(sessionId, turnId, error, now);
   }
 
   async failTurnIfActive(
@@ -805,48 +531,24 @@ export class SessionStore implements TurnRunStore {
     error: JsonObject,
     now = new Date(),
   ): Promise<SessionMetadata | undefined> {
-    return this.withLock(sessionId, async () => {
-      const entry = await this.#findActiveTurn(sessionId);
-      if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      const current = entry.snapshot;
-      const partialItems = [
-        ...current.prefix,
-        ...current.reducedItems,
-        ...current.toolResults.map((tool) => tool.item),
-      ];
-      return this.#sealTurn(sessionId, entry, {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.committed",
-        sessionId,
-        turnId,
-        startedAt: current.startedAt,
-        at: now.toISOString(),
-        lineage: current.lineage,
-        configuration: current.configuration,
-        inputItems: current.inputItems,
-        status: "failed",
-        outputItems: partialItems,
-        error,
-        ...(current.responseId === undefined
-          ? {}
-          : { responseId: current.responseId }),
-      });
-    });
+    return this.#engine.failTurnIfActive(sessionId, turnId, error, now);
   }
 
   async getMetadata(sessionId: string): Promise<SessionMetadata> {
-    return this.withLock(sessionId, () => this.#getMetadataUnlocked(sessionId));
+    return this.#engine.withLock(sessionId, () =>
+      this.#getMetadataUnlocked(sessionId),
+    );
   }
 
   async readJournal(sessionId: string): Promise<JournalRecord[]> {
-    return this.withLock(sessionId, async () => {
+    return this.#engine.withLock(sessionId, async () => {
       const loaded = await this.#loadSessionUnlocked(sessionId);
       return loaded.snapshot.records;
     });
   }
 
   async inspectSession(sessionId: string): Promise<StoredSessionSnapshot> {
-    return this.withLock(sessionId, async () => {
+    return this.#engine.withLock(sessionId, async () => {
       const loaded = await this.#loadSessionUnlocked(sessionId);
       return loaded.snapshot;
     });
@@ -870,7 +572,7 @@ export class SessionStore implements TurnRunStore {
     const entries = this.#db().queryEntries(normalizedFilter);
     return entries
       .map((entry) => {
-        const active = this.#activeTurns.get(entry.metadata.sessionId);
+        const active = this.#engine.getActiveEntry(entry.metadata.sessionId);
         if (!active) return toSessionSummary(entry);
         return toSessionSummary({
           ...entry,
@@ -978,118 +680,9 @@ export class SessionStore implements TurnRunStore {
     );
   }
 
-  async #sealTurn(
-    sessionId: string,
-    entry: ActiveTurnEntry,
-    committed: TurnCommittedRecord,
-    finalSlotUsage?: TokenUsage,
-  ): Promise<SessionMetadata> {
-    const journalPath = this.journalPath(sessionId, entry.archived);
-    const inflightPath = this.inflightPath(sessionId, entry.archived);
-
-    let slots = entry.snapshot.interactionUsages;
-    if (finalSlotUsage !== undefined) {
-      const nextSlots = [...(slots ?? [])];
-      while (nextSlots.length < entry.snapshot.interactionIndex) {
-        nextSlots.push(null);
-      }
-      nextSlots[entry.snapshot.interactionIndex] = finalSlotUsage;
-      slots = nextSlots;
-    }
-    const turnUsage =
-      committed.usage ?? (slots ? summarizeTurnUsage(slots) : undefined);
-    const finalRecord: TurnCommittedRecord =
-      turnUsage === undefined ? committed : { ...committed, usage: turnUsage };
-
-    const { mtimeMs, size } = await appendAndSync(journalPath, finalRecord);
-    await rm(inflightPath, { force: true });
-    this.#activeTurns.delete(sessionId);
-
-    const {
-      activeTurnId: _finishedTurnId,
-      interactionIndex: _finishedInteraction,
-      providerEventId: _finishedEventId,
-      responseId: _oldResponseId,
-      ...base
-    } = entry.baseMetadata;
-    const nextMeta: SessionMetadata = {
-      ...base,
-      ...(committed.responseId === undefined
-        ? {}
-        : { responseId: committed.responseId }),
-      lastEventIndex: entry.snapshot.eventIndex + 1,
-      lastSequenceNumber: entry.snapshot.lastSequenceNumber,
-      status: committed.status,
-      updatedAt:
-        committed.at.localeCompare(base.updatedAt) < 0
-          ? base.updatedAt
-          : committed.at,
-    };
-
-    let preview = this.#db().getSession(sessionId)?.preview;
-    const turnText = extractPlainTurnText(committed, nextMeta.binding.provider);
-    if (
-      preview === undefined &&
-      committed.lineage.fork?.kind !== "transport_fallback"
-    ) {
-      const cleanUser = turnText.userText.replace(/\s+/g, " ").trim();
-      if (cleanUser) preview = cleanUser.slice(0, 96);
-    }
-
-    this.#syncIndexEntry(nextMeta, {
-      archived: entry.archived,
-      hasInflight: false,
-      journalMtimeMs: mtimeMs,
-      journalSize: size,
-      preview,
-      ...(turnText.userText || turnText.assistantText
-        ? {
-            newTurn: {
-              sessionId,
-              turnId: committed.turnId,
-              userText: turnText.userText,
-              assistantText: turnText.assistantText,
-            },
-          }
-        : {}),
-    });
-    return nextMeta;
-  }
-
-  async #requireActiveTurn(
-    sessionId: string,
-    turnId: string,
-  ): Promise<ActiveTurnEntry> {
-    const entry = await this.#findActiveTurn(sessionId);
-    if (!entry || entry.snapshot.turnId !== turnId) {
-      throw new SessionStateError(
-        `Turn ${turnId} is not active for session ${sessionId}`,
-        "turn_ownership_lost",
-      );
-    }
-    return entry;
-  }
-
-  async #findActiveTurn(sessionId: string): Promise<ActiveTurnEntry | undefined> {
-    const inMemory = this.#activeTurns.get(sessionId);
-    if (inMemory) return inMemory;
-    const loaded = await this.#loadSessionUnlocked(sessionId);
-    if (!loaded.snapshot.inflight) return undefined;
-    const entry: ActiveTurnEntry = {
-      archived: loaded.archived,
-      baseMetadata: rebuildSealedMetadata(sessionId, loaded.snapshot.records),
-      dirty: false,
-      journalMtimeMs: loaded.location.journalMtimeMs,
-      journalSize: loaded.location.journalSize,
-      snapshot: loaded.snapshot.inflight,
-    };
-    this.#activeTurns.set(sessionId, entry);
-    return entry;
-  }
-
   async #getMetadataUnlocked(sessionId: string): Promise<SessionMetadata> {
     await this.#verifyReadableFormat();
-    const active = this.#activeTurns.get(sessionId);
+    const active = this.#engine.getActiveEntry(sessionId);
     if (active) {
       return overlayInflightMetadata(active.baseMetadata, active.snapshot);
     }
@@ -1144,7 +737,7 @@ export class SessionStore implements TurnRunStore {
     const records = parseJournal(text, target.sessionId);
     const baseMetadata = rebuildSealedMetadata(target.sessionId, records);
 
-    const inMemory = this.#activeTurns.get(target.sessionId);
+    const inMemory = this.#engine.getActiveEntry(target.sessionId);
     let inflight: InflightTurnSnapshot | undefined;
     if (inMemory) {
       inMemory.baseMetadata = baseMetadata;
@@ -1311,8 +904,6 @@ export class SessionStore implements TurnRunStore {
       if (this.#indexDb.isOpen) {
         this.#db().rebuildAll([]);
       }
-      // Do not lock #indexReconciled = true before any directory exists so we never
-      // eagerly create an empty index.sqlite on an untouched empty directory.
       return false;
     }
 
@@ -1347,28 +938,5 @@ export class SessionStore implements TurnRunStore {
     }
     this.#indexReconciled = true;
     return true;
-  }
-
-  private async withLock<T>(
-    sessionId: string,
-    work: () => Promise<T>,
-  ): Promise<T> {
-    assertSafeId(sessionId);
-    const previous = this.#locks.get(sessionId) ?? Promise.resolve();
-    let release!: () => void;
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const chain = previous.then(() => current);
-    this.#locks.set(sessionId, chain);
-    await previous;
-    try {
-      return await work();
-    } finally {
-      release();
-      if (this.#locks.get(sessionId) === chain) {
-        this.#locks.delete(sessionId);
-      }
-    }
   }
 }

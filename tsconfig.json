@@ -29,6 +29,9 @@
     },
     {
       "path": "./packages/backends"
+    },
+    {
+      "path": "./packages/daemon-core"
     }
   ]
 }

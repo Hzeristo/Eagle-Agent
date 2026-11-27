@@ -29,6 +29,8 @@ export {
   type WebToolSelection,
 } from "./commands.js";
 export { downloadPage, publicAddress } from "./network.js";
+export { SnapshotStore } from "./snapshot-store.js";
+export type { CachedDocument } from "./model.js";
 
 export interface WebToolsSettings extends WebToolSelection {
   readonly directory: string;
