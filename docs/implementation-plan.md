@@ -1,6 +1,6 @@
 # Schema v4.1 五阶段垂直切片实施计划与进度台账
 
-> **关联架构基线**：`docs/daemon-architecture-design.md`（内核与双引擎 Runtime 规格）、`docs/agent-memory-design.md`（单层扁平记忆与 `BOARD.md` 规格）、`docs/agent-memory-reference.md`（2026 实证消融约束）、`docs/technical-route.md`（架构演进路由）。  
+> **关联架构基线**：`docs/architecture-diagrams.md`（包分层 DAG / 状态机 / 并发落盘时序与数据流图）、`docs/daemon-architecture-design.md`（内核与双引擎 Runtime 规格）、`docs/agent-memory-design.md`（单层扁平记忆与 `BOARD.md` 规格）、`docs/agent-memory-reference.md`（2026 实证消融约束）、`docs/technical-route.md`（架构演进路由）。  
 > **维护约定**：每个垂直切片（Slice）在正式提交封板前，必须同时满足：① `pnpm build && pnpm typecheck && pnpm test` 全绿；② 本切片名下的**实现期技术债（Implementation Tech Debt）清零**；③ 属于后续切片的过渡接缝显式登记至跨切片回收表，严禁混淆“写脏了的本轮实现”与“按阶段演进的架构接缝”。
 
 ---
@@ -72,6 +72,28 @@
 | **B3** | `PROTOCOL_TOOL_SPECS` 与 `apps/web/src/process-format.ts` 已预置 `memory` / `board` / `worker` / `recall` 机械摘要规格，但尚无对应 `ToolPack` 实例挂载 | Slice 1 仅负责打通 `ToolPack` 组合、能力白名单与冷折叠存根协议；越界塞入空壳工具会欺骗模型产生无效调用 | **Slice 2** 挂载 `memory` 与 `board` `ToolPack`；**Slice 3** 挂载 `worker` 与 `recall` `ToolPack` |
 | **B4** | Gear 1 `coalesce` 与 Gear 3 `preempt_step` 仅完成运行时流控制，尚未写入 `friction_events` 表 | Layer 2 Runtime 严禁耦合 SQLite 业务表；摩擦信号属于内核级观测职责 | **Slice 3**：`BotSupervisor` 在调度 `TurnExecution.interrupt` 并收到 `coalesced` / `preempted_step` 结果时自动写入 `state.sqlite` 的 `friction_events` 表 |
 | **B5** | 种子阅读标尺 `prompts/topics/reading-craft.md` 暂存仓库 `prompts/topics/`，尚未物化至 `<MAS_CHAT_DATA_DIR>/memory/topics/` | 运行期数据目录的 `memory/` 沙箱结构、扉页校验器与原子写入锁属于 `@mas-chat/memory` 职责 | **Slice 2**：`@mas-chat/memory` 初始化沙箱时消费 `SEED_READING_CRAFT_TOPIC_PATH`，按幂等种子策略物化至 `memory/topics/reading-craft.md` |
+
+---
+
+### 2.4 跨切片协议字段与端口活性矩阵（Field Liveness & Wiring Matrix）
+
+为防止分阶段开发中出现“写了没人读的死字段”或“预留了但下游切片忘接的僵尸槽位”，所有跨包协议字段与扩展端口在此集中登记。目标切片封板时，对应 `🟡 Reserved` 条目必须实测翻转为 `🟢 Live`（长期非代码工具扩展槽除外）：
+
+| 协议字段 / 端口槽位 | 定义位置 | 生产写入方（Producer） | 消费读取方（Consumer） | 当前状态与合龙切片 |
+| --- | --- | --- | --- | --- |
+| `TurnExecution.{inspectState, steer, interrupt, turnId}` | `protocol/src/turn-execution.ts` | `OpenAIBackend` / `GeminiBackend` | `SessionService`（v3）；Slice 3 起由 `BotSupervisor` / `WorkerPoolScheduler` 消费 | 🟢 **Live** |
+| `InterruptOutcome.turnId` (`kind: "coalesced"`) | `protocol/src/turn-state-machine.ts` | 双引擎 `#driveStart` 预分配器 | 单测与上层会话控制器；Slice 3 起写入 `friction_events` | 🟢 **Live** |
+| `SteerTurnPart` & `<steer_update>` | `protocol/src/{anatomy,folding}.ts` | 双引擎 `STEP_BOUNDARY` 注入器 | `analyzeTurn`、`180k` 冷折叠保真器与 Web 过程卡片 | 🟢 **Live** |
+| `LocalToolDefinition.{capability, mutability}` | `protocol/src/tool-host.ts` | `createWebToolPack` 及后续 `ToolPack` | `composeLocalToolHost`（白名单过滤）与 `partitionToolCallsByMutability`（`Promise.all` 并行批次） | 🟢 **Live** |
+| `LocalToolHost.specs` & `customSpecs` | `protocol/src/{tool-host,tool-specs}.ts` | 各 `ToolPack.specs` | `formatToolMechanicalStub` / `buildMechanicalToolStubsFromParts` | 🟢 **Live** |
+| `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` 沙箱种子初始化器 | 🟡 **Reserved → Slice 2** |
+| `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `createBackendRegistry.createToolHostForRole` | 🟡 **Reserved → Slice 2** |
+| `EntityRef` 命名空间：`mem:` / `board` | `protocol/src/entities.ts` | `memory` / `board` `ToolPack` | `recall` 链式展开器与 `entity_edges` 索引 | 🟡 **Reserved → Slice 2 & 3** |
+| `BackendStartOptions.{toolHost, toolContext, maxToolRounds}` | `protocol/src/index.ts` | 单测已覆盖；生产由 `BotSupervisor (6)` / `WorkerPoolScheduler (24)` 注入 | `OpenAIBackend` / `GeminiBackend` | 🟡 **Reserved → Slice 3**（双引擎消费端已 Live） |
+| `ToolInvocationContext.{actor, actorId, allowedCapabilities, allowedRefs}` | `protocol/src/tool-host.ts` | `WorkerPoolScheduler` 注入 `JobBrief` 的 `refs ∪ rubricRefs` 闭包 | `composeLocalToolHost`（已 Live）与 `recall` `ToolPack` 越权守卫 | 🟡 **Reserved → Slice 3** |
+| `formatInlineAndSpill` & `ToolActivityDescriptor.spilledChars` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `recall` `ToolPack` | 常驻 Bot 上下文注入与 `apps/web` 内嵌折叠卡片 | 🟡 **Reserved → Slice 3 & 5** |
+| `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` & `EntityRef`: `turn:` / `job:` / `doc:` / `snap:` | `protocol/src/{tool-host,entities}.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（链式召回） | 🟡 **Reserved → Slice 3** |
+| 远期非代码工具槽：`local_vault_ro` / `academic_api` / `sandbox_artifact` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `artifact:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 5 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 5 按需启用）** |
 
 ---
 

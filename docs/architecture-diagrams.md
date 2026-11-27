@@ -1,0 +1,251 @@
+# 架构边界、状态生命周期与数据流全景图
+
+> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **4 张结构与并发时序图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、Schema v4.1 多 Bot 内核数据流图）。  
+> - **严禁在此维护手绘 UML 接口/方法签名图**（以 `packages/protocol/src/*.ts` 编译器类型为唯一权威）；  
+> - **跨切片字段是否空转**不在图中连线，统一由 `docs/implementation-plan.md` §2.4「跨切片协议字段与端口活性矩阵」跟踪；  
+> - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 强制锁死。
+
+---
+
+## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
+
+实线节点为当前已落地包，虚线节点为 Slice 2–4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+
+```mermaid
+flowchart TB
+  subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态）"]
+    PROTO["@mas-chat/protocol (Pure FSM / EntityRef / ToolPack Port / Folding)"]
+    CFG["@mas-chat/config (Dual-Provider Env & Versioned Prompt Loader)"]
+    CFG --> PROTO
+  end
+
+  subgraph L1["Layer 1 — 沙箱工具包与持久化存储（零厂商 SDK）"]
+    WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web & baka_tsuki ToolPack)"]
+    MEM["@mas-chat/memory [Slice 2] (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
+    STORE["@mas-chat/storage (turns.jsonl + inflight.json + node:sqlite Index)"]
+  end
+
+  subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
+    RTOA["@mas-chat/runtime-openai (Official openai SDK / Responses store:false)"]
+    RTGM["@mas-chat/runtime-gemini (Official @google/genai SDK / Interactions store:true)"]
+  end
+
+  subgraph L3["Layer 3 — 后端注册与按角色能力装配（不自建 SDK 客户端）"]
+    BACKENDS["@mas-chat/backends (BackendRegistry + createToolHostForRole)"]
+  end
+
+  subgraph L4["Layer 4 — 应用编排与常驻微内核（零厂商 SDK）"]
+    APP["@mas-chat/application (v3 Single-Session Bridge — retires in Slice 3)"]
+    CORE["@mas-chat/daemon-core [Slice 3] (BotSupervisor / WorkerPool / recall / DreamRunner)"]
+  end
+
+  subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
+    DAEMON["apps/daemon [Slice 4] (127.0.0.1 Single-Writer HTTP + Multiplexed SSE)"]
+    WEB["@mas-chat/web (Desktop 3-Pane Workbench)"]
+    CLI["@mas-chat/cli (Lock-Free Thin CLI Client)"]
+  end
+
+  WEBTOOLS --> PROTO
+  MEM -.-> PROTO
+  STORE --> PROTO
+
+  RTOA --> PROTO
+  RTGM --> PROTO
+
+  BACKENDS --> CFG
+  BACKENDS --> PROTO
+  BACKENDS --> WEBTOOLS
+  BACKENDS -.-> MEM
+  BACKENDS --> RTOA
+  BACKENDS --> RTGM
+
+  APP --> PROTO
+  CORE -.-> PROTO
+  CORE -.-> CFG
+  CORE -.-> MEM
+  CORE -.-> STORE
+  CORE -.-> BACKENDS
+
+  CLI --> APP
+  CLI --> BACKENDS
+  CLI --> CFG
+  CLI --> STORE
+  WEB --> APP
+  WEB --> BACKENDS
+  WEB --> CFG
+  WEB --> STORE
+
+  DAEMON -.-> CORE
+  WEB -.->|"Slice 4-5 HTTP/SSE"| DAEMON
+  CLI -.->|"Slice 4 HTTP/SSE"| DAEMON
+
+  style MEM stroke-dasharray: 5 5
+  style CORE stroke-dasharray: 5 5
+  style DAEMON stroke-dasharray: 5 5
+```
+
+**硬性架构红线**：
+1. `@mas-chat/protocol` 运行时 `dependencies` 必须为空，严禁模块级可变单例或硬编码具名业务工具。
+2. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时存储统一走窄接口 `OpenAIRunStore` / `GeminiRunStore`）。
+3. 除 Layer 2 两个运行时包外，全仓任何其他包的生产 `dependencies` 均严禁出现 `openai` 或 `@google/genai`。
+
+---
+
+## 2. 单轮 8 状态 `TurnStateMachine` 与四档交互控制（Gear 1–4 + RAII 收口）
+
+双原生运行时共享同一套纯状态机与 `TurnExecutionController`。无论正常完结、网络/鉴权抛错还是消费者 `return()` 提前脱钩，最外层 `try / catch / finally` 均强制收束至 `TERMINAL` 并清退全部未决 `interrupt()` Promise Waiter。
+
+```mermaid
+stateDiagram-v2
+  [*] --> PREPARING: backend.start()
+
+  PREPARING --> STEP_QUEUED_OR_THINKING: turnStarted(turnId, idx=0)
+  [*] --> STEP_QUEUED_OR_THINKING: backend.attach(visibleChars==0)
+  [*] --> STEP_STREAMING_TEXT: backend.attach(visibleChars>0)
+
+  STEP_QUEUED_OR_THINKING --> STEP_STREAMING_TEXT: visibleTextDelta(chars>0)
+  STEP_QUEUED_OR_THINKING --> EXECUTING_LOCAL_TOOLS: requiresAction / functionCalls
+  STEP_STREAMING_TEXT --> EXECUTING_LOCAL_TOOLS: requiresAction / functionCalls
+
+  STEP_QUEUED_OR_THINKING --> CANCELLING_TURN: Gear 1 coalesce (idx==0 & visibleChars==0)
+  CANCELLING_TURN --> STEP_QUEUED_OR_THINKING: coalesceRestarted(replacementTurnId, idx=0)
+
+  STEP_STREAMING_TEXT --> PREEMPTING_STEP: Gear 3 preempt_step (aborts stepController only)
+  STEP_QUEUED_OR_THINKING --> PREEMPTING_STEP: Gear 3 preempt_step (idx>0)
+  EXECUTING_LOCAL_TOOLS --> PREEMPTING_STEP: Gear 3 preempt_step (synthesizes code=preempted for unfinished call_id)
+
+  PREEMPTING_STEP --> STEP_BOUNDARY: cancel active step & seal 0..k-1 prefix
+  EXECUTING_LOCAL_TOOLS --> STEP_BOUNDARY: all batch toolResults persisted
+  STEP_STREAMING_TEXT --> STEP_BOUNDARY: step completed & pendingSteerCount > 0
+  STEP_QUEUED_OR_THINKING --> STEP_BOUNDARY: step completed & pendingSteerCount > 0
+
+  STEP_BOUNDARY --> STEP_QUEUED_OR_THINKING: drain <steer_update> -> beginInteraction(idx+1) -> rotateStepController
+
+  PREPARING --> CANCELLING_TURN: Gear 4 abort_turn
+  STEP_QUEUED_OR_THINKING --> CANCELLING_TURN: Gear 4 abort_turn
+  STEP_STREAMING_TEXT --> CANCELLING_TURN: Gear 4 abort_turn
+  EXECUTING_LOCAL_TOOLS --> CANCELLING_TURN: Gear 4 abort_turn
+  STEP_BOUNDARY --> CANCELLING_TURN: Gear 4 abort_turn
+  PREEMPTING_STEP --> CANCELLING_TURN: Gear 4 abort_turn
+
+  STEP_QUEUED_OR_THINKING --> TERMINAL: terminal step (pendingSteerCount==0)
+  STEP_STREAMING_TEXT --> TERMINAL: terminal step (pendingSteerCount==0)
+  EXECUTING_LOCAL_TOOLS --> TERMINAL: tool_round_limit / activeTurnId superseded
+  CANCELLING_TURN --> TERMINAL: remote cancel or localStop sealed
+  PREPARING --> TERMINAL: RAII finally settleRemainingWaiters on error/detach
+  TERMINAL --> [*]
+```
+
+> **Gear 2（步间顺滑注入 `steer`）说明**：在除 `CANCELLING_TURN` 与 `TERMINAL` 外的任意状态调用 `exec.steer(items)`，均无锁推入内存 `steerQueue` 而不打断当前步流或本地只读工具；待自然抵达 `STEP_BOUNDARY` 时统一包裹 `<steer_update>` 注入下一轮 `interactionIndex + 1`。
+
+---
+
+## 3. 单轮异步背压、只读并发批处理与落盘里程碑时序图
+
+展示内存中流式增量零 `fsync` 归约、5 个关键恢复里程碑落盘点（`inflight.json`）、只读工具 `Promise.all` 并发执行以及 `turns.jsonl` 单行封存的完整闭环：
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant Caller as Caller / Supervisor
+  participant Exec as TurnExecutionController & Channel
+  participant Store as RunStore (inflight.json / turns.jsonl)
+  participant SDK as Native Transport (OpenAI / Gemini)
+  participant Tools as LocalToolHost (ToolPacks)
+
+  Caller->>Exec: start(input) -> TurnExecution
+  Caller->>Exec: next() / for await
+  Exec->>Store: beginTurn (Milestone 1: create inflight.json)
+  Exec->>SDK: create(request, stepSignal)
+
+  SDK-->>Exec: created (responseId / taskId)
+  Exec->>Store: checkpointTurn (Milestone 2: persist responseId + cursor)
+  Exec-->>Caller: emit(lifecycle: in_progress) [demand backpressure]
+
+  loop Streaming Reasoning & Commentary / Text
+    SDK-->>Exec: SSE delta
+    Note over Exec: Reduce in RAM (zero per-delta disk fsync)
+    Exec-->>Caller: emit(reasoning / assistant_text)
+  end
+
+  alt Step Requests Local Tools
+    SDK-->>Exec: step terminal with function_calls
+    Exec->>Store: checkpointTurn(flush=true)
+    Note over Exec,Tools: partitionToolCallsByMutability()
+    par Contiguous mutability == "read_only" batch
+      Exec->>Tools: execute(call_1, stepSignal)
+      Exec->>Tools: execute(call_2, stepSignal)
+    and Serial state_mutating / append_only batch
+      Exec->>Tools: execute(call_3, stepSignal)
+    end
+    Tools-->>Exec: JsonObject results (or synthesized {code: "preempted"})
+    Exec->>Store: recordToolResult (Milestone 3: durable per call_id)
+    Exec-->>Caller: emit(local.tool.result)
+    Exec->>Store: beginInteraction(idx+1, prefix + <steer_update>) (Milestone 4)
+    Exec->>Exec: rotateStepController()
+    Exec->>SDK: continuation create(full local history, store:false / no prev_id)
+  end
+
+  alt Mid-Stream Caller Preempts / Coalesces / Aborts
+    Caller->>Exec: interrupt(coalesce | preempt_step | abort_turn)
+    Exec->>Exec: notifyInterrupt() wakes channel backpressure immediately
+    Exec->>SDK: abort stepController (+ server cancel if background)
+  end
+
+  SDK-->>Exec: final step completed
+  Exec->>Store: recordTurnOutput (Milestone 5: append 1 line to turns.jsonl & unlink inflight.json)
+  Exec-->>Caller: emit(terminal)
+  Note over Exec: Outer try/catch/finally -> settleRemainingWaiters() guarantees zero hung Promises
+```
+
+---
+
+## 4. Schema v4.1 常驻多 Bot 内核、无面具 Worker 与扁平记忆数据流（Slice 1–5 终态）
+
+展示为什么本系统严禁 Bot-to-Bot 私聊工具（防阿谀奉承回音壁）、如何冻结 Epoch 顶层指令保住 Token 0 前缀缓存命中率、以及 `Inline & Spill` 如何隔离 `24` 轮重度工具噪声：
+
+```mermaid
+flowchart LR
+  subgraph Inputs["输入与外部信号源"]
+    USER["User (Web Workbench / CLI)"]
+    ADAPTER["TriggerSourceAdapter [Slice 3] ( Cron / File / Webhook )"]
+  end
+
+  subgraph Kernel["@mas-chat/daemon-core + state.sqlite [Slice 3]"]
+    ROUTER["TriggerBatcher & SubscriptionRouter"]
+    BOT_A["Resident Bot A (e.g. gpt-6-astra, maxToolRounds=6)"]
+    BOT_B["Resident Bot B (e.g. gemini-4-argon, maxToolRounds=6)"]
+    WPOOL["WorkerPoolScheduler (Zero-Persona, depth=1, maxToolRounds=24)"]
+    DREAM["Manual DreamRunner (Cascade Invalidation & Consolidation)"]
+  end
+
+  subgraph Sandbox["<MAS_CHAT_DATA_DIR> 受管沙箱状态层"]
+    BOARD["board/BOARD.md (<=120 lines, Section 3-Way Merge) [Slice 2]"]
+    MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Slice 2]"]
+    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Slice 2]"]
+    SQLITE["state.sqlite (jobs / entity_edges / friction_events / turns_fts) [Slice 3]"]
+    JOURNALS["sessions/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
+  end
+
+  USER -->|"Say / Gear 1-4 Steer & Preempt"| BOT_A
+  USER -->|"Neutral Cross-Bot Review Packet"| BOT_B
+  USER -->|"Direct Job / Steer"| WPOOL
+  ADAPTER --> ROUTER
+  ROUTER -->|"Fast-Path M:N Scope Subscription"| WPOOL
+  ROUTER -->|"<trigger_batch> Envelope"| BOT_A
+
+  BOT_A -->|"worker.dispatch(JobBrief: refs + rubricRefs)"| WPOOL
+  WPOOL -->|"Capability-Locked recall(refs U rubricRefs) + web-tools"| TOPICS
+  WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
+  WPOOL -->|"Persist Full Trace & Artifacts"| SQLITE
+
+  BOT_A <-->|"board read/write + tail <board_delta> (Frozen Top Instructions)"| BOARD
+  BOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
+
+  BOT_A <-->|"Broad Metadata Search + Span Read + Append Inbox"| MEM_IDX
+  MEM_IDX --- TOPICS
+  BOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
+  BOT_A -->|"coalesce / preempt / user_correction"| SQLITE
+  SQLITE -->|"friction_events + entity_edges"| DREAM
+  DREAM -->|"Explicit User Review / Snapshot Backup"| TOPICS
+```

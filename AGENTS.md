@@ -69,10 +69,13 @@ All tools remain strictly sandboxed behind modular, run-scoped, capability-gover
 - Prevent multi-responsibility God files and cross-provider copy-paste: extract provider-independent turn-control, channel, and tool-batch primitives into `@mas-chat/protocol`, and keep provider SSE reduction, local tool batch execution, and orphan recovery in focused modules rather than duplicating control harnesses across `runtime-openai` and `runtime-gemini`.
 - Separate **same-slice implementation tech debt** from **scheduled cross-slice seams** before sealing any slice commit:
   - *Implementation debt* (DRY/SRP violations, dead fields or no-op expressions, unsettled edge-case races, layer leaks) must be fixed to zero before committing the slice.
-  - *Cross-slice transitional seams* and reserved protocol fields must be explicitly registered in `docs/implementation-plan.md` with their target owner slice and retirement gate; never leave unwired fields without a tracked consumer slice.
+  - *Cross-slice transitional seams* and reserved protocol fields must be explicitly registered in `docs/implementation-plan.md` (§2.3–§2.4 Field Liveness Matrix) with their target owner slice and retirement gate; never leave unwired fields without a tracked consumer slice, and flip reserved entries to `Live` when their target slice seals.
+- Maintain high-signal architecture diagrams without maintenance bloat:
+  - Keep `docs/architecture-diagrams.md` (package layer DAG, 8-state `TurnStateMachine` & RAII settlement lifecycle, turn concurrency/persistence sequence, and v4.1 kernel dataflow) and the executable layer guard `packages/protocol/src/architecture-dag.test.ts` updated in the same slice whenever package boundaries, turn state transitions, persistence milestones, or kernel dataflows change.
+  - Do **not** maintain hand-drawn UML interface/method signature diagrams (TypeScript definitions are authoritative) or spaghetti field-level node graphs (track field liveness strictly via the tabular matrix in `docs/implementation-plan.md`).
 
 ## Change discipline
 
 - Preserve unrelated user changes and local runtime data.
 - Prefer small, reviewable commits when commits are requested.
-- Update `docs/technical-route.md` when an implementation decision changes a locked architectural boundary, and update `docs/implementation-plan.md` as slices and cross-slice seams close.
+- Update `docs/technical-route.md` when an implementation decision changes a locked architectural boundary, and update `docs/architecture-diagrams.md` and `docs/implementation-plan.md` as slices and cross-slice seams evolve.
