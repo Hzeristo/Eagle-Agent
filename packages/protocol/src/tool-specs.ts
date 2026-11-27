@@ -340,7 +340,11 @@ export const PROTOCOL_TOOL_SPECS: Readonly<Record<string, ProtocolToolSpec>> = {
       const rawResult = parseJsonObject(part.result);
       const failed = part.isError || rawResult?.ok === false;
       const result = failed ? { ok: false, ...rawResult } : rawResult;
-      const action = typeof args?.action === "string" ? args.action : "read";
+      const rawAction = typeof args?.action === "string" ? args.action.trim() : "";
+      if (!rawAction && failed) {
+        return `baka_tsuki() -> ${describeErrorOutcome(result)}`;
+      }
+      const action = rawAction || "read";
 
       if (action === "search") {
         const q = typeof args?.query === "string" ? clampInline(args.query, 40) : "";

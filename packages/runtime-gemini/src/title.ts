@@ -145,7 +145,7 @@ export function createGeminiTitleGenerator(config: GeminiTitleGeneratorConfig) {
       config.model,
       SESSION_TITLE_INSTRUCTIONS,
       prompt,
-      512,
+      1024,
       signal,
     );
     return sanitizeGeneratedTitle(raw);
@@ -167,7 +167,7 @@ export function createGeminiDigestGenerator(config: GeminiTitleGeneratorConfig) 
       config.model,
       TURN_DIGEST_INSTRUCTIONS,
       formatTurnDigestPrompt(slice),
-      1024,
+      4096,
       signal,
     );
     return sanitizeGeneratedDigest(raw);

@@ -134,7 +134,7 @@ Gemini 的 `ModelOutputStep` **没有 `phase` 字段**（全部视为模型正�
 3. 若 `T_k` 发生过工具调用，在出站副本中将 `<folded_tool_trace>...</folded_tool_trace>` 作为独立文本块追加于 `T_k` 末条 `user_input.content` 尾部（标明系该轮已归档工具核查记录）；若 `T_k` 为 0 工具轮，则 `user_input` 原字不动；
 4. 原样保留 `T_k.outputItems` 中的终态 `ModelOutputStep`（当多段工具交互产生过中间过渡 `model_output` 时，仅保留最后一次工具结果之后的终态 `model_output` Step，保持助手回答文本 100% 纯净原装）。
 
-> **实现注记**：Gemini Interactions 在 `store: true` 无 `previous_interaction_id` 模式下重放「热区带完整签名 Step + 冷区无 `thought`/无工具纯 `[user_input, model_output]` Step」的混合前缀，除本地 SDK 集成单测外，须通过一次两轮以上 `GEMINI_LIVE_TEST=1` 实测确认上游 `gemini-4-argon` 端点兼容性。
+> **实测结论（2026-11-26）**：已通过官方 `generativelanguage.googleapis.com` 在线烟测（`GEMINI_LIVE_TEST=1 pnpm smoke:gemini --context-folding --disconnect-once`，主模型 `gemini-4-carbon/high` + 旁路 `gemini-4-hydrogen`）完成四轮端到端验证：第 1 轮本地 `baka_tsuki` 三步续跑并在断线后经 `inflight.json` 恢复，旁路生成自动标题与 458 字无损 `turn.digest`；第 4 轮在 `store: true` 无 `previous_interaction_id` 下重放「冷区剥离 `thought`/工具 + `<folded_tool_trace>` 附注 + 纯 `model_output`」与「热区带完整密码学签名 Step」的混合前缀一次通过，准确召回冷区归档子页面数（`199`）与热区口令，同时抓出并修复了旁路推理模型内部 `thought` token 共享 `max_output_tokens` 导致的句末截断（旁路 `digest` 放宽至 `4096` token 上限，正文仍由提示词与 `600` 字符清洗器收口）。
 
 ---
 

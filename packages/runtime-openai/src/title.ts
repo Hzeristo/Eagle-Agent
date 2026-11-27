@@ -46,7 +46,7 @@ export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
         stream: false,
         instructions: SESSION_TITLE_INSTRUCTIONS,
         input: prompt,
-        max_output_tokens: 256,
+        max_output_tokens: 1024,
       },
       ...(signal ? [{ signal }] : []),
     );
@@ -76,7 +76,7 @@ export function createOpenAIDigestGenerator(config: OpenAITitleGeneratorConfig) 
         stream: false,
         instructions: TURN_DIGEST_INSTRUCTIONS,
         input: formatTurnDigestPrompt(slice),
-        max_output_tokens: 1024,
+        max_output_tokens: 4096,
       },
       ...(signal ? [{ signal }] : []),
     );

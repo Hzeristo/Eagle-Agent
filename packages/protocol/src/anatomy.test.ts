@@ -281,6 +281,21 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       'memory({"action":"read","topic":"preferences"}) -> ok',
     );
 
+    const malformedBakaStub = formatToolMechanicalStub({
+      origin: "local",
+      toolName: "baka_tsuki",
+      isError: true,
+      arguments: {},
+      descriptor: { ok: false, errorCode: "arguments" },
+      result: {
+        ok: false,
+        error: { code: "arguments", message: "action must be 'search', 'index', or 'read'" },
+      },
+    });
+    expect(malformedBakaStub).toBe(
+      "baka_tsuki() -> FAILED (arguments: action must be 'search', 'index', or 'read')",
+    );
+
     expect(
       extractToolActivityDescriptor({
         toolType: "code_execution_result",

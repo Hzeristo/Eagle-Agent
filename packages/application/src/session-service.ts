@@ -81,6 +81,7 @@ export type RunPolicySource = RunPolicy | (() => RunPolicy);
 
 export class SessionService {
   readonly #autoTitler: SessionAutoTitler | undefined;
+  readonly #pendingSidecars = new Set<Promise<void>>();
   readonly #resolveBackend: (binding: SessionBinding) => RunBackend;
   readonly #ids: () => string;
   readonly #registry: RunRegistry;
@@ -526,12 +527,26 @@ export class SessionService {
       release();
       if (completed) {
         if (this.#autoTitler) {
-          void this.#maybeAutoTitleSession(sessionId);
+          this.#trackSidecar(this.#maybeAutoTitleSession(sessionId));
         }
         if (this.#autoTitler?.generateTurnDigest && this.#store.setTurnDigest) {
-          void this.#maybePrewarmTurnDigest(sessionId);
+          this.#trackSidecar(this.#maybePrewarmTurnDigest(sessionId));
         }
       }
+    }
+  }
+
+  #trackSidecar(promise: Promise<void>): void {
+    const tracked = promise.finally(() => {
+      this.#pendingSidecars.delete(tracked);
+    });
+    this.#pendingSidecars.add(tracked);
+  }
+
+  /** Wait for any in-flight background title or archival digest sidecars to settle. */
+  async flushSidecars(): Promise<void> {
+    while (this.#pendingSidecars.size > 0) {
+      await Promise.allSettled([...this.#pendingSidecars]);
     }
   }
 
