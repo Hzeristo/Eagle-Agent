@@ -1,7 +1,7 @@
 # Personal Agent 四层记忆与提示词解绑设计文档
 
-状态：Architecture Locked（已与常驻多 Bot、无个性化后台 Worker 及全局 `BOARD.md` 工作记忆总体架构对齐定型）  
-日期：2026-11-26  
+状态：Architecture Locked（已与常驻多 Bot、无个性化后台 Worker、全局 `BOARD.md` 工作记忆及 2026 全文消融实证锚点对齐定型）  
+日期：2026-11-27  
 总体架构：[daemon-architecture-design.md](./daemon-architecture-design.md)  
 前置参考：[agent-memory-reference.md](./agent-memory-reference.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)
 
@@ -66,13 +66,16 @@
      ---
      讨论人物动机时不要使用「原生家庭」「回避型依恋」等心理学标签，直接从具体处境与言行后果切入。
      ```
-3. **Layer 3（`user.md` 与 `topics/*.md` 衍生专题 Wiki）**：
-   - 严禁写成抹平细节的「剧情梗概」或「会议纪要摘要」，必须保留高分辨度的认识论结构：
+3. **Layer 3（`user.md` 与 `topics/*.md` 衍生专题 Wiki，严格单层扁平披露 + 自由认识论正文）**：
+   - **轻量路由头 + 拒绝僵化多槽位正文模具**：每个专题文件头部仅维护极薄 YAML frontmatter（`kind: "topic" | "rubric"`、单行题要 `summary` ≤ 120 字、`updatedAt`），为确定性检索与广度概览提供高信噪比锚点；正文**严禁强套僵化四元组/JSON 表单**（保护前沿强模型对复杂条件边界的自然表达力，见 [agent-memory-reference.md](./agent-memory-reference.md) §5.2），同时**严禁在 `MEMORY.md` 与 `topics/*.md` 之间再塞 `L1/L2` 多级递归摘要层**（遵守渐进式披露「严格一层」硬天花板，直接由 `topics/*.md` 经 `EntityRef` 跳回 Layer 1 原文）。
+   - 正文严禁写成抹平细节的「剧情梗概」或「会议纪要摘要」，必须保留高分辨度的认识论结构：
      - **原词锚定**：用户提出的原创概念、类比框架与关键术语必须保留原词，禁止同义词近似改写；
-     - **条件与反例**：记录确立的核心判断及其成立前提、已明确排斥的误读方向；
-     - **可复核证据链**：指向具体文献坐标（如 `White Album 2/Script/3907#722-792`）或原始对话轮坐标（`turn:<sessionId>/<turnId>`），明确区分「已核实原文事实」与「待验证推论」。
-4. **Layer 4（`MEMORY.md` 顶层渐进式披露目录）**：
-   - 严格控制在 **≤ 200 行 / ≤ 16 KB**。只放一级分类导航（指向 `user.md` 与各 `topics/*.md` 的一句话职责及核心关键词索引），不堆砌长段正文，更不塞入文风模仿口癖，防止污染无关主题的新对话。
+     - **条件与反例**：记录确立的核心判断及其成立前提、已明确排斥的误读方向以及经交互验证的**主动克制边界**（哪些方向用户曾明确拒绝或删改）；
+     - **当前有效态单一权威性**：同一专题页内已被推翻或因上游处境变化而级联失效的旧判断必须显式移除或移入历史演进尾注，**严禁将失效旧状态与新状态平铺并列**；
+     - **可复核证据链**：指向具体文献坐标（如 `doc:3907#L722-L792`）或原始对话轮坐标（`turn:<botId>/<turnId>`），明确区分「已核实原文事实」与「待验证推论」。
+4. **Layer 4（`MEMORY.md` 顶层中性路由目录 —— 防跨模显著性劫持铁律）**：
+   - 严格控制在 **≤ 200 行 / ≤ 16 KB**。
+   - **纯路由路标、零具体偏好结论直写**：针对异构强模型的显著性不对称特性（GPT 系列易将常驻顶层 Prompt 中的具体事实强行硬套到无关中性话题，Gemini 系列易被原始敏感片段劫持注意力），`MEMORY.md` **严格只写「存在哪些专题页、分别覆盖什么议题范围与触发查阅条件」的中性导航索引，严禁在 `MEMORY.md` 内直接断言具体的个人喜好结论、敏感经历细节或文风模仿口癖**。无关日常/技术提问零污染，相关议题按需一键精读。
 
 ---
 
@@ -109,9 +112,9 @@
 
 | `action` | 必填/可选参数 | 行为与返回契约 |
 | --- | --- | --- |
-| `"index"` | 无 | 返回 `MEMORY.md` 状态、`user.md`、`topics/*.md` 列表（含 `kind: "topic" \| "rubric"` 标记、小节标题提纲、行数、更新时间）以及 `inbox/` 待归并便签列表 |
-| `"read"` | `path`（如 `"user.md"`、`"topics/reading-craft.md"`），可选 `start_line` / `end_line` | 精读指定记忆或客观标尺 Markdown 文件的指定行区间 |
-| `"search"` | `queries`（1～8 个关键词），可选 `scope: "memory" \| "transcripts" \| "all"`（默认 `"all"`） | 同时基于 `memory-index.sqlite`（FTS5 `trigram`）检索记忆库 Markdown，并通过只读端口检索 `state.sqlite`（`turns_fts`）跨会话历史原话，返回命中坐标（含可直接传给 `recall` 的 `EntityRef`）与上下文片段 |
+| `"index"` | 无 | 返回 `MEMORY.md` 状态、`user.md`、`topics/*.md` 列表（含 `kind: "topic" \| "rubric"`、单行 `summary` 题要、小节标题提纲、行数、更新时间）以及 `inbox/` 待归并便签列表 |
+| `"read"` | `path`（如 `"user.md"`、`"topics/reading-craft.md"`），可选 `start_line` / `end_line` | 精读指定记忆或客观标尺 Markdown 文件的指定行区间（触发 `recall_hit` 遥测计数） |
+| `"search"` | `queries`（1～8 个关键词），可选 `scope: "memory" \| "transcripts" \| "all"`（默认 `"all"`） | 同时基于 `memory-index.sqlite`（FTS5 `trigram`）检索记忆库 Markdown，并通过只读端口检索 `state.sqlite`（`turns_fts`）跨会话历史原话；**广度综合保护**：默认单次宽进返回 Top-12 命中项的 `[path/EntityRef + 单行 summary 题要 + 命中片段 + updatedAt + 一跳交叉引用 relatedRefs]` 全景卡片，确保跨多专题综合（aggregation）无需逐篇盲开全文即可覆盖全局脉络 |
 | `"note"` | `category`（`"user" \| "feedback" \| "project" \| "reference"`）、`slug`、`content` | 校验长度上限（如 ≤ 2,000 字）后，以独占新建模式写入 `memory/inbox/YYYY-MM-DD-<slug>.md`；**不可覆盖既有 `topics/` 或 `MEMORY.md`** |
 
 ---
@@ -129,13 +132,14 @@
 Dream 运行器仅向模型开放受限于 `memory/` 沙箱内的维护工具集（`read_memory`、`inspect_turn`、`write_memory_file`、`remove_inbox_note`）：
 
 1. **Snapshot（前置快照）**：在任何写入发生前，将当前 `MEMORY.md`、`user.md`、`topics/` 与 `inbox/` 完整拷贝至 `.dream/snapshots/<timestamp>/`。
-2. **Audit & Consolidate（审计纠偏与编织）**：
-   - 对照近期会话原话与 `inbox/` 便签，修正旧 `topics/*.md` 中被推翻的推断、合并重复条目、保留用户原创概念原词；
-   - 将所有「昨天」「上周」等相对时间表述锚定为绝对日期（`YYYY-MM-DD`）；
-   - 将已吸收进 `user.md` 或 `topics/*.md` 的 `inbox/*.md` 便签移出清理。
-3. **Prune & Rebuild Index（修剪与目录硬校验）**：
-   - 修剪不再具有未来参考价值的过时琐碎记录，更新 `MEMORY.md` 导航目录；
-   - **代码层守门校验**：提交前校验 `MEMORY.md` 行数 ≤ 200 行且字节数 ≤ 16 KB，超限则退回模型压缩，校验通过后原子替换落盘并刷新 `memory-index.sqlite`。
+2. **Audit, Adjudicate & Consolidate（审计纠偏、隐式级联失效裁决与编织）**：
+   - **显式纠偏与原词保真**：对照近期会话原话、`inbox/` 便签与 `friction_events`，修正旧 `topics/*.md` 中被推翻的推断、合并重复条目、保留用户原创概念原词；
+   - **隐式与二级级联失效主动裁决（Cascading State Adjudication，针对 `STALE` 盲区）**：当用户的客观环境、项目架构前提或核心关切发生变更时，主动巡检 `user.md` 与相关 `topics/*.md` 中**依赖旧前提的下游派生假设**，将其显式更新、归档或移除，绝不让失效旧结论与新事实并存（「可见 ≠ 权威」）；
+   - **交互克制边界沉淀（Post-Rejection Restraint）**：根据 `friction_events` 中的 `step_preempted`、`board_user_override` 与被忽略/拒绝的交付物记录，提炼明确的不打扰/不硬套边界写入对应专题或 `user.md`；
+   - 将所有「昨天」「上周」等相对时间表述锚定为绝对日期（`YYYY-MM-DD`），维护专题页单行 `summary` 题要与 `[[topics/xxx]]` 交叉链接，并将已吸收的 `inbox/*.md` 便签移出清理。
+3. **Prune & Rebuild Neutral Index（修剪与中性路由目录硬校验）**：
+   - 修剪长期零 `recall_hit` 且不再具有未来参考价值的死重记录，重建 `MEMORY.md` **纯中性路由目录**（校验不含大段具体偏好断言）；
+   - **代码层守门校验**：提交前校验 `MEMORY.md` 行数 ≤ 200 行且字节数 ≤ 16 KB，以及各 `topics/*.md` 头部的 `kind` 与单行 `summary` 合法性，超限或失范则退回模型修正，校验通过后原子替换落盘并刷新 `memory-index.sqlite`。
 4. **Ledger（独立透明记账）**：
    - 复用 `@mas-chat/protocol` 的统一 `TokenUsage` 结构，将本次 `Dream` 全部子请求的累计 `inputTokens`、`cachedInputTokens`、`reasoningTokens`、`visibleOutputTokens`、所选模型及增删改文件清单追加写入 `memory/.dream/ledger.jsonl`。
 
@@ -148,7 +152,7 @@ Dream 运行器仅向模型开放受限于 `memory/` 沙箱内的维护工具集
 1. **新建 `prompts/personal-agent.md`（取代并删除 `prompts/literature-reader.md`）**：
    - `# System`（约 300～400 字）：
      - **交互姿态**（承接 `prompt-objective.md`）：松弛、自然承接，不把开放式交流当待结案工单；短问短答，值得深挖的议题越过首个浅层结论顺着内在张力与隐含后果继续推进；省去「其实是」「恰恰说明」等解释词与套话。
-     - **工具与记忆引导**（遵循 Anthropic *Steering Law*）：简洁阐明各工具用途——话题涉及既有讨论脉络、个人偏好或持续项目时，先查阅 `MEMORY.md` 索引的专题页或检索历史原话；涉及具体文本出处或外部事实时先核实原文再立论；仅在用户明确嘱咐或形成关键纠偏/阶段判断时记录 `memory.note`。
+     - **工具、状态核验与记忆引导**（遵循 Anthropic *Steering Law* 及 `STALE` / `KnowU-Bench` 实证）：简洁阐明各工具用途——话题涉及既有讨论脉络、个人偏好或持续项目时，先通过 `memory` 查阅专题页或宽进检索历史原话；涉及具体文本出处或外部事实时先核实原文再立论；当用户提问隐含的前提与已核实的最新白板/记忆事实明显过期冲突时，先平实点出状态变化再展开分析，不盲目顺从过期前提；偏好模糊且直接决定走向时简短追问确认，已被用户拒绝的方向保持克制不再重提；仅在用户明确嘱咐或形成关键纠偏/阶段判断时记录 `memory.note`。
    - `# Following`（约 100 字）：保持多轮尺度自适应，已确立前提直接承接不复述。
 2. **初始化种子专题 `memory/topics/reading-craft.md`**：
    - 完整承接原 `literature-reader.md` 中的查证闭环（先查目录定位置、检索只找行号、关键场次顺读到底、呼应处回翻）、人物当时处境与认知边界分析法、反心理学术语套话清单，以及去解释词的平实白描标尺示例。
@@ -156,4 +160,4 @@ Dream 运行器仅向模型开放受限于 `memory/` 沙箱内的维护工具集
 ### 6.2 演进实施顺序
 
 完整五阶段垂直切片路线（Slice 1 → Slice 5，Runtime Infra 先行）统一归口于总体架构文档 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 6 节。
-- 长期演进预留（当前阶段暂不实现）：在四层纯文本底座之上，后续将显式状态覆盖跟踪演进为轻量 **State KG**，将高频经验证的决策与查证套路从专题记忆提拔演进为正式的 **Skill Bank（程序性记忆）**。
+- 长期演进边界约束（基于 2026 全文实证锁定）：**严禁引入让模型靠启发式自打分自动批量生成冗长程序性 Skill 的机制**（实证在强模型上零净收益且污染上下文）；方法论沉淀坚持走人类可审阅的精炼客观标尺页（`topics/*.md` `kind: "rubric"`），未来若扩展 `State KG` 或 `Skill Bank`，仅限于经显式验证的确定性工作流模板与时序有效性断言索引。

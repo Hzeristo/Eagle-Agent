@@ -2,8 +2,8 @@
 
 状态：Architecture Locked（v4.1 Kernel & Runtime Finalized，作为五阶段重构实施的唯一基准规范）  
 日期：2026-11-27  
-配套规范：[agent-memory-design.md](./agent-memory-design.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)、[technical-route.md](./technical-route.md)  
-外部系统工程参考：根目录 `superagent.md`（重点吸收 §2.1 批处理、§3.1–3.4 快慢路径 / 订阅直通 / `Inline & Spill` 链式召回 / 静默预备、§4.1 全双工循环、§7.1 委派惰性消融结论）
+配套规范：[agent-memory-design.md](./agent-memory-design.md)、[agent-memory-reference.md](./agent-memory-reference.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)、[technical-route.md](./technical-route.md)  
+外部系统工程与实证参考：根目录 `superagent.md`（§2.1 批处理、§3.1–3.4 快慢路径 / 订阅直通 / `Inline & Spill` 链式召回 / 静默预备、§4.1 全双工循环、§7.1 委派惰性消融）及 [agent-memory-reference.md](./agent-memory-reference.md) §5（2026 年末前沿记忆与渐进式披露全文消融审计）
 
 ---
 
@@ -37,7 +37,7 @@
 1. 情节原始真源（Episodic Trace）   ──▶ epochs/*/turns.jsonl, jobs/*/turns.jsonl, web-documents/（只追加不可变真源）
 2. 系统工作记忆（Working Memory）   ──▶ board/BOARD.md（自由认知白板）⊕ 内核实时 <live_state>（权威运行拓扑）
 3. 边缘缓冲队列（Staging Buffer）   ──▶ memory/inbox/（实时原子便签）+ board/archive/（已下桌结案事项）
-4. 长期认知记忆（Long-Term Memory） ──▶ memory/MEMORY.md + user.md + topics/*.md（经手动 Dream 巩固；远期扩展 State KG 与 Skill Bank）
+4. 长期认知记忆（Long-Term Memory） ──▶ memory/MEMORY.md（纯中性单层路由目录）+ user.md + topics/*.md（带单行 summary 题要与自由认识论正文，经手动 Dream 显式/隐式级联失效裁决巩固；严禁多级摘要金字塔与自动生成冗长 Skill）
 ```
 
 为彻底消除「LLM 耗时 30 秒读写 `BOARD.md` 引发的 CAS 冲突雪崩与状态传播滞后」，内核对 `BOARD.md` 实施严格的 **快慢读写解耦**：
@@ -310,12 +310,12 @@ Layer 5 (端应用入口):
    - 在 `@mas-chat/protocol` 落地显式 8 状态 `TurnStateMachine`、`TurnExecution`、支持 `ToolCapabilityScope` 与 `mutability` 并行分级的模块化 `LocalToolHost`、全命名空间 `EntityRef`（含 `vault:` / `artifact:` / `ext:` / `kg:` / `skill:` 预留）、`Inline & Spill` 纯函数及带通用兜底的 `PROTOCOL_TOOL_SPECS`，并在 `anatomy.ts` / `folding.ts` 支持轮内 `<steer_update>` 节点冷折叠无损保留；
    - 重构 `@mas-chat/runtime-openai`、`@mas-chat/runtime-gemini` 与 `@mas-chat/backends`（支持按运行作用域注入 `LocalToolHost`、只读工具同批并行执行、拆分 `stepController` / `turnController`，实现 Gear 1～4：无感合流、步间顺滑注入、保前缀外科手术抢占与 `call_id` 闭合、硬急停封存），配齐双引擎合成流抢占单测；
    - 上线 `prompts/personal-agent.md` 与 `prompts/worker-executor.md`，准备种子专题 `reading-craft.md`（含 `kind: "rubric"` 标尺头），**正式删除 `prompts/literature-reader.md`**。
-2. **Slice 2 — `@mas-chat/memory`（四层个人记忆沙箱、客观标尺切片 + `BOARD.md` 小节级三路合并引擎）**
-   - 实现 `memory/` 受管文件沙箱（支持 `kind: "rubric"` 客观标尺只读读取）、前置快照备份、`memory-index.sqlite`（FTS5 `trigram`）与种子 `memory/topics/reading-craft.md` 初始化器；
+2. **Slice 2 — `@mas-chat/memory`（单层扁平四层记忆沙箱、中性路由守门、广度题要检索、客观标尺切片 + `BOARD.md` 小节级三路合并引擎）**
+   - 实现 `memory/` 受管文件沙箱（严格单层披露：`MEMORY.md` 中性目录守门校验、`topics/*.md` 单行 `summary` + `kind: "topic" | "rubric"` 校验、拒绝多级中间摘要层）、前置快照备份、`memory-index.sqlite`（FTS5 `trigram`，`search` 单次宽进返回题要 + 一跳 `relatedRefs` 全景卡片防广度漏召回）与种子 `memory/topics/reading-craft.md` 初始化器；
    - 实现 `board/BOARD.md` 容量守门（≤ 120 行 / ≤ 8 KB）、Markdown 小节级确定性三路自动合并器、冲突快照提取、`board/archive/` 归档与 `<board_delta>` 生成器，及 `memory` / `board` `ToolPack`。
 3. **Slice 3 — Storage v4 微秒级 SQLite 内核与 `@mas-chat/daemon-core` 事件驱动调度器**
    - 升级 `@mas-chat/storage` 至 Schema v4（`state.sqlite` 全套内核表：`bots`、`epochs`、`jobs`、`board_state`、`board_revisions`、`signals`、`subscriptions`、`entity_edges`、`friction_events`、`turns_fts`、`usage_ledger`），提供 `.chat-runtime-v2` v3 会话无损迁移器；
-   - 创建 `@mas-chat/daemon-core`（取代旧 `packages/application`）：实现 `TriggerSourceAdapter` 扩展口、`TriggerBatcher`、`SubscriptionRouter`（Fast Path 直通 Worker）、`recall` 链式召回 `ToolPack`（兼容 `refs ∪ rubricRefs` 闭包守卫）、`BotSupervisor`、`WorkerPoolScheduler`（含 `worker.steer`、`groupId` 双盲隔离、`blocked` 早停与三重预算熔断）、交互摩擦自动埋点、`KernelWatchdog` 与消费摩擦信号的手动 `DreamRunner`。
+   - 创建 `@mas-chat/daemon-core`（取代旧 `packages/application`）：实现 `TriggerSourceAdapter` 扩展口、`TriggerBatcher`、`SubscriptionRouter`（Fast Path 直通 Worker）、`recall` 链式召回 `ToolPack`（兼容 `refs ∪ rubricRefs` 闭包守卫）、`BotSupervisor`、`WorkerPoolScheduler`（含 `worker.steer`、`groupId` 双盲隔离、`blocked` 早停与三重预算熔断）、交互摩擦自动埋点、`KernelWatchdog` 与消费摩擦信号并执行显式/隐式级联失效裁决的手动 `DreamRunner`。
 4. **Slice 4 — `apps/daemon` 常驻守护进程与无锁薄客户端 `apps/cli`**
    - 落地 `127.0.0.1` 单实例守护进程（HTTP `POST` 控制面 + 单连接多路复用 SSE `Last-Event-ID` 流 + 休眠唤醒自愈）；重写 `apps/cli` 全套子命令与在线烟测脚本。
 5. **Slice 5 — `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台**
