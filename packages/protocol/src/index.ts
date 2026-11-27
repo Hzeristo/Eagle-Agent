@@ -1,5 +1,6 @@
 import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
+import type { TokenUsage, TurnUsage } from "./usage.js";
 
 export type JsonPrimitive = boolean | number | string | null;
 
@@ -74,6 +75,7 @@ export interface SessionTitledRecord extends JournalRecordBase {
   kind: "session.titled";
   source: SessionTitleSource;
   title: string;
+  usage?: TokenUsage;
 }
 
 export type TurnForkKind = "edit" | "retry" | "transport_fallback";
@@ -102,12 +104,14 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   startedAt: string;
   status: TerminalStatus;
   turnId: string;
+  usage?: TurnUsage;
 }
 
 export interface TurnDigestRecord extends JournalRecordBase {
   digest: string;
   kind: "turn.digest";
   turnId: string;
+  usage?: TokenUsage;
 }
 
 export type JournalRecord =
@@ -130,6 +134,7 @@ export interface InflightTurnSnapshot {
   eventIndex: number;
   inputItems: NativeItem[];
   interactionIndex: number;
+  interactionUsages?: (TokenUsage | null)[];
   lastSequenceNumber: number;
   lineage: TurnLineage;
   prefix: NativeItem[];
@@ -256,7 +261,6 @@ export interface CitationsNormalizedEvent extends NormalizedEventBase {
 export interface TerminalNormalizedEvent extends NormalizedEventBase {
   kind: "terminal";
   status: TerminalStatus;
-  usage?: JsonObject;
 }
 
 export interface ErrorNormalizedEvent extends NormalizedEventBase {
@@ -333,6 +337,7 @@ export interface ResolvedTurn {
   at: string;
   configuration: RunConfigurationSnapshot;
   digest?: string;
+  digestUsage?: TokenUsage;
   error?: JsonObject;
   inputItems: NativeItem[];
   lineage: TurnLineage;
@@ -343,8 +348,10 @@ export interface ResolvedTurn {
   startedAt: string;
   status: RunStatus;
   turnId: string;
+  usage?: TurnUsage;
 }
 
+export * from "./usage.js";
 export * from "./turns.js";
 export * from "./tool-specs.js";
 export * from "./anatomy.js";

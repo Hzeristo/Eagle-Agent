@@ -2,11 +2,14 @@ import type { Interactions } from "@google/genai";
 import {
   formatTurnDigestPrompt,
   isJsonObject,
+  normalizeTokenUsage,
   sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
   SESSION_TITLE_INSTRUCTIONS,
   TURN_DIGEST_INSTRUCTIONS,
   type JsonObject,
+  type SidecarGeneratedText,
+  type TokenUsage,
   type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 import { stepText } from "./reducer.js";
@@ -64,7 +67,7 @@ async function runGeminiSidecarText(
   prompt: string,
   maxOutputTokens: number,
   signal?: AbortSignal,
-): Promise<string> {
+): Promise<{ text: string; usage?: TokenUsage }> {
   const stream = await openStream(
     {
       model,
@@ -91,8 +94,15 @@ async function runGeminiSidecarText(
   const modelStepIndices = new Set<number>();
   let streamed = "";
   let snapshotText = "";
+  let rawUsage: unknown;
 
   for await (const event of stream) {
+    if (isJsonObject(event.interaction) && isJsonObject(event.interaction.usage)) {
+      rawUsage = event.interaction.usage;
+    } else if (isJsonObject(event.usage)) {
+      rawUsage = event.usage;
+    }
+
     if (
       event.event_type === "step.start" &&
       typeof event.index === "number" &&
@@ -125,7 +135,11 @@ async function runGeminiSidecarText(
     }
   }
 
-  return snapshotText || streamed;
+  const usage = normalizeTokenUsage(rawUsage, "gemini");
+  return {
+    text: snapshotText || streamed,
+    ...(usage === undefined ? {} : { usage }),
+  };
 }
 
 export function createGeminiTitleGenerator(config: GeminiTitleGeneratorConfig) {
@@ -134,13 +148,13 @@ export function createGeminiTitleGenerator(config: GeminiTitleGeneratorConfig) {
   return async function generateGeminiTitle(
     slice: TitlePromptSlice,
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<SidecarGeneratedText | undefined> {
     const prompt = [
       `用户提问：\n${slice.userText.trim().slice(0, 600)}`,
       `助手回答摘录：\n${slice.assistantText.trim().slice(0, 1000)}`,
     ].join("\n\n");
 
-    const raw = await runGeminiSidecarText(
+    const { text: raw, usage } = await runGeminiSidecarText(
       openStream,
       config.model,
       SESSION_TITLE_INSTRUCTIONS,
@@ -148,7 +162,9 @@ export function createGeminiTitleGenerator(config: GeminiTitleGeneratorConfig) {
       1024,
       signal,
     );
-    return sanitizeGeneratedTitle(raw);
+    const clean = sanitizeGeneratedTitle(raw);
+    if (!clean) return undefined;
+    return { text: clean, ...(usage === undefined ? {} : { usage }) };
   };
 }
 
@@ -161,8 +177,8 @@ export function createGeminiDigestGenerator(config: GeminiTitleGeneratorConfig) 
   return async function generateGeminiDigest(
     slice: TurnDigestPromptSlice,
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
-    const raw = await runGeminiSidecarText(
+  ): Promise<SidecarGeneratedText | undefined> {
+    const { text: raw, usage } = await runGeminiSidecarText(
       openStream,
       config.model,
       TURN_DIGEST_INSTRUCTIONS,
@@ -170,6 +186,8 @@ export function createGeminiDigestGenerator(config: GeminiTitleGeneratorConfig) 
       4096,
       signal,
     );
-    return sanitizeGeneratedDigest(raw);
+    const clean = sanitizeGeneratedDigest(raw);
+    if (!clean) return undefined;
+    return { text: clean, ...(usage === undefined ? {} : { usage }) };
   };
 }

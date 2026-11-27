@@ -26,6 +26,7 @@ import {
   type SessionQueryFilter,
   type SessionSearchHit,
   type SessionSummary,
+  type SidecarGeneratedText,
   type StoredSessionSnapshot,
   type TurnDigestPromptSlice,
   type TurnSearchFilter,
@@ -62,6 +63,8 @@ export interface SessionTurnDigestContext extends TurnDigestPromptSlice {
   provider: BackendProvider;
 }
 
+export type SidecarResultValue = string | SidecarGeneratedText | undefined;
+
 export interface SessionAutoTitler {
   extractTurnText?(
     turn: ResolvedTurn,
@@ -70,11 +73,11 @@ export interface SessionAutoTitler {
   generateTitle(
     context: SessionTitleContext,
     signal?: AbortSignal,
-  ): Promise<string | undefined>;
+  ): Promise<SidecarResultValue>;
   generateTurnDigest?(
     context: SessionTurnDigestContext,
     signal?: AbortSignal,
-  ): Promise<string | undefined>;
+  ): Promise<SidecarResultValue>;
 }
 
 export type RunPolicySource = RunPolicy | (() => RunPolicy);
@@ -582,11 +585,18 @@ export class SessionService {
         userText,
         assistantText,
       });
-      const clean = sanitizeGeneratedTitle(generated ?? "");
+      const rawTitle =
+        typeof generated === "string" ? generated : (generated?.text ?? "");
+      const usage =
+        typeof generated === "object" && generated !== null
+          ? generated.usage
+          : undefined;
+      const clean = sanitizeGeneratedTitle(rawTitle);
       if (!clean) return;
 
       await this.#store.setSessionTitle(sessionId, clean, "auto", {
         onlyIfNotUserTitled: true,
+        ...(usage === undefined ? {} : { usage }),
       });
     } catch {
       // Sidecar title summarization is best-effort and must never fail or disrupt the session.
@@ -615,10 +625,18 @@ export class SessionService {
 
       const slice = buildTurnDigestPromptSlice(targetTurn, provider);
       const generated = await generateDigest({ provider, ...slice });
-      const clean = sanitizeGeneratedDigest(generated ?? "");
+      const rawDigest =
+        typeof generated === "string" ? generated : (generated?.text ?? "");
+      const usage =
+        typeof generated === "object" && generated !== null
+          ? generated.usage
+          : undefined;
+      const clean = sanitizeGeneratedDigest(rawDigest);
       if (!clean) return;
 
-      await setTurnDigest(sessionId, targetTurn.turnId, clean);
+      await setTurnDigest(sessionId, targetTurn.turnId, clean, {
+        ...(usage === undefined ? {} : { usage }),
+      });
     } catch {
       // Sidecar archival digest prewarm is best-effort and never blocks or fails the session.
     }

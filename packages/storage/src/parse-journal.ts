@@ -1,5 +1,7 @@
 import {
   isJsonObject,
+  isValidTokenUsage,
+  isValidTurnUsage,
   JOURNAL_SCHEMA_VERSION,
   type BackendProvider,
   type InflightToolResult,
@@ -152,7 +154,8 @@ export function parseJournal(
         typeof value.title !== "string" ||
         !value.title.trim() ||
         value.title.length > 200 ||
-        (value.source !== "auto" && value.source !== "user")
+        (value.source !== "auto" && value.source !== "user") ||
+        (value.usage !== undefined && !isValidTokenUsage(value.usage))
       ) {
         throw new SessionStateError("Invalid persisted session title");
       }
@@ -183,6 +186,7 @@ export function parseJournal(
         (value.responseId !== undefined &&
           typeof value.responseId !== "string") ||
         (value.response !== undefined && !isJsonObject(value.response)) ||
+        (value.usage !== undefined && !isValidTurnUsage(value.usage)) ||
         (value.error !== undefined && !isJsonObject(value.error)) ||
         (value.aborted !== undefined && value.aborted !== true)
       ) {
@@ -199,7 +203,8 @@ export function parseJournal(
         !turnIds.has(value.turnId) ||
         typeof value.digest !== "string" ||
         !value.digest.trim() ||
-        value.digest.length > 4000
+        value.digest.length > 4000 ||
+        (value.usage !== undefined && !isValidTokenUsage(value.usage))
       ) {
         throw new SessionStateError("Invalid persisted turn digest");
       }
@@ -286,7 +291,12 @@ export function parseInflight(
     (value.providerEventId !== undefined &&
       typeof value.providerEventId !== "string") ||
     (value.providerState !== undefined && !isJsonObject(value.providerState)) ||
-    (value.diagnostic !== undefined && !isJsonObject(value.diagnostic))
+    (value.diagnostic !== undefined && !isJsonObject(value.diagnostic)) ||
+    (value.interactionUsages !== undefined &&
+      (!Array.isArray(value.interactionUsages) ||
+        !value.interactionUsages.every(
+          (slot) => slot === null || isValidTokenUsage(slot),
+        )))
   ) {
     throw new SessionStateError("Invalid persisted inflight turn state");
   }

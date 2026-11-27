@@ -11,7 +11,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  inspectSessionContext,
   JOURNAL_SCHEMA_VERSION,
+  normalizeTokenUsage,
   resolveTurns,
   type JsonObject,
   type RunConfigurationSnapshot,
@@ -757,6 +759,211 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     expect(allHits).toHaveLength(2);
     const scopedHits = await store.searchTurns("雪夜", { sessionId: "s-oa" });
     expect(scopedHits.map((h) => h.turnId)).toEqual(["oa-t1"]);
+
+    store[Symbol.dispose]();
+  });
+
+  it("accumulates slot-indexed interaction usage idempotently, preserves billed turns on cancel/fail, strips redundant response arrays, and aggregates sidecar billing", async () => {
+    // Verify cross-provider arithmetic normalization invariant
+    const oaUsage = normalizeTokenUsage(
+      {
+        input_tokens: 10_000,
+        input_tokens_details: { cached_tokens: 8_000 },
+        output_tokens: 1_500,
+        output_tokens_details: { reasoning_tokens: 1_100 },
+        total_tokens: 11_500,
+      },
+      "openai",
+    );
+    expect(oaUsage).toEqual({
+      inputTokens: 10_000,
+      cachedInputTokens: 8_000,
+      visibleOutputTokens: 400,
+      reasoningTokens: 1_100,
+      toolUseTokens: 0,
+      totalTokens: 11_500,
+    });
+
+    const gmUsage0 = normalizeTokenUsage(
+      {
+        total_input_tokens: 20_000,
+        total_cached_tokens: 15_000,
+        total_output_tokens: 120,
+        total_thought_tokens: 880,
+        total_tokens: 21_000,
+      },
+      "gemini",
+    )!;
+    const gmUsage1 = normalizeTokenUsage(
+      {
+        total_input_tokens: 35_000,
+        total_cached_tokens: 28_000,
+        total_output_tokens: 500,
+        total_thought_tokens: 1_200,
+        total_tokens: 36_700,
+      },
+      "gemini",
+    )!;
+
+    const store = await temporaryStore();
+    await store.ensureFormat();
+    const binding = {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-carbon",
+    } as const;
+    await store.createSession("s-bill", binding);
+
+    // Turn 1: 2 interactions, with duplicate checkpoint replay on slot 0 + echoed steps on response
+    await store.beginTurn(
+      "s-bill",
+      "t1",
+      [{ type: "user_input", content: [{ type: "text", text: "Q1" }] }],
+      { ...configuration, store: true },
+    );
+    await store.checkpointTurn("s-bill", "t1", {
+      status: "in_progress",
+      interactionIndex: 0,
+      responseId: "int-0",
+      usage: gmUsage0,
+      flush: true,
+    });
+    // Replayed duplicate event on slot 0 must overwrite idempotently, never double-count
+    await store.checkpointTurn("s-bill", "t1", {
+      status: "in_progress",
+      interactionIndex: 0,
+      responseId: "int-0",
+      usage: gmUsage0,
+    });
+    await store.beginInteraction(
+      "s-bill",
+      "t1",
+      1,
+      [{ type: "function_call", id: "c1", name: "baka_tsuki", arguments: {} }],
+      { ...configuration, store: true },
+    );
+    await store.checkpointTurn("s-bill", "t1", {
+      status: "completed",
+      interactionIndex: 1,
+      responseId: "int-1",
+      usage: gmUsage1,
+      flush: true,
+    });
+    await store.recordTurnOutput("s-bill", "t1", {
+      interactionIndex: 1,
+      responseId: "int-1",
+      status: "completed",
+      items: [{ type: "model_output", content: [{ type: "text", text: "A1" }] }],
+      response: {
+        id: "int-1",
+        status: "completed",
+        steps: [{ type: "model_output", content: [{ type: "text", text: "ECHO" }] }],
+      },
+    });
+
+    await store.setSessionTitle("s-bill", "计费核查", "auto", {
+      usage: {
+        inputTokens: 400,
+        cachedInputTokens: 0,
+        visibleOutputTokens: 8,
+        reasoningTokens: 92,
+        toolUseTokens: 0,
+        totalTokens: 500,
+      },
+    });
+    await store.setTurnDigest("s-bill", "t1", "- 核查摘要", {
+      usage: {
+        inputTokens: 2_000,
+        cachedInputTokens: 0,
+        visibleOutputTokens: 150,
+        reasoningTokens: 350,
+        toolUseTokens: 0,
+        totalTokens: 2_500,
+      },
+    });
+
+    // Turn 2: Interaction 0 billed, then Interaction 1 cancelled locally via stopTurn
+    await store.beginTurn(
+      "s-bill",
+      "t2-cancelled",
+      [{ type: "user_input", content: [{ type: "text", text: "Q2" }] }],
+      { ...configuration, store: true },
+      { parentTurnId: "t1" },
+    );
+    await store.checkpointTurn("s-bill", "t2-cancelled", {
+      status: "in_progress",
+      interactionIndex: 0,
+      responseId: "int-2a",
+      usage: gmUsage0,
+      flush: true,
+    });
+    await store.beginInteraction("s-bill", "t2-cancelled", 1, [], {
+      ...configuration,
+      store: true,
+    });
+    await store.stopTurn("s-bill", "t2-cancelled");
+
+    // Turn 3: Continues from t1 (leaving t2-cancelled on an abandoned branch!)
+    await store.beginTurn(
+      "s-bill",
+      "t3",
+      [{ type: "user_input", content: [{ type: "text", text: "Q3" }] }],
+      { ...configuration, store: true },
+      { parentTurnId: "t1" },
+    );
+    await store.checkpointTurn("s-bill", "t3", {
+      status: "completed",
+      interactionIndex: 0,
+      responseId: "int-3",
+      usage: gmUsage0,
+      flush: true,
+    });
+    await store.recordTurnOutput("s-bill", "t3", {
+      interactionIndex: 0,
+      responseId: "int-3",
+      status: "completed",
+      items: [{ type: "model_output", content: [{ type: "text", text: "A3" }] }],
+    });
+
+    const snap = await store.inspectSession("s-bill");
+    const committedT1 = snap.records.find(
+      (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
+        r.kind === "turn.committed" && r.turnId === "t1",
+    );
+    expect(committedT1?.response).toEqual({
+      id: "int-1",
+      status: "completed",
+    });
+    expect(committedT1?.usage).toEqual({
+      interactions: [gmUsage0, gmUsage1],
+      totals: {
+        inputTokens: 55_000,
+        cachedInputTokens: 43_000,
+        visibleOutputTokens: 620,
+        reasoningTokens: 2_080,
+        toolUseTokens: 0,
+        totalTokens: 57_700,
+      },
+    });
+
+    const committedT2 = snap.records.find(
+      (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
+        r.kind === "turn.committed" && r.turnId === "t2-cancelled",
+    );
+    expect(committedT2?.usage?.totals.totalTokens).toBe(21_000);
+
+    const report = inspectSessionContext(snap.records, binding, {
+      headTurnId: "t3",
+    });
+    expect(report.billing.branch.callCount).toBe(3);
+    expect(report.billing.branch.totalTokens).toBe(57_700 + 21_000);
+    expect(report.billing.abandoned.callCount).toBe(1);
+    expect(report.billing.abandoned.totalTokens).toBe(21_000);
+    expect(report.billing.sidecars.callCount).toBe(2);
+    expect(report.billing.sidecars.totalTokens).toBe(500 + 2_500);
+    expect(report.billing.sessionTotal.totalTokens).toBe(
+      57_700 + 21_000 + 21_000 + 3_000,
+    );
 
     store[Symbol.dispose]();
   });

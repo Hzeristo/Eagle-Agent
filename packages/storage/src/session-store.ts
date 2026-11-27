@@ -7,6 +7,8 @@ import {
   latestCompletedTurnIdFromTurns,
   normalizeSessionTitle,
   resolveTurns,
+  stripRedundantResponseItems,
+  summarizeTurnUsage,
   turnPathFromTurns,
   type HistoricalJournalRecord,
   type InflightTurnSnapshot,
@@ -26,6 +28,7 @@ import {
   type SessionTitleSource,
   type StoredSessionSnapshot,
   type TerminalStatus,
+  type TokenUsage,
   type TurnCommittedRecord,
   type TurnDigestRecord,
   type TurnLineage,
@@ -66,6 +69,7 @@ export interface StorageTurnCheckpoint {
   responseId?: string;
   sequenceNumber?: number;
   status: RunStatus;
+  usage?: TokenUsage;
 }
 
 export interface TurnOutputCommit {
@@ -75,6 +79,7 @@ export interface TurnOutputCommit {
   response?: JsonObject;
   responseId?: string;
   status: TerminalStatus;
+  usage?: TokenUsage;
 }
 
 interface ActiveTurnEntry {
@@ -292,7 +297,11 @@ export class SessionStore {
     sessionId: string,
     title: string,
     source: SessionTitleSource = "user",
-    options: { now?: Date; onlyIfNotUserTitled?: boolean } = {},
+    options: {
+      now?: Date;
+      onlyIfNotUserTitled?: boolean;
+      usage?: TokenUsage;
+    } = {},
   ): Promise<SessionMetadata> {
     const clean = normalizeSessionTitle(title);
     if (!clean) {
@@ -314,6 +323,7 @@ export class SessionStore {
         at: (options.now ?? new Date()).toISOString(),
         title: clean,
         source,
+        ...(options.usage === undefined ? {} : { usage: options.usage }),
       };
       const { mtimeMs, size } = await appendAndSync(location.journalPath, record);
       const active = this.#activeTurns.get(sessionId);
@@ -346,7 +356,7 @@ export class SessionStore {
     sessionId: string,
     turnId: string,
     digest: string,
-    options: { now?: Date } = {},
+    options: { now?: Date; usage?: TokenUsage } = {},
   ): Promise<boolean> {
     const clean = digest.trim();
     if (!clean || clean.length > 4000) {
@@ -388,6 +398,7 @@ export class SessionStore {
         turnId,
         at: (options.now ?? new Date()).toISOString(),
         digest: clean,
+        ...(options.usage === undefined ? {} : { usage: options.usage }),
       };
       const { mtimeMs, size } = await appendAndSync(
         loaded.location.journalPath,
@@ -528,6 +539,16 @@ export class SessionStore {
       const nextProviderEventId =
         checkpoint.providerEventId ?? current.providerEventId;
 
+      let nextInteractionUsages = current.interactionUsages;
+      if (checkpoint.usage !== undefined) {
+        const slots = [...(current.interactionUsages ?? [])];
+        while (slots.length < current.interactionIndex) {
+          slots.push(null);
+        }
+        slots[current.interactionIndex] = checkpoint.usage;
+        nextInteractionUsages = slots;
+      }
+
       const updated: InflightTurnSnapshot = {
         ...current,
         status:
@@ -538,6 +559,9 @@ export class SessionStore {
         ...(nextProviderEventId === undefined
           ? {}
           : { providerEventId: nextProviderEventId }),
+        ...(nextInteractionUsages === undefined
+          ? {}
+          : { interactionUsages: nextInteractionUsages }),
         ...(checkpoint.reducedItems === undefined
           ? {}
           : { reducedItems: checkpoint.reducedItems }),
@@ -702,24 +726,30 @@ export class SessionStore {
         throw new SessionStateError("Output commit lost interaction ownership");
       }
       const responseId = output.responseId ?? current.responseId;
-      return this.#sealTurn(sessionId, entry, {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.committed",
+      const slimResponse = stripRedundantResponseItems(output.response);
+      return this.#sealTurn(
         sessionId,
-        turnId,
-        startedAt: current.startedAt,
-        at: (output.now ?? new Date()).toISOString(),
-        lineage: current.lineage,
-        configuration: current.configuration,
-        inputItems: current.inputItems,
-        status: output.status,
-        outputItems: output.items,
-        ...(responseId === undefined ? {} : { responseId }),
-        ...(output.response === undefined ? {} : { response: output.response }),
-        ...(current.diagnostic === undefined
-          ? {}
-          : { error: current.diagnostic }),
-      });
+        entry,
+        {
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
+          kind: "turn.committed",
+          sessionId,
+          turnId,
+          startedAt: current.startedAt,
+          at: (output.now ?? new Date()).toISOString(),
+          lineage: current.lineage,
+          configuration: current.configuration,
+          inputItems: current.inputItems,
+          status: output.status,
+          outputItems: output.items,
+          ...(responseId === undefined ? {} : { responseId }),
+          ...(slimResponse === undefined ? {} : { response: slimResponse }),
+          ...(current.diagnostic === undefined
+            ? {}
+            : { error: current.diagnostic }),
+        },
+        output.usage,
+      );
     });
   }
 
@@ -984,11 +1014,26 @@ export class SessionStore {
     sessionId: string,
     entry: ActiveTurnEntry,
     committed: TurnCommittedRecord,
+    finalSlotUsage?: TokenUsage,
   ): Promise<SessionMetadata> {
     const journalPath = this.journalPath(sessionId, entry.archived);
     const inflightPath = this.inflightPath(sessionId, entry.archived);
 
-    const { mtimeMs, size } = await appendAndSync(journalPath, committed);
+    let slots = entry.snapshot.interactionUsages;
+    if (finalSlotUsage !== undefined) {
+      const nextSlots = [...(slots ?? [])];
+      while (nextSlots.length < entry.snapshot.interactionIndex) {
+        nextSlots.push(null);
+      }
+      nextSlots[entry.snapshot.interactionIndex] = finalSlotUsage;
+      slots = nextSlots;
+    }
+    const turnUsage =
+      committed.usage ?? (slots ? summarizeTurnUsage(slots) : undefined);
+    const finalRecord: TurnCommittedRecord =
+      turnUsage === undefined ? committed : { ...committed, usage: turnUsage };
+
+    const { mtimeMs, size } = await appendAndSync(journalPath, finalRecord);
     await rm(inflightPath, { force: true });
     this.#activeTurns.delete(sessionId);
 

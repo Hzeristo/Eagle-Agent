@@ -12,8 +12,11 @@ import type {
 import { formatToolMechanicalStub } from "./tool-specs.js";
 import { extractPlainTurnText, TurnHistoryError, turnPathFromTurns } from "./turns.js";
 
-/** Default candidate cold-zone scaffolding watermark (~120k–150k tokens after dehydration). */
-export const DEFAULT_FOLD_TRIGGER_CHARS = 320_000;
+/**
+ * Default candidate cold-zone scaffolding watermark (~95k–125k CJK tokens; keeps
+ * cold candidates + hot working set safely below Gemini's 200k 2x pricing cliff).
+ */
+export const DEFAULT_FOLD_TRIGGER_CHARS = 180_000;
 
 /** Unconditionally keep the latest N completed turns in full native form. */
 export const HOT_TURNS = 2;

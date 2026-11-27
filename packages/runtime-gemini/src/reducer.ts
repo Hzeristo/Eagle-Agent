@@ -4,12 +4,14 @@ import {
   collectCitations,
   extractToolActivityDescriptor,
   isJsonObject,
+  normalizeTokenUsage,
   type JsonObject,
   type JsonValue,
   type NativeItem,
   type NormalizedEvent,
   type RunStatus,
   type TerminalStatus,
+  type TokenUsage,
   type ToolStatus,
 } from "@mas-chat/protocol";
 import {
@@ -306,6 +308,9 @@ export class GeminiAssembler {
   get diagnostic(): JsonObject | undefined {
     return this.#diagnostic;
   }
+  get usage(): TokenUsage | undefined {
+    return normalizeTokenUsage(this.#usage, "gemini");
+  }
 
   stepType(index: number): string | undefined {
     const type = this.#steps.get(index)?.type;
@@ -461,7 +466,6 @@ export class GeminiAssembler {
             ...base,
             kind: "terminal",
             status: status as TerminalStatus,
-            ...(this.#usage ? { usage: this.#usage } : {}),
           },
     );
     return events;

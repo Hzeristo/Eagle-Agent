@@ -228,11 +228,11 @@ describe("peer backend configuration", () => {
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
     expect(prompt.version).toBe("2026-11-24.13");
-    expect(config.foldTriggerChars).toBe(320_000);
+    expect(config.foldTriggerChars).toBe(180_000);
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: prompt.developerPrompt,
       sessionFollowingInstruction: prompt.sessionFollowingInstruction,
-      foldTriggerChars: 320_000,
+      foldTriggerChars: 180_000,
     });
   });
 
@@ -291,7 +291,7 @@ describe("peer backend configuration", () => {
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: "Updated literary critic prompt with sharper focus.",
       sessionFollowingInstruction: null,
-      foldTriggerChars: 320_000,
+      foldTriggerChars: 180_000,
     });
 
     const disabledFolding = loadConfig({
@@ -305,9 +305,9 @@ describe("peer backend configuration", () => {
     const customFolding = loadConfig({
       cwd: dir,
       promptFilePath: promptPath,
-      env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "180000" },
+      env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "240000" },
     });
-    expect(customFolding.foldTriggerChars).toBe(180_000);
+    expect(customFolding.foldTriggerChars).toBe(240_000);
 
     expect(() =>
       loadConfig({

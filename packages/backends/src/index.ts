@@ -3,6 +3,7 @@ import type {
   JsonObject,
   RunBackend,
   SessionBinding,
+  SidecarGeneratedText,
   TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 import {
@@ -34,15 +35,17 @@ export interface BackendRequestObservers {
   onOpenAIRequest?: (request: JsonObject) => void;
 }
 
+export type SidecarGeneratorReturn = string | SidecarGeneratedText | undefined;
+
 export type TitleGeneratorFn = (
   slice: { assistantText: string; userText: string },
   signal?: AbortSignal,
-) => Promise<string | undefined>;
+) => Promise<SidecarGeneratorReturn>;
 
 export type DigestGeneratorFn = (
   slice: TurnDigestPromptSlice,
   signal?: AbortSignal,
-) => Promise<string | undefined>;
+) => Promise<SidecarGeneratorReturn>;
 
 export interface BackendFactories {
   gemini(
@@ -153,7 +156,7 @@ export function createBackendRegistry(
       provider: BackendProvider,
       slice: { assistantText: string; userText: string },
       signal?: AbortSignal,
-    ): Promise<string | undefined> {
+    ): Promise<SidecarGeneratorReturn> {
       if (provider === "openai") {
         const profile = profiles.openai;
         if (!profile.titleModel || profile.apiKeySource === "missing") {
@@ -185,7 +188,7 @@ export function createBackendRegistry(
       provider: BackendProvider,
       slice: TurnDigestPromptSlice,
       signal?: AbortSignal,
-    ): Promise<string | undefined> {
+    ): Promise<SidecarGeneratorReturn> {
       if (provider === "openai") {
         const profile = profiles.openai;
         if (!profile.titleModel || profile.apiKeySource === "missing") {

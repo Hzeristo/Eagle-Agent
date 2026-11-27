@@ -8,6 +8,7 @@ import type {
   SessionForkMetadata,
   SessionMetadata,
 } from "./index.js";
+import { summarizeTurnUsage, type TokenUsage } from "./usage.js";
 
 export class TurnHistoryError extends Error {
   constructor(message: string) {
@@ -94,10 +95,16 @@ export function resolveTurns(
   records: readonly JournalRecord[],
   inflight?: InflightTurnSnapshot,
 ): ResolvedTurn[] {
-  const digestsByTurnId = new Map<string, string>();
+  const digestsByTurnId = new Map<
+    string,
+    { digest: string; usage?: TokenUsage }
+  >();
   for (const record of records) {
     if (record.kind === "turn.digest") {
-      digestsByTurnId.set(record.turnId, record.digest);
+      digestsByTurnId.set(record.turnId, {
+        digest: record.digest,
+        ...(record.usage === undefined ? {} : { usage: record.usage }),
+      });
     }
   }
 
@@ -107,7 +114,7 @@ export function resolveTurns(
   for (const record of records) {
     if (record.kind !== "turn.committed") continue;
     seenIds.add(record.turnId);
-    const digest = digestsByTurnId.get(record.turnId);
+    const digestEntry = digestsByTurnId.get(record.turnId);
     turns.push({
       turnId: record.turnId,
       startedAt: record.startedAt,
@@ -118,7 +125,15 @@ export function resolveTurns(
       inputItems: record.inputItems,
       status: record.status,
       outputItems: record.outputItems,
-      ...(digest === undefined ? {} : { digest }),
+      ...(digestEntry === undefined
+        ? {}
+        : {
+            digest: digestEntry.digest,
+            ...(digestEntry.usage === undefined
+              ? {}
+              : { digestUsage: digestEntry.usage }),
+          }),
+      ...(record.usage === undefined ? {} : { usage: record.usage }),
       ...(record.responseId === undefined
         ? {}
         : { responseId: record.responseId }),
@@ -129,6 +144,9 @@ export function resolveTurns(
   }
 
   if (inflight !== undefined && !seenIds.has(inflight.turnId)) {
+    const inflightUsage = inflight.interactionUsages
+      ? summarizeTurnUsage(inflight.interactionUsages)
+      : undefined;
     turns.push({
       turnId: inflight.turnId,
       startedAt: inflight.startedAt,
@@ -146,6 +164,7 @@ export function resolveTurns(
         ...inflight.reducedItems,
         ...inflight.toolResults.map((entry) => entry.item),
       ],
+      ...(inflightUsage === undefined ? {} : { usage: inflightUsage }),
       ...(inflight.responseId === undefined
         ? {}
         : { responseId: inflight.responseId }),

@@ -614,6 +614,7 @@ export class GeminiBackend implements RunBackend {
         ...(assembler.responseId ? { responseId: assembler.responseId } : {}),
         ...(providerEventId ? { providerEventId } : {}),
         ...(assembler.diagnostic ? { diagnostic: assembler.diagnostic } : {}),
+        ...(assembler.usage ? { usage: assembler.usage } : {}),
         reducedItems: assembler.output(),
         providerState: assembler.toCheckpoint(),
         ...(shouldFlush ? { flush: true } : {}),

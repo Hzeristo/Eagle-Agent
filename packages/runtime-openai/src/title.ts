@@ -1,10 +1,12 @@
 import OpenAI from "openai";
 import {
   formatTurnDigestPrompt,
+  normalizeTokenUsage,
   sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
   SESSION_TITLE_INSTRUCTIONS,
   TURN_DIGEST_INSTRUCTIONS,
+  type SidecarGeneratedText,
   type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 
@@ -33,7 +35,7 @@ export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
   return async function generateOpenAITitle(
     slice: OpenAITitlePromptSlice,
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<SidecarGeneratedText | undefined> {
     const prompt = [
       `用户提问：\n${slice.userText.trim().slice(0, 600)}`,
       `助手回答摘录：\n${slice.assistantText.trim().slice(0, 1000)}`,
@@ -51,7 +53,10 @@ export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
       ...(signal ? [{ signal }] : []),
     );
 
-    return sanitizeGeneratedTitle(response.output_text ?? "");
+    const clean = sanitizeGeneratedTitle(response.output_text ?? "");
+    if (!clean) return undefined;
+    const usage = normalizeTokenUsage(response.usage, "openai");
+    return { text: clean, ...(usage === undefined ? {} : { usage }) };
   };
 }
 
@@ -68,7 +73,7 @@ export function createOpenAIDigestGenerator(config: OpenAITitleGeneratorConfig) 
   return async function generateOpenAIDigest(
     slice: TurnDigestPromptSlice,
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<SidecarGeneratedText | undefined> {
     const response = await client.responses.create(
       {
         model: config.model,
@@ -81,6 +86,9 @@ export function createOpenAIDigestGenerator(config: OpenAITitleGeneratorConfig) 
       ...(signal ? [{ signal }] : []),
     );
 
-    return sanitizeGeneratedDigest(response.output_text ?? "");
+    const clean = sanitizeGeneratedDigest(response.output_text ?? "");
+    if (!clean) return undefined;
+    const usage = normalizeTokenUsage(response.usage, "openai");
+    return { text: clean, ...(usage === undefined ? {} : { usage }) };
   };
 }

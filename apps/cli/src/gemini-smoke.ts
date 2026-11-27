@@ -36,15 +36,17 @@ async function main() {
   const testCodeExecution = process.argv.includes("--code-execution");
   const testUrlContext = process.argv.includes("--url-context");
   const testContextFolding = process.argv.includes("--context-folding");
+  const testLongContextBilling = process.argv.includes("--long-context-billing");
   const testDisconnect = process.argv.includes("--disconnect-once");
   const activeModes = [
     testCodeExecution,
     testUrlContext,
     testContextFolding,
+    testLongContextBilling,
   ].filter(Boolean).length;
   if (activeModes > 1) {
     throw new Error(
-      "Choose one smoke scenario: --code-execution, --url-context, or --context-folding",
+      "Choose one smoke scenario: --code-execution, --url-context, --context-folding, or --long-context-billing",
     );
   }
   if (config.apiKeySource === "missing") {
@@ -64,15 +66,20 @@ async function main() {
   );
   const requests: JsonObject[] = [];
   const smokeWebDocsDir = path.join(dataDirectory, "web-documents");
+  const useFoldingTools = testContextFolding || testLongContextBilling;
   const effectiveApp = {
     ...app,
     dataDirectory,
-    ...(testContextFolding ? { foldTriggerChars: 500 } : {}),
+    ...(testContextFolding
+      ? { foldTriggerChars: 500 }
+      : testLongContextBilling
+        ? { foldTriggerChars: 90_000 }
+        : {}),
     providers: {
       ...app.providers,
       gemini: {
         ...config,
-        ...(testContextFolding
+        ...(useFoldingTools
           ? {
               localWebTools: {
                 directory: smokeWebDocsDir,
@@ -114,7 +121,7 @@ async function main() {
     () => conversationPolicy(effectiveApp),
     undefined,
     undefined,
-    testContextFolding
+    useFoldingTools
       ? {
           generateTitle({ provider, userText, assistantText }, signal) {
             return registry.generateTitle(
@@ -133,6 +140,113 @@ async function main() {
     const session = await service.createSession(
       sessionBinding(effectiveApp, "gemini"),
     );
+
+    if (testLongContextBilling) {
+      const longPrompts = [
+        '请并行或依次调用 4 次 baka_tsuki 工具（action="read"，不要用 queries 搜索模式）：1) 读取 "White Album 2/Script/2031" 第 1 到 1200 行；2) 读取 "White Album 2/Script/2031 2" 第 1 到 1200 行；3) 读取 "White Album 2/Script/2031 3" 第 1 到 1200 行；4) 读取 "White Album 2/Script/2030" 第 1 到 1200 行。全部读完后用不超过 60 字简述终盘主要登场人物，绝对不要在回答正文中写出任何页面的总行数（line_count）。',
+        '请再调用 1 次 baka_tsuki 工具（action="read"，不要用 queries）读取 "White Album 2/Script/2009" 第 1 到 1200 行。读完后只用一句话（不超过 40 字）说明该章的主要对话人物，不要写出总行数。',
+        "不要调用任何工具。请记下核对暗号「雪夜409」，只回复「已核对雪夜409」七个字。",
+        '不要调用任何工具。请直接根据已有上下文简短回答两点：1) 第一轮核查归档记录中 "White Album 2/Script/2031" 一共有多少行（line_count，写阿拉伯数字）？2) 第三轮记下的核对暗号是什么？',
+        "不要调用任何工具。确认以上核对完成，只回复「全部确认完成」六个字。",
+      ];
+
+      for (const prompt of longPrompts) {
+        const stream = await service.continueSession(session, prompt);
+        for await (const _event of stream) {
+          /* Consume stream */
+        }
+        await service.flushSidecars();
+        if ((await store.getMetadata(session)).status !== "completed") {
+          throw new Error("Long-context billing turn did not complete");
+        }
+      }
+
+      const records = await store.readJournal(session);
+      const committed = records.filter(
+        (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
+          r.kind === "turn.committed",
+      );
+      if (committed.length !== 5) {
+        throw new Error(`Expected 5 committed turns, got ${committed.length}`);
+      }
+
+      const resolved = resolveTurns(records);
+      const t1 = resolved[0]!;
+      const t4 = resolved[3]!;
+      const step2031 = t1.outputItems.find(
+        (step) =>
+          step.type === "function_result" &&
+          isJsonObject(step.result) &&
+          isJsonObject(step.result.document) &&
+          step.result.document.page === "White Album 2/Script/2031",
+      );
+      const expectedLines2031 =
+        step2031 &&
+        isJsonObject(step2031.result) &&
+        isJsonObject(step2031.result.document) &&
+        typeof step2031.result.document.line_count === "number"
+          ? step2031.result.document.line_count
+          : undefined;
+      if (!expectedLines2031) {
+        throw new Error("Turn 1 did not record White Album 2/Script/2031 read result");
+      }
+
+      const t4Answer = extractPlainTurnText(t4, "gemini").assistantText;
+      if (!t4Answer.includes(String(expectedLines2031))) {
+        throw new Error(
+          `Turn 4 failed to recall 2031 line_count (${expectedLines2031}) from folded cold archive: ${t4Answer}`,
+        );
+      }
+      if (!t4Answer.includes("409")) {
+        throw new Error(`Turn 4 failed to recall hot passphrase 409: ${t4Answer}`);
+      }
+
+      const inspection = await service.inspectContext(session);
+      const peakInputTokens = Math.max(
+        ...committed.flatMap((t) =>
+          (t.usage?.interactions ?? []).map((i) => i.inputTokens),
+        ),
+      );
+      if (peakInputTokens < 80_000) {
+        throw new Error(
+          `Expected 80k+ long-context peak input tokens, got ${peakInputTokens}`,
+        );
+      }
+      if (inspection.totals.coldTurnCount !== 1) {
+        throw new Error(
+          `Expected Turn 1 to fold into cold zone (coldTurnCount=1), got ${inspection.totals.coldTurnCount}`,
+        );
+      }
+
+      const turnLedger = committed.map((t, idx) => ({
+        turn: idx + 1,
+        foldedThrough: t.configuration.foldedThroughTurnId ?? null,
+        interactions: t.usage?.interactions ?? [],
+        totals: t.usage?.totals ?? null,
+      }));
+
+      process.stdout.write(
+        JSON.stringify({
+          status: "completed",
+          scenario: "long-context-billing",
+          model: config.model,
+          sidecarModel: config.titleModel ?? null,
+          peakInputTokens,
+          turn4PostFoldInputTokens:
+            committed[3]?.usage?.interactions.at(-1)?.inputTokens ?? null,
+          turn5PostFoldInputTokens:
+            committed[4]?.usage?.interactions.at(-1)?.inputTokens ?? null,
+          turn5PostFoldCachedTokens:
+            committed[4]?.usage?.interactions.at(-1)?.cachedInputTokens ?? null,
+          expectedLines2031,
+          savedChars: inspection.totals.savedChars,
+          billing: inspection.billing,
+          turnLedger,
+          dataDirectory,
+        }) + "\n",
+      );
+      return;
+    }
 
     if (testContextFolding) {
       const foldingPrompts = [

@@ -9,6 +9,7 @@ import type {
   SessionSummary,
   SessionTitleSource,
   StoredSessionSnapshot,
+  TokenUsage,
   TurnSearchFilter,
 } from "@mas-chat/protocol";
 
@@ -45,11 +46,16 @@ export interface SessionRepository {
     sessionId: string,
     title: string,
     source?: SessionTitleSource,
-    options?: { now?: Date; onlyIfNotUserTitled?: boolean },
+    options?: {
+      now?: Date;
+      onlyIfNotUserTitled?: boolean;
+      usage?: TokenUsage;
+    },
   ): Promise<SessionMetadata>;
   setTurnDigest?(
     sessionId: string,
     turnId: string,
     digest: string,
+    options?: { now?: Date; usage?: TokenUsage },
   ): Promise<boolean>;
 }

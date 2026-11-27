@@ -5,6 +5,7 @@ import type {
   RunStatus,
   SessionMetadata,
   TerminalStatus,
+  TokenUsage,
   TurnLineage,
 } from "@mas-chat/protocol";
 
@@ -17,6 +18,7 @@ export interface OpenAITurnCheckpoint {
   responseId?: string;
   sequenceNumber?: number;
   status: RunStatus;
+  usage?: TokenUsage;
 }
 
 export interface OpenAITurnOutputCommit {
@@ -25,6 +27,7 @@ export interface OpenAITurnOutputCommit {
   response?: JsonObject;
   responseId?: string;
   status: TerminalStatus;
+  usage?: TokenUsage;
 }
 
 /** Minimal persistence port owned by the OpenAI runtime (ISP/DIP). */

@@ -13,7 +13,7 @@ import {
   sessionBinding,
   type AppConfig,
 } from "@mas-chat/config";
-import type { SessionContextInspection } from "@mas-chat/protocol";
+import type { SessionContextInspection, TokenUsage } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { consoleWriter, renderEvent } from "./render.js";
 
@@ -80,13 +80,37 @@ function printableConfig(config: AppConfig) {
   };
 }
 
+function formatTokenUsageInline(usage: TokenUsage): string {
+  const uncached = Math.max(0, usage.inputTokens - usage.cachedInputTokens);
+  const hitPct =
+    usage.inputTokens > 0
+      ? `${((usage.cachedInputTokens / usage.inputTokens) * 100).toFixed(1)}%`
+      : "0.0%";
+  const toolPart =
+    usage.toolUseTokens > 0 ? `, tool=${usage.toolUseTokens.toLocaleString()}` : "";
+  return `in=${usage.inputTokens.toLocaleString()} (cached=${usage.cachedInputTokens.toLocaleString()} [${hitPct}], uncached=${uncached.toLocaleString()}), reason=${usage.reasoningTokens.toLocaleString()}, out=${usage.visibleOutputTokens.toLocaleString()}${toolPart}, total=${usage.totalTokens.toLocaleString()}`;
+}
+
 function formatContextInspectionReport(report: SessionContextInspection): string {
+  const { billing } = report;
   const lines: string[] = [
     `Session:      ${report.sessionId} (${report.binding.provider}/${report.binding.api} · ${report.binding.model})`,
     `Head Turn:    ${report.headTurnId ?? "(empty)"}`,
     `Instructions: ${report.systemInstructionChars.toLocaleString()} chars`,
     `Watermark:    persisted=${report.watermark.persistedFoldedThroughTurnId ?? "none"} -> next=${report.watermark.nextFoldedThroughTurnId ?? "none"} (candidateCold=${report.watermark.candidateColdScaffoldingChars.toLocaleString()} / trigger=${report.watermark.foldTriggerChars === null ? "off" : report.watermark.foldTriggerChars.toLocaleString()})`,
     `Totals:       turns=${report.totals.turnCount} (cold=${report.totals.coldTurnCount}, hot=${report.totals.hotTurnCount}) | rawPlain=${report.totals.rawPlainChars.toLocaleString()} -> outbound=${report.totals.outboundChars.toLocaleString()} (saved=${report.totals.savedChars.toLocaleString()}) | opaqueSignatures=${report.totals.opaqueSignatureChars.toLocaleString()} chars`,
+    `Billing:      branch(${billing.branch.callCount} calls): ${formatTokenUsageInline(billing.branch)}`,
+    ...(billing.abandoned.callCount > 0
+      ? [
+          `              abandoned(${billing.abandoned.callCount} calls): ${formatTokenUsageInline(billing.abandoned)}`,
+        ]
+      : []),
+    ...(billing.sidecars.callCount > 0
+      ? [
+          `              sidecars(${billing.sidecars.callCount} calls): ${formatTokenUsageInline(billing.sidecars)}`,
+        ]
+      : []),
+    `              sessionTotal: ${formatTokenUsageInline(billing.sessionTotal)}`,
     "",
   ];
 
@@ -96,13 +120,23 @@ function formatContextInspectionReport(report: SessionContextInspection): string
       `#${turn.index + 1} ${turn.turnId} [${turn.status}] zone=${turn.zone} (${turn.retentionReason})`,
       `   chars: user=${m.userChars.toLocaleString()}, reasoning=${m.reasoningSummaryChars.toLocaleString()}, commentary=${m.commentaryChars.toLocaleString()}, tools=${m.toolPayloadChars.toLocaleString()} (${m.toolCallCount} calls), final=${m.finalAnswerChars.toLocaleString()} -> outbound=${turn.outboundChars.toLocaleString()} | opaqueSig=${m.opaqueSignatureChars.toLocaleString()}`,
     );
+    if (turn.usage) {
+      const calls = turn.usage.interactions.length;
+      const windowIn = turn.usage.interactions.at(-1)?.inputTokens ?? 0;
+      lines.push(
+        `   usage: calls=${calls}, peakWindowIn=${windowIn.toLocaleString()} | ${formatTokenUsageInline(turn.usage.totals)}`,
+      );
+    }
     if (turn.mechanicalToolStubs.length > 0) {
       for (const stub of turn.mechanicalToolStubs) {
         lines.push(`   tool:  ${stub}`);
       }
     }
     if (turn.digest) {
-      lines.push(`   digest: ${turn.digest.replace(/\s+/g, " ")}`);
+      const digUsage = turn.digestUsage
+        ? ` [sidecar: ${turn.digestUsage.totalTokens.toLocaleString()} tok]`
+        : "";
+      lines.push(`   digest${digUsage}: ${turn.digest.replace(/\s+/g, " ")}`);
     }
   }
 

@@ -12,6 +12,7 @@ import {
   extractToolActivityDescriptor,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
+  normalizeTokenUsage,
   renderHistoryAtWatermark,
   resolveTurns,
   RunInterruptedError,
@@ -472,6 +473,7 @@ export class OpenAIBackend implements RunBackend {
     const finalStatus: TerminalStatus =
       cancellationCalls.length > 0 ? "cancelled" : terminal.status;
 
+    const cancelUsage = normalizeTokenUsage(response.usage, "openai");
     const persisted = await this.#store.recordTurnOutput(
       sessionId,
       metadata.activeTurnId,
@@ -481,10 +483,10 @@ export class OpenAIBackend implements RunBackend {
         items: [...run.prefix, ...terminal.items],
         response,
         interactionIndex: run.interactionIndex,
+        ...(cancelUsage === undefined ? {} : { usage: cancelUsage }),
       },
     );
 
-    const usage = isJsonObject(response.usage) ? response.usage : undefined;
     return {
       kind: "terminal",
       sourceType: "response.cancel",
@@ -494,7 +496,6 @@ export class OpenAIBackend implements RunBackend {
         ? { sequenceNumber: metadata.lastSequenceNumber }
         : {}),
       status: finalStatus,
-      ...(usage === undefined ? {} : { usage }),
     };
   }
 
@@ -560,6 +561,10 @@ export class OpenAIBackend implements RunBackend {
               );
             }
             run.terminal = result.terminal;
+            const roundUsage = normalizeTokenUsage(
+              run.projection.usage,
+              "openai",
+            );
             const persisted = await this.#store.checkpointTurn(
               run.sessionId,
               run.turnId,
@@ -572,6 +577,7 @@ export class OpenAIBackend implements RunBackend {
                   run.projection,
                   run.terminal,
                 ),
+                ...(roundUsage === undefined ? {} : { usage: roundUsage }),
                 flush: true,
                 ...(result.unsequenced
                   ? {}
@@ -606,6 +612,7 @@ export class OpenAIBackend implements RunBackend {
           const liveItems =
             result.terminal?.items ??
             partialItemsFromProjection(run.projection);
+          const stepUsage = normalizeTokenUsage(run.projection.usage, "openai");
           const persisted = await this.#store.checkpointTurn(
             run.sessionId,
             run.turnId,
@@ -618,6 +625,7 @@ export class OpenAIBackend implements RunBackend {
                 run.projection,
                 result.terminal,
               ),
+              ...(stepUsage === undefined ? {} : { usage: stepUsage }),
               ...(result.unsequenced
                 ? {}
                 : { sequenceNumber: run.projection.lastSequenceNumber }),

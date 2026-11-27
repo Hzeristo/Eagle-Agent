@@ -706,7 +706,6 @@ function applyResponseEvent(
         ...base,
         kind: "terminal",
         status: terminalStatus,
-        ...(usage === undefined ? {} : { usage }),
       });
     } else if (type === "error") {
       normalized.push({

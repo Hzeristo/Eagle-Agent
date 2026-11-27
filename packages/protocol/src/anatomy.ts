@@ -31,6 +31,11 @@ import {
   resolveTurns,
   turnPathFromTurns,
 } from "./turns.js";
+import {
+  sumTokenUsages,
+  type TokenUsage,
+  type TurnUsage,
+} from "./usage.js";
 import { buildSessionInstructions, isJsonObject } from "./utils.js";
 
 /**
@@ -132,6 +137,7 @@ export interface TurnAnatomyMetrics {
 export interface TurnAnatomy {
   at: string;
   digest?: string;
+  digestUsage?: TokenUsage;
   finalAnswers: FinalAnswerTurnPart[];
   metrics: TurnAnatomyMetrics;
   parentTurnId: string | null;
@@ -140,6 +146,7 @@ export interface TurnAnatomy {
   startedAt: string;
   status: RunStatus;
   turnId: string;
+  usage?: TurnUsage;
   userInput: {
     chars: number;
     text: string;
@@ -167,7 +174,19 @@ export interface InspectSessionContextOptions extends BackendRunPolicy {
   inflight?: InflightTurnSnapshot;
 }
 
+export interface SessionLedgerBucket extends TokenUsage {
+  callCount: number;
+}
+
+export interface SessionBillingSummary {
+  abandoned: SessionLedgerBucket;
+  branch: SessionLedgerBucket;
+  sessionTotal: TokenUsage;
+  sidecars: SessionLedgerBucket;
+}
+
 export interface SessionContextInspection {
+  billing: SessionBillingSummary;
   binding: SessionBinding;
   headTurnId: string | null;
   sessionId: string;
@@ -757,6 +776,10 @@ export function analyzeTurn(
     parts: analyzed.parts,
     finalAnswers: analyzed.finalAnswers,
     ...(turn.digest === undefined ? {} : { digest: turn.digest }),
+    ...(turn.digestUsage === undefined
+      ? {}
+      : { digestUsage: turn.digestUsage }),
+    ...(turn.usage === undefined ? {} : { usage: turn.usage }),
     metrics: analyzed.metrics,
   };
 }
@@ -925,11 +948,46 @@ export function inspectSessionContext(
     };
   });
 
+  const pathTurnIds = new Set(pathTurns.map((turn) => turn.turnId));
+  const branchUsages: TokenUsage[] = [];
+  let branchCalls = 0;
+  const abandonedUsages: TokenUsage[] = [];
+  let abandonedCalls = 0;
+  for (const turn of allTurns) {
+    if (!turn.usage) continue;
+    if (pathTurnIds.has(turn.turnId)) {
+      branchUsages.push(turn.usage.totals);
+      branchCalls += turn.usage.interactions.length;
+    } else {
+      abandonedUsages.push(turn.usage.totals);
+      abandonedCalls += turn.usage.interactions.length;
+    }
+  }
+  const sidecarUsages: TokenUsage[] = [];
+  for (const record of records) {
+    if (
+      (record.kind === "session.titled" || record.kind === "turn.digest") &&
+      record.usage !== undefined
+    ) {
+      sidecarUsages.push(record.usage);
+    }
+  }
+  const branchTotals = sumTokenUsages(branchUsages);
+  const abandonedTotals = sumTokenUsages(abandonedUsages);
+  const sidecarTotals = sumTokenUsages(sidecarUsages);
+  const billing: SessionBillingSummary = {
+    branch: { ...branchTotals, callCount: branchCalls },
+    abandoned: { ...abandonedTotals, callCount: abandonedCalls },
+    sidecars: { ...sidecarTotals, callCount: sidecarUsages.length },
+    sessionTotal: sumTokenUsages([branchTotals, abandonedTotals, sidecarTotals]),
+  };
+
   return {
     sessionId,
     binding,
     headTurnId: head,
     systemInstructionChars,
+    billing,
     watermark: {
       persistedFoldedThroughTurnId,
       nextFoldedThroughTurnId,

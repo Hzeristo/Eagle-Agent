@@ -5,6 +5,7 @@ import type {
   RunStatus,
   SessionMetadata,
   TerminalStatus,
+  TokenUsage,
   TurnLineage,
 } from "@mas-chat/protocol";
 
@@ -17,6 +18,7 @@ export interface GeminiTurnCheckpoint {
   reducedItems?: NativeItem[];
   responseId?: string;
   status: RunStatus;
+  usage?: TokenUsage;
 }
 
 export interface GeminiTurnOutputCommit {
