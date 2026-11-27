@@ -10,7 +10,10 @@ import {
   rm,
 } from "node:fs/promises";
 import path from "node:path";
+import { isErrnoCode } from "@mas-chat/protocol";
 import { MemorySandboxError } from "./errors.js";
+
+export { isErrnoCode } from "@mas-chat/protocol";
 
 export type ManagedMemoryLayer = "index" | "user" | "topic" | "inbox";
 
@@ -36,15 +39,6 @@ export function countLines(text: string): number {
     : normalized;
   if (trimmedTrailing.length === 0) return 1;
   return trimmedTrailing.split("\n").length;
-}
-
-export function isErrnoCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: unknown }).code === code
-  );
 }
 
 function isInsideRoot(canonicalRoot: string, candidatePath: string): boolean {

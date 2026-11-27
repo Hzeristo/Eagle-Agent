@@ -3,16 +3,27 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { JsonObject } from "@mas-chat/protocol";
 import {
-  createWebTools,
+  composeLocalToolHost,
+  type JsonObject,
+} from "@mas-chat/protocol";
+import {
+  createWebToolPack,
   downloadPage,
   publicAddress,
   resolveWebToolDefinitions,
   webToolDefinitions,
+  type WebToolsSettings,
 } from "./index.js";
 import { snapshotId } from "./model.js";
 import { SnapshotStore } from "./snapshot-store.js";
+
+function createWebTools(
+  settings: WebToolsSettings,
+  dependencies?: Parameters<typeof createWebToolPack>[1],
+) {
+  return composeLocalToolHost([createWebToolPack(settings, dependencies)]);
+}
 
 const roots: string[] = [];
 async function directory() {

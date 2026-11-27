@@ -1,5 +1,6 @@
 import type { Interactions } from "@google/genai";
 import {
+  formatSessionTitlePrompt,
   formatTurnDigestPrompt,
   isJsonObject,
   normalizeTokenUsage,
@@ -8,6 +9,7 @@ import {
   SESSION_TITLE_INSTRUCTIONS,
   TURN_DIGEST_INSTRUCTIONS,
   type JsonObject,
+  type SessionTitlePromptSlice,
   type SidecarGeneratedText,
   type TokenUsage,
   type TurnDigestPromptSlice,
@@ -27,11 +29,6 @@ export interface GeminiTitleGeneratorConfig {
   ) => Promise<AsyncIterable<JsonObject>>;
   model: string;
   timeoutMs?: number;
-}
-
-export interface TitlePromptSlice {
-  assistantText: string;
-  userText: string;
 }
 
 const DEFAULT_TITLE_TIMEOUT_MS = 20_000;
@@ -146,19 +143,14 @@ export function createGeminiTitleGenerator(config: GeminiTitleGeneratorConfig) {
   const openStream = createSidecarStreamOpener(config, DEFAULT_TITLE_TIMEOUT_MS);
 
   return async function generateGeminiTitle(
-    slice: TitlePromptSlice,
+    slice: SessionTitlePromptSlice,
     signal?: AbortSignal,
   ): Promise<SidecarGeneratedText | undefined> {
-    const prompt = [
-      `用户提问：\n${slice.userText.trim().slice(0, 600)}`,
-      `助手回答摘录：\n${slice.assistantText.trim().slice(0, 1000)}`,
-    ].join("\n\n");
-
     const { text: raw, usage } = await runGeminiSidecarText(
       openStream,
       config.model,
       SESSION_TITLE_INSTRUCTIONS,
-      prompt,
+      formatSessionTitlePrompt(slice),
       1024,
       signal,
     );

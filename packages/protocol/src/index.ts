@@ -348,6 +348,80 @@ export type BackendRunPolicy = Omit<
   | "maxToolRounds"
 >;
 
+export interface TurnCheckpoint {
+  diagnostic?: JsonObject;
+  flush?: boolean;
+  interactionIndex?: number;
+  providerEventId?: string;
+  providerState?: JsonObject;
+  reducedItems?: NativeItem[];
+  responseId?: string;
+  sequenceNumber?: number;
+  status: RunStatus;
+  usage?: TokenUsage;
+}
+
+export interface TurnOutputCommit {
+  interactionIndex?: number;
+  items: NativeItem[];
+  now?: Date;
+  response?: JsonObject;
+  responseId?: string;
+  status: TerminalStatus;
+  usage?: TokenUsage;
+}
+
+/** Canonical persistence port shared across native runtimes and daemon supervisors. */
+export interface TurnRunStore {
+  abortTurnIfActive?(
+    sessionId: string,
+    turnId: string,
+    error: JsonObject,
+  ): Promise<SessionMetadata | undefined>;
+  beginInteraction(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    prefix: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata>;
+  beginTurn(
+    sessionId: string,
+    turnId: string,
+    items: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+    lineage?: TurnLineage,
+  ): Promise<SessionMetadata>;
+  checkpointTurn(
+    sessionId: string,
+    turnId: string,
+    checkpoint: TurnCheckpoint,
+  ): Promise<SessionMetadata>;
+  failTurnIfActive(
+    sessionId: string,
+    turnId: string,
+    error: JsonObject,
+  ): Promise<SessionMetadata | undefined>;
+  flushTurn(
+    sessionId: string,
+    turnId: string,
+  ): Promise<SessionMetadata | undefined>;
+  getMetadata(sessionId: string): Promise<SessionMetadata>;
+  recordToolResult(
+    sessionId: string,
+    turnId: string,
+    interactionIndex: number,
+    callId: string,
+    item: NativeItem,
+  ): Promise<SessionMetadata>;
+  recordTurnOutput(
+    sessionId: string,
+    turnId: string,
+    output: TurnOutputCommit,
+  ): Promise<SessionMetadata>;
+  stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata>;
+}
+
 /** Only native protocol implementations depend on vendor SDKs. */
 export interface RunBackend {
   attach?(

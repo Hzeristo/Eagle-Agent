@@ -4,6 +4,23 @@ export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function isErrnoCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
+export function escapeFtsPhrase(query: string): string {
+  return `"${query.replaceAll('"', '""')}"`;
+}
+
+export function escapeLikeSubstring(query: string): string {
+  return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
 export function toErrorRecord(
   error: unknown,
   maxCauseDepth = 0,

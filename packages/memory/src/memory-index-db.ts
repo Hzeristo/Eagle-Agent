@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { escapeFtsPhrase, escapeLikeSubstring } from "@mas-chat/protocol";
 
 export type IndexedMemoryKind =
   | "index"
@@ -57,14 +58,6 @@ interface RawMemoryDbRow {
 }
 
 const MEMORY_INDEX_SCHEMA_VERSION = "4.1";
-
-function escapeFtsPhrase(query: string): string {
-  return `"${query.replaceAll('"', '""')}"`;
-}
-
-function escapeLikeSubstring(query: string): string {
-  return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
-}
 
 function clampSingleLine(text: string, maxChars = 140): string {
   const clean = text.replace(/\s+/g, " ").trim();

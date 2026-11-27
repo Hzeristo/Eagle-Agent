@@ -29,9 +29,12 @@ import {
   type StoredSessionSnapshot,
   type TerminalStatus,
   type TokenUsage,
+  type TurnCheckpoint,
   type TurnCommittedRecord,
   type TurnDigestRecord,
   type TurnLineage,
+  type TurnOutputCommit,
+  type TurnRunStore,
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import { SessionStateError } from "./errors.js";
@@ -59,29 +62,6 @@ import {
   parseJournal,
 } from "./parse-journal.js";
 
-export interface StorageTurnCheckpoint {
-  diagnostic?: JsonObject;
-  flush?: boolean;
-  interactionIndex?: number;
-  providerEventId?: string;
-  providerState?: JsonObject;
-  reducedItems?: NativeItem[];
-  responseId?: string;
-  sequenceNumber?: number;
-  status: RunStatus;
-  usage?: TokenUsage;
-}
-
-export interface TurnOutputCommit {
-  interactionIndex?: number;
-  items: NativeItem[];
-  now?: Date;
-  response?: JsonObject;
-  responseId?: string;
-  status: TerminalStatus;
-  usage?: TokenUsage;
-}
-
 interface ActiveTurnEntry {
   archived: boolean;
   baseMetadata: SessionMetadata;
@@ -101,7 +81,7 @@ interface DiskSessionLocation {
   journalSize: number;
 }
 
-export class SessionStore {
+export class SessionStore implements TurnRunStore {
   static readonly #openStores = new Set<SessionStore>();
 
   /** Closes all open SQLite handles across instances (deterministic test teardown). */
@@ -516,7 +496,7 @@ export class SessionStore {
   async checkpointTurn(
     sessionId: string,
     turnId: string,
-    checkpoint: StorageTurnCheckpoint,
+    checkpoint: TurnCheckpoint,
     now = new Date(),
   ): Promise<SessionMetadata> {
     return this.withLock(sessionId, async () => {
@@ -931,13 +911,6 @@ export class SessionStore {
     return this.#db().searchTurns(query, filter);
   }
 
-  async searchSessions(
-    query: string,
-    options: TurnSearchFilter = {},
-  ): Promise<SessionSearchHit[]> {
-    return this.searchTurns(query, options);
-  }
-
   /** Explicitly wipes and rebuilds index.sqlite from turns.jsonl + inflight.json. */
   async rebuildIndex(): Promise<void> {
     await this.ensureFormat();
@@ -984,10 +957,6 @@ export class SessionStore {
       archived ? this.archivedDirectory : this.sessionsDirectory,
       sessionId,
     );
-  }
-
-  archivedSessionDirectory(sessionId: string): string {
-    return path.join(this.archivedDirectory, sessionId);
   }
 
   journalPath(sessionId: string, archived = false): string {

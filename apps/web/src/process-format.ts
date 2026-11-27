@@ -476,17 +476,6 @@ function describeBakaTsuki(
   }
 
   const span = formatLineSpan(d);
-  if (/scriptchart/i.test(rawPage)) {
-    return {
-      icon: "index",
-      title:
-        phase === "active"
-          ? `正在对照《${pageLabel}》确认篇章路线…`
-          : `对照《${pageLabel}》确认篇章路线`,
-      ...(span ? { detail: span } : {}),
-    };
-  }
-
   return {
     icon: "book",
     title:
@@ -567,70 +556,6 @@ function describeReadWeb(
         ? `正在阅读网页〈${label}〉…`
         : `阅读网页〈${label}〉`,
     ...(span ? { detail: span } : {}),
-  };
-}
-
-function describeLegacySnapshotTools(
-  name: string,
-  d: ToolActivityDescriptor | undefined,
-  phase: ToolDisplayPhase,
-): ToolDisplayDescription {
-  if (name === "fetch_page") {
-    const label = d?.url ? formatWorkPageTitle(d.url) : "参考页面";
-    if (phase === "failed") {
-      return {
-        icon: "book",
-        title: `获取《${label}》快照受阻`,
-        ...summarizeFailure(d),
-      };
-    }
-    return {
-      icon: "book",
-      title:
-        phase === "active"
-          ? `正在获取《${label}》页面快照…`
-          : `获取《${label}》页面快照`,
-    };
-  }
-
-  const queries = d?.queries ?? [];
-  const docCount = d?.documentIdCount ?? 0;
-  if (queries.length > 0) {
-    const qPreview = formatQueriesPreview(queries);
-    const scope = docCount > 1 ? ` ${docCount} 份快照` : "已缓存篇章";
-    if (phase === "failed") {
-      return {
-        icon: "search",
-        title: `在${scope}中寻检「${qPreview}」受阻`,
-        ...summarizeFailure(d),
-      };
-    }
-    const outcome = phase === "done" ? summarizeSearchMatches(d) : {};
-    return {
-      icon: "search",
-      title:
-        phase === "active"
-          ? `正在${scope}中寻检「${qPreview}」…`
-          : `在${scope}中寻检「${qPreview}」`,
-      ...(outcome.detail ? { detail: outcome.detail } : {}),
-      ...(outcome.errorText ? { errorText: outcome.errorText } : {}),
-    };
-  }
-
-  const span = formatLineSpan(d);
-  if (phase === "failed") {
-    return {
-      icon: "book",
-      title: "细读已缓存篇章受阻",
-      ...summarizeFailure(d),
-    };
-  }
-  return {
-    icon: "book",
-    title:
-      phase === "active"
-        ? `正在细读已缓存篇章${span ? ` ${span}` : ""}…`
-        : `细读已缓存篇章${span ? ` ${span}` : ""}`,
   };
 }
 
@@ -799,9 +724,6 @@ const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
   recall: describeRecallTool,
   board: (d, phase) => describeBoardOrWorkerTool("工作白板", d, phase),
   worker: (d, phase) => describeBoardOrWorkerTool("后台任务", d, phase),
-  fetch_page: (d, phase) => describeLegacySnapshotTools("fetch_page", d, phase),
-  read_document: (d, phase) =>
-    describeLegacySnapshotTools("read_document", d, phase),
   web_search: renderExternalSearch,
   google_search: renderExternalSearch,
   url_context: renderUrlContext,

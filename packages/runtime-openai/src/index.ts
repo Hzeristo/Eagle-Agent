@@ -7,14 +7,6 @@ export {
   createOpenAIDigestGenerator,
   createOpenAITitleGenerator,
 } from "./title.js";
-export type {
-  OpenAITitleGeneratorConfig,
-  OpenAITitlePromptSlice,
-} from "./title.js";
+export type { OpenAITitleGeneratorConfig } from "./title.js";
 export { derivePromptCacheKey } from "./request.js";
-export type {
-  OpenAIRunStore,
-  OpenAITurnCheckpoint,
-  OpenAITurnOutputCommit,
-} from "./store.js";
 export type { ResponsesTransport } from "./transport.js";

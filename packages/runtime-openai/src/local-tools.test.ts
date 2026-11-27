@@ -6,11 +6,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 import {
   analyzeTurn,
+  composeLocalToolHost,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
-  type LegacyToolExecutorLike,
-  type MinimalToolDefinition,
+  type LocalToolDefinition,
+  type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
@@ -227,7 +228,7 @@ function finalAnswerEvents(
   ];
 }
 
-const TEST_TOOL_DEFS: readonly MinimalToolDefinition[] = [
+const TEST_TOOL_DEFS: readonly LocalToolDefinition[] = [
   {
     name: "read_web",
     capability: "public_web",
@@ -243,6 +244,24 @@ const TEST_TOOL_DEFS: readonly MinimalToolDefinition[] = [
     parameters: { type: "object", properties: {} },
   },
 ];
+
+function createMockToolHost(
+  execute: (
+    name: string,
+    args: JsonObject,
+    invocationId: string,
+    signal?: AbortSignal,
+  ) => Promise<JsonObject>,
+): LocalToolHost {
+  return composeLocalToolHost([
+    {
+      name: "mock-tools",
+      definitions: TEST_TOOL_DEFS,
+      execute: (name, args, ctx, signal) =>
+        execute(name, args, ctx.invocationId, signal),
+    },
+  ]);
+}
 
 async function setup(
   sequence: JsonObject[][] = [
@@ -286,10 +305,7 @@ async function setup(
       content: "1: 春希 | 「……」\n189: 春希 | 「白い、雪だ…」",
     }),
   );
-  const tools: LegacyToolExecutorLike = {
-    definitions: TEST_TOOL_DEFS,
-    execute,
-  };
+  const tools = createMockToolHost(execute);
   let turnCounter = 0;
   const backend = new OpenAIBackend(
     store,
@@ -490,16 +506,15 @@ describe("OpenAI Responses local tool continuations", () => {
       resume: resumeMock,
       cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
-    const tools: LegacyToolExecutorLike = {
-      definitions: TEST_TOOL_DEFS,
-      execute: vi.fn(async () => ({
+    const tools = createMockToolHost(
+      vi.fn(async () => ({
         ok: true,
         start_line: 1,
         end_line: 1,
         has_more: false,
         content: "1: ok",
       })),
-    };
+    );
 
     const config = {
       model: "gpt-6-astra",
@@ -837,9 +852,8 @@ describe("OpenAI Responses local tool continuations", () => {
     let concurrentActive = 0;
     let maxConcurrentSeen = 0;
 
-    const parallelTools: LegacyToolExecutorLike = {
-      definitions: TEST_TOOL_DEFS,
-      async execute(_name, args, _invId, signal) {
+    const parallelTools = createMockToolHost(
+      async (_name, args, _invId, signal) => {
         concurrentActive += 1;
         maxConcurrentSeen = Math.max(maxConcurrentSeen, concurrentActive);
         try {
@@ -860,7 +874,7 @@ describe("OpenAI Responses local tool continuations", () => {
           concurrentActive -= 1;
         }
       },
-    };
+    );
 
     const twoCallStep: JsonObject[] = [
       {

@@ -118,24 +118,10 @@ export function buildMechanicalToolStubs(
   turn: Pick<ResolvedTurn, "outputItems">,
   provider: BackendProvider,
 ): string[] {
-  const synthetic: ResolvedTurn = {
-    turnId: "stub",
-    startedAt: "",
-    at: "",
-    parentTurnId: null,
-    lineage: { parentTurnId: null },
-    configuration: {
-      model: "",
-      background: true,
-      stream: true,
-      store: provider === "gemini",
-      tools: [],
-    },
-    inputItems: [],
-    outputItems: turn.outputItems,
-    status: "completed",
-  };
-  return buildMechanicalToolStubsFromParts(analyzeTurn(synthetic, provider).parts);
+  return buildMechanicalToolStubsFromParts(
+    analyzeTurn({ inputItems: [], outputItems: turn.outputItems }, provider)
+      .parts,
+  );
 }
 
 export function formatFoldedToolTrace(

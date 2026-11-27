@@ -7,10 +7,12 @@ import {
   type RunBackend,
   type SessionBinding,
   type SessionSearchHit,
+  type SessionTitlePromptSlice,
   type SidecarGeneratedText,
   type ToolCapabilityScope,
   type ToolPack,
   type TurnDigestPromptSlice,
+  type TurnRunStore,
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import {
@@ -35,7 +37,6 @@ import {
   inspectOpenAIModels,
   type OpenAIBackendConfig,
   type OpenAIBackendDependencies,
-  type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
@@ -43,17 +44,15 @@ import {
   createGeminiTitleGenerator,
   type GeminiBackendConfig,
   type GeminiBackendDependencies,
-  type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
 import { createWebToolPack } from "@mas-chat/web-tools";
 
-export type BackendRunStore = OpenAIRunStore &
-  GeminiRunStore & {
-    searchSessions?: (
-      query: string,
-      filter?: TurnSearchFilter,
-    ) => Promise<SessionSearchHit[]>;
-  };
+export type BackendRunStore = TurnRunStore & {
+  searchTurns?: (
+    query: string,
+    filter?: TurnSearchFilter,
+  ) => Promise<SessionSearchHit[]>;
+};
 
 export interface BackendRequestObservers {
   onGeminiRequest?: (request: JsonObject) => void;
@@ -63,7 +62,7 @@ export interface BackendRequestObservers {
 export type SidecarGeneratorReturn = string | SidecarGeneratedText | undefined;
 
 export type TitleGeneratorFn = (
-  slice: { assistantText: string; userText: string },
+  slice: SessionTitlePromptSlice,
   signal?: AbortSignal,
 ) => Promise<SidecarGeneratorReturn>;
 
@@ -146,7 +145,7 @@ function stripWebToolsProfile<
 }
 
 function buildTranscriptSearchPort(store: BackendRunStore) {
-  const searchFn = store.searchSessions?.bind(store);
+  const searchFn = store.searchTurns?.bind(store);
   if (!searchFn) return undefined;
 
   return async (

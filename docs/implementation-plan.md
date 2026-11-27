@@ -106,6 +106,8 @@
 
 | 协议字段 / 端口槽位 | 定义位置 | 生产写入方（Producer） | 消费读取方（Consumer） | 当前状态与合龙切片 |
 | --- | --- | --- | --- | --- |
+| `TurnRunStore` (`TurnCheckpoint` / `TurnOutputCommit`) | `protocol/src/index.ts` | `@mas-chat/storage` `SessionStore`；Slice 3 起由 `BotSupervisor` / `WorkerPoolScheduler` 共享实现 | `OpenAIBackend` / `GeminiBackend` | 🟢 **Live（Slice 3 前收口合龙）** |
+| `executeSandboxedToolBatches` | `protocol/src/tool-host.ts` | `executeOpenAILocalToolStep` / `executeGeminiLocalToolStep` | 双引擎本地工具轮次驱动（读写并行批次、抢占/预算闭合、归属权校验） | 🟢 **Live（Slice 3 前收口合龙）** |
 | `TurnExecution.{inspectState, steer, interrupt, turnId}` | `protocol/src/turn-execution.ts` | `OpenAIBackend` / `GeminiBackend` | `SessionService`（v3）；Slice 3 起由 `BotSupervisor` / `WorkerPoolScheduler` 消费 | 🟢 **Live** |
 | `InterruptOutcome.turnId` (`kind: "coalesced"`) | `protocol/src/turn-state-machine.ts` | 双引擎 `#driveStart` 预分配器 | 单测与上层会话控制器；Slice 3 起写入 `friction_events` | 🟢 **Live** |
 | `SteerTurnPart` & `<steer_update>` | `protocol/src/{anatomy,folding}.ts` | 双引擎 `STEP_BOUNDARY` 注入器 | `analyzeTurn`、`180k` 冷折叠保真器与 Web 过程卡片 | 🟢 **Live** |

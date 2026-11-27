@@ -2,9 +2,9 @@ import type { Interactions } from "@google/genai";
 import {
   buildSessionInstructions,
   type BackendRunPolicy,
-  type MinimalToolDefinition,
   type NativeItem,
   type RunConfigurationSnapshot,
+  type ToolSchemaDefinition,
 } from "@mas-chat/protocol";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -12,7 +12,7 @@ export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export interface GeminiRequestSettings {
   codeExecution?: boolean;
   idleTimeoutMs?: number;
-  localToolDefinitions?: readonly MinimalToolDefinition[];
+  localToolDefinitions?: readonly ToolSchemaDefinition[];
   maxOutputTokens?: number;
   maxToolRounds?: number;
   model?: string;

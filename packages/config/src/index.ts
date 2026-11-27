@@ -28,7 +28,6 @@ export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
 export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
 export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
-export const DEFAULT_GEMINI_MAX_TOOL_ROUNDS = DEFAULT_MAX_TOOL_ROUNDS;
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
 
@@ -48,8 +47,6 @@ export interface LocalWebToolsConfig {
   readonly generalWeb: boolean;
   readonly bakaTsuki: boolean;
 }
-
-export type GeminiLocalWebToolsConfig = LocalWebToolsConfig;
 
 export interface OpenAIConfig extends ConnectionConfig {
   readonly localWebTools?: LocalWebToolsConfig;
@@ -428,7 +425,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     maxToolRounds: integerValue(
       values,
       "GEMINI_MAX_TOOL_ROUNDS",
-      DEFAULT_GEMINI_MAX_TOOL_ROUNDS,
+      DEFAULT_MAX_TOOL_ROUNDS,
       100,
     ),
     idleTimeoutMs: integerValue(

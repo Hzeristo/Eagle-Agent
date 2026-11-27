@@ -23,7 +23,7 @@ import {
   parseJournal,
   SessionStore,
   type HistoricalJournalRecord,
-} from "./journal.js";
+} from "./index.js";
 
 import * as journalBoundary from "./parse-journal.js";
 
@@ -262,7 +262,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     expect(parseSpy).not.toHaveBeenCalled();
 
     // Trigram FTS5 (>= 3 chars) and 2-char CJK LIKE fallback both hit accurately!
-    const trigramHits = await reopened.searchSessions("ストラスブール");
+    const trigramHits = await reopened.searchTurns("ストラスブール");
     expect(trigramHits).toHaveLength(1);
     expect(trigramHits[0]).toMatchObject({
       sessionId: "s-jp",
@@ -270,7 +270,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       title: "冬马与雪菜对位考",
     });
 
-    const twoCharHits = await reopened.searchSessions("雪菜");
+    const twoCharHits = await reopened.searchTurns("雪菜");
     expect(twoCharHits).toHaveLength(1);
     expect(twoCharHits[0]?.turnId).toBe("t1");
 
@@ -284,7 +284,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     const rebuiltList = await healed.listSessionSummaries();
     expect(rebuiltList).toHaveLength(1);
     expect(rebuiltList[0]?.title).toBe("冬马与雪菜对位考");
-    expect(await healed.searchSessions("冬馬かずさ")).toHaveLength(1);
+    expect(await healed.searchTurns("冬馬かずさ")).toHaveLength(1);
   });
 
   it("rejects a stale turn's writes after a new turn takes ownership", async () => {
@@ -384,7 +384,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       stat(path.join(store.sessionsDirectory, "to-archive")),
     ).rejects.toMatchObject({ code: "ENOENT" });
     await expect(
-      stat(store.archivedSessionDirectory("to-archive")),
+      stat(store.sessionDirectory("to-archive", true)),
     ).resolves.toBeTruthy();
     const listed = await store.listSessionSummaries();
     expect(listed).toHaveLength(1);
@@ -392,9 +392,9 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       archived: true,
       sessionId: "to-archive",
     });
-    expect(await store.searchSessions("searchable phrase")).toHaveLength(0);
+    expect(await store.searchTurns("searchable phrase")).toHaveLength(0);
     expect(
-      await store.searchSessions("searchable phrase", {
+      await store.searchTurns("searchable phrase", {
         includeArchived: true,
       }),
     ).toHaveLength(1);

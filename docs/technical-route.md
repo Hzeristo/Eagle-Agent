@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（v4.1 微秒级 SQLite 事件内核、显式八态 `TurnExecution` 转向状态机、`BOARD.md` 小节三路合并、`Inline & Spill` 链式召回及 2026 前沿记忆全文消融边界锚定）
+最近更新：2026-11-27（Slice 3 前全仓精简收口：统一 `TurnRunStore` 端口、抽离通用批次工具执行器 `executeSandboxedToolBatches`、清除历史快照兼容壳与硬编码分支）
+
+### 2026-11-27：Slice 3 前全仓架构冗余清理与单一 `TurnRunStore` 端口合流
+
+在启动 Slice 3（`@mas-chat/storage` Schema v4 + `@mas-chat/daemon-core`）前执行全仓精简审计，更新 2026-11-19 关于拆分 `OpenAIRunStore` / `GeminiRunStore` 的旧规，并清剿跨演进阶段沉淀的过渡兼容壳与重复骨架：
+
+- **`OpenAIRunStore` 与 `GeminiRunStore` 正式合流为 `@mas-chat/protocol` 单一 `TurnRunStore`**：2026-11-19 拆分双端口时 OpenAI 尚无本地工具多轮续写，仅需 5 个方法；自 2026-11-25/26 双引擎对等支持多段本地工具续写、里程碑 `checkpointTurn`/`flushTurn` 与 `TurnExecution` 状态机后，两份 `store.ts` 的 10 个方法已 99% 重合（仅游标可选字段 `sequenceNumber?` vs `providerEventId?` 互补）。现统一收口至 `@mas-chat/protocol` 的 `TurnRunStore`（删除双引擎独立 `store.ts`），使 `SessionStore` 及后续 Slice 3 的 `BotSupervisor` / `WorkerPoolScheduler` 仅需实现单一持久化端口即可驱动双引擎。
+- **抽离协议无关工具批次执行器与单引擎续步推进器**：在 `protocol/src/tool-host.ts` 抽离 `executeSandboxedToolBatches`，统一承载 `mutability` 读写分批、抢占/预算结构化闭合、轮次归属权校验与 `recordToolResult` 落盘，保留双引擎原生 `function_call_output` / `function_result` 编码在各自 Runtime 内；同时将双引擎内部在工具续轮、流中抢占、纯 Steer 续轮三处重复的续步状态推进各自收拢为单一 `advanceOpenAIInteraction` / `advanceGeminiInteraction`。
+- **拔除历史快照工具僵尸分支与过渡兼容壳**：移除 `LegacyToolExecutorLike` / `normalizeLocalToolHost` / `createWebTools` 兼容包装器、`apps/web` 中早已随 Schema v3 退役的 `fetch_page` / `read_document` 渲染器及 WA2 `scriptchart` 页面硬编码特判、`documentIdCount` 僵尸字段，并将 `storage` 与 `memory` 重复的 SQLite FTS5/`LIKE` 转义、`isErrnoCode` 及双引擎 Sidecar 标题提示词拼装统一收口至 `@mas-chat/protocol`。
 
 ### 2026-11-27：v4.1 微秒级 SQLite 事件内核、显式八态 `TurnExecution` 转向基础设施与 `Inline & Spill` 链式召回（定型补强）
 

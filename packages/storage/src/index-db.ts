@@ -1,5 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import {
+  escapeFtsPhrase,
+  escapeLikeSubstring,
   JOURNAL_SCHEMA_VERSION,
   type RunStatus,
   type SessionBinding,
@@ -97,14 +99,6 @@ function dbRowToEntry(row: RawSessionDbRow): SessionIndexEntry {
       ...(fork === undefined ? {} : { fork }),
     },
   };
-}
-
-function escapeFtsPhrase(query: string): string {
-  return `"${query.replaceAll('"', '""')}"`;
-}
-
-function escapeLikeSubstring(query: string): string {
-  return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
 /** Disposable, rebuildable SQLite WAL metadata & FTS5 trigram index. */

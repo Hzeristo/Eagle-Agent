@@ -48,7 +48,6 @@ export interface ToolActivityDescriptor {
   action?: string;
   artifactId?: string;
   category?: string;
-  documentIdCount?: number;
   documentTitle?: string;
   endLine?: number;
   errorCode?: string;
@@ -827,26 +826,49 @@ function analyzeGeminiTurnSteps(
   };
 }
 
+export interface TurnAnalysisTarget {
+  aborted?: true;
+  at?: string;
+  digest?: string;
+  digestUsage?: TokenUsage;
+  error?: JsonObject;
+  inputItems: NativeItem[];
+  outputItems: NativeItem[];
+  parentTurnId?: string | null;
+  response?: JsonObject;
+  startedAt?: string;
+  status?: RunStatus;
+  turnId?: string;
+  usage?: TurnUsage;
+}
+
 /**
  * Single canonical parser from native persisted turn items into strongly-typed,
  * UI-free `TurnAnatomy`. Used by FTS indexing, Context Folding, CLI diagnostics,
  * coding-agent inspection, and Web UI presentation mapping.
  */
 export function analyzeTurn(
-  turn: ResolvedTurn,
+  turn: TurnAnalysisTarget,
   provider: BackendProvider,
 ): TurnAnatomy {
+  const normalizedTarget = {
+    turnId: turn.turnId ?? "",
+    status: turn.status ?? "completed",
+    inputItems: turn.inputItems,
+    outputItems: turn.outputItems,
+    ...(turn.response === undefined ? {} : { response: turn.response }),
+  };
   const analyzed =
     provider === "openai"
-      ? analyzeOpenAITurnItems(turn)
-      : analyzeGeminiTurnSteps(turn);
+      ? analyzeOpenAITurnItems(normalizedTarget)
+      : analyzeGeminiTurnSteps(normalizedTarget);
 
   return {
-    turnId: turn.turnId,
-    parentTurnId: turn.parentTurnId,
-    startedAt: turn.startedAt,
-    at: turn.at,
-    status: turn.status,
+    turnId: normalizedTarget.turnId,
+    parentTurnId: turn.parentTurnId ?? null,
+    startedAt: turn.startedAt ?? "",
+    at: turn.at ?? "",
+    status: normalizedTarget.status,
     provider,
     userInput: analyzed.userInput,
     parts: analyzed.parts,
@@ -864,18 +886,10 @@ export function analyzeTurnScaffoldingOnly(
   turn: Pick<ResolvedTurn, "outputItems">,
   provider: BackendProvider,
 ): TurnAnatomyMetrics {
-  const synthetic: Pick<
-    ResolvedTurn,
-    "inputItems" | "outputItems" | "response" | "status" | "turnId"
-  > = {
-    turnId: "scaffolding",
-    status: "completed",
-    inputItems: [],
-    outputItems: turn.outputItems,
-  };
-  return provider === "openai"
-    ? analyzeOpenAITurnItems(synthetic).metrics
-    : analyzeGeminiTurnSteps(synthetic).metrics;
+  return analyzeTurn(
+    { inputItems: [], outputItems: turn.outputItems },
+    provider,
+  ).metrics;
 }
 
 /**

@@ -1,14 +1,12 @@
 import OpenAI from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
-import {
-  normalizeLocalToolHost,
-  type LegacyToolExecutorLike,
-  type LocalToolHost,
-  type RunBackend,
+import type {
+  LocalToolHost,
+  RunBackend,
+  TurnRunStore,
 } from "@mas-chat/protocol";
 import { OpenAIBackend } from "./backend.js";
 import type { OpenAIRequestSettings } from "./request.js";
-import type { OpenAIRunStore } from "./store.js";
 import {
   OpenAIResponsesTransport,
   type ResponsesTransport,
@@ -23,8 +21,8 @@ export interface OpenAIBackendConfig extends OpenAIRequestSettings {
 export interface OpenAIBackendDependencies {
   ids?: () => string;
   onRequest?: (request: ResponseCreateParamsStreaming) => void;
-  store: OpenAIRunStore;
-  toolHost?: LocalToolHost | LegacyToolExecutorLike;
+  store: TurnRunStore;
+  toolHost?: LocalToolHost;
   transport?: ResponsesTransport;
 }
 
@@ -69,10 +67,7 @@ export function createOpenAIBackend(
       }
     : nativeTransport;
 
-  const toolHost = normalizeLocalToolHost(
-    dependencies.toolHost,
-    requestSettings.localToolDefinitions,
-  );
+  const toolHost = dependencies.toolHost;
   const settings: OpenAIRequestSettings = {
     ...requestSettings,
     ...(toolHost && requestSettings.localToolDefinitions === undefined

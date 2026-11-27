@@ -4,10 +4,7 @@ import {
   buildFoldedHistoryFromTurns,
   ConsumerDetachedError,
   createTurnExecutionController,
-  DEFAULT_PREEMPT_FALLBACK_NOTE,
   latestCompletedTurnIdFromTurns,
-  normalizeLocalToolHost,
-  normalizeSteerNativeItems,
   normalizeTokenUsage,
   renderHistoryAtWatermark,
   resolveTurns,
@@ -17,7 +14,6 @@ import {
   type BackendAttachOptions,
   type BackendStartOptions,
   type JsonObject,
-  type LegacyToolExecutorLike,
   type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
@@ -30,6 +26,7 @@ import {
   type TurnExecution,
   type TurnExecutionController,
   type TurnLineage,
+  type TurnRunStore,
 } from "@mas-chat/protocol";
 import {
   geminiFailure,
@@ -38,6 +35,7 @@ import {
   type GeminiFailureStage,
 } from "./errors.js";
 import {
+  advanceGeminiInteraction,
   executeGeminiLocalToolStep,
   type ActiveGeminiRun,
 } from "./local-tool-runner.js";
@@ -47,7 +45,6 @@ import {
   snapshotGeminiRequest,
   type GeminiRequestSettings,
 } from "./request.js";
-import type { GeminiRunStore } from "./store.js";
 import type { GeminiTransport } from "./transport.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
@@ -137,27 +134,24 @@ function restoreActiveRun(
 }
 
 export class GeminiBackend implements RunBackend {
-  readonly #store: GeminiRunStore;
+  readonly #store: TurnRunStore;
   readonly #transport: GeminiTransport;
   readonly #ids: () => string;
   readonly #settings: Readonly<GeminiRequestSettings>;
   readonly #defaultToolHost: LocalToolHost | undefined;
 
   constructor(
-    store: GeminiRunStore,
+    store: TurnRunStore,
     transport: GeminiTransport,
     ids: () => string = randomUUID,
     settings: Readonly<GeminiRequestSettings> = {},
-    toolHost?: LocalToolHost | LegacyToolExecutorLike,
+    toolHost?: LocalToolHost,
   ) {
     this.#store = store;
     this.#transport = transport;
     this.#ids = ids;
     this.#settings = settings;
-    this.#defaultToolHost = normalizeLocalToolHost(
-      toolHost,
-      settings.localToolDefinitions,
-    );
+    this.#defaultToolHost = toolHost;
   }
 
   promptInput(prompt: string): NativeItem[] {
@@ -168,7 +162,7 @@ export class GeminiBackend implements RunBackend {
     override: LocalToolHost | null | undefined,
   ): LocalToolHost | undefined {
     if (override === null) return undefined;
-    if (override !== undefined) return normalizeLocalToolHost(override);
+    if (override !== undefined) return override;
     return this.#defaultToolHost;
   }
 
@@ -750,7 +744,6 @@ export class GeminiBackend implements RunBackend {
     run: ActiveGeminiRun,
     ctx: TurnExecutionController,
   ): Promise<() => Promise<AsyncIterable<JsonObject>>> {
-    const preemptedInteraction = run.interactionIndex;
     const responseId = run.assembler.responseId;
     if (responseId) {
       try {
@@ -774,92 +767,28 @@ export class GeminiBackend implements RunBackend {
       }
     }
 
-    ctx.machine.enterStepBoundary();
-    const rawSteer = ctx.machine.drainSteerQueue();
-    const normalizedSteer = normalizeSteerNativeItems(
-      rawSteer,
-      "gemini",
-      DEFAULT_PREEMPT_FALLBACK_NOTE,
+    return advanceGeminiInteraction(
+      run,
+      [],
+      ctx,
+      {
+        store: this.#store,
+        idleTimeoutMs: this.#settings.idleTimeoutMs,
+        openCreate: (req) => () => this.#transport.create(req, ctx.stepSignal()),
+      },
+      { preempted: true },
     );
-    run.prefix = [...run.prefix, ...normalizedSteer];
-    run.interactionIndex += 1;
-
-    const nextSubmittedInput = [...run.baseInput, ...run.prefix];
-    const request = {
-      ...run.request,
-      input: nextSubmittedInput as ReturnType<
-        typeof buildGeminiRequest
-      >["input"],
-    };
-    const metadata = await this.#store.beginInteraction(
-      run.sessionId,
-      run.turnId,
-      run.interactionIndex,
-      run.prefix,
-      snapshotGeminiRequest(
-        request,
-        this.#settings.idleTimeoutMs,
-        run.foldedThroughTurnId,
-      ),
-    );
-    run.eventIndex = metadata.lastEventIndex;
-    run.request = request;
-    run.cursor = undefined;
-    run.toolResults.clear();
-    run.assembler = new GeminiAssembler(
-      run.turnId,
-      nextSubmittedInput,
-      run.prefix.length,
-    );
-
-    ctx.rotateStepController();
-    ctx.machine.beginNextStep(run.interactionIndex);
-    ctx.resolvePreemptedStep(preemptedInteraction);
-
-    return () => this.#transport.create(request, ctx.stepSignal());
   }
 
   async #continueWithSteerOnly(
     run: ActiveGeminiRun,
     ctx: TurnExecutionController,
   ): Promise<() => Promise<AsyncIterable<JsonObject>>> {
-    ctx.machine.enterStepBoundary();
-    const rawSteer = ctx.machine.drainSteerQueue();
-    const normalizedSteer = normalizeSteerNativeItems(rawSteer, "gemini");
-    run.prefix = [...run.prefix, ...run.assembler.output(), ...normalizedSteer];
-    run.interactionIndex += 1;
-
-    const nextSubmittedInput = [...run.baseInput, ...run.prefix];
-    const request = {
-      ...run.request,
-      input: nextSubmittedInput as ReturnType<
-        typeof buildGeminiRequest
-      >["input"],
-    };
-    const metadata = await this.#store.beginInteraction(
-      run.sessionId,
-      run.turnId,
-      run.interactionIndex,
-      run.prefix,
-      snapshotGeminiRequest(
-        request,
-        this.#settings.idleTimeoutMs,
-        run.foldedThroughTurnId,
-      ),
-    );
-    run.eventIndex = metadata.lastEventIndex;
-    run.request = request;
-    run.cursor = undefined;
-    run.toolResults.clear();
-    run.assembler = new GeminiAssembler(
-      run.turnId,
-      nextSubmittedInput,
-      run.prefix.length,
-    );
-
-    ctx.rotateStepController();
-    ctx.machine.beginNextStep(run.interactionIndex);
-    return () => this.#transport.create(request, ctx.stepSignal());
+    return advanceGeminiInteraction(run, run.assembler.output(), ctx, {
+      store: this.#store,
+      idleTimeoutMs: this.#settings.idleTimeoutMs,
+      openCreate: (req) => () => this.#transport.create(req, ctx.stepSignal()),
+    });
   }
 
   async #pollSnapshot(

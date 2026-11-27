@@ -7,15 +7,7 @@ export {
   createGeminiDigestGenerator,
   createGeminiTitleGenerator,
 } from "./title.js";
-export type {
-  GeminiTitleGeneratorConfig,
-  TitlePromptSlice as GeminiTitlePromptSlice,
-} from "./title.js";
-export type {
-  GeminiRunStore,
-  GeminiTurnCheckpoint,
-  GeminiTurnOutputCommit,
-} from "./store.js";
+export type { GeminiTitleGeneratorConfig } from "./title.js";
 export type { GeminiTransport } from "./transport.js";
 export type { buildGeminiRequest } from "./request.js";
 export { GeminiRunError, geminiFailure } from "./errors.js";

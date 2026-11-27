@@ -1,5 +1,15 @@
-import type { JsonObject } from "./index.js";
-import type { ProtocolToolSpec } from "./tool-specs.js";
+import type {
+  JsonObject,
+  NativeItem,
+  RunScopedToolContext,
+  TerminalStatus,
+  TurnRunStore,
+} from "./index.js";
+import {
+  extractToolActivityDescriptor,
+  type ProtocolToolSpec,
+} from "./tool-specs.js";
+import type { TurnExecutionController } from "./turn-execution.js";
 
 /**
  * Capability-governed local tool scopes (`daemon-architecture-design.md` §4.3),
@@ -60,18 +70,10 @@ export interface LocalToolDefinition {
   readonly timeoutMs?: number;
 }
 
-/**
- * Minimal structural tool definition accepted when adapting legacy/test tool definitions.
- * Unspecified `mutability` conservatively defaults to `"state_mutating"` (serial execution).
- */
-export interface MinimalToolDefinition {
-  readonly capability?: ToolCapabilityScope;
-  readonly description: string;
-  readonly mutability?: ToolMutability;
-  readonly name: string;
-  readonly parameters: JsonObject;
-  readonly timeoutMs?: number;
-}
+export type ToolSchemaDefinition = Pick<
+  LocalToolDefinition,
+  "name" | "description" | "parameters"
+>;
 
 export interface ToolInvocationContext {
   readonly actor: ToolActorKind;
@@ -109,16 +111,6 @@ export interface LocalToolHost {
   readonly specs?: Readonly<Record<string, ProtocolToolSpec>>;
 }
 
-export interface LegacyToolExecutorLike {
-  readonly definitions?: readonly MinimalToolDefinition[];
-  execute(
-    name: string,
-    arguments_: JsonObject,
-    invocationId: string,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>;
-}
-
 export interface ComposeToolHostOptions {
   readonly actor?: ToolActorKind;
   readonly actorId?: string;
@@ -129,63 +121,6 @@ export interface ComposeToolHostOptions {
 export interface ToolExecutionBatch<T> {
   readonly calls: readonly T[];
   readonly parallel: boolean;
-}
-
-export function isLocalToolHost(
-  value: LocalToolHost | LegacyToolExecutorLike | undefined | null,
-): value is LocalToolHost {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "definitionFor" in value &&
-    typeof value.definitionFor === "function"
-  );
-}
-
-export function toLocalToolDefinition(
-  definition: MinimalToolDefinition,
-  defaults: {
-    capability?: ToolCapabilityScope;
-    mutability?: ToolMutability;
-  } = {},
-): LocalToolDefinition {
-  return {
-    name: definition.name,
-    description: definition.description,
-    parameters: definition.parameters,
-    capability: definition.capability ?? defaults.capability ?? "public_web",
-    mutability:
-      definition.mutability ?? defaults.mutability ?? "state_mutating",
-    ...(definition.timeoutMs === undefined
-      ? {}
-      : { timeoutMs: definition.timeoutMs }),
-  };
-}
-
-/**
- * Adapts either a full `LocalToolHost` or a lightweight `{ definitions?, execute }` stub
- * into a canonical `LocalToolHost`.
- */
-export function normalizeLocalToolHost(
-  candidate: LocalToolHost | LegacyToolExecutorLike | undefined | null,
-  fallbackDefinitions: readonly MinimalToolDefinition[] = [],
-): LocalToolHost | undefined {
-  if (!candidate) return undefined;
-  if (isLocalToolHost(candidate)) return candidate;
-
-  const rawDefs = candidate.definitions ?? fallbackDefinitions;
-  const definitions = rawDefs.map((def) => toLocalToolDefinition(def));
-  const byName = new Map(definitions.map((def) => [def.name, def] as const));
-
-  return {
-    definitions,
-    definitionFor(name: string) {
-      return byName.get(name);
-    },
-    execute(name, arguments_, invocationId, signal) {
-      return candidate.execute(name, arguments_, invocationId, signal);
-    },
-  };
 }
 
 /**
@@ -328,4 +263,232 @@ export function partitionToolCallsByMutability<T>(
 
   flushReadOnly();
   return batches;
+}
+
+export type ParsedToolCallArguments =
+  | { readonly args: JsonObject; readonly ok: true }
+  | { readonly ok: false; readonly result: JsonObject };
+
+export interface SandboxedToolBatchDriverOptions<TCall> {
+  readonly budgetExceeded: boolean;
+  readonly buildEventIds: (
+    call: TCall,
+    callId: string,
+  ) => { readonly callId: string; readonly itemId: string };
+  readonly buildOutputItem: (call: TCall, result: JsonObject) => NativeItem;
+  readonly calls: readonly TCall[];
+  readonly ctx: TurnExecutionController;
+  readonly getCallId: (call: TCall) => string;
+  readonly getToolName: (call: TCall) => string;
+  readonly interactionIndex: number;
+  readonly onCallerAborted: () => Promise<"terminated">;
+  readonly onCancelTurn: () => Promise<void>;
+  readonly onEventIndex: (eventIndex: number) => void;
+  readonly parseArguments: (call: TCall) => ParsedToolCallArguments;
+  readonly sessionId: string;
+  readonly store: TurnRunStore;
+  readonly toolContext: RunScopedToolContext | undefined;
+  readonly toolHost: LocalToolHost;
+  readonly toolResults: Map<string, NativeItem>;
+  readonly turnId: string;
+}
+
+/**
+ * Provider-independent sandboxed local tool step driver:
+ * - partitions calls by mutability (`read_only` parallel vs serial mutating)
+ * - enforces turn cancellation, caller abort, and active-turn ownership invariants
+ * - synthesizes structured preempted / budget-exceeded results so call/output pairs never dangle
+ * - persists durable `recordToolResult` milestones and emits normalized `local.tool.result` telemetry
+ */
+export async function executeSandboxedToolBatches<TCall>(
+  options: SandboxedToolBatchDriverOptions<TCall>,
+): Promise<"completed" | "terminated"> {
+  const {
+    budgetExceeded,
+    buildEventIds,
+    buildOutputItem,
+    calls,
+    ctx,
+    getCallId,
+    getToolName,
+    interactionIndex,
+    onCallerAborted,
+    onCancelTurn,
+    onEventIndex,
+    parseArguments,
+    sessionId,
+    store,
+    toolContext,
+    toolHost,
+    toolResults,
+    turnId,
+  } = options;
+
+  const batches = partitionToolCallsByMutability(
+    calls,
+    getToolName,
+    (name) => toolHost.definitionFor(name),
+  );
+
+  for (const batch of batches) {
+    if (ctx.phase() === "CANCELLING_TURN") {
+      await onCancelTurn();
+      return "terminated";
+    }
+    if (ctx.callerSignal?.aborted) {
+      return await onCallerAborted();
+    }
+    const latestMeta = await store.getMetadata(sessionId);
+    if (latestMeta.activeTurnId !== turnId) {
+      ctx.machine.markTerminal(latestMeta.status as TerminalStatus);
+      return "terminated";
+    }
+
+    const pendingInBatch = batch.calls.filter(
+      (call) => !toolResults.has(getCallId(call)),
+    );
+    if (pendingInBatch.length === 0) continue;
+
+    const evaluateCall = async (
+      call: TCall,
+    ): Promise<{
+      call: TCall;
+      parsedArgs: JsonObject | undefined;
+      result: JsonObject;
+    }> => {
+      const parsed = parseArguments(call);
+      if (!parsed.ok) {
+        return { call, parsedArgs: undefined, result: parsed.result };
+      }
+      if (ctx.phase() === "PREEMPTING_STEP") {
+        return {
+          call,
+          parsedArgs: parsed.args,
+          result: createPreemptedToolResult(),
+        };
+      }
+      if (budgetExceeded) {
+        return {
+          call,
+          parsedArgs: parsed.args,
+          result: createBudgetExceededToolResult(),
+        };
+      }
+      try {
+        const invocationId = `${sessionId}:${turnId}:${interactionIndex}:${getCallId(call)}`;
+        const result = await toolHost.execute(
+          getToolName(call),
+          parsed.args,
+          invocationId,
+          ctx.stepSignal(),
+          {
+            ...toolContext,
+            sessionId,
+            turnId,
+            interactionIndex,
+          },
+        );
+        return { call, parsedArgs: parsed.args, result };
+      } catch (error) {
+        if (ctx.phase() === "PREEMPTING_STEP") {
+          return {
+            call,
+            parsedArgs: parsed.args,
+            result: createPreemptedToolResult(),
+          };
+        }
+        throw error;
+      }
+    };
+
+    let evaluated: Array<{
+      call: TCall;
+      parsedArgs: JsonObject | undefined;
+      result: JsonObject;
+    }>;
+    try {
+      if (batch.parallel) {
+        evaluated = await Promise.all(pendingInBatch.map(evaluateCall));
+      } else {
+        evaluated = [];
+        for (const call of pendingInBatch) {
+          if (ctx.phase() === "CANCELLING_TURN") break;
+          if (ctx.callerSignal?.aborted) {
+            return await onCallerAborted();
+          }
+          evaluated.push(await evaluateCall(call));
+        }
+      }
+    } catch (error) {
+      if (ctx.phase() === "CANCELLING_TURN") {
+        await onCancelTurn();
+        return "terminated";
+      }
+      if (ctx.callerSignal?.aborted) {
+        return await onCallerAborted();
+      }
+      throw error;
+    }
+
+    if (ctx.phase() === "CANCELLING_TURN") {
+      await onCancelTurn();
+      return "terminated";
+    }
+    if (ctx.callerSignal?.aborted) {
+      return await onCallerAborted();
+    }
+
+    for (const { call, parsedArgs, result } of evaluated) {
+      const checkMeta = await store.getMetadata(sessionId);
+      if (checkMeta.activeTurnId !== turnId) {
+        ctx.machine.markTerminal(checkMeta.status as TerminalStatus);
+        return "terminated";
+      }
+      const callId = getCallId(call);
+      const outputItem = buildOutputItem(call, result);
+      const metadata = await store.recordToolResult(
+        sessionId,
+        turnId,
+        interactionIndex,
+        callId,
+        outputItem,
+      );
+      onEventIndex(metadata.lastEventIndex);
+      toolResults.set(callId, outputItem);
+
+      const ids = buildEventIds(call, callId);
+      const toolName = getToolName(call);
+      await ctx.channel.emit({
+        kind: "tool",
+        sourceType: "local.tool.result",
+        eventIndex: metadata.lastEventIndex,
+        itemId: ids.itemId,
+        callId: ids.callId,
+        toolType: "function_result",
+        ...(toolName ? { name: toolName } : {}),
+        status: result.ok === false ? "failed" : "completed",
+        descriptor: extractToolActivityDescriptor({
+          toolType: "function_result",
+          ...(toolName ? { name: toolName } : {}),
+          ...(parsedArgs ? { arguments: parsedArgs } : {}),
+          result,
+        }),
+      });
+    }
+  }
+
+  if (ctx.phase() === "CANCELLING_TURN") {
+    await onCancelTurn();
+    return "terminated";
+  }
+  if (ctx.callerSignal?.aborted) {
+    return await onCallerAborted();
+  }
+  const postToolsMeta = await store.getMetadata(sessionId);
+  if (postToolsMeta.activeTurnId !== turnId) {
+    ctx.machine.markTerminal(postToolsMeta.status as TerminalStatus);
+    return "terminated";
+  }
+
+  return "completed";
 }

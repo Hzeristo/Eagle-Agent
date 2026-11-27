@@ -11,8 +11,8 @@ import {
   buildSessionInstructions,
   type BackendRunPolicy,
   type JsonObject,
-  type MinimalToolDefinition,
   type RunConfigurationSnapshot,
+  type ToolSchemaDefinition,
 } from "@mas-chat/protocol";
 
 export type RuntimeReasoningEffort =
@@ -29,7 +29,7 @@ export type BackgroundFallbackPolicy = "never" | "on_unsupported";
 export interface OpenAIRequestSettings {
   backgroundFallback?: BackgroundFallbackPolicy;
   codeInterpreter?: boolean;
-  localToolDefinitions?: readonly MinimalToolDefinition[];
+  localToolDefinitions?: readonly ToolSchemaDefinition[];
   maxOutputTokens?: number;
   maxToolRounds?: number;
   model?: string;
@@ -53,7 +53,7 @@ export function derivePromptCacheKey(sessionId: string): string {
     .slice(0, 32);
 }
 
-function toFunctionTool(definition: MinimalToolDefinition): FunctionTool {
+function toFunctionTool(definition: ToolSchemaDefinition): FunctionTool {
   return {
     type: "function",
     name: definition.name,
@@ -64,7 +64,7 @@ function toFunctionTool(definition: MinimalToolDefinition): FunctionTool {
 }
 
 function buildTools(
-  localDefs: readonly MinimalToolDefinition[],
+  localDefs: readonly ToolSchemaDefinition[],
   webSearch: boolean,
   codeInterpreter: boolean,
 ): Tool[] {

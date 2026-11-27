@@ -85,7 +85,7 @@ flowchart TB
 
 **硬性架构红线**：
 1. `@mas-chat/protocol` 运行时 `dependencies` 必须为空，严禁模块级可变单例或硬编码具名业务工具。
-2. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时存储统一走窄接口 `OpenAIRunStore` / `GeminiRunStore`）。
+2. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）。
 3. 除 Layer 2 两个运行时包外，全仓任何其他包的生产 `dependencies` 均严禁出现 `openai` 或 `@google/genai`。
 
 ---

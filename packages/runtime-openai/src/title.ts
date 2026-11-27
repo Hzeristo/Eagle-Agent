@@ -1,11 +1,13 @@
 import OpenAI from "openai";
 import {
+  formatSessionTitlePrompt,
   formatTurnDigestPrompt,
   normalizeTokenUsage,
   sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
   SESSION_TITLE_INSTRUCTIONS,
   TURN_DIGEST_INSTRUCTIONS,
+  type SessionTitlePromptSlice,
   type SidecarGeneratedText,
   type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
@@ -15,11 +17,6 @@ export interface OpenAITitleGeneratorConfig {
   baseURL: string;
   model: string;
   timeoutMs?: number;
-}
-
-export interface OpenAITitlePromptSlice {
-  assistantText: string;
-  userText: string;
 }
 
 const DEFAULT_TITLE_TIMEOUT_MS = 20_000;
@@ -33,21 +30,16 @@ export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
   });
 
   return async function generateOpenAITitle(
-    slice: OpenAITitlePromptSlice,
+    slice: SessionTitlePromptSlice,
     signal?: AbortSignal,
   ): Promise<SidecarGeneratedText | undefined> {
-    const prompt = [
-      `用户提问：\n${slice.userText.trim().slice(0, 600)}`,
-      `助手回答摘录：\n${slice.assistantText.trim().slice(0, 1000)}`,
-    ].join("\n\n");
-
     const response = await client.responses.create(
       {
         model: config.model,
         store: false,
         stream: false,
         instructions: SESSION_TITLE_INSTRUCTIONS,
-        input: prompt,
+        input: formatSessionTitlePrompt(slice),
         max_output_tokens: 1024,
       },
       ...(signal ? [{ signal }] : []),

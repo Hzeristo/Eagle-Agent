@@ -6,11 +6,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
   buildNativeHistory,
+  composeLocalToolHost,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
-  type LegacyToolExecutorLike,
-  type MinimalToolDefinition,
+  type LocalToolDefinition,
+  type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
@@ -117,7 +118,7 @@ function finalEvents(id: string): JsonObject[] {
     },
   ];
 }
-const TEST_GEMINI_TOOL_DEFS: readonly MinimalToolDefinition[] = [
+const TEST_GEMINI_TOOL_DEFS: readonly LocalToolDefinition[] = [
   {
     name: "read_web",
     capability: "public_web",
@@ -133,6 +134,24 @@ const TEST_GEMINI_TOOL_DEFS: readonly MinimalToolDefinition[] = [
     parameters: { type: "object", properties: {} },
   },
 ];
+
+function createMockGeminiToolHost(
+  execute: (
+    name: string,
+    args: JsonObject,
+    invocationId: string,
+    signal?: AbortSignal,
+  ) => Promise<JsonObject>,
+): LocalToolHost {
+  return composeLocalToolHost([
+    {
+      name: "mock-gemini-tools",
+      definitions: TEST_GEMINI_TOOL_DEFS,
+      execute: (name, args, ctx, signal) =>
+        execute(name, args, ctx.invocationId, signal),
+    },
+  ]);
+}
 
 async function setup(
   sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")],
@@ -160,10 +179,7 @@ async function setup(
       document: { document_id: "d".repeat(64), numbered_row_count: 797 },
     }),
   );
-  const tools: LegacyToolExecutorLike = {
-    definitions: TEST_GEMINI_TOOL_DEFS,
-    execute,
-  };
+  const tools = createMockGeminiToolHost(execute);
   const backend = new GeminiBackend(
     store,
     transport,
@@ -627,9 +643,8 @@ describe("Gemini local tool continuations", () => {
     let activeCount = 0;
     let peakCount = 0;
 
-    const parallelTools: LegacyToolExecutorLike = {
-      definitions: TEST_GEMINI_TOOL_DEFS,
-      async execute(_name, args, _id, signal) {
+    const parallelTools = createMockGeminiToolHost(
+      async (_name, args, _id, signal) => {
         activeCount += 1;
         peakCount = Math.max(peakCount, activeCount);
         try {
@@ -649,7 +664,7 @@ describe("Gemini local tool continuations", () => {
           activeCount -= 1;
         }
       },
-    };
+    );
 
     const twoCallsStep: JsonObject[] = [
       {

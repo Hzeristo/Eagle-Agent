@@ -810,6 +810,9 @@ describe("SessionService", () => {
         },
         toolHost: {
           definitions: [],
+          definitionFor() {
+            return undefined;
+          },
           async execute() {
             return heavyToolResult;
           },

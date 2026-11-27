@@ -134,27 +134,5 @@ describe("Web presentation process-format", () => {
       detail: "已达单轮翻阅上限",
       errorText: expect.stringContaining("已触及单轮本地工具翻阅预算上限"),
     });
-
-    expect(
-      describeToolActivity({
-        toolType: "function_result",
-        name: "read_document",
-        phase: "failed",
-        descriptor: extractToolActivityDescriptor({
-          toolType: "function_result",
-          name: "read_document",
-          arguments: { document_ids: ["abc"], start_line: 1, end_line: 200 },
-          result: {
-            ok: false,
-            error: { code: "arguments", message: "Read 1 to 120 lines" },
-          },
-        }),
-      }),
-    ).toMatchObject({
-      icon: "book",
-      title: "细读已缓存篇章受阻",
-      detail: "参数或行号越界",
-      errorText: expect.stringContaining("Read 1 to 120 lines"),
-    });
   });
 });

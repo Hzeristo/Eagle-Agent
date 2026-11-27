@@ -10,11 +10,8 @@ import {
   buildFoldedHistoryFromTurns,
   ConsumerDetachedError,
   createTurnExecutionController,
-  DEFAULT_PREEMPT_FALLBACK_NOTE,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
-  normalizeLocalToolHost,
-  normalizeSteerNativeItems,
   normalizeTokenUsage,
   renderHistoryAtWatermark,
   resolveTurns,
@@ -25,7 +22,6 @@ import {
   type BackendAttachOptions,
   type BackendStartOptions,
   type JsonObject,
-  type LegacyToolExecutorLike,
   type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
@@ -38,6 +34,7 @@ import {
   type TurnExecution,
   type TurnExecutionController,
   type TurnLineage,
+  type TurnRunStore,
 } from "@mas-chat/protocol";
 
 import {
@@ -46,6 +43,7 @@ import {
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import {
+  advanceOpenAIInteraction,
   executeOpenAILocalToolStep,
   type ActiveOpenAIRun,
 } from "./local-tool-runner.js";
@@ -65,7 +63,6 @@ import {
   type OpenAIRequestSettings,
   type StatelessRequestOptions,
 } from "./request.js";
-import type { OpenAIRunStore } from "./store.js";
 import type { ResponsesTransport } from "./transport.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
@@ -233,27 +230,24 @@ function restoreActiveTurn(
 }
 
 export class OpenAIBackend implements RunBackend {
-  readonly #store: OpenAIRunStore;
+  readonly #store: TurnRunStore;
   readonly #transport: ResponsesTransport;
   readonly #settings: Readonly<OpenAIRequestSettings>;
   readonly #turnId: () => string;
   readonly #defaultToolHost: LocalToolHost | undefined;
 
   constructor(
-    store: OpenAIRunStore,
+    store: TurnRunStore,
     transport: ResponsesTransport,
     settings: Readonly<OpenAIRequestSettings> = {},
     turnId: () => string = randomUUID,
-    toolHost?: LocalToolHost | LegacyToolExecutorLike,
+    toolHost?: LocalToolHost,
   ) {
     this.#store = store;
     this.#transport = transport;
     this.#settings = settings;
     this.#turnId = turnId;
-    this.#defaultToolHost = normalizeLocalToolHost(
-      toolHost,
-      settings.localToolDefinitions,
-    );
+    this.#defaultToolHost = toolHost;
   }
 
   promptInput(prompt: string): NativeItem[] {
@@ -264,7 +258,7 @@ export class OpenAIBackend implements RunBackend {
     override: LocalToolHost | null | undefined,
   ): LocalToolHost | undefined {
     if (override === null) return undefined;
-    if (override !== undefined) return normalizeLocalToolHost(override);
+    if (override !== undefined) return override;
     return this.#defaultToolHost;
   }
 
@@ -1127,7 +1121,6 @@ export class OpenAIBackend implements RunBackend {
     run: ActiveOpenAIRun,
     ctx: TurnExecutionController,
   ): Promise<AsyncIterable<JsonObject>> {
-    const preemptedInteraction = run.interactionIndex;
     const responseId = run.projection.responseId;
     if (responseId !== undefined && run.background) {
       try {
@@ -1151,47 +1144,17 @@ export class OpenAIBackend implements RunBackend {
       }
     }
 
-    ctx.machine.enterStepBoundary();
-    const rawSteer = ctx.machine.drainSteerQueue();
-    const normalizedSteer = normalizeSteerNativeItems(
-      rawSteer,
-      "openai",
-      DEFAULT_PREEMPT_FALLBACK_NOTE,
+    return advanceOpenAIInteraction(
+      run,
+      [],
+      ctx,
+      {
+        store: this.#store,
+        requestFromSnapshot,
+        openContinuation: (req) => this.#openContinuation(req, ctx),
+      },
+      { preempted: true },
     );
-    run.prefix = [...run.prefix, ...normalizedSteer];
-    run.interactionIndex += 1;
-
-    const nextInput = [
-      ...run.baseInput,
-      ...(run.prefix as unknown as ResponseInputItem[]),
-    ];
-    const nextRequest = requestFromSnapshot(
-      run.configuration,
-      nextInput,
-      run.background,
-    );
-    const nextConfiguration = snapshotRunConfiguration(
-      nextRequest,
-      run.configuration.foldedThroughTurnId,
-    );
-    const metadata = await this.#store.beginInteraction(
-      run.sessionId,
-      run.turnId,
-      run.interactionIndex,
-      run.prefix,
-      nextConfiguration,
-    );
-    run.eventIndex = metadata.lastEventIndex;
-    run.configuration = nextConfiguration;
-    run.projection = createResponseProjection();
-    run.terminal = undefined;
-    run.toolResults.clear();
-
-    ctx.rotateStepController();
-    ctx.machine.beginNextStep(run.interactionIndex);
-    ctx.resolvePreemptedStep(preemptedInteraction);
-
-    return this.#openContinuation(nextRequest, ctx);
   }
 
   async #continueWithSteerOnly(
@@ -1199,41 +1162,11 @@ export class OpenAIBackend implements RunBackend {
     completedStepItems: readonly NativeItem[],
     ctx: TurnExecutionController,
   ): Promise<AsyncIterable<JsonObject>> {
-    ctx.machine.enterStepBoundary();
-    const rawSteer = ctx.machine.drainSteerQueue();
-    const normalizedSteer = normalizeSteerNativeItems(rawSteer, "openai");
-    run.prefix = [...run.prefix, ...completedStepItems, ...normalizedSteer];
-    run.interactionIndex += 1;
-
-    const nextInput = [
-      ...run.baseInput,
-      ...(run.prefix as unknown as ResponseInputItem[]),
-    ];
-    const nextRequest = requestFromSnapshot(
-      run.configuration,
-      nextInput,
-      run.background,
-    );
-    const nextConfiguration = snapshotRunConfiguration(
-      nextRequest,
-      run.configuration.foldedThroughTurnId,
-    );
-    const metadata = await this.#store.beginInteraction(
-      run.sessionId,
-      run.turnId,
-      run.interactionIndex,
-      run.prefix,
-      nextConfiguration,
-    );
-    run.eventIndex = metadata.lastEventIndex;
-    run.configuration = nextConfiguration;
-    run.projection = createResponseProjection();
-    run.terminal = undefined;
-    run.toolResults.clear();
-
-    ctx.rotateStepController();
-    ctx.machine.beginNextStep(run.interactionIndex);
-    return this.#openContinuation(nextRequest, ctx);
+    return advanceOpenAIInteraction(run, completedStepItems, ctx, {
+      store: this.#store,
+      requestFromSnapshot,
+      openContinuation: (req) => this.#openContinuation(req, ctx),
+    });
   }
 
   async #abortBetweenInteractions(
@@ -1334,7 +1267,7 @@ export class OpenAIBackend implements RunBackend {
         configuration,
       };
     } catch (error) {
-      await this.#store.abortTurnIfActive(
+      await this.#store.abortTurnIfActive?.(
         sessionId,
         turnId,
         openAIErrorRecord(error),

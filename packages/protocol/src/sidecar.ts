@@ -7,6 +7,11 @@ const TITLE_WRAPPER_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ["『", "』"],
 ];
 
+export interface SessionTitlePromptSlice {
+  assistantText: string;
+  userText: string;
+}
+
 export const SESSION_TITLE_INSTRUCTIONS = [
   "请根据用户的提问与助手的回答，为这段对话拟定一个简练、贴切的会话标题。",
   "要求：",
@@ -14,6 +19,15 @@ export const SESSION_TITLE_INSTRUCTIONS = [
   "- 聚焦具体作品、人物或核心议题，避免“关于……的讨论”等空泛套话。",
   "- 只输出标题本身，不要加引号、“标题：”前缀、换行或句末句号。",
 ].join("\n");
+
+export function formatSessionTitlePrompt(
+  slice: SessionTitlePromptSlice,
+): string {
+  return [
+    `用户提问：\n${slice.userText.trim().slice(0, 600)}`,
+    `助手回答摘录：\n${slice.assistantText.trim().slice(0, 1000)}`,
+  ].join("\n\n");
+}
 
 function stripSimpleInlineMarkdown(text: string): string {
   return text

@@ -139,9 +139,6 @@ export function extractToolActivityDescriptor(options: {
 
   const queries = stringList(args?.queries);
   if (queries.length > 0) descriptor.queries = queries.slice(0, 8);
-  if (Array.isArray(args?.document_ids)) {
-    descriptor.documentIdCount = args.document_ids.length;
-  }
   if (Array.isArray(args?.sources)) {
     descriptor.sourceCount = args.sources.length;
   }

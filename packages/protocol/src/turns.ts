@@ -24,24 +24,7 @@ export function extractPlainTurnText(
   turn: Pick<ResolvedTurn, "inputItems" | "outputItems">,
   provider: BackendProvider,
 ): { assistantText: string; userText: string } {
-  const synthetic: ResolvedTurn = {
-    turnId: "plain",
-    startedAt: "",
-    at: "",
-    parentTurnId: null,
-    lineage: { parentTurnId: null },
-    configuration: {
-      model: "",
-      background: true,
-      stream: true,
-      store: provider === "gemini",
-      tools: [],
-    },
-    inputItems: turn.inputItems,
-    outputItems: turn.outputItems,
-    status: "completed",
-  };
-  const anatomy = analyzeTurn(synthetic, provider);
+  const anatomy = analyzeTurn(turn, provider);
   return {
     userText: anatomy.userInput.text,
     assistantText: anatomy.finalAnswers

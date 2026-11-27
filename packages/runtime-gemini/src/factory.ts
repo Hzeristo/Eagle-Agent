@@ -1,12 +1,10 @@
-import {
-  normalizeLocalToolHost,
-  type LegacyToolExecutorLike,
-  type LocalToolHost,
-  type RunBackend,
+import type {
+  LocalToolHost,
+  RunBackend,
+  TurnRunStore,
 } from "@mas-chat/protocol";
 import { GeminiBackend } from "./backend.js";
 import type { GeminiRequestSettings, buildGeminiRequest } from "./request.js";
-import type { GeminiRunStore } from "./store.js";
 import {
   createGoogleInteractionsTransport,
   type GeminiTransport,
@@ -21,8 +19,8 @@ export interface GeminiBackendConfig extends GeminiRequestSettings {
 export interface GeminiBackendDependencies {
   ids?: () => string;
   onRequest?: (request: ReturnType<typeof buildGeminiRequest>) => void;
-  store: GeminiRunStore;
-  toolHost?: LocalToolHost | LegacyToolExecutorLike;
+  store: TurnRunStore;
+  toolHost?: LocalToolHost;
   transport?: GeminiTransport;
 }
 
@@ -51,10 +49,7 @@ export function createGeminiBackend(
       }
     : nativeTransport;
 
-  const toolHost = normalizeLocalToolHost(
-    dependencies.toolHost,
-    requestSettings.localToolDefinitions,
-  );
+  const toolHost = dependencies.toolHost;
   const settings: GeminiRequestSettings = {
     ...requestSettings,
     ...(toolHost && requestSettings.localToolDefinitions === undefined

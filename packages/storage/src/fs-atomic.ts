@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import {
-  isJsonObject,
+  isErrnoCode,
   JOURNAL_SCHEMA_VERSION,
   type JournalRecord,
 } from "@mas-chat/protocol";
 import { InvalidSessionIdError, SessionStateError } from "./errors.js";
+
+export { isErrnoCode as isErrorCode } from "@mas-chat/protocol";
 
 export const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -14,10 +16,6 @@ export function assertSafeId(id: string): void {
   if (!SAFE_ID.test(id)) {
     throw new InvalidSessionIdError(id);
   }
-}
-
-export function isErrorCode(error: unknown, code: string): boolean {
-  return isJsonObject(error) && error.code === code;
 }
 
 export async function appendAndSync(
@@ -67,7 +65,7 @@ export async function ensureDataDirectoryFormat(
     }
     return;
   } catch (error) {
-    if (!isErrorCode(error, "ENOENT")) throw error;
+    if (!isErrnoCode(error, "ENOENT")) throw error;
   }
 
   for (const directory of [sessionsDirectory, archivedDirectory]) {
@@ -75,7 +73,7 @@ export async function ensureDataDirectoryFormat(
     try {
       entries = await readdir(directory, { withFileTypes: true });
     } catch (error) {
-      if (isErrorCode(error, "ENOENT")) continue;
+      if (isErrnoCode(error, "ENOENT")) continue;
       throw error;
     }
     if (entries.some((entry) => entry.isDirectory())) {
@@ -97,7 +95,7 @@ export async function ensureDataDirectoryFormat(
       await file.close();
     }
   } catch (error) {
-    if (!isErrorCode(error, "EEXIST")) throw error;
+    if (!isErrnoCode(error, "EEXIST")) throw error;
     return ensureDataDirectoryFormat(
       rootDirectory,
       sessionsDirectory,
