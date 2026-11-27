@@ -22,9 +22,9 @@
    - 实施阶段正式将默认系统提示词切换为通用的 `prompts/personal-agent.md`（不设 `SOUL.md` 人格面具，保持 `gpt-6-astra` 与 `gemini-4-argon/carbon` 原生推理声气与松弛续航底座），并**正式删除 `prompts/literature-reader.md`**（同步更新 `@mas-chat/config` 默认路径与单测）。
    - 原 `literature-reader.md` 中打磨成熟的「原文目录先行与顺读纪律、人物当时认知边界、排斥心理学术语/教材套话、去解释词平实白描标尺」不丢弃，完整提炼沉淀为种子专题页 `memory/topics/reading-craft.md`，并在初始 `MEMORY.md` 挂一行导航——聊日常、技术或哲学时零 Token 负担，聊小说与视觉小说台本时按需读入。
 
-4. **与全局工作记忆（`board/BOARD.md`）及无个性化 Worker 的职责边界**
-   - **长期记忆 vs 系统工作记忆分离**：`memory/`（`MEMORY.md` / `user.md` / `topics/`）专门承载跨周月的持久认知、个人偏好与专题方法论；而「当前桌面上正在推进的在研局势与进度」交由单一无槽位自由白板 **`board/BOARD.md`（≤ 120 行）+ 内核实时 `<live_jobs>`** 承担（详见 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 2 节）。完结下桌的 `board/archive/` 记录自动作为下次手动 `Dream` 的高价值结构化输入。
-   - **常驻 Bot 共享 vs Worker 绝对隔离**：个人桌面常驻的多个通用强模型 Bot（如 `astra`、`argon`、`carbon`）默认共享同一个人 `memory/` 库（同时各自严格隔离原生 API 历史 `epochs/`；亦支持为特定 Bot 配置独立隔离库）；而所有一次性后台 **Worker 严格为无个性化执行体（`memoryScope: "none"`）**，既不注入 `MEMORY.md` / `user.md`，也无权读写 `memory/`。
+4. **与全局工作记忆（`board/BOARD.md`）、无个性化 Worker 及客观标尺投影的职责边界**
+   - **长期记忆 vs 系统工作记忆分离**：`memory/`（`MEMORY.md` / `user.md` / `topics/`）专门承载跨周月的持久认知、个人偏好与专题方法论；而「当前桌面上正在推进的在研局势与进度」交由单一无槽位自由白板 **`board/BOARD.md`（≤ 120 行，支持小节级三路自动合并）+ 内核实时 `<live_state>`** 承担（详见 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 2 节）。完结下桌的 `board/archive/` 记录与内核落盘的交互摩擦遥测（`friction_events`）自动作为下次手动 `Dream` 的高价值结构化输入。
+   - **常驻 Bot 共享 vs Worker 自我画像绝对隔离 + 客观标尺投影（`rubricRefs`）**：个人桌面常驻的多个通用强模型 Bot（如 `astra`、`argon`、`carbon`）默认共享同一个人 `memory/` 库（同时各自严格隔离原生 API 历史 `epochs/`；亦支持配置独立隔离库）；所有一次性后台 **Worker 严格无权访问 `MEMORY.md`、`user.md` 或任意 `memory.search`（`memoryScope: "none"`，杜绝主观迎合税）**，但支持在 `topics/*.md` 标注 `kind: "rubric"`（纯领域方法论与审稿/核查判准，不含个人画像），允许常驻 Bot 或任务模板通过 `JobBrief.rubricRefs` 显式授权 Worker 只读调阅指定标尺。
 
 ---
 
@@ -95,32 +95,34 @@
 
 - 新增独立包 **`packages/memory`（`@mas-chat/memory`）**：
   - 仅依赖 Node.js 标准库（`node:fs/promises`、`node:path`、`node:sqlite`）与 `@mas-chat/protocol` 纯类型；**零 `openai` / `@google/genai` SDK 依赖，零 CLI / Web 依赖**；空闲状态保持零常驻大对象内存。
-- **收窄双运行时本地工具端口（`LocalToolHost`）**：
-  - 将 `packages/runtime-openai` 与 `packages/runtime-gemini` 当前对 `@mas-chat/web-tools` 的直接引用替换为 `@mas-chat/protocol` 中的窄接口 `LocalToolHost`（提供工具定义列表与统一 `execute(name, args, callContext, signal)`）；
-  - 由 `@mas-chat/backends` 负责按配置组装 `@mas-chat/web-tools`（`read_web`、`baka_tsuki`）与 `@mas-chat/memory`（`memory`）注入同一 `LocalToolHost`，双运行时彻底与具体本地工具种类解耦。
-- **声明式元数据注册**：
-  - 在 `packages/protocol/src/tool-specs.ts`（`PROTOCOL_TOOL_SPECS`）与 `apps/web/src/process-format.ts`（`WEB_TOOL_RENDERERS`）各增补一项声明式 `memory` 规约（流式事件脱敏描述 + 冷区折叠机械存根 + 前端人类可读标签）。
+- **按运行作用域装配的模块化 `ToolPack` 与 `LocalToolHost`**：
+  - 将 `packages/runtime-openai` 与 `packages/runtime-gemini` 当前对 `@mas-chat/web-tools` 的直接引用替换为 `@mas-chat/protocol` 中按运行作用域注入的 `LocalToolHost`（携带 `ToolCapabilityScope` 与 `mutability` 元数据，详见 [daemon-architecture-design.md](./daemon-architecture-design.md) §4.3）；
+  - 由 `@mas-chat/backends` 按调用角色动态组合 `ToolPack`（常驻 Bot 挂载 `web-tools`、`memory`、`board`、`worker`、全图 `recall` 及后续扩展的 `vault` / `academic_api` / `artifact`；后台 Worker 仅挂载客观执行工具与锁定在 `refs ∪ rubricRefs` 闭包内的 `recall`）。
+- **自描述元数据注册**：
+  - 在 `packages/protocol/src/tool-specs.ts`（`PROTOCOL_TOOL_SPECS` + 通用标准字段兜底）与 `apps/web/src/process-format.ts` 注册 `memory`、`board`、`worker`、`recall` 规约，后续新增工具包零侵入底层运行时。
 
-### 4.2 `memory` 工具契约（双后端对等暴露）
+### 4.2 `memory` 工具契约（双后端对等暴露，专司个人四层记忆库）
 
-仅暴露单一工具 `memory`，包含 4 个正交 `action`：
+*(注：跨历史 Epoch 轮次、后台 Job 交付物与归档白板的多跳按需调阅统一归口至内核 `recall` 工具，见总体架构 §3.3。)*
+
+仅向常驻 Bot 暴露单一工具 `memory`，包含 4 个正交 `action`：
 
 | `action` | 必填/可选参数 | 行为与返回契约 |
 | --- | --- | --- |
-| `"index"` | 无 | 返回 `MEMORY.md` 状态、`user.md`、`topics/*.md` 列表（含小节标题提纲、行数、更新时间）以及 `inbox/` 待归并便签列表 |
-| `"read"` | `path`（如 `"user.md"`、`"topics/reading-craft.md"`），可选 `start_line` / `end_line`，**或** `turn: { sessionId, turnId }` | 精读指定记忆 Markdown 文件的指定行区间；或只读调阅 Layer 1 某一历史轮次的原始用户提问与最终回答正文 |
-| `"search"` | `queries`（1～8 个关键词），可选 `scope: "memory" \| "transcripts" \| "all"`（默认 `"all"`） | 同时基于 `memory-index.sqlite`（FTS5 `trigram`）检索记忆库 Markdown，并通过只读端口检索 `index.sqlite`（`turns_fts`）跨会话历史原话，返回命中文件/会话坐标与上下文片段（即使尚未跑过 `dream` 也能找回过往对话原话） |
+| `"index"` | 无 | 返回 `MEMORY.md` 状态、`user.md`、`topics/*.md` 列表（含 `kind: "topic" \| "rubric"` 标记、小节标题提纲、行数、更新时间）以及 `inbox/` 待归并便签列表 |
+| `"read"` | `path`（如 `"user.md"`、`"topics/reading-craft.md"`），可选 `start_line` / `end_line` | 精读指定记忆或客观标尺 Markdown 文件的指定行区间 |
+| `"search"` | `queries`（1～8 个关键词），可选 `scope: "memory" \| "transcripts" \| "all"`（默认 `"all"`） | 同时基于 `memory-index.sqlite`（FTS5 `trigram`）检索记忆库 Markdown，并通过只读端口检索 `state.sqlite`（`turns_fts`）跨会话历史原话，返回命中坐标（含可直接传给 `recall` 的 `EntityRef`）与上下文片段 |
 | `"note"` | `category`（`"user" \| "feedback" \| "project" \| "reference"`）、`slug`、`content` | 校验长度上限（如 ≤ 2,000 字）后，以独占新建模式写入 `memory/inbox/YYYY-MM-DD-<slug>.md`；**不可覆盖既有 `topics/` 或 `MEMORY.md`** |
 
 ---
 
-## 5. 手动 `Dream` 巩固引擎与闭合计费设计
+## 5. 手动 `Dream` 巩固引擎、交互摩擦信号吸收与闭合计费设计
 
-### 5.1 输入脱水（避免原始长日志烧钱与稀释注意力）
+### 5.1 输入脱水与交互摩擦遥测注入（支撑「交互塑造记忆」）
 
-手动执行 `dream` 时，宿主先加独占文件锁 `memory/.dream/dream.lock`，随后用纯代码收集自 `state.json` 上次游标以来的增量信号：
-- **绝不向 Dream 模型直接灌入原始 `outputItems`**（剔除动辄十几万字符的 `baka_tsuki` / `read_web` 返回原文与数十 KB 的 base64 密码学签名）；
-- 直接调用 `analyzeTurn` 提取每轮的 **用户原话全文 + 终态回答全文 + 机械工具路标（`mechanicalToolStubs`）+ 预热札记（`turn.digest`）**，辅以只读辅助工具 `inspect_turn` 供 Dream 模型在极少数需要核对中间细节时按需点查。单个 `100k+` 会话脱水后仅占 **4k～8k 纯信号 tokens**。
+手动执行 `dream` 时，宿主先加独占文件锁 `memory/.dream/dream.lock`，随后用纯代码收集自 `state.json` 上次游标以来的两路高信噪比增量信号：
+1. **脱水对话与结案归档**：绝不向 Dream 模型直接灌入原始 `outputItems`（剔除十几万字符的工具原文与 base64 密码学签名），仅通过 `analyzeTurn` 提取每轮的 **用户原话 + 轮内转向指令（`SteerTurnPart`）+ 终态回答 + 机械工具路标 + 预热札记（`turn.digest`）**，辅以 `inbox/*.md` 与新下桌的 `board/archive/` 记录；
+2. **内核一等交互摩擦遥测（`state.sqlite` `friction_events`）**：一并喂入该周期内你触发的 **`step_preempted` 强行纠偏记录**、**亲手覆写删改 `BOARD.md` 的 diff**、**对后台交付物的真实采纳/忽略处置** 以及 **各记忆/标尺节点的实际 `recall_hit` 频率**——让巩固器不仅总结“聊过什么”，更直接从你的打断与删改动作中提炼协作边界、修剪从不命中的死重记忆（降低 Memory Tax），驱动记忆结构随真实交互演化。单个 `100k+` 会话脱水后仅占 **4k～8k 纯信号 tokens**。
 
 ### 5.2 四阶段受控写回与安全回滚
 
@@ -153,5 +155,5 @@ Dream 运行器仅向模型开放受限于 `memory/` 沙箱内的维护工具集
 
 ### 6.2 演进实施顺序
 
-完整四阶段垂直切片路线（Slice 1 → Slice 4）统一归口于总体架构文档 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 6 节。
+完整五阶段垂直切片路线（Slice 1 → Slice 5，Runtime Infra 先行）统一归口于总体架构文档 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 6 节。
 - 长期演进预留（当前阶段暂不实现）：在四层纯文本底座之上，后续将显式状态覆盖跟踪演进为轻量 **State KG**，将高频经验证的决策与查证套路从专题记忆提拔演进为正式的 **Skill Bank（程序性记忆）**。

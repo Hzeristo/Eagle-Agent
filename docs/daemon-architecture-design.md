@@ -1,198 +1,322 @@
-# 常驻多 Bot、无个性化后台 Worker 与全局工作记忆（`BOARD.md`）总体架构设计
+# 常驻多 Bot、微秒级事件内核、显式转向状态机与全局工作记忆（`BOARD.md`）总体架构设计
 
-状态：Architecture Locked（v4 终态架构定型，作为后续四阶段重构实施的唯一基准规范）  
-日期：2026-11-26  
-配套规范：[agent-memory-design.md](./agent-memory-design.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)、[technical-route.md](./technical-route.md)
+状态：Architecture Locked（v4.1 Kernel & Runtime Finalized，作为五阶段重构实施的唯一基准规范）  
+日期：2026-11-27  
+配套规范：[agent-memory-design.md](./agent-memory-design.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)、[technical-route.md](./technical-route.md)  
+外部系统工程参考：根目录 `superagent.md`（重点吸收 §2.1 批处理、§3.1–3.4 快慢路径 / 订阅直通 / `Inline & Spill` 链式召回 / 静默预备、§4.1 全双工循环、§7.1 委派惰性消融结论）
 
 ---
 
-## 1. 系统定位与核心本体二分法
+## 1. 系统定位、本体正交二分与非对称预算约束
 
-本系统从早期的「散装单会话阅读聊天器」重构升级为运行在个人桌面电脑（macOS 与 Windows 11 原生一等公民，不引入外部 IM 花活、不引入第三方 Agent 框架、严禁宿主机任意文件系统与 Shell 逃逸）上的 **常驻多 Bot 个人智能体系统（Resident Personal Agent OS）**。
+本系统运行在个人桌面电脑（macOS 与 Windows 11 原生一等公民，不引入外部 IM 花活、不引入第三方 Agent 框架、严禁宿主机任意文件系统与 Shell 逃逸）之上，定位为 **本地优先的常驻多 Bot 个人智能体系统（Resident Personal Agent OS）**。
 
-为同时解决「人类注意力带宽瓶颈（Session Micromanagement Fatigue）」「长程工作态跨帧/跨模型失忆」与「记忆税 / 过度个性化污染（Memory Tax & Over-Personalization）」，系统在本体论上将执行体严格正交切分为两类：
+为同时解决「人类会话微操带宽瓶颈（3～5 个活跃 Session 上限）」「跨帧/跨模型工作态失忆」「过度个性化税（Memory Tax）」以及单会话模型天然的「自己硬干不派单惰性（Delegation Reluctance，`superagent.md` §7.1）」，系统在本体与物理预算上严格正交切分为两层：
 
-| 维度 | **Resident Bot（常驻主脑）** | **Background Worker（后台执行体）** |
+| 维度 | **Resident Bot（常驻主脑 / 多头交互路由层）** | **Background Worker（无个性化后台执行层）** |
 | --- | --- | --- |
-| **个性化边界** | **强 Personal 化**：挂载个人四层记忆（`MEMORY.md` / `user.md` / `topics/`）与全局工作白板（`BOARD.md`），承接长期认知默契 | **零 Personal 化（`memoryScope: "none"`）**：不可见且不可写个人记忆库与 `BOARD.md` 手写区，零主观迎合与过度个性化税 |
-| **任务规约** | **无任务 Spec**：完全通用的前沿强推理基模自由对话、深层思辨与全局统筹 | **强任务 Spec**：由单次自包含的客观 `JobBrief` 严格限定目标、上下文指针（`refs`）、工具白名单与预算上限 |
-| **模型选型** | 强推理前沿模型并列配置（如 `gpt-6-astra`、`gemini-4-argon`、`gemini-4-carbon`） | 按任务异构选配（如 `gemini-4-carbon`、`gpt-6-astra` 或后续本地高性价比端点） |
-| **生命周期** | **永久常驻（Continuous Spine）**：对外呈现唯一连续对话流，水下按物理 `Epoch` 滚动换帧 | **一次性隔离闭环（Disposable Run）**：在独立 `jobs/<job-id>/` 中运行，深度锁死为 `1`（禁止递归派子 Worker），封存 `Deliverable` 即终止 |
+| **个性化边界** | **强 Personal 化**：挂载个人四层记忆（`MEMORY.md` / `user.md` / `topics/`）与全局工作白板（`BOARD.md`），承接长期认知品味与默契 | **零自我画像污染（`memoryScope: "none"`）+ 可选客观标尺投影（`rubricRefs`）**：不可见且不可写 `MEMORY.md`、`user.md` 与 `BOARD.md` 手写区（零迎合税）；但允许 `JobBrief.rubricRefs` 显式挂载只读领域方法论标尺（如 `mem:topics/reading-craft.md`），防止退化为平庸综述 |
+| **任务规约与轮次硬预算** | **无任务 Spec + 轻量前台轮次上限（默认 `maxToolRounds = 6`）**：通用前沿强推理基模自由思辨、1～2 步即时快查与全局统筹；物理限制单轮重度循环，从机制上推动超过数步的重活下放给 Worker | **强任务 Spec + 重度执行预算（默认 `maxToolRounds = 24`）**：由自包含的客观 `JobBrief` 限定目标、能力包白名单（`allowedCapabilities`）、授权引用闭包（`refs` + `rubricRefs`）与 Token 预算，专注高吞吐深度执行 |
+| **模型选型** | 强推理前沿模型并列常驻（如 `gpt-6-astra`、`gemini-4-argon`、`gemini-4-carbon`） | 按任务异构选配（前沿强模或高性价比工作模型） |
+| **生命周期** | **永久常驻（Continuous Spine）**：对外呈现唯一连续对话流，水下按物理 `Epoch` 滚动换帧 | **一次性隔离闭环（Disposable Run）**：在独立 `jobs/<job-id>/` 中运行，深度锁死为 `1`（禁止递归派子 Worker），封存 `Deliverable` 或以 `blocked` 早停求援 |
+| **跨体通信禁令** | **严禁注册 LLM 可调用的跨常驻 Bot 私聊工具（无 `peer` 工具）**：杜绝前序模型带着防御性前提诱导提问（Framing Bias）与商业模型顺从附和造成的「跨模自嗨回音室」。跨常驻 Bot 协同仅走 `BOARD.md` 共享桌面或**人类在控制面显式点名的中性二审** | **同层 Worker 间零点对点通信**：仅通过订阅同一作用域事件（§3.2）获知环境变更，输出侧统一回流至归属常驻 Bot 或任务台 |
 
 ---
 
-## 2. 四级认知栈与系统级工作记忆皇冠：`board/BOARD.md`
+## 2. 微秒级 SQLite 内核 vs 秒级 LLM 外设：双平面状态校准与三路合并
 
-### 2.1 完整四级认知层次
+### 2.1 时间尺度分离定律（Kernel-as-CPU）
 
-在「不可变原始轨迹」与「慢速长期记忆」之间，引入全系统共享的 **系统级工作记忆（System-Level Working Memory）**，消除水下换帧与跨常驻 Bot 切换时的工作态断片：
+在现代 NVMe 桌面上，进程内同步 `node:sqlite`（`WAL` + `synchronous = NORMAL`）与云端大模型 API 存在 **`10^5 ~ 10^6` 倍** 的物理延迟鸿沟（MBA 实测：SQLite 单点读 `~1.9 µs`、CAS 写 `~10.7 µs`、含 WAL 刷盘信号闭环 `~2.0 ms`；而 LLM 单步响应为 `5,000 ~ 60,000 ms`）。
+
+因此，**`StateStore`（`state.sqlite` + 进程内活跃运行表）充当微秒级高频 CPU/MMU，而各个大模型只是挂在内核总线上的慢速异步 DMA 外设**。凡能由确定性代码在微秒级完成的路由、状态追踪、合并与配额裁决，一律走内核 **Fast Path**，绝不阻塞在 LLM **Slow Path** 上。
+
+### 2.2 四级认知栈与 `BOARD.md` 读写解耦协议
 
 ```text
-1. 情节原始痕迹（Episodic Trace）   ──▶ epochs/*/turns.jsonl, jobs/*/turns.jsonl, web-documents/（只追加不可变真源）
-2. 系统工作记忆（Working Memory）   ──▶ board/BOARD.md ⊕ 内核实时 <live_jobs>（此刻桌面上正在推进的全局局势）
+1. 情节原始真源（Episodic Trace）   ──▶ epochs/*/turns.jsonl, jobs/*/turns.jsonl, web-documents/（只追加不可变真源）
+2. 系统工作记忆（Working Memory）   ──▶ board/BOARD.md（自由认知白板）⊕ 内核实时 <live_state>（权威运行拓扑）
 3. 边缘缓冲队列（Staging Buffer）   ──▶ memory/inbox/（实时原子便签）+ board/archive/（已下桌结案事项）
-4. 长期认知记忆（Long-Term Memory） ──▶ memory/MEMORY.md + user.md + topics/*.md（经手动 Dream 巩固的持久认知；远期扩展 State KG 与 Skill Bank）
+4. 长期认知记忆（Long-Term Memory） ──▶ memory/MEMORY.md + user.md + topics/*.md（经手动 Dream 巩固；远期扩展 State KG 与 Skill Bank）
 ```
 
-### 2.2 `board/BOARD.md` 的极简物理设计（零预设认知槽位）
+为彻底消除「LLM 耗时 30 秒读写 `BOARD.md` 引发的 CAS 冲突雪崩与状态传播滞后」，内核对 `BOARD.md` 实施严格的 **快慢读写解耦**：
 
-遵循 *The Bitter Lesson* 与 Anthropic *Steering Law*：**代码内核只强制执行强模型无法凭空变出的「系统物理定律」，而把「认知表征结构」100% 交还给前沿强模型的自由 Markdown**（绝不强加 `goal / settled / open` 等固定 JSON 表单槽位）。
-
-1. **单一自由白板载体**：
-   - 整个系统的活跃工作记忆就是唯一一份 UTF-8 纯文本文件 `<MAS_CHAT_DATA_DIR>/board/BOARD.md`（辅以结案归档目录 `board/archive/YYYY-MM.md`）。
-   - 强模型可根据问题性质自由采用 `##` 小节、判断列表、架构草图或半填表格记录当前推进方向、已锁定前提/证伪死路（带 `[turn:...]` / `[job:...]` 溯源）与未决卡点。
-   - **容量硬顶**：代码层强制校验 `BOARD.md` **≤ 120 行且 ≤ 8 KB**；写满前必须将已完结事项移入 `board/archive/` 下桌（下桌记录自动进入下次手动 `Dream` 的高信噪比原料池）。
-
-2. **内核权威态与认知态严格物理分离（杜绝运行态幻觉）**：
-   - 后台 Worker 的真实生命周期状态（排队中、运行到第几步、刚交付未读、超预算 `incomplete`、异常失败）**严禁由模型手抄进 `BOARD.md`**；
-   - 由 Daemon 调度器直接从 `state.sqlite` 实时拼装只读 `<live_jobs>` 块伴随呈现，确保运行状态 100% 精确。
-
-3. **CAS 乐观锁与三级低打扰更新机制（零每轮打卡税）**：
-   - `state.sqlite` 维护全局单调递增的 `boardRevision` 与近期修订文本历史；一切写入（`board` 工具或 Web 手动保存）均携带 `expectedRevision` 执行原子 CAS 校验，冲突时基于最新文本重合并，杜绝多 Bot 并发覆盖。
-   - 写入仅发生在三处低摩擦时机：
-     1. **对话内高显著性节点显式打标**：仅在开新主线、敲定关键阶段结论或派发后台 Worker 时，常驻 Bot 调用轻量 `board` 工具（`action: "read" | "patch" | "archive"`）局部修订；日常闲聊与推演过程零打卡干扰；
-     2. **水下换帧前的自动交接（Pre-Rollover Handover）**：当某常驻 Bot 的 `epoch_k` 即将切入 `epoch_{k+1}`（或用户切往另一常驻 Bot 且前一 Bot 积攒了未同步实质进展）时，Daemon 先用轻量归并器读取自上次同步以来的 `TurnAnatomy` 差量，将新增进展差量汇入 `BOARD.md`，从而将“上一阶段工作总结”直接转化为全局白板上的最新局势；
-     3. **用户直控**：用户在 Web 工作台右侧白板面板可直接像改本地 Markdown 一样编辑保存 `BOARD.md`。
-
-4. **跨常驻 Bot 零破缓存同步协议（`seenBoardRev` + `<board_delta>`）**：
-   - 每个活跃 `Epoch` 在首轮启动时，将当刻的 `BOARD.md`（设版本为 $R_0$）与 `MEMORY.md` 一并锁入顶层 `instructions`，**在该 Epoch 整个生命周期内 `instructions` 逐字节冻结不变**，100% 保住 95% 前缀缓存折扣。
-   - Daemon 为每个活跃 Epoch 记录 `seenBoardRev`（初始为 $R_0$）。当用户向某个仍处于热缓存期内的常驻 Bot 发送新消息，且当前全局 `boardRevision` $R_{\text{now}} > \text{seenBoardRev}$ 时：
-     - **绝不篡改顶层 `instructions`**；
-     - Daemon 用纯代码计算 $R_{\text{seen}} \to R_{\text{now}}$ 的统一文本 diff，生成一段极薄的 `<board_delta rev="R_seen->R_now">...</board_delta>`（连同最新的 `<live_jobs>` 变化）追加在当轮用户输入尾部，并将 `seenBoardRev` 推进至 $R_{\text{now}}$。
-     - 效果：既有十几万热缓存 100% 命中，同时隔壁常驻 Bot 或后台 Worker 十秒前刚推进的局势瞬间同步到位。
+1. **零预设认知槽位 + 轻量认知溯源标记（防同侪幻觉传染）**：
+   - 全局唯一活跃白板 `<MAS_CHAT_DATA_DIR>/board/BOARD.md`（硬顶 **≤ 120 行且 ≤ 8 KB**，完结事项归入 `board/archive/YYYY-MM.md`）。不设死板 JSON 槽位，由强模型自由组织 Markdown。
+   - 约定三类内联溯源标签以保留认知张力：`[user]`（用户明确拍板的真值与偏好，最高权重）、`[verified: <ref>]`（经原文或工具实证的结论，附带可链式召回的实体引用）、`[hypothesis: @astra]` / `[disputed: @astra vs @argon]`（单模型阶段性假说或待决分歧，提醒异构模型独立审视而非盲从）。
+2. **运行态 100% 内核微秒级直写（严禁手抄进 `BOARD.md`）**：
+   - 哪个常驻 Bot 正在思考、哪个 Worker 跑到第几步/刚读完哪篇文档、哪条任务刚交卷或卡住，在事件发生的 **`10 µs`** 内直接落入 `state.sqlite`，由内核在发请求前实时拼装只读 `<live_state>` 块，标记传播延迟为零。
+3. **零 RTT 水位线拉取读取（消灭主动 `board.read` 轮次税 + 零破缓存）**：
+   - 每个活跃 `Epoch` 首轮启动时将当刻 `BOARD.md`（版本 $R_0$）与 `MEMORY.md` 锁入顶层 `instructions`，**单 Epoch 生命周期内 `instructions` 逐字节冻结不变**（保住 95% 前缀缓存折扣）。
+   - 内核为每个活跃运行维护整数水位线 `seenBoardRev`（初始 $R_0$）。**无需广播队列扇出**：无论某 Bot 休眠了 5 秒还是 2 小时，也无论它正处于新轮起点还是同轮工具步间边界（`STEP_BOUNDARY`），内核仅花 `2 µs` 检查 `seenBoardRev < currentBoardRev`；一旦落后，当场合并计算出单份 `<board_delta rev="R_seen->R_now">` 垫入当步输入尾部并推进水位线——**零额外工具轮次、零闲置队列堆积、零前缀缓存破坏**。
+4. **小节级确定性三路自动合并（Section-Level 3-Way Merge，终结慢写 CAS 活锁）**：
+   - `state.sqlite` 的 `board_revisions` 保留近期版本文本。当模型基于 30 秒前的 `baseRev` 提交 `board.patch`、而当前已是更高的 `headRev` 时，内核先在 **`< 0.1 ms`** 内按 Markdown `##` 小节与行锚点执行三路合并：
+     - **正交小节/条目改动自动无感合入**并递增版本号，免除长达几十秒的 LLM 重读重试；
+     - **仅当同一小节/同一锚点行发生真实语义覆写冲突**（如用户刚亲手推翻了模型正要落笔的同条判断）时，才返回结构化 `CONFLICT` 及最新冲突小节快照。
+   - 更新时机保持低打扰：① 高显著性节点显式 `board.patch / archive`；② 水下换帧或切 Bot 前的 **Pre-Rollover Handover** 自动差量归并；③ Web 右栏用户直改保存。
 
 ---
 
-## 3. 常驻 Bot：连续对话主轴与水下滚动帧（Rolling Epochs）
+## 3. 事件驱动内核总线：快慢路径、订阅直通与 `Inline & Spill` 链式召回
 
-1. **逻辑单流，物理分帧**：
-   - 对用户而言，每个常驻 Bot（如 `astra`、`argon`、`carbon`）是一条永不断线的连续对话流（同时保留从任意历史轮次拉出独立侧枝 `Thread` 探讨支线问题的能力）。
-   - 在存储层，每个常驻 Bot 由有序的物理帧序列 `bots/<bot-id>/epochs/<epoch-id>/turns.jsonl` 构成。单个 Epoch 内部直接复用已验证的 Storage v3 引擎、`180,000` 字符单调上下文折叠（`foldedThroughTurnId`）、`turn.digest` 异步札记预热与槽位 `TokenUsage` 记账。
+深度吸收 `superagent.md` §2.1 与 §3 的系统设计思想，将本地守护进程内部的数据流重构为 **高吞吐、低上下文税的事件驱动内核（Event-Driven Kernel Fabric）**：
 
-2. **水下无感换帧条件（Epoch Rollover Triggers）**：
-   仅在以下自然边界将当前活跃帧封存并开启新帧 `epoch_{k+1}`：
-   - **静默过期换帧（Idle Rollover）**：距该 Bot 上一轮结束已超过云端隐式缓存有效窗口（默认 `BOT_EPOCH_IDLE_MS = 7,200,000`，即 2 小时），且期间 `BOARD.md` / `MEMORY.md` / `inbox/` 发生了变更或当前帧已有重度历史（此时远端缓存本已自然失效，换帧刷新顶层快照的额外缓存损耗为 0）；
-   - **硬顶换帧（Ceiling Rollover）**：即便经过 `180k` 工具去壳折叠，单帧累积的纯对话正文（`user` + `final_answer`）仍跨过物理上限（默认 `240,000` 字符）；
-   - **显式换帧**：用户在工作台主动点击「开启新周期（同步最新顶层记忆）」。
+### 3.1 两级事件过滤与积压批处理（Trigger Batching，`superagent.md` §2.1 & §3.1）
 
-3. **换帧交接流水线**：
-   `执行 Pre-Rollover Handover 刷入 BOARD.md` → `组装新帧冻结 instructions（prompts/personal-agent.md + 最新 MEMORY.md 含未归并 inbox 标题头 + 最新 BOARD.md）` → `携带上一帧末尾 1~2 轮简短问答作为语境缓冲垫` → `启动 epoch_{k+1}`。
+所有驱动系统状态流转的输入——人类新消息、前端转向指令、Worker 交付物（`Deliverable`）、Worker 卡点求援（`blocked`）、`BOARD.md` 关键变更——在内核中统一抽象为持久化的半结构化事件 **`Trigger`**（落盘于 `state.sqlite` 的 `signals` 表，崩溃重启不丢）：
 
-4. **人类连续输入防抖与未成文平滑重入（Mid-Thought Steer）**：
-   - 若某常驻 Bot 当前轮尚处于 `queued` 或早期纯 `reasoning` 阶段（尚未向用户流式输出可见正式回答正文）且未产生外部副作用时，用户紧接着追发补充消息，Daemon 支持自动取消当前未成文请求（已产生的推理 Token 由槽位账本如实记入 `abandoned`）、将前后输入合并后平滑重开本轮，避免生硬报错阻塞思考节奏。
+1. **程序层 Fast Path 准入与去重**：内核在微秒级滤除空变更、合并连续重复修订（如用户连续保存三次 `BOARD.md` 只产生一次净水位差），并按 `deliveryPolicy`（`"notify"` 立即唤醒 vs `"stage_silent"` 静默挂卡待阅）决定是否触发模型调用。
+2. **忙时自动积压批处理（Parallel-Prefill Batching）**：当目标常驻 Bot 或 Worker 正处于单步推理或工具执行中时，期间到达的多条非抢占型 `Trigger`（例如两个后台 Worker 先后交卷 + `BOARD.md` 升了两版 + 用户补了一句叮嘱）不会触发多次串行重跑，而是在下一个 `STEP_BOUNDARY` 或下一轮起点由内核在单次事务中原子排空、合并打包为一个 **`<trigger_batch>`** 一次性注入模型。利用大模型 Prefill 阶段的并行计算特性，将多次 100k 上下文重扫合并为单次 Prefill，大幅摊薄延迟与缓存读取账单。
+
+### 3.2 多对多作用域订阅与 Fast-Path 直通路由（Subscription & Pass-Through，`superagent.md` §3.2）
+
+为避免「已分派任务的后续每次微调或局部局势变更都要绕道常驻 Bot 主脑转发」（`superagent.md` §7.1 实测去直通会导致主路由决策数增加 30%、总读缓存 Token 暴涨 37%），`state.sqlite` 维护轻量多对多订阅表 **`subscriptions(subscriber_id, scope_key)`**：
+
+- **自动建立订阅**：派发 Worker `job_x` 时，内核自动为其订阅自身控制通道 `job:<job_x>`，以及 `JobBrief` 显式关联的白板小节 `board#<section-slug>` 或任务主题键 `topic:<slug>`。
+- **Fast Path 直通 Worker**：
+  - 用户在任务台直接对 `job_x` 发出的 `steer / cancel`，或被订阅的 `board#<section-slug>` 发生高优前提修正时，**内核直接以 `10 µs` 将事件直通注入 `job_x`（以及所有共同订阅该小节的并发 Worker）的活跃运行句柄**，使相关 Worker 无需点对点通信即可获知共享前提变更，且全程不打断、不消耗常驻 Bot 的推理轮次。
+  - **超界上交（Slow Path Fallback）**：若直通给 Worker 的新指令超出了原 `JobBrief` 的职责或授权 `refs` 边界，Worker 以 `status: "blocked"` 携带结构化原因退回内核，自动转交归属常驻 Bot 重新统筹分派。
+
+### 3.3 把上下文窗口当 Cache 管理：`Inline & Spill` 与链式召回（Chain of Recall，`superagent.md` §3.3）
+
+严禁向常驻 Bot 或 Worker 倾倒十万字历史会话或数万字完整报告，统一将有限上下文窗口视为宝贵的 **L1 Cache**，对全系统所有跨对象注入与工具返回一致执行 **`Inline & Spill` + 引用图链式召回**：
+
+1. **全局强类型实体引用图（`entity_edges` 表）**：
+   系统内一切核心对象（含当前已实现与预留扩展器官）均拥有规范相对短引用 ID（`EntityRef`，**严禁落盘机器绝对路径**以保障未来 MBA ↔ Windows PC 跨机可移植）：
+   - 对话轮次：`turn:<botId>/<turnId>`（及所属 `epoch:<epochId>`）
+   - 后台任务：`job:<jobId>`（支持可选批次号 `group:<groupId>` 用于双盲独立对撞核查）
+   - 工作白板与归档：`board#<slug>`、`archive:<YYYY-MM>#<slug>`
+   - 个人记忆与客观标尺：`mem:<path>`（如 `mem:topics/reading-craft.md`、`mem:inbox/20261127-01.md`）
+   - 网页与文献快照：`doc:<snapshotId>`（支持 `#L<start>-L<end>` 行区间锚点）
+   - **[预留扩展命名空间]**：
+     - `vault:<mount>/<relpath>`：用户显式授权挂载的本地只读文献仓（PDF / Markdown / Zotero / CSV）；
+     - `artifact:<jobOrTurnId>/<filename>`：沙箱结构化产物出口（`.md` / `.bib` / `.csv` / `.html`）；
+     - `ext:<provider>:<id>`：外部学术与结构化只读连接器实体（如 `ext:arxiv:...`、`ext:s2:...`）；
+     - `kg:<entityId>` / `skill:<skillId>`：远期时序 `State KG` 节点与程序化 `Skill Bank` 模板。
+   内核在创建任务、写入白板或封存交付物时，自动将因果血缘（如 `job:j_7f2 --spawned_by--> turn:astra/t_19`、`job:j_7f2 --cites--> doc:3907`）写入 `state.sqlite` 的 `entity_edges` 引用图。
+2. **统一 `Inline & Spill` 局部性注入准则**：
+   - **Inline（内联热摘要 + 一跳邻居 ID）**：向会话注入 `<worker_deliverable>`、`<trigger_batch>` 或召回摘要时，仅内联对象唯一 `EntityRef`、核心结论摘要（如 `≤ 1,200` 字符）、紧邻局部上下文，以及 **一跳关联对象的 `EntityRef` 列表（`relatedRefs`）**，省去常见情况下的额外读取往返。
+   - **Spill（溢出落盘 + 续读游标）**：凡超出内联预算的长篇报告正文、完整推理轨迹或大段文献，一律留在磁盘（`deliverable.json` / `turns.jsonl` / `web-documents/` / `artifacts/`），窗口内仅保留 `[... +N chars spilled -> recall("job:j_7f2", offset=...)]` 路标。
+3. **统一链式召回工具 `recall`（取代狭义 `context_ref`）**：
+   - 每次调用 `recall({ ref, offset?, limit? })` 读取任一溢出对象时，返回体同样遵循 `Inline & Spill` 并附带该节点在 `entity_edges` 中的下一跳 `relatedRefs`。
+   - **权限双模隔离**：在常驻 Bot 上，`recall` 可沿引用图跨历史 Epoch、跨历史 Job、跨归档白板及已启用扩展源自由多跳展开；在后台 Worker 上，`recall` 由内核强制锁死在 **`JobBrief.refs ∪ JobBrief.rubricRefs` 显式授权闭包**之内，确保 `user.md` 与无关私人记忆绝对不泄露。
+
+### 3.4 外部感官插件口、静默预备、交互摩擦遥测与零 Token 内核巡检
+
+1. **只读外部感官适配器端口（`TriggerSourceAdapter`，为真 Proactive Work 预留）**：
+   - `Trigger.source` 原生定义为 `"user" | "worker" | "board" | "system" | `sensor:${string}``。
+   - `@mas-chat/daemon-core` 预留只读 `TriggerSourceAdapter` 注册接口（`poll/subscribe` → 确定性 Fast-Path 匹配 `subscriptions` → 产出候选 `Trigger`），后续接入本地文献监控目录、arXiv/RSS 源或只读日程/通知连接器时，无需改动事件内核一行代码即可驱动状态条件化的后台主动预研。
+2. **静默预备（`deliveryPolicy: "stage_silent"`，`superagent.md` §3.4）与双盲批次组（`groupId`）**：
+   - 支持在后台低打扰预先完成资料核查或草稿准备，仅高价值或用户点阅时合入主对话；
+   - `jobs` 与中性送审请求原生携带可选 `groupId` 与 `visibility: "isolated"`，支持由内核/控制面将同一原始 `refs` 与中性问题同时并发派给异构模型（如 `astra` 与 `argon` 各自独立跑完封存后再做分歧对齐），在零顺从污染的前提下榨取多模认知张力。
+3. **交互摩擦一等遥测（`friction_events` 表，闭环支撑「交互塑造记忆」）**：
+   - 内核自第一天起以微秒级自动落盘四类高信噪比人类隐式纠偏信号：① **`step_preempted` / `turn_coalesced`**（记录打断时的精确相位、被截断的工具/推理焦点与用户的纠偏原文）；② **`board_user_override`**（用户亲手删改模型所写 `BOARD.md` 条目的精确 diff）；③ **`deliverable_disposition`**（后台交付物尤其是 `stage_silent` 被合入讨论、归档或忽略的真实采纳率）；④ **`recall_hit`**（哪些记忆/专题/标尺节点在完成轮中被实际调阅引用）。该表直接作为后续 `Dream` 巩固器雕刻个人记忆结构与淘汰低效死重记忆（Memory Tax）的核心监督信号。
+4. **零 Token 确定性内核巡检器（`KernelWatchdog`，裁剪适配桌面端 `superagent.md` §6）**：
+   - 不搞烧钱的后台定时 LLM 轮询；由守护进程内置零 Token 消耗的确定性控制回路负责：机器休眠唤醒后自动对活跃后台任务执行远端游标 `attach` 自愈、流超时与孤儿 `inflight.json` 对账，以及识别 Worker 连续重复相同工具参数死循环（`identicalCallStreak >= 3`）时自动注入纠偏或熔断止损。
 
 ---
 
-## 4. 无个性化后台 Worker 引擎与零破缓存成果回流
+## 4. 一等公民 Runtime 控制基础设施：显式八态 `TurnStateMachine` 与四档保前缀抢占
 
-### 4.1 双入口派单与 Progressive Inlining（防上下文继承爆炸）
+彻底废除 v3 时代「`RunBackend.start()` 只吐被动 `AsyncIterable` + 外部重读磁盘 `cancel(session)` 竞态抢锁」的旧接口，将 **全双工转向（`steer`）与多粒度中断（`interrupt`）** 下沉为 `@mas-chat/protocol`（Layer 0）与 `@mas-chat/runtime-openai` / `@mas-chat/runtime-gemini`（Layer 2）的一等公民基础设施。
 
-借鉴 DeepSeek Super-Agent 报告经验，派生 Worker 时**严禁拷贝常驻 Bot 的十万字聊天历史**，统一构造轻量自包含的 `JobBrief`：
-- **入口一：对话内顺手派单（`worker` 本地工具）**
-  - 常驻 Bot 暴露工具 `worker`（`action: "spawn" | "status" | "read" | "cancel"`）。
-  - 调用 `spawn` 时传入客观 `title`、`instructions`（明确要查证的问题、判准与交付格式）、可选只读引用指针 `refs`（指定允许按需调阅的文献页名、快照或某几轮 `sessionId/turnId`）及可选预算档位，立即返回 `{ jobId, status: "queued" }`，主对话零等待继续。
-- **入口二：工作台 / CLI 显式直投**
-  - 用户在 Web 右栏任务台或 `pnpm cli job spawn` 直接提交任务说明，可选择绑定归属某个常驻 Bot（跑完向该 Bot 投递）或作为无归属独立调研任务运行。
+### 4.1 `TurnExecution` 活体执行句柄与双层 `AbortController`
 
-### 4.2 Worker 沙箱契约与三重熔断护栏
+`backend.start()` 与 `backend.attach()` 统一返回进程内活体句柄 **`TurnExecution`**（静态 `cancelOrphaned(session)` 仅保留给进程崩溃重启后的冷恢复）：
 
-- **纯净工具集**：加载专用冷峻执行提示词 `prompts/worker-executor.md`；仅挂载客观阅读与计算工具（`read_web`、`baka_tsuki`、托管搜索/`url_context`/`code_execution`，以及仅限读取 `JobBrief.refs` 授权目标的只读 `context_ref`）；**无 `memory`、无 `board` 写权限、无 `worker` 工具**。
-- **三重运行与财务护栏**：
-  1. **全局并发信号量**：`WorkerPoolScheduler` 控制单机同时活跃的 Worker 数量（默认 `MAS_CHAT_MAX_CONCURRENT_WORKERS=2`），超出自动排队；
-  2. **单任务硬顶**：每个 Job 绑定最大工具轮数（默认 `24` 轮）与最大未缓存输入 Token 预算（如 `300,000` tokens）；触顶时注入收束提示令 Worker 基于已有证据输出阶段性 `Deliverable` 并标记为 `incomplete`，绝不死循环空转；
-  3. **后台每日总花费熔断器**：依托统一 `TokenUsage` 账本统计当日全部 Worker + Handover 消耗，触及 `MAS_CHAT_DAILY_WORKER_BUDGET_USD`（如默认 `\$2.00`）时自动暂停新后台任务派发并提示用户，前台常驻 Bot 交互不受影响。
+```ts
+export type InterruptRequest =
+  | { kind: "coalesce"; mergedInput: NativeItem[] }     // Gear 1: 仅限 Phase 0 未成文时撤回并合并输入重开
+  | { kind: "preempt_step"; steerItems: NativeItem[] }  // Gear 3: 外科手术掐断当前第 k 步，保住 0..k-1 前缀直入 k+1 步
+  | { kind: "abort_turn"; reason?: string };            // Gear 4: 远端确认取消并干净封存 status="cancelled"
 
-### 4.3 成果回流协议（Append-Only Tail Delivery）
+export interface TurnExecution {
+  readonly turnId: string;
+  readonly events: AsyncIterable<NormalizedEvent>;
+  /** 0 µs 纯内存同步读取当前状态机精确相位、步序号与已产出字符数 */
+  inspectState(): LiveTurnState;
+  /** Gear 2: 非抢占式入队，在下一个 STEP_BOUNDARY 零破缓存顺滑垫入 run.prefix */
+  steer(items: NativeItem[]): SteerReceipt;
+  /** Gear 1 / 3 / 4: 直接驱动内部显式状态机的零竞态中断原语 */
+  interrupt(request: InterruptRequest): Promise<InterruptOutcome>;
+}
+```
 
-Worker 结束时将结构化结论（`summary`、`reportMarkdown`、`citations`、`status`、`usage`）封存至 `jobs/<job-id>/deliverable.json` 并推入归属 Bot 的 `bot_outbox`：
-- **绝不回改历史轮次**：此前常驻 Bot 发起 `worker.spawn` 的历史轮次保持原样不动，确保前缀缓存零失效；
-- **空闲自动汇报 / 忙时挂卡**：
-  - 若任务配置为 `notifyOnComplete: true`（对话内派生默认开启）且归属常驻 Bot 当前空闲，Daemon 自动在该 Bot 当前活跃 Epoch **末尾追加**一条 `<worker_deliverable job_id="...">...</worker_deliverable>` 输入事件唤醒常驻 Bot——前序全部历史吃满热缓存，常驻 Bot 结合个人记忆审视这份客观报告并主动向用户给出判断；
-  - 若归属 Bot 当前正在对话中（或设为静默模式），则先在前端流与右栏亮起待阅交付卡，待用户一键点按「合入讨论」或随下一句提问尾部顺带注入。
+在双 `runtime-*` 内部，取消控制器严格物理拆分为两层：
+- **`stepController: AbortController`**：作用域仅限**当前单个 Interaction $k$ 的流读取与当批本地工具调用**；
+- **`turnController: AbortController`**：作用域覆盖**整轮生命周期**（仅在 Gear 4 硬急停或守护进程退出时触发）。
+
+### 4.2 显式八态有限状态机（`TurnStateMachine`）与四档转向语义
+
+单轮生命周期在 `@mas-chat/protocol` 中定义为纯函数、零 SDK 依赖、100% 确定性可测的 **8 状态有限状态机**：
+
+```text
+  [1. PREPARING]
+        │
+        ▼
+  [2. STEP_QUEUED_OR_THINKING]  ◄── (k = 0 且 visibleChars = 0: 唯一合法接受 Gear 1 Coalesce 的窗口)
+        │         ▲
+        │         │ (发起第 k+1 步请求，换新 stepController)
+        ├──(收到首个可见正文 delta)──▶ [3. STEP_STREAMING_TEXT]
+        │                                       │
+        ├──(模型请求本地工具调用)────────────────┼──▶ [4. EXECUTING_LOCAL_TOOLS]
+        │                                       │             │
+        │                                       │       (本批工具跑完)
+        │                                       │             ▼
+        │                                       │    [5. STEP_BOUNDARY] ──▶ 原子排空 Gear 2 Steer + <board_delta> + <trigger_batch>
+        │                                       │             ▲
+        ├──(收到 Gear 3 preempt_step)───────────┴─────────────┼──▶ [6. PREEMPTING_STEP]
+        │                                                     │     • 掐断 stepController + 远端 cancel(responseId_k)
+        │                                                     │     • 槽位账本如实记入 interactionUsages[k]
+        │                                                     │     • 若在跑本地并行工具：保留已完结果，未完补齐 {code:"preempted"} 闭合 call_id
+        │                                                     │     • 100% 保住 run.prefix (0..k-1 步签名与数万字快照缓存) ──▶ 转 [5. STEP_BOUNDARY]
+        │
+        └──(收到 Gear 1 Coalesce / Gear 4 Abort)──▶ [7. CANCELLING_TURN] ──▶ [8. TERMINAL]
+```
+
+**四档协同威力对比**：
+- **Gear 1（`coalesce` 未成文无感合流）**：破解纯深推轮 Soft Steer 失灵痛点；若刚吐出首字进入 `STEP_STREAMING_TEXT`，状态机原子拒绝 `coalesce` 并按策略无缝降级为 `Gear 2` 或升级为 `Gear 3`，零吞字竞态。
+- **Gear 2（`steer` 步间热缓存顺滑注入）**：对标升级版 `Enter` / `turn/steer`；在 `STEP_BOUNDARY` 将 `<steer_update>` 作为原生 `user` / `user_input` 追加进 `run.prefix` 末尾，前序推理密文/签名与 **95% 前缀缓存 100% 零损命中**。
+- **Gear 3（`preempt_step` 保前缀外科手术抢占）**：对标超越版 `Ctrl+Enter` / `worker.steer("preempt")`；得益于我们坚持 **OpenAI `store: false` + Gemini 无 `previous_interaction_id` 本地重放**，`run.prefix` 中前 $0 \dots k-1$ 步天然是自洽闭合的签名积木——**只削掉正在走偏的第 $k$ 步刀尖，前序重资产成果与热缓存原封不动接着跑第 $k+1$ 步**。
+- **Gear 4（`abort_turn` 硬急停与残局留存）**：服务端确认取消，干净封存 `status: "cancelled"` 与槽位账单，本地 `SnapshotStore` 已抓快照仍在，消息队列永不假死。
+- **冷折叠因果链保真**：在 `anatomy.ts` 与 `folding.ts` 中将 `outputItems` 内嵌的轮内 `<steer_update>` 转向节点提升为一等公民 `SteerTurnPart`，当该轮退入 `180k` 冷区去壳折叠时，与初始 `user` 及终态 `final_answer` 一并完整保留，杜绝“中途改口被洗丢”的历史精神分裂。
+
+### 4.3 可插拔能力包（`ToolPack`）与按运行作用域装配的 `LocalToolHost`
+
+为彻底解决早期「每加一个工具要连改 5 个包、且 `RunBackend` 按模型单例写死工具集无法按具体任务动态裁剪权限」的架构僵化，工具调用层在 `@mas-chat/protocol` 与 `@mas-chat/backends` 中重构为 **模块化 `ToolPack` 注册表 + 按次运行作用域注入（Run-Scoped `LocalToolHost`）**：
+
+```ts
+export type ToolCapabilityScope =
+  | "public_web"        // 当前启用：read_web, baka_tsuki
+  | "personal_memory"   // 当前启用（仅 Bot）：memory (index | read | search | note)
+  | "working_board"     // 当前启用（仅 Bot）：board (patch | archive)
+  | "worker_control"    // 当前启用（仅 Bot）：worker (spawn | steer | status | cancel)
+  | "graph_recall"      // 当前启用（Bot 全图 / Worker 受限闭包）：recall
+  | "local_vault_ro"    // 预留槽位：用户显式挂载的只读本地文献库（PDF / MD / Zotero / CSV，realpath 白名单锁死）
+  | "academic_api"      // 预留槽位：结构化学术与开放知识只读连接器（arXiv / Semantic Scholar / OpenAlex / Crossref）
+  | "sandbox_artifact"  // 预留槽位：向 <MAS_CHAT_DATA_DIR>/artifacts/ 导出结构化 .md/.bib/.csv/.html 交付件
+  | "state_kg"          // 预留槽位：非单调时序状态知识图谱查询与断言
+  | "skill_bank";       // 预留槽位：经验证程序化工作流模板调用
+
+export interface LocalToolDefinition {
+  readonly name: string;
+  readonly capability: ToolCapabilityScope;
+  readonly description: string;
+  readonly parameters: JsonObject;
+  /** 并发与抢占安全分级：read_only 支持同轮批内 Promise.all 并行执行，state_mutating 严格串行 */
+  readonly mutability: "read_only" | "append_only" | "state_mutating";
+  readonly timeoutMs?: number;
+}
+```
+
+1. **客户端复用与逐次工具作用域解耦**：
+   - 每个 `(provider, api, model)` 后端实例仅持有底层 SDK Client 与 Transport；
+   - 具体某次运行的可用工具集、最大工具轮数（`maxToolRounds`）与调用者身份上下文（`ToolInvocationContext`：`actor = bot | worker | dream`、`allowedCapabilities`、`allowedRefs`）通过 `start()` / `attach()` 注入。同一 `gemini-4-carbon` 后端实例上一秒可作为挂载全套个人工具的常驻 Bot 运行，下一秒即可作为仅开放 `["public_web", "graph_recall"]` 且锁死在指定 `refs` 闭包内的无状态 Worker 运行。
+2. **基于 `mutability` 的同批只读并行加速与抢占安全**：
+   - 当模型单步并发发出多个工具调用（如同时读取 4 篇文献或召回 3 个节点）时，双 `runtime-*` 对连续 `mutability === "read_only"` 的调用自动并发执行（`Promise.all`），并按原始调用顺序确定性落盘至 `run.prefix`，将多目标检索的单步挂钟延迟压缩 3～4 倍；`state_mutating` 调用则严格保序串行。
+3. **自描述工具遥测与通用折叠兜底（零侵入扩展新工具）**：
+   - 每个 `ToolPack` 自带声明式 `ProtocolToolSpec`（实时流脱敏 `ToolActivityDescriptor` 提取器 + `<folded_tool_trace>` 机械存根格式化器），且 `tool-specs.ts` 内置通用标准字段（`action` / `ref` / `path` / `query` / `artifactId` / `skillId` / `spilledChars`）兜底协议——**未来新增任何工具包（如 `@mas-chat/vault-tools`、`@mas-chat/scholar-tools`、`@mas-chat/artifact-tools`）均无需修改 `runtime-openai`、`runtime-gemini`、`anatomy.ts` 或 `folding.ts` 一行代码**。
 
 ---
 
-## 5. Storage v4 磁盘布局、Monorepo 包拓扑与桌面工作台
+## 5. 常驻 Bot 水下滚动帧、后台护栏与 Storage v4 拓扑
 
-### 5.1 `.chat-runtime-v2`（Schema v4）目录结构
+### 5.1 常驻 Bot 水下无感换帧（Rolling Epochs）
 
-全机仅由常驻守护进程 `apps/daemon` 独占持有数据目录写租约与 `state.sqlite` WAL 连接（睡眠唤醒后自动对活跃 Bot Epoch 与运行中 Worker Job 执行远端游标 `attach` 恢复）：
+每个常驻 Bot 由有序物理帧序列 `bots/<bot-id>/epochs/<epoch-id>/turns.jsonl` 构成，单帧内直接复用 `180,000` 字符上下文折叠、`turn.digest` 异步预热与槽位 `TokenUsage` 账本。仅在三类自然边界换入 `epoch_{k+1}`：
+1. **静默过期换帧（Idle Rollover）**：距上一轮结束超过远端隐式缓存窗口（默认 `2` 小时）且期间 `BOARD.md` / `MEMORY.md` / `inbox/` 有更新或当前帧历史较重（此时云端缓存已自然过期，换帧刷新顶层 `instructions` 的额外损耗为 0）；
+2. **纯正文硬顶换帧（Ceiling Rollover）**：去壳折叠后纯问答正文仍跨过 `240,000` 字符；
+3. **工作台显式换帧**。
+
+换帧标准流水线：`Pre-Rollover Handover 差量刷入 BOARD.md` → `组装新帧冻结 instructions（personal-agent.md + 最新 MEMORY.md + 最新 BOARD.md）` → `携带上一帧末尾 1~2 轮轻量问答缓冲垫 + 上一帧 epoch EntityRef（供 recall 随时回溯）` → `启动 epoch_{k+1}`。
+
+### 5.2 Worker 三重运行与财务熔断护栏
+
+1. **全局并发信号量**：`MAS_CHAT_MAX_CONCURRENT_WORKERS`（默认 `2`），超出自动在 `jobs` 表排队；
+2. **单任务轮数与未缓存 Token 硬顶**：默认 `24` 轮 / 未缓存输入预算上限，触顶时注入收束提示令 Worker 基于已有证据封存 `status: "incomplete"` 的阶段性 `Deliverable`；
+3. **后台每日总花费熔断器**：依托统一 `usage_ledger` 汇总当日全部后台 Worker + Handover 消耗，触及 `MAS_CHAT_DAILY_WORKER_BUDGET_USD`（默认 `\$2.00`）时暂停新后台任务派发并告警，前台常驻 Bot 对话不受影响。
+
+### 5.3 `.chat-runtime-v2`（Schema v4）目录与 `state.sqlite` 核心表
+
+全机由唯一常驻守护进程 `apps/daemon` 独占持有 `.chat-runtime-v2` 写租约；进程外客户端（`apps/web` 与无锁薄客户端 `apps/cli`）统一通过本地 `127.0.0.1:8787` Keep-Alive HTTP `POST` 控制接口 + **单连接多路复用 SSE（`GET /api/events?afterSeq=...`）** 交互（零第三方 WebSocket 库依赖）：
 
 ```text
 .chat-runtime-v2/
 ├── format.json                        # { "schemaVersion": 4 }
-├── daemon.lock / daemon.json          # 单实例写租约锁与本地监听端点元数据 (pid, port)
-├── state.sqlite                       # node:sqlite (WAL + FTS5 trigram)：
-│                                      #   bots, epochs, jobs, outbox, board_revisions, turns_fts, usage_ledger
-├── web-documents/                     # 共享不可变网页与台本快照缓存 (SnapshotStore)
+├── daemon.lock / daemon.json          # 单实例写租约锁与监听端点元数据 (pid, port)
+├── state.sqlite                       # 微秒级单写者 SQLite 内核 (WAL + synchronous=NORMAL + FTS5 trigram)：
+│                                      #   bots, epochs, jobs, board_state, board_revisions, signals,
+│                                      #   subscriptions, entity_edges, friction_events, turns_fts, usage_ledger
+├── web-documents/                     # 共享不可变网页与台本快照缓存 (SnapshotStore, doc:<id>)
+├── artifacts/                         # [预留] 沙箱结构化产物出口 (artifact:<owner>/<file>)
+├── vaults.json                        # [预留] 用户显式授权挂载的只读本地文献库白名单配置 (vault:<mount>/...)
 ├── board/
 │   ├── BOARD.md                       # 全局活跃工作白板（自由 Markdown，≤ 120 行 / ≤ 8 KB）
-│   └── archive/                       # 已结案下桌的工作记录（YYYY-MM.md，供手动 Dream 吸收）
+│   └── archive/                       # 已下桌结案归档（YYYY-MM.md，archive:<ym>#<slug>）
 ├── memory/                            # 个人四层长期记忆沙箱（详见 agent-memory-design.md）
-│   ├── MEMORY.md                      #   Layer 4: ≤ 200 行全知导航目录
+│   ├── MEMORY.md                      #   Layer 4: ≤ 200 行导航目录
 │   ├── user.md                        #   Layer 3: 个人画像与协作偏好
 │   ├── topics/                        #   Layer 3: 专题 Wiki（初始含迁入的 reading-craft.md）
-│   ├── inbox/                         #   Layer 2: 实时对话追加的原子便签
-│   └── .dream/                        #   手动 Dream 状态游标、前置备份 snapshots/ 与 ledger.jsonl
-├── bots/
-│   └── <bot-id>/
-│       ├── bot.json                   # 常驻 Bot 定义（名称、主模型绑定、默认 Worker 模型、工具策略）
-│       └── epochs/
-│           └── <epoch-id>/            # 标准 RunJournal (turns.jsonl + 临时 inflight.json)
-└── jobs/
-    └── <job-id>/
-        ├── job.json                   # JobBrief、归属 botId、预算上限与运行状态元数据
-        ├── turns.jsonl                # Worker 完整原生执行轨迹（附临时 inflight.json）
-        └── deliverable.json           # 封存交付物与精确 TokenUsage 账单
+│   ├── inbox/                         #   Layer 2: 实时对话只追加原子便签
+│   └── .dream/                        #   手动 Dream 状态游标、前置快照 snapshots/ 与 ledger.jsonl
+├── bots/<bot-id>/
+│   ├── bot.json                       # 常驻 Bot 定义（主模型绑定、前台轮次上限、默认 Worker 模型）
+│   └── epochs/<epoch-id>/             # 标准 RunJournal (turns.jsonl + 临时 inflight.json)
+└── jobs/<job-id>/
+    ├── job.json                       # JobBrief、归属 botId、授权 refs、订阅键与预算元数据
+    ├── turns.jsonl                    # Worker 完整原生执行轨迹（附临时 inflight.json）
+    └── deliverable.json               # 封存交付物（Inline 摘要 + Spill 全文 + 引用边 + TokenUsage）
 ```
 
-*(迁移保障：升级时提供确定性本地迁移器，将现有 v3 `sessions/` 下的历史会话无损迁入对应模型的初始常驻 Bot 历史 Epoch 与 `turns_fts` 索引中，保留全部原生步骤、签名与已归一化账单。)*
-
-### 5.2 Monorepo 有向无环包结构（Strict DAG）
-
-废除旧单会话胶水包 `packages/application`，重整为 9 个核心包与 3 个应用入口：
+### 5.4 Monorepo 严格有向无环包拓扑（Strict DAG）
 
 ```text
-Layer 0 (纯契约与算法，零 I/O，零 SDK):
-  └── @mas-chat/protocol       # Bot / Epoch / Job / Deliverable / Board / Memory / LocalToolHost /
-                               # TurnAnatomy / ContextFolding(180k) / TokenUsage / Daemon HTTP+SSE DTOs
+Layer 0 (纯契约、显式状态机与纯算法，零 I/O，零厂商 SDK):
+  └── @mas-chat/protocol       # TurnStateMachine(8-state) / TurnExecution / LocalToolHost / EntityRef /
+                               # Inline&Spill / TurnAnatomy(含 SteerTurnPart) / ContextFolding(180k) / TokenUsage
 
 Layer 1 (独立基础设施包，零模型 SDK 依赖):
   ├── @mas-chat/config         # .env + Daemon/Worker 预算配置 + 双提示词热读 (personal-agent.md / worker-executor.md)
   ├── @mas-chat/web-tools      # read_web + baka_tsuki + 零常驻内存 SnapshotStore
-  ├── @mas-chat/memory         # memory/ 与 board/ 受管文件沙箱、CAS 修订与 diff、memory/board 工具执行器、Dream 脱水打包
-  └── @mas-chat/storage        # RunJournalStore (turns.jsonl + inflight.json) + StateStore (state.sqlite WAL & FTS5) + v3->v4 迁移器
+  ├── @mas-chat/memory         # memory/ 四层沙箱 + board/BOARD.md 小节级三路合并引擎 & <board_delta> 生成器
+  └── @mas-chat/storage        # RunJournalStore + 微秒级 StateStore (state.sqlite 内核表) + v3->v4 无损迁移器
 
-Layer 2 (原生模型流式引擎，互不依赖，仅依赖各自官方 SDK + protocol + LocalToolHost):
-  ├── @mas-chat/runtime-openai # Responses API (store:false, background, prompt_cache_key, 槽位记账)
-  └── @mas-chat/runtime-gemini # Interactions API (store:true, background, 签名无损, 槽位记账)
+Layer 2 (原生模型流式引擎，互不依赖，各自封装官方 SDK + 双层 AbortController 驱动 TurnExecution):
+  ├── @mas-chat/runtime-openai # Responses API (store:false, background, prompt_cache_key, Gear 1-4 实现)
+  └── @mas-chat/runtime-gemini # Interactions API (store:true, background, 签名无损, Gear 1-4 实现)
 
-Layer 3 (异构后端与工具装配):
-  └── @mas-chat/backends       # 按 Bot 模式（web-tools + memory + board + worker）与 Worker 模式（web-tools + context_ref）装配后端
+Layer 3 (异构后端与按角色工具装配):
+  └── @mas-chat/backends       # Bot 模式（web-tools + memory + board + worker + 全图 recall）
+                               # Worker 模式（web-tools + 受限 refs 闭包 recall）
 
-Layer 4 (常驻调度内核，纯 TypeScript 可直接离线跑全套集成单测):
-  └── @mas-chat/daemon-core    # BotSupervisor + WorkerPoolScheduler + HandoverReducer + DreamRunner + DaemonEventHub
+Layer 4 (常驻事件驱动内核，纯 TypeScript 可直接离线跑全套确定性集成单测):
+  └── @mas-chat/daemon-core    # KernelBus + TriggerBatcher + SubscriptionRouter + BotSupervisor +
+                               # WorkerPoolScheduler + HandoverReducer + KernelWatchdog + DreamRunner
 
 Layer 5 (端应用入口):
-  ├── apps/daemon              # 本地唯一常驻守护进程 (127.0.0.1 HTTP + SSE 控制面 + 静态托管 Web 工作台)
-  ├── apps/web                 # 三栏桌面工作台（左栏常驻 Bots · 中栏连续对话流与交付卡 · 右栏 BOARD.md / Worker 任务台 / Memory / 立体账单）
-  └── apps/cli                 # 零本地锁薄客户端（自动连本地 daemon：daemon / bot / say / job / board / memory / dream / inspect）
+  ├── apps/daemon              # 本地唯一常驻守护进程 (127.0.0.1 HTTP POST + 单路复用 SSE + 静态 Web 托管)
+  ├── apps/web                 # 三栏桌面工作台（支持 Enter 步间 Steer / Ctrl+Enter 保前缀抢占 / Esc 急停 / 跨 Bot 中性送审）
+  └── apps/cli                 # 零本地锁薄客户端（daemon / bot / say / steer / job / board / memory / dream / inspect）
 ```
 
 ---
 
-## 6. 四阶段垂直切片实施路线图（Execution Slices）
+## 6. 五阶段垂直切片实施路线图（Runtime Infra 先行）
 
-为保证每一步均可独立编译、全量类型检查与单测回归，编码实施严格按以下四个垂直切片推进：
+每个切片均须独立通过 `pnpm build && pnpm typecheck && pnpm test` 验收：
 
-1. **Slice 1 — 协议契约、`LocalToolHost`、`@mas-chat/memory`（含 `BOARD.md`）与提示词正式迁移**
-   - 在 `@mas-chat/protocol` 定义 v4 实体契约与 `LocalToolHost`，将双 `runtime-*` 从具体 `LocalWebTools` 解耦至 `LocalToolHost`，在 `PROTOCOL_TOOL_SPECS` 注册 `memory`、`board`、`worker`、`context_ref`；
-   - 实现 `@mas-chat/memory`（`memory/` 四层沙箱 + `board/BOARD.md` CAS 修订、行数守门与统一 diff 生成）；
-   - 上线 `prompts/personal-agent.md` 与 `prompts/worker-executor.md`，生成种子专题 `memory/topics/reading-craft.md`，**正式删除 `prompts/literature-reader.md`**。
-2. **Slice 2 — Storage v4、v3 数据无损迁移与 `@mas-chat/daemon-core` 双车道内核**
-   - 实现 `state.sqlite` 状态表与 v3→v4 迁移器；
-   - 实现 `BotSupervisor`（Rolling Epoch、`<board_delta>` 零破缓存同步、Pre-Rollover Handover、Mid-Thought Steer、Deliverable 尾部唤醒）、`WorkerPoolScheduler`（双入口派单、Progressive Inlining、并发与三级预算熔断、睡眠恢复）与手动 `DreamRunner`。
-3. **Slice 3 — `apps/daemon` 常驻守护进程与无锁薄客户端 `apps/cli`**
-   - 落地 `127.0.0.1` HTTP + SSE 控制面、优雅启停与休眠自愈；重写 `apps/cli` 全部子命令对接 Daemon，跑通终端全链路集成测试与在线烟测。
-4. **Slice 4 — `apps/web` 多 Bot 与异步任务桌面工作台**
-   - 构建左栏常驻 Bot 席位切换、中栏跨 Epoch 无缝连续流与内嵌 Worker 交付卡、右栏实时 `BOARD.md` 编辑器 + 后台 Worker 任务台（直投/偷看实时流/取消）+ Memory/Dream 面板 + `Bot × Lane × Model` 立体计费看板。
+1. **Slice 1 — Runtime Infra 换代（`TurnStateMachine`、`TurnExecution`、模块化 `ToolPack`/`LocalToolHost`、轮内 `SteerTurnPart` 折叠保真）与提示词正式迁移**
+   - 在 `@mas-chat/protocol` 落地显式 8 状态 `TurnStateMachine`、`TurnExecution`、支持 `ToolCapabilityScope` 与 `mutability` 并行分级的模块化 `LocalToolHost`、全命名空间 `EntityRef`（含 `vault:` / `artifact:` / `ext:` / `kg:` / `skill:` 预留）、`Inline & Spill` 纯函数及带通用兜底的 `PROTOCOL_TOOL_SPECS`，并在 `anatomy.ts` / `folding.ts` 支持轮内 `<steer_update>` 节点冷折叠无损保留；
+   - 重构 `@mas-chat/runtime-openai`、`@mas-chat/runtime-gemini` 与 `@mas-chat/backends`（支持按运行作用域注入 `LocalToolHost`、只读工具同批并行执行、拆分 `stepController` / `turnController`，实现 Gear 1～4：无感合流、步间顺滑注入、保前缀外科手术抢占与 `call_id` 闭合、硬急停封存），配齐双引擎合成流抢占单测；
+   - 上线 `prompts/personal-agent.md` 与 `prompts/worker-executor.md`，准备种子专题 `reading-craft.md`（含 `kind: "rubric"` 标尺头），**正式删除 `prompts/literature-reader.md`**。
+2. **Slice 2 — `@mas-chat/memory`（四层个人记忆沙箱、客观标尺切片 + `BOARD.md` 小节级三路合并引擎）**
+   - 实现 `memory/` 受管文件沙箱（支持 `kind: "rubric"` 客观标尺只读读取）、前置快照备份、`memory-index.sqlite`（FTS5 `trigram`）与种子 `memory/topics/reading-craft.md` 初始化器；
+   - 实现 `board/BOARD.md` 容量守门（≤ 120 行 / ≤ 8 KB）、Markdown 小节级确定性三路自动合并器、冲突快照提取、`board/archive/` 归档与 `<board_delta>` 生成器，及 `memory` / `board` `ToolPack`。
+3. **Slice 3 — Storage v4 微秒级 SQLite 内核与 `@mas-chat/daemon-core` 事件驱动调度器**
+   - 升级 `@mas-chat/storage` 至 Schema v4（`state.sqlite` 全套内核表：`bots`、`epochs`、`jobs`、`board_state`、`board_revisions`、`signals`、`subscriptions`、`entity_edges`、`friction_events`、`turns_fts`、`usage_ledger`），提供 `.chat-runtime-v2` v3 会话无损迁移器；
+   - 创建 `@mas-chat/daemon-core`（取代旧 `packages/application`）：实现 `TriggerSourceAdapter` 扩展口、`TriggerBatcher`、`SubscriptionRouter`（Fast Path 直通 Worker）、`recall` 链式召回 `ToolPack`（兼容 `refs ∪ rubricRefs` 闭包守卫）、`BotSupervisor`、`WorkerPoolScheduler`（含 `worker.steer`、`groupId` 双盲隔离、`blocked` 早停与三重预算熔断）、交互摩擦自动埋点、`KernelWatchdog` 与消费摩擦信号的手动 `DreamRunner`。
+4. **Slice 4 — `apps/daemon` 常驻守护进程与无锁薄客户端 `apps/cli`**
+   - 落地 `127.0.0.1` 单实例守护进程（HTTP `POST` 控制面 + 单连接多路复用 SSE `Last-Event-ID` 流 + 休眠唤醒自愈）；重写 `apps/cli` 全套子命令与在线烟测脚本。
+5. **Slice 5 — `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台**
+   - 重建左栏常驻 Bot 席位与未读徽章、中栏跨 Epoch 连续流 + 内嵌 `Inline & Spill` 交付卡 + 全双工输入框（`Enter` 步间 Steer / `Ctrl+Enter` 保前缀抢占 / `Esc` 急停 / 一键交另一 Bot 独立审视）、右栏 `BOARD.md` 实时编辑器 + Worker 任务台（直投/偷看实时流/空中纠偏）+ Memory/Dream 面板 + 立体计费看板。

@@ -3,7 +3,17 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（v4 常驻多 Bot 守护进程、无个性化后台 Worker、`BOARD.md` 全局工作记忆与四层个人记忆总体架构定型）
+最近更新：2026-11-27（v4.1 微秒级 SQLite 事件内核、一等公民 `TurnExecution` 显式八态转向状态机、`BOARD.md` 小节三路合并与 `Inline & Spill` 链式召回定型）
+
+### 2026-11-27：v4.1 微秒级 SQLite 事件内核、显式八态 `TurnExecution` 转向基础设施与 `Inline & Spill` 链式召回（定型补强）
+
+基于本地 `node:sqlite` WAL 微秒级读写实测（单点读 `~1.9 µs`、CAS 写 `~10.7 µs` vs 大模型单步 `5~60s`）及对 `superagent.md`（§2.1 批处理、§3 快慢路径/订阅直通/`Inline & Spill` 链式召回、§4.1 全双工循环、§7.1 委派惰性消融）的吸收，在正式编码前对 v4 内核与底层 Runtime 做五项结构性定型升级（完整规范见 [daemon-architecture-design.md](./daemon-architecture-design.md)）：
+
+- **一等公民 `TurnExecution` 句柄与显式八态 `TurnStateMachine` 下沉至 Runtime 底座**：废除 v3 `RunBackend.start()` 仅暴露被动流与外部磁盘竞态 `cancel(session)` 的设计，在 `@mas-chat/protocol` 定义纯函数显式八态机（`PREPARING` → `STEP_QUEUED_OR_THINKING` → `STEP_STREAMING_TEXT` / `EXECUTING_LOCAL_TOOLS` → `STEP_BOUNDARY` / `PREEMPTING_STEP` / `CANCELLING_TURN` → `TERMINAL`），并在双 `runtime-*` 内部拆分 `stepController`（单步级）与 `turnController`（整轮级），原生支持四档全双工控制：**Gear 1 未成文无感合流（`coalesce`）**、**Gear 2 步间零破缓存顺滑注入（`steer`）**、**Gear 3 保前缀外科手术抢占（`preempt_step`：仅取消正在走偏的第 $k$ 步并闭合半途 `call_id`，100% 保留 `run.prefix` 前 $0..k-1$ 步推理签名/密文与数万字快照热缓存直入第 $k+1$ 步）** 与 **Gear 4 硬急停封存（`abort_turn`）**；`anatomy.ts` 与 `folding.ts` 同步将轮内 `<steer_update>` 提升为一等公民，冷折叠时完整保留中途改口因果链。
+- **`BOARD.md` 快慢读写解耦与小节级确定性三路自动合并**：运行态拓扑（常驻 Bot 与 Worker 实时步进）100% 由内核微秒级直写并以只读 `<live_state>` 注入；读取端依托单 Epoch 冻结 `R_0` + 步间/轮首水位线拉取（`seenBoardRev < currentBoardRev` → `<board_delta>`）实现零 RTT 读取与零广播队列堆积；写入端在 `board.patch(baseRev)` 落后于 `headRev` 时先执行 `< 0.1 ms` 的 Markdown 小节级三路自动合并，正交改动直接合入，仅在同一小节发生真实语义覆写时返回 `CONFLICT`，消除慢速 LLM 并发写引发的 CAS 活锁；白板内容采用 `[user]` / `[verified: <ref>]` / `[hypothesis: @bot]` 轻量溯源标记。
+- **严禁 LLM 可调用的跨常驻 Bot `peer` 工具 + 非对称工具轮次硬预算**：物理禁止常驻 Bot 私下互调，根除前序模型防御性框定（Framing Bias）与跨模顺从自嗨（跨 Bot 审视仅允许人类在控制面中性发起或经 `BOARD.md` 共享）；同时将常驻 Bot 前台单轮工具上限收紧为 `maxToolRounds = 6`、后台 Worker 设为 `maxToolRounds = 24`，从机制上克服单会话模型的委派惰性。
+- **快慢路径路由、作用域订阅直通与积压批处理（`Trigger Batching`）**：`state.sqlite` 维护 `signals` 与多对多 `subscriptions(subscriber_id, scope_key)` 表；针对已派发 Worker 的后续纠偏（`worker.steer`）或所订阅白板小节的前提修正由内核微秒级 **Fast Path 直通**目标 Worker（超界时 Worker 以 `status: "blocked"` 早停退回主脑），免去常驻 Bot 中转的缓存税；忙时到达的多条事件在 `STEP_BOUNDARY` 或轮首原子合并为单次 `<trigger_batch>` 并行 Prefill。
+- **上下文窗口视作 Cache：`Inline & Spill`、统一链式召回（`recall`）与可插拔 `ToolPack` 扩展架构**：`state.sqlite` 维护 `entity_edges` 引用图（覆盖 `turn:`、`job:`、`board#`、`archive:`、`mem:`、`doc:`，并预留相对寻址命名空间 `vault:`、`artifact:`、`ext:`、`kg:`、`skill:` 严禁落盘机器绝对路径），一切事件投递与召回均遵循「内联摘要与一跳关联 ID + 溢出正文落盘续读」；重构出按运行作用域动态注入的模块化 `ToolPack` / `LocalToolHost`（带 `ToolCapabilityScope` 权限白名单、`mutability` 同批只读 `Promise.all` 并行执行与自描述通用存根兜底，后续接入本地只读文献库、学术 API 或产物沙箱无需改动双 `runtime-*` 与折叠器）；支持 `JobBrief.rubricRefs` 向零画像 Worker 安全投影客观方法论标尺，预留外部只读感官端口 `TriggerSourceAdapter`、`groupId` 双盲批次组及 `friction_events` 交互摩擦遥测表（闭环支撑交互塑造记忆）。实施路线图同步调整为 **Runtime Infra 先行的五阶段垂直切片**。
 
 ### 2026-11-26：v4 常驻多 Bot 个人智能体守护进程、无个性化 Worker 与 `BOARD.md` 工作记忆总体定型
 
