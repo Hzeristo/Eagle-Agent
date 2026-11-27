@@ -22,13 +22,7 @@
       "path": "../../packages/storage"
     },
     {
-      "path": "../../packages/runtime-openai"
-    },
-    {
       "path": "../../packages/backends"
-    },
-    {
-      "path": "../../packages/runtime-gemini"
     }
   ]
 }

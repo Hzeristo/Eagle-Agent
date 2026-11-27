@@ -14,8 +14,7 @@
     "test": "pnpm run build && vitest run",
     "typecheck": "tsc -b --pretty false",
     "smoke:gemini": "pnpm run build && node --use-env-proxy apps/cli/dist/gemini-smoke.js",
-    "smoke:openai": "pnpm run build && node --use-env-proxy apps/cli/dist/api-smoke.js",
-    "test:openai-prompt": "pnpm run build && node --use-env-proxy apps/cli/dist/prompt-ab.js"
+    "smoke:openai": "pnpm run build && node --use-env-proxy apps/cli/dist/api-smoke.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

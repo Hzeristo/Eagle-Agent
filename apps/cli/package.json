@@ -8,7 +8,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "smoke:api": "node --use-env-proxy dist/api-smoke.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
@@ -16,8 +15,6 @@
     "@mas-chat/backends": "workspace:*",
     "@mas-chat/config": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/runtime-gemini": "workspace:*",
-    "@mas-chat/runtime-openai": "workspace:*",
     "@mas-chat/storage": "workspace:*"
   }
 }

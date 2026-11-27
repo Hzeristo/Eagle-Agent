@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   analyzeTurn,
+  extractToolActivityDescriptor,
+  formatToolMechanicalStub,
   inspectSessionContext,
   JOURNAL_SCHEMA_VERSION,
+  resolveCanonicalToolName,
   type JournalRecord,
   type ResolvedTurn,
   type RunConfigurationSnapshot,
@@ -236,5 +239,53 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       ["t3", "hot", "hot_tail"],
       ["t4", "hot", "hot_tail"],
     ]);
+  });
+
+  it("formats declarative tool mechanical stubs (including doc.target hits and generic future tools) and redacts hosted payloads", () => {
+    expect(resolveCanonicalToolName("google_search_call")).toBe("google_search");
+    expect(resolveCanonicalToolName("function_call", "memory")).toBe("memory");
+
+    const searchStub = formatToolMechanicalStub({
+      origin: "local",
+      toolName: "baka_tsuki",
+      isError: false,
+      arguments: {
+        action: "read",
+        pages: ["White_Album_2:Script/3001", "White_Album_2:Script/3002"],
+        queries: ["曜子"],
+      },
+      descriptor: { action: "read", queries: ["曜子"] },
+      result: {
+        ok: true,
+        results: [
+          {
+            target: "White_Album_2:Script/3002",
+            matches: [{ match_lines: [118, 124] }],
+          },
+        ],
+      },
+    });
+    expect(searchStub).toBe(
+      'baka_tsuki.read(pages=2, queries=["曜子"]) -> hits in White_Album_2:Script/3002 lines 118,124',
+    );
+
+    const genericStub = formatToolMechanicalStub({
+      origin: "local",
+      toolName: "memory",
+      isError: false,
+      arguments: { action: "read", topic: "preferences" },
+      descriptor: { action: "read" },
+      result: { ok: true },
+    });
+    expect(genericStub).toBe(
+      'memory({"action":"read","topic":"preferences"}) -> ok',
+    );
+
+    expect(
+      extractToolActivityDescriptor({
+        toolType: "code_execution_result",
+        result: { ok: true, result: "secret stdout", line_count: 99 },
+      }),
+    ).toEqual({});
   });
 });

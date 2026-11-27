@@ -1,9 +1,4 @@
-import {
-  DEFAULT_DEVELOPER_PROMPT,
-  DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1,
-  type BackendRunPolicy,
-  type JsonObject,
-} from "./index.js";
+import type { BackendRunPolicy, JsonObject } from "./index.js";
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -44,18 +39,15 @@ export function buildSessionInstructions(
   _hasHistory: boolean,
   policy: BackendRunPolicy = {},
 ): string | undefined {
-  if (policy.developerPrompt === null) {
+  if (!policy.developerPrompt) {
     return undefined;
   }
 
-  const base = (policy.developerPrompt ?? DEFAULT_DEVELOPER_PROMPT).trim();
-  const following =
-    policy.sessionFollowingInstruction === null
-      ? undefined
-      : (policy.sessionFollowingInstruction ??
-        DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1);
+  const base = policy.developerPrompt.trim();
+  if (!base) return undefined;
 
-  const combined = [base, following?.trim()]
+  const following = policy.sessionFollowingInstruction?.trim();
+  const combined = [base, following]
     .filter((section): section is string => Boolean(section))
     .join("\n\n");
   return combined || undefined;

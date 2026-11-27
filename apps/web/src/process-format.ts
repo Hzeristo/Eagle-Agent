@@ -1,5 +1,6 @@
 import {
   analyzeTurn,
+  resolveCanonicalToolName,
   type AssistantMessagePhase,
   type BackendProvider,
   type ResolvedTurn,
@@ -627,6 +628,99 @@ function describeLegacySnapshotTools(
   };
 }
 
+type ToolActivityRenderer = (
+  descriptor: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+) => ToolDisplayDescription;
+
+function renderExternalSearch(
+  descriptor: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const queries = [
+    ...(descriptor?.queries ?? []),
+    ...(descriptor?.query ? [descriptor.query] : []),
+  ];
+  const hint = queries.length > 0 ? `「${formatQueriesPreview(queries)}」` : "";
+  if (phase === "failed") {
+    return {
+      icon: "globe",
+      title: `检索外部参考线索${hint}未果`,
+      detail: "外部检索受阻",
+      errorText: "外部搜索服务暂未返回有效结果，模型将继续依据已有上下文判断。",
+    };
+  }
+  const sourcesCount =
+    phase === "done" && descriptor?.sourceCount ? descriptor.sourceCount : 0;
+  return {
+    icon: "globe",
+    title:
+      phase === "active"
+        ? `正在检索外部参考线索${hint}…`
+        : `检索外部参考线索${hint}`,
+    ...(sourcesCount > 0 ? { detail: `参考 ${sourcesCount} 处来源` } : {}),
+  };
+}
+
+function renderUrlContext(
+  descriptor: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const firstUrl = descriptor?.urls?.[0];
+  const hint = firstUrl ? `〈${formatUrlLabel(firstUrl)}〉` : "";
+  if (phase === "failed") {
+    return {
+      icon: "globe",
+      title: `延伸阅读外部页面${hint}未果`,
+      detail: "页面访问受限",
+      errorText:
+        "目标外部链接未能读取（可能受站点防抓取策略、付费墙或连接超时影响）。",
+    };
+  }
+  return {
+    icon: "globe",
+    title:
+      phase === "active"
+        ? `正在延伸阅读外部页面${hint}…`
+        : `延伸阅读外部页面${hint}`,
+  };
+}
+
+function renderCodeSandbox(
+  _descriptor: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  if (phase === "failed") {
+    return {
+      icon: "code",
+      title: "运行辅助演算脚本未果",
+      detail: "脚本运行异常",
+      errorText:
+        "沙箱辅助演算脚本返回了运行时异常状态，执行反馈已回传模型做自动修正。",
+    };
+  }
+  return {
+    icon: "code",
+    title: phase === "active" ? "正在运行辅助演算脚本…" : "运行辅助演算脚本",
+  };
+}
+
+/**
+ * Declarative presentation registry keyed by canonical tool name (mirrors `PROTOCOL_TOOL_SPECS`).
+ */
+const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
+  baka_tsuki: describeBakaTsuki,
+  read_web: describeReadWeb,
+  fetch_page: (d, phase) => describeLegacySnapshotTools("fetch_page", d, phase),
+  read_document: (d, phase) =>
+    describeLegacySnapshotTools("read_document", d, phase),
+  web_search: renderExternalSearch,
+  google_search: renderExternalSearch,
+  url_context: renderUrlContext,
+  code_execution: renderCodeSandbox,
+  code_interpreter: renderCodeSandbox,
+};
+
 /**
  * Presentation-layer literary Chinese formatter consuming structured `ToolActivityDescriptor`.
  */
@@ -634,88 +728,10 @@ export function describeToolActivity(
   options: DescribeToolActivityOptions,
 ): ToolDisplayDescription {
   const { toolType, name, phase, descriptor } = options;
-
-  if (name === "baka_tsuki") {
-    return describeBakaTsuki(descriptor, phase);
-  }
-  if (name === "read_web") {
-    return describeReadWeb(descriptor, phase);
-  }
-  if (name === "fetch_page" || name === "read_document") {
-    return describeLegacySnapshotTools(name, descriptor, phase);
-  }
-
-  if (
-    toolType === "google_search_call" ||
-    toolType === "google_search_result" ||
-    toolType === "web_search_call"
-  ) {
-    const queries = [
-      ...(descriptor?.queries ?? []),
-      ...(descriptor?.query ? [descriptor.query] : []),
-    ];
-    const hint =
-      queries.length > 0 ? `「${formatQueriesPreview(queries)}」` : "";
-    if (phase === "failed") {
-      return {
-        icon: "globe",
-        title: `检索外部参考线索${hint}未果`,
-        detail: "外部检索受阻",
-        errorText: "外部搜索服务暂未返回有效结果，模型将继续依据已有上下文判断。",
-      };
-    }
-    const sourcesCount =
-      phase === "done" && descriptor?.sourceCount ? descriptor.sourceCount : 0;
-    return {
-      icon: "globe",
-      title:
-        phase === "active"
-          ? `正在检索外部参考线索${hint}…`
-          : `检索外部参考线索${hint}`,
-      ...(sourcesCount > 0 ? { detail: `参考 ${sourcesCount} 处来源` } : {}),
-    };
-  }
-
-  if (toolType === "url_context_call" || toolType === "url_context_result") {
-    const firstUrl = descriptor?.urls?.[0];
-    const hint = firstUrl ? `〈${formatUrlLabel(firstUrl)}〉` : "";
-    if (phase === "failed") {
-      return {
-        icon: "globe",
-        title: `延伸阅读外部页面${hint}未果`,
-        detail: "页面访问受限",
-        errorText:
-          "目标外部链接未能读取（可能受站点防抓取策略、付费墙或连接超时影响）。",
-      };
-    }
-    return {
-      icon: "globe",
-      title:
-        phase === "active"
-          ? `正在延伸阅读外部页面${hint}…`
-          : `延伸阅读外部页面${hint}`,
-    };
-  }
-
-  if (
-    toolType === "code_execution_call" ||
-    toolType === "code_execution_result" ||
-    toolType === "code_interpreter_call"
-  ) {
-    if (phase === "failed") {
-      return {
-        icon: "code",
-        title: "运行辅助演算脚本未果",
-        detail: "脚本运行异常",
-        errorText:
-          "沙箱辅助演算脚本返回了运行时异常状态，执行反馈已回传模型做自动修正。",
-      };
-    }
-    return {
-      icon: "code",
-      title:
-        phase === "active" ? "正在运行辅助演算脚本…" : "运行辅助演算脚本",
-    };
+  const canonicalName = resolveCanonicalToolName(toolType, name);
+  const renderer = WEB_TOOL_RENDERERS[canonicalName];
+  if (renderer) {
+    return renderer(descriptor, phase);
   }
 
   if (toolType === "function_call" || toolType === "function_result") {

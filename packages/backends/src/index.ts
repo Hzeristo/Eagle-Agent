@@ -1,5 +1,6 @@
 import type {
   BackendProvider,
+  JsonObject,
   RunBackend,
   SessionBinding,
   TurnDigestPromptSlice,
@@ -14,16 +15,24 @@ import {
   createOpenAIBackend,
   createOpenAIDigestGenerator,
   createOpenAITitleGenerator,
+  inspectOpenAIModels,
+  type OpenAIBackendDependencies,
   type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
 import {
   createGeminiBackend,
   createGeminiDigestGenerator,
   createGeminiTitleGenerator,
+  type GeminiBackendDependencies,
   type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
 
 export type BackendRunStore = OpenAIRunStore & GeminiRunStore;
+
+export interface BackendRequestObservers {
+  onGeminiRequest?: (request: JsonObject) => void;
+  onOpenAIRequest?: (request: JsonObject) => void;
+}
 
 export type TitleGeneratorFn = (
   slice: { assistantText: string; userText: string },
@@ -38,7 +47,7 @@ export type DigestGeneratorFn = (
 export interface BackendFactories {
   gemini(
     config: GeminiConfig & { apiKey: string },
-    dependencies: { store: GeminiRunStore },
+    dependencies: GeminiBackendDependencies,
   ): RunBackend;
   geminiDigest?(config: {
     apiKey: string;
@@ -52,7 +61,7 @@ export interface BackendFactories {
   }): TitleGeneratorFn;
   openai(
     config: OpenAIConfig & { apiKey: string },
-    dependencies: { store: OpenAIRunStore },
+    dependencies: OpenAIBackendDependencies,
   ): RunBackend;
   openaiDigest?(config: {
     apiKey: string;
@@ -80,6 +89,7 @@ export function createBackendRegistry(
   store: BackendRunStore,
   config: AppConfig,
   implementations: BackendFactories = factories,
+  observers: BackendRequestObservers = {},
 ) {
   const profiles = config.providers;
   const cached = new Map<string, RunBackend>();
@@ -107,7 +117,15 @@ export function createBackendRegistry(
         };
         backend = implementations.openai(
           { ...openai, model: binding.model },
-          { store },
+          {
+            store,
+            ...(observers.onOpenAIRequest
+              ? {
+                  onRequest: (req) =>
+                    observers.onOpenAIRequest!(req as unknown as JsonObject),
+                }
+              : {}),
+          },
         );
       } else {
         gemini ??= {
@@ -116,7 +134,15 @@ export function createBackendRegistry(
         };
         backend = implementations.gemini(
           { ...gemini, model: binding.model },
-          { store },
+          {
+            store,
+            ...(observers.onGeminiRequest
+              ? {
+                  onRequest: (req) =>
+                    observers.onGeminiRequest!(req as unknown as JsonObject),
+                }
+              : {}),
+          },
         );
       }
       cached.set(key, backend);
@@ -187,6 +213,14 @@ export function createBackendRegistry(
         model: profile.titleModel,
       });
       return geminiDigester(slice, signal);
+    },
+
+    async inspectOpenAIModels() {
+      openai ??= {
+        ...profiles.openai,
+        apiKey: requireApiKey(profiles.openai),
+      };
+      return inspectOpenAIModels(openai);
     },
   };
 }

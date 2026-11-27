@@ -506,3 +506,9 @@ CLI/Web 直接展示现有工具进度。离线测试覆盖失败后修正、原
 Argon 可能长时间不发送事件，Gemini 的默认空闲超时从 5 分钟改为 30 分钟（`GEMINI_IDLE_TIMEOUT_MS=1800000`）；配置入口、transport 与请求快照共用同一默认常量。每收到事件重新开始计时，不给持续输出的会话设置总时长上限。保留用户主动停止和自定义 1–3,600,000 毫秒范围。以虚拟时钟验证首次响应和相邻事件分别等待 6 分钟时仍成功，不将此测试称为真实长任务耐久性验证。
 
 为排查持续输出但约 600 秒断流的情况，Gemini create 请求通过官方 SDK 的请求选项发送 `X-Server-Timeout: 1800`，向服务端请求 30 分钟等待窗口。该提示独立于本地空闲超时；Google 是否在 Interactions 上遵守它仍待实测。使用真实 SDK 到本地 HTTP 端点验证实际请求头，无新增错误识别或后台执行逻辑。
+
+### 2026-11-26：Storage v3、可逆上下文折叠与三层解耦清理
+
+- **Storage Schema v3 与零常驻内存**：数据目录采用真追加式 `turns.jsonl`（每轮封账仅落盘一条含完整原生步骤/密文签名的 `turn.committed`，附带旁路 `session.titled` 与 `turn.digest`，剔除原始 SSE 增量噪音）、里程碑刷盘并在封账后删除的临时 `inflight.json`，以及基于 `node:sqlite`（WAL + `busy_timeout = 5000` + FTS5 `trigram`）的可丢弃重建投影库 `index.sqlite`。`SessionStore` 与 `SnapshotStore` 在空闲期保持零 V8 堆常驻；存储层按职责拆分为 `fs-atomic.ts`、`metadata.ts`、`index-db.ts` 与 `session-store.ts`。
+- **单调可逆的跨轮轨迹折叠（Context Folding）**：保持 Turn 1 与 Turn 2+ 的系统指令字节级恒定并绑定确定性会话 `prompt_cache_key`。当历史序列化体积触达 `MAS_CHAT_FOLD_TRIGGER_CHARS`（默认 `320000`）时，仅折叠冷区中间轨迹（加密推理签名、思考摘要与原始工具输出），原文无损保留每轮用户输入与最终回答，并在后台异步预热仅对将冷化重轮运行的事实索引摘要（`turn.digest`），通过 `SessionStore.setTurnDigest` 的冷水位线锁保证已入冷轮次前缀不可变。详见 [context-folding-design.md](./context-folding-design.md) 与 [context-management-report.md](./context-management-report.md)。
+- **三层严格解耦与声明式工具规约**：移除 `runtime-*` 的展示投影层与 `@mas-chat/protocol` 中的硬编码文学阅读器兜底提示词（提示词唯一真源收敛至 `prompts/` 与 `@mas-chat/config`）。建立 `Native Storage (turns.jsonl) → Canonical TurnAnatomy (@mas-chat/protocol) → Presentation (apps/web)` 单向边界，并提供免 SQL 的结构化检索与上下文解剖接口（`mas-chat sessions / search / inspect`）。工具脱敏遥测、机械存根与前端展示统一收敛至声明式注册表 `PROTOCOL_TOOL_SPECS`（`packages/protocol/src/tool-specs.ts`）与 `WEB_TOOL_RENDERERS`（`apps/web/src/process-format.ts`）；`apps/cli` 清理历史实验脚本，所有在线烟测经 `@mas-chat/backends` 路由，彻底解除对 `@mas-chat/runtime-*` 的直接依赖。

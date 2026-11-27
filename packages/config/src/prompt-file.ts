@@ -1,8 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1 } from "@mas-chat/protocol";
-
 export const DEFAULT_PROMPT_FILE_PATH = fileURLToPath(
   new URL("../../../prompts/literature-reader.md", import.meta.url),
 );
@@ -82,13 +80,8 @@ export function parsePromptMarkdown(
     );
   }
 
-  let sessionFollowingInstruction: string | null;
-  if (!sawHeading) {
-    sessionFollowingInstruction = DEFAULT_SESSION_FOLLOWING_INSTRUCTION_V1;
-  } else {
-    const rawFollowing = buckets.following.join("\n").trim();
-    sessionFollowingInstruction = rawFollowing || null;
-  }
+  const rawFollowing = buckets.following.join("\n").trim();
+  const sessionFollowingInstruction = sawHeading ? rawFollowing || null : null;
 
   return {
     developerPrompt,

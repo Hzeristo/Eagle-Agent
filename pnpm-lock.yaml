@@ -32,12 +32,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@mas-chat/runtime-gemini':
-        specifier: workspace:*
-        version: link:../../packages/runtime-gemini
-      '@mas-chat/runtime-openai':
-        specifier: workspace:*
-        version: link:../../packages/runtime-openai
       '@mas-chat/storage':
         specifier: workspace:*
         version: link:../../packages/storage

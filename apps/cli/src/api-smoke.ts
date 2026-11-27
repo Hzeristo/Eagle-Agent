@@ -2,13 +2,13 @@ import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
+import { createBackendRegistry } from "@mas-chat/backends";
 import {
   isJsonObject,
   toErrorRecord,
   type JsonObject,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
-import { createOpenAIBackend, inspectOpenAIModels } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
 import {
   loadConfig,
@@ -61,7 +61,6 @@ async function main(): Promise<void> {
     );
     return;
   }
-  const apiKey = config.apiKey!;
   const prompt = process.argv.slice(2).join(" ").trim() || DEFAULT_PROMPT;
   writeStage("config", {
     envFileLoaded: app.envFileLoaded,
@@ -75,25 +74,26 @@ async function main(): Promise<void> {
     codeInterpreter: config.codeInterpreter,
   });
 
+  const store = new SessionStore(app.dataDirectory);
+  const registry = createBackendRegistry(store, app);
+
   try {
     writeStage("models", {
       status: "ok",
-      ...(await inspectOpenAIModels({ ...config, apiKey })),
+      ...(await registry.inspectOpenAIModels()),
     });
   } catch (error) {
     writeStage("models", { status: "warning", error: toErrorRecord(error, 2) });
   }
 
-  const store = new SessionStore(app.dataDirectory);
   const releaseLease = await acquireDataDirectoryLease(
     app.dataDirectory,
     () => store.ensureFormat(),
   );
   try {
-    const backend = createOpenAIBackend({ ...config, apiKey }, { store });
     const service = new SessionService(
       store,
-      () => backend,
+      (binding) => registry.get(binding),
       conversationPolicy(app),
     );
     const sessionId = await service.createSession(

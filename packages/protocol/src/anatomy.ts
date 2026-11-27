@@ -8,6 +8,10 @@ import {
   HOT_TURNS,
   MAX_ANCHOR_AGE_TURNS,
 } from "./folding.js";
+import {
+  extractToolActivityDescriptor,
+  resolveCanonicalToolName,
+} from "./tool-specs.js";
 import type {
   AssistantMessagePhase,
   BackendProvider,
@@ -204,14 +208,6 @@ function extractText(value: unknown): string {
   return "";
 }
 
-function stringList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .filter((entry): entry is string => typeof entry === "string")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
 export function plainCharsWithoutOpaqueState(value: unknown): number {
   if (value === null || value === undefined) return 0;
   if (typeof value === "string") return value.length;
@@ -253,191 +249,6 @@ function parseJsonObjectSafe(raw: unknown): JsonObject | undefined {
   } catch {
     return undefined;
   }
-}
-
-function inferToolName(toolType: string, explicitName?: string): string {
-  if (explicitName && explicitName.trim()) return explicitName.trim();
-  if (
-    toolType === "google_search_call" ||
-    toolType === "google_search_result"
-  ) {
-    return "google_search";
-  }
-  if (toolType === "web_search_call") return "web_search";
-  if (toolType === "url_context_call" || toolType === "url_context_result") {
-    return "url_context";
-  }
-  if (
-    toolType === "code_execution_call" ||
-    toolType === "code_execution_result"
-  ) {
-    return "code_execution";
-  }
-  if (toolType === "code_interpreter_call") return "code_interpreter";
-  return toolType;
-}
-
-/**
- * Extracts compact, whitelisted structured telemetry from tool arguments and results.
- * Safe to attach to live `ToolNormalizedEvent` without leaking code, raw text bodies, or secrets.
- */
-export function extractToolActivityDescriptor(options: {
-  arguments?: JsonObject;
-  name?: string;
-  result?: unknown;
-  toolType: string;
-}): ToolActivityDescriptor {
-  const { toolType, name, arguments: args } = options;
-  const result = isJsonObject(options.result) ? options.result : undefined;
-  const descriptor: ToolActivityDescriptor = {};
-
-  if (typeof args?.action === "string" && args.action.trim()) {
-    descriptor.action = args.action.trim();
-  }
-  if (typeof args?.view === "string" && args.view.trim()) {
-    descriptor.view = args.view.trim();
-  }
-  if (typeof args?.page === "string" && args.page.trim()) {
-    descriptor.page = args.page.trim();
-  }
-  if (typeof args?.url === "string" && args.url.trim()) {
-    descriptor.url = args.url.trim();
-  }
-  if (typeof args?.query === "string" && args.query.trim()) {
-    descriptor.query = args.query.trim();
-  }
-
-  const pages = stringList(args?.pages);
-  if (pages.length > 0) descriptor.pages = pages.slice(0, 24);
-
-  const isHostedUrlContext =
-    toolType === "url_context_call" || toolType === "url_context_result";
-  if (!isHostedUrlContext) {
-    const urls = stringList(args?.urls);
-    if (urls.length > 0) descriptor.urls = urls.slice(0, 16);
-  } else if (Array.isArray(args?.urls)) {
-    descriptor.resultCount = args.urls.length;
-  }
-
-  const queries = stringList(args?.queries);
-  if (queries.length > 0) descriptor.queries = queries.slice(0, 8);
-  if (Array.isArray(args?.document_ids)) {
-    descriptor.documentIdCount = args.document_ids.length;
-  }
-
-  if (Array.isArray(args?.sources)) {
-    descriptor.sourceCount = args.sources.length;
-  }
-
-  const argStart =
-    typeof args?.start_line === "number" ? args.start_line : undefined;
-  const argEnd = typeof args?.end_line === "number" ? args.end_line : undefined;
-  if (argStart !== undefined) descriptor.startLine = argStart;
-  if (argEnd !== undefined) descriptor.endLine = argEnd;
-
-  // Never inspect raw hosted code_execution / url_context result payloads for live events.
-  if (
-    !result ||
-    toolType === "code_execution_result" ||
-    toolType === "url_context_result"
-  ) {
-    void name;
-    return descriptor;
-  }
-
-  if (typeof result.ok === "boolean") {
-    descriptor.ok = result.ok;
-  }
-  if (typeof result.has_more === "boolean") {
-    descriptor.hasMore = result.has_more;
-  }
-  if (typeof result.start_line === "number") {
-    descriptor.startLine = result.start_line;
-  }
-  if (typeof result.end_line === "number") {
-    descriptor.endLine = result.end_line;
-  } else if (Array.isArray(result.lines) && result.lines.length > 0) {
-    const first = result.lines[0];
-    const last = result.lines.at(-1);
-    if (isJsonObject(first) && typeof first.line === "number") {
-      descriptor.startLine = first.line;
-    }
-    if (isJsonObject(last) && typeof last.line === "number") {
-      descriptor.endLine = last.line;
-    }
-  }
-
-  if (isJsonObject(result.document)) {
-    if (
-      typeof result.document.title === "string" &&
-      result.document.title.trim()
-    ) {
-      descriptor.documentTitle = result.document.title.trim();
-    }
-    if (typeof result.document.line_count === "number") {
-      descriptor.lineCount = result.document.line_count;
-    }
-  } else if (typeof result.line_count === "number") {
-    descriptor.lineCount = result.line_count;
-  }
-
-  if (Array.isArray(result.subpages)) {
-    descriptor.subpageCount = result.subpages.length;
-  }
-  if (Array.isArray(result.sections)) {
-    descriptor.sectionCount = result.sections.length;
-  }
-
-  if (Array.isArray(result.results)) {
-    descriptor.resultCount = result.results.length;
-    let matchCount = 0;
-    let sawMatchStructure = false;
-    for (const docResult of result.results) {
-      if (!isJsonObject(docResult)) continue;
-      if (Array.isArray(docResult.matches)) {
-        sawMatchStructure = true;
-        for (const block of docResult.matches) {
-          if (isJsonObject(block) && Array.isArray(block.match_lines)) {
-            matchCount += block.match_lines.length;
-          } else {
-            matchCount += 1;
-          }
-        }
-      } else if (Array.isArray(docResult.links)) {
-        sawMatchStructure = true;
-        matchCount += docResult.links.length;
-      }
-    }
-    if (sawMatchStructure || descriptor.queries !== undefined) {
-      descriptor.hitDocCount = result.results.length;
-      descriptor.matchCount = matchCount;
-    }
-  }
-
-  if (isJsonObject(result.error)) {
-    if (typeof result.error.code === "string") {
-      descriptor.errorCode = result.error.code;
-    }
-    if (typeof result.error.message === "string") {
-      descriptor.errorMessage = result.error.message.trim();
-    }
-  }
-
-  if (Array.isArray(result.errors) && result.errors.length > 0) {
-    descriptor.failedCount = result.errors.length;
-    const targets = result.errors
-      .map((entry) =>
-        isJsonObject(entry) && typeof entry.target === "string"
-          ? entry.target
-          : undefined,
-      )
-      .filter((entry): entry is string => Boolean(entry));
-    if (targets.length > 0) {
-      descriptor.failedTargets = targets.slice(0, 12);
-    }
-  }
-
-  return descriptor;
 }
 
 function openAIToolStatus(
@@ -596,7 +407,7 @@ function analyzeOpenAITurnItems(
           }),
         };
       } else {
-        const toolName = inferToolName(
+        const toolName = resolveCanonicalToolName(
           "function_result",
           typeof item.name === "string" ? item.name : undefined,
         );
@@ -646,7 +457,7 @@ function analyzeOpenAITurnItems(
         : parseJsonObjectSafe(item.arguments);
       const explicitName =
         typeof item.name === "string" ? item.name : undefined;
-      const toolName = inferToolName(itemType, explicitName);
+      const toolName = resolveCanonicalToolName(itemType, explicitName);
       const stepId =
         (typeof item.id === "string" && item.id) ||
         (typeof item.call_id === "string" && item.call_id) ||
@@ -812,7 +623,7 @@ function analyzeGeminiTurnSteps(
         parts[pairedIdx] = {
           ...prev,
           toolType: stepType,
-          toolName: inferToolName(stepType, explicitName),
+          toolName: resolveCanonicalToolName(stepType, explicitName),
           status: failed ? "failed" : "completed",
           isError: failed,
           ...(step.result === undefined ? {} : { result: step.result }),
@@ -828,7 +639,7 @@ function analyzeGeminiTurnSteps(
       } else {
         const explicitName =
           typeof step.name === "string" ? step.name : undefined;
-        const toolName = inferToolName(stepType, explicitName);
+        const toolName = resolveCanonicalToolName(stepType, explicitName);
         parts.push({
           kind: "tool_exchange",
           id: `${turn.turnId}:step:${index}`,
@@ -867,7 +678,7 @@ function analyzeGeminiTurnSteps(
         : "completed";
     const args = isJsonObject(step.arguments) ? step.arguments : undefined;
     const explicitName = typeof step.name === "string" ? step.name : undefined;
-    const toolName = inferToolName(stepType, explicitName);
+    const toolName = resolveCanonicalToolName(stepType, explicitName);
     const rawId =
       typeof step.id === "string" && step.id
         ? step.id

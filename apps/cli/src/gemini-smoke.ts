@@ -7,17 +7,13 @@ import {
   acquireDataDirectoryLease,
   SessionService,
 } from "@mas-chat/application";
+import { createBackendRegistry } from "@mas-chat/backends";
 import {
   sessionBinding,
   loadConfig,
   conversationPolicy,
 } from "@mas-chat/config";
-import { RunInterruptedError, type JsonObject } from "@mas-chat/protocol";
-import {
-  createGeminiBackend,
-  type buildGeminiRequest,
-  GeminiRunError,
-} from "@mas-chat/runtime-gemini";
+import { isJsonObject, type JsonObject } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 
 let evidenceDirectory: string | undefined;
@@ -51,24 +47,30 @@ async function main() {
     dataDirectory,
     () => store.ensureFormat(),
   );
-  const requests: ReturnType<typeof buildGeminiRequest>[] = [];
-  const backend = createGeminiBackend(
+  const requests: JsonObject[] = [];
+  const registry = createBackendRegistry(
+    store,
     {
-      ...config,
-      apiKey: config.apiKey!,
-      codeExecution: config.codeExecution || testCodeExecution,
-      urlContext: config.urlContext || testUrlContext,
+      ...app,
+      providers: {
+        ...app.providers,
+        gemini: {
+          ...config,
+          codeExecution: config.codeExecution || testCodeExecution,
+          urlContext: config.urlContext || testUrlContext,
+        },
+      },
     },
+    undefined,
     {
-      store,
-      onRequest(request) {
+      onGeminiRequest(request) {
         requests.push(request);
       },
     },
   );
   const service = new SessionService(
     store,
-    () => backend,
+    (binding) => registry.get(binding),
     conversationPolicy(app),
   );
   try {
@@ -199,17 +201,23 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
+  const diagnostic =
+    isJsonObject(error as unknown) &&
+    isJsonObject((error as { diagnostic?: unknown }).diagnostic)
+      ? ((error as { diagnostic: JsonObject }).diagnostic)
+      : error instanceof Error &&
+          isJsonObject((error as Error & { diagnostic?: unknown }).diagnostic)
+        ? (error as Error & { diagnostic: JsonObject }).diagnostic
+        : undefined;
   process.stderr.write(
     JSON.stringify({
       event: "gemini.smoke.failed",
       ...(evidenceDirectory ? { dataDirectory: evidenceDirectory } : {}),
-      ...(error instanceof GeminiRunError || error instanceof RunInterruptedError
-        ? error.diagnostic
-        : {
-            name: "GeminiSmokeError",
-            stage: "validation",
-            message: "Gemini smoke validation failed",
-          }),
+      ...(diagnostic ?? {
+        name: "GeminiSmokeError",
+        stage: "validation",
+        message: "Gemini smoke validation failed",
+      }),
     }) + "\n",
   );
   process.exitCode = 1;
