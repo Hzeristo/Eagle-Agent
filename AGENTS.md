@@ -61,8 +61,18 @@ All tools remain strictly sandboxed behind modular, run-scoped, capability-gover
 - Live API tests must be opt-in and skipped unless the required environment variable is present.
 - Do not claim 30-minute durability until a timed live run has survived a forced client disconnect and resumed without missing or duplicated visible events.
 
+## Engineering & slice discipline
+
+- Enforce a strict one-way package dependency DAG: `Layer 0 (@mas-chat/protocol, @mas-chat/config)` -> `Layer 1 (@mas-chat/web-tools, @mas-chat/memory, @mas-chat/storage)` -> `Layer 2 (@mas-chat/runtime-openai, @mas-chat/runtime-gemini)` -> `Layer 3 (@mas-chat/backends)` -> `Layer 4 (@mas-chat/daemon-core)` -> `Layer 5 (apps/*)`.
+- Keep `@mas-chat/protocol` pure, stateless, and side-effect-free: never introduce module-level mutable registries, and never hardcode concrete tool names or business heuristics in Layer 0 abstractions (unregistered or untyped tool definitions must conservatively default to serial `"state_mutating"` execution).
+- Settle concurrency primitives via single-exit RAII boundaries: any async driver owning Promise waiter queues (`coalesce` / `preempt_step` / `abort_turn`), split `AbortController`s, or backpressure channels must advance to `TERMINAL` and deterministically resolve or reject all pending waiters inside a single outer `try / catch / finally` block so no caller Promise can hang on provider errors, early connection failures, or consumer detach (`return()`).
+- Prevent multi-responsibility God files and cross-provider copy-paste: extract provider-independent turn-control, channel, and tool-batch primitives into `@mas-chat/protocol`, and keep provider SSE reduction, local tool batch execution, and orphan recovery in focused modules rather than duplicating control harnesses across `runtime-openai` and `runtime-gemini`.
+- Separate **same-slice implementation tech debt** from **scheduled cross-slice seams** before sealing any slice commit:
+  - *Implementation debt* (DRY/SRP violations, dead fields or no-op expressions, unsettled edge-case races, layer leaks) must be fixed to zero before committing the slice.
+  - *Cross-slice transitional seams* and reserved protocol fields must be explicitly registered in `docs/implementation-plan.md` with their target owner slice and retirement gate; never leave unwired fields without a tracked consumer slice.
+
 ## Change discipline
 
 - Preserve unrelated user changes and local runtime data.
 - Prefer small, reviewable commits when commits are requested.
-- Update `docs/technical-route.md` when an implementation decision changes a locked architectural boundary.
+- Update `docs/technical-route.md` when an implementation decision changes a locked architectural boundary, and update `docs/implementation-plan.md` as slices and cross-slice seams close.
