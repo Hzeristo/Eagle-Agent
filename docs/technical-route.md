@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-26（严格三层语义解剖与展示剥离、存储模块化清理与无 SQL 标准查询/诊断接口）
+最近更新：2026-11-26（v4 常驻多 Bot 守护进程、无个性化后台 Worker、`BOARD.md` 全局工作记忆与四层个人记忆总体架构定型）
+
+### 2026-11-26：v4 常驻多 Bot 个人智能体守护进程、无个性化 Worker 与 `BOARD.md` 工作记忆总体定型
+
+完成从「单会话文学阅读聊天器」向「本地桌面常驻多 Bot 个人智能体系统（Resident Personal Agent OS）」的架构决策锁定（完整规范见 [daemon-architecture-design.md](./daemon-architecture-design.md) 与 [agent-memory-design.md](./agent-memory-design.md)）：
+
+- **常驻 Bot 与后台 Worker 本体正交二分**：常驻 Bot 为强 Personal 化、无任务 Spec、绑定前沿强推理模型（如 `gpt-6-astra` / `gemini-4-argon` / `carbon`）并对外呈现连续单流（水下按物理 `Epoch` 滚动换帧）的主脑；后台 Worker 为零 Personal 化（不可见且不可写个人记忆库与 `BOARD.md` 手写区）、强任务 Spec（`JobBrief` + Progressive Inlining 局部引用指针）、一次性隔离运行并封存 `Deliverable` 回流至归属 Bot 收件箱/尾部的纯客观执行体（深度锁死为 1，支持对话内 `worker.spawn` 与工作台任务栏显式直投双入口，设并发上限、单任务轮数/Token 硬顶与每日后台总花费熔断器）。
+- **零槽位全局工作白板 `board/BOARD.md`（系统级工作记忆）**：摒弃预设 JSON 表单槽位，以单一受管自由 Markdown 文件 `board/BOARD.md`（硬校验 ≤ 120 行 / ≤ 8 KB，完结事项归档至 `board/archive/` 供 `Dream` 吸收）承载桌面在研局势，辅以 Daemon 内核实时直供的 `<live_jobs>` 权威运行态；通过 CAS `boardRevision`、水下换帧前自动交接归并（Pre-Rollover Handover）以及热缓存期内跨 Bot 切换时的输入尾部 `<board_delta>` 差量注入，兼顾多 Bot 实时局势共享与单 Epoch 内顶层 `instructions` 逐字节恒定（保住 95% 前缀缓存）。
+- **四层受管个人记忆、手动 `Dream` 与提示词正式解绑**：在 `<MAS_CHAT_DATA_DIR>/memory/` 落地 `MEMORY.md`（≤ 200 行索引）、`user.md`、`topics/*.md`、`inbox/*.md`（实时对话写入严格只入 `inbox/`），`MAS_CHAT_AUTO_DREAM` 初期锁定 `manual`（消费 `TurnAnatomy` 脱水信号、写前快照备份、独立记入 `.dream/ledger.jsonl`）；实施阶段以通用松弛型 `prompts/personal-agent.md` 与 `prompts/worker-executor.md` 替代并删除 `prompts/literature-reader.md`，将既有文学细读纪律与白描标尺迁入种子专题 `memory/topics/reading-craft.md` 按需加载；单机由唯一常驻进程 `apps/daemon` 持有 `.chat-runtime-v2`（Schema v4）租约，统一服务三栏桌面 Web 工作台与无锁薄客户端 `apps/cli`。
 
 ### 2026-11-26：严格三层切分（原生落盘 / 强类型 `TurnAnatomy` / 展示层文案剥离）、存储模块化与标准查询接口
 

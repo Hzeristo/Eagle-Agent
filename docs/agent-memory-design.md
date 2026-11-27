@@ -1,0 +1,157 @@
+# Personal Agent 四层记忆与提示词解绑设计文档
+
+状态：Architecture Locked（已与常驻多 Bot、无个性化后台 Worker 及全局 `BOARD.md` 工作记忆总体架构对齐定型）  
+日期：2026-11-26  
+总体架构：[daemon-architecture-design.md](./daemon-architecture-design.md)  
+前置参考：[agent-memory-reference.md](./agent-memory-reference.md)、[context-folding-design.md](./context-folding-design.md)、[prompt-objective.md](./prompt-objective.md)
+
+---
+
+## 1. 核心架构决策汇总（Locked Decisions）
+
+围绕 `chatter` 从「单会话文学阅读器」正式向「基于原生推理流的非 Coding Personal Agent（最终形态为常驻 Bot）」演进，本设计锁定以下四项硬边界：
+
+1. **实时写入严格只入 `inbox/`（Read-Rich, Append-Only Inbox）**
+   - 对话过程中的 `memory` 工具以按需查阅（`index` / `read` / `search`）为主；写入动作仅开放向 `memory/inbox/` 追加原子便签（`note`），**严禁在实时对话热路径中直接修改或删除 `MEMORY.md`、`user.md` 或 `topics/*.md`**。
+   - 目的：杜绝主模型在对话中分心做 Markdown 编辑簿记或滑向「工单结案腔（premature closure）」，把跨会话去重、冲突消解、错误推断修正与索引重排全部收归离线 `Dream` 阶段与用户手工编辑。
+
+2. **离线巩固初期锁定手动触发（`MAS_CHAT_AUTO_DREAM=manual`）**
+   - 初期不开启后台定时/计次自动运行，仅通过显式命令（如 CLI `dream` 或后续常驻管理入口）手动触发巩固，便于逐次审阅提炼成色、原词保真度与真实 Token 账单；配置层预留 `manual | auto | off` 枚举，待常驻宿主稳定后再按需启用双门限自动调度。
+
+3. **提示词正式解绑迁移（删除原始 `prompts/literature-reader.md`）**
+   - 实施阶段正式将默认系统提示词切换为通用的 `prompts/personal-agent.md`（不设 `SOUL.md` 人格面具，保持 `gpt-6-astra` 与 `gemini-4-argon/carbon` 原生推理声气与松弛续航底座），并**正式删除 `prompts/literature-reader.md`**（同步更新 `@mas-chat/config` 默认路径与单测）。
+   - 原 `literature-reader.md` 中打磨成熟的「原文目录先行与顺读纪律、人物当时认知边界、排斥心理学术语/教材套话、去解释词平实白描标尺」不丢弃，完整提炼沉淀为种子专题页 `memory/topics/reading-craft.md`，并在初始 `MEMORY.md` 挂一行导航——聊日常、技术或哲学时零 Token 负担，聊小说与视觉小说台本时按需读入。
+
+4. **与全局工作记忆（`board/BOARD.md`）及无个性化 Worker 的职责边界**
+   - **长期记忆 vs 系统工作记忆分离**：`memory/`（`MEMORY.md` / `user.md` / `topics/`）专门承载跨周月的持久认知、个人偏好与专题方法论；而「当前桌面上正在推进的在研局势与进度」交由单一无槽位自由白板 **`board/BOARD.md`（≤ 120 行）+ 内核实时 `<live_jobs>`** 承担（详见 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 2 节）。完结下桌的 `board/archive/` 记录自动作为下次手动 `Dream` 的高价值结构化输入。
+   - **常驻 Bot 共享 vs Worker 绝对隔离**：个人桌面常驻的多个通用强模型 Bot（如 `astra`、`argon`、`carbon`）默认共享同一个人 `memory/` 库（同时各自严格隔离原生 API 历史 `epochs/`；亦支持为特定 Bot 配置独立隔离库）；而所有一次性后台 **Worker 严格为无个性化执行体（`memoryScope: "none"`）**，既不注入 `MEMORY.md` / `user.md`，也无权读写 `memory/`。
+
+---
+
+## 2. 受管记忆目录契约与认识论保真规范
+
+### 2.1 沙箱目录布局（`<MAS_CHAT_DATA_DIR>/memory/`）
+
+遵守无隐藏黑盒状态（No-Hidden-State）原则，长期记忆全部以用户可直接阅读、编辑或用 Git 审计的 UTF-8 Markdown 文件落盘，不引入外部向量数据库：
+
+```text
+.chat-runtime-v2/memory/
+├── MEMORY.md                        # [Layer 4] 顶层全知导航索引（代码硬校验 ≤ 200 行且 ≤ 16 KB）
+├── user.md                          # [Layer 3] 稳定的个人背景、知识结构、审美偏好与长期协作约定
+├── topics/                          # [Layer 3] 结构化专题与项目 Wiki（支持 [[topics/xxx]] 交叉引用）
+│   └── reading-craft.md             #   由原 literature-reader.md 提炼迁入的共读与写作标尺
+├── inbox/                           # [Layer 2] 实时对话追加的待归并原子便签（YYYY-MM-DD-<slug>.md）
+└── .dream/                          # 巩固引擎内部元数据与可丢弃派生索引
+    ├── state.json                   #   上次 Dream 时间戳、已审计的会话/轮次水位游标
+    ├── ledger.jsonl                 #   每次 Dream 的归一化 TokenUsage 账单与变更文件记录
+    ├── snapshots/<iso-timestamp>/   #   每次 Dream 落盘前的完整文本备份（支持一键回滚）
+    └── memory-index.sqlite          #   node:sqlite (WAL + FTS5 trigram) 可重建全文检索派生库
+```
+
+**沙箱安全不变量**：
+- 所有路径解析必须经 `path.resolve` 与 `fs.realpath` 校验其真实父目录位于 `<MAS_CHAT_DATA_DIR>/memory/` 内部（且禁止读写 `.dream/` 内部系统文件），拒绝一切 `..`、绝对路径、符号链接逃逸及非 `.md` 后缀文件；任何公网网页 Prompt Injection 均无法借此触碰宿主机文件系统。
+
+### 2.2 四层职责与认识论保真要求
+
+1. **Layer 1（不可变原始事实底座，已完备）**：
+   - 即现有的 `sessions/<id>/turns.jsonl`、`index.sqlite`（`turns_fts`）与 `web-documents/`（`SnapshotStore`）。作为核对原话、纠正错误记忆与回溯原文行号的唯一权威真源。
+2. **Layer 2（`inbox/*.md` 原子便签）**：
+   - 采用轻量 YAML frontmatter 标注正交分类：
+     ```markdown
+     ---
+     createdAt: "2026-11-26T22:30:00.000Z"
+     category: "feedback" # user | feedback | project | reference
+     sourceSessionId: "fab9e000-..."
+     sourceTurnId: "d839ef45-..."
+     ---
+     讨论人物动机时不要使用「原生家庭」「回避型依恋」等心理学标签，直接从具体处境与言行后果切入。
+     ```
+3. **Layer 3（`user.md` 与 `topics/*.md` 衍生专题 Wiki）**：
+   - 严禁写成抹平细节的「剧情梗概」或「会议纪要摘要」，必须保留高分辨度的认识论结构：
+     - **原词锚定**：用户提出的原创概念、类比框架与关键术语必须保留原词，禁止同义词近似改写；
+     - **条件与反例**：记录确立的核心判断及其成立前提、已明确排斥的误读方向；
+     - **可复核证据链**：指向具体文献坐标（如 `White Album 2/Script/3907#722-792`）或原始对话轮坐标（`turn:<sessionId>/<turnId>`），明确区分「已核实原文事实」与「待验证推论」。
+4. **Layer 4（`MEMORY.md` 顶层渐进式披露目录）**：
+   - 严格控制在 **≤ 200 行 / ≤ 16 KB**。只放一级分类导航（指向 `user.md` 与各 `topics/*.md` 的一句话职责及核心关键词索引），不堆砌长段正文，更不塞入文风模仿口癖，防止污染无关主题的新对话。
+
+---
+
+## 3. 常驻 Bot 视角下的注入时机与前缀缓存协同
+
+实测表明，在 Gemini 4（95% 隐式缓存折扣，\$0.10/M vs \$2.00/M）与 OpenAI Responses（`prompt_cache_key` 前缀缓存）上，**同一物理帧（Epoch）内顶层 `instructions` 的逐字节恒定性直接决定长上下文成本**。因此长期记忆与工作白板注入遵循 **「单 Epoch 内绝对冻结、换帧边界全量刷新、热帧跨 Bot 尾部补差量」** 原则：
+
+1. **单 Epoch 内逐字节锁定**：
+   - 每个物理 `Epoch` 在发出第 1 轮请求时，将组装完成的顶层指令（`prompts/personal-agent.md` + 当刻 `MEMORY.md` 快照 + 最多 15 行未归并 `inbox/` 标题尾注 + 当刻 `board/BOARD.md` 快照）随请求配置落盘锁定，**在该 Epoch 存续期间永不篡改顶层 `instructions`**，确保 Token 0 起的十几万热缓存零击穿（包括在单 Epoch 内发生 `180,000` 字符工具去壳折叠时，`instructions` 依然保持逐字节恒定）。
+   - 活跃 Epoch 存续期间新产生的 `inbox/` 便签或手动 `Dream` 更新，可通过 `memory` 工具实时按需读取；其他常驻 Bot 或后台 Worker 对 `BOARD.md` 的更新则通过当轮输入尾部的 `<board_delta>` 增量同步（见 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 2.2 节）。
+
+2. **零损耗自然换帧刷新（Epoch Rollover Refresh）**：
+   当常驻 Bot 触发 **静默过期换帧（Idle Rollover，如离开 ≥ 2 小时远端缓存已自然失效）**、**单帧正文硬顶换帧** 或 **用户手动开启新周期** 时，Daemon 先将上一帧差量归并入 `BOARD.md`，随后在新开启的 `epoch_{k+1}` 首轮加载最新磁盘版 `MEMORY.md`（附未归并 `inbox/` 摘要头）与最新 `BOARD.md`，额外缓存损失为 **0**。
+
+---
+
+## 4. 模块边界、窄端口重构与 `memory` 工具规约
+
+### 4.1 包职责与 `LocalToolHost` 解耦
+
+- 新增独立包 **`packages/memory`（`@mas-chat/memory`）**：
+  - 仅依赖 Node.js 标准库（`node:fs/promises`、`node:path`、`node:sqlite`）与 `@mas-chat/protocol` 纯类型；**零 `openai` / `@google/genai` SDK 依赖，零 CLI / Web 依赖**；空闲状态保持零常驻大对象内存。
+- **收窄双运行时本地工具端口（`LocalToolHost`）**：
+  - 将 `packages/runtime-openai` 与 `packages/runtime-gemini` 当前对 `@mas-chat/web-tools` 的直接引用替换为 `@mas-chat/protocol` 中的窄接口 `LocalToolHost`（提供工具定义列表与统一 `execute(name, args, callContext, signal)`）；
+  - 由 `@mas-chat/backends` 负责按配置组装 `@mas-chat/web-tools`（`read_web`、`baka_tsuki`）与 `@mas-chat/memory`（`memory`）注入同一 `LocalToolHost`，双运行时彻底与具体本地工具种类解耦。
+- **声明式元数据注册**：
+  - 在 `packages/protocol/src/tool-specs.ts`（`PROTOCOL_TOOL_SPECS`）与 `apps/web/src/process-format.ts`（`WEB_TOOL_RENDERERS`）各增补一项声明式 `memory` 规约（流式事件脱敏描述 + 冷区折叠机械存根 + 前端人类可读标签）。
+
+### 4.2 `memory` 工具契约（双后端对等暴露）
+
+仅暴露单一工具 `memory`，包含 4 个正交 `action`：
+
+| `action` | 必填/可选参数 | 行为与返回契约 |
+| --- | --- | --- |
+| `"index"` | 无 | 返回 `MEMORY.md` 状态、`user.md`、`topics/*.md` 列表（含小节标题提纲、行数、更新时间）以及 `inbox/` 待归并便签列表 |
+| `"read"` | `path`（如 `"user.md"`、`"topics/reading-craft.md"`），可选 `start_line` / `end_line`，**或** `turn: { sessionId, turnId }` | 精读指定记忆 Markdown 文件的指定行区间；或只读调阅 Layer 1 某一历史轮次的原始用户提问与最终回答正文 |
+| `"search"` | `queries`（1～8 个关键词），可选 `scope: "memory" \| "transcripts" \| "all"`（默认 `"all"`） | 同时基于 `memory-index.sqlite`（FTS5 `trigram`）检索记忆库 Markdown，并通过只读端口检索 `index.sqlite`（`turns_fts`）跨会话历史原话，返回命中文件/会话坐标与上下文片段（即使尚未跑过 `dream` 也能找回过往对话原话） |
+| `"note"` | `category`（`"user" \| "feedback" \| "project" \| "reference"`）、`slug`、`content` | 校验长度上限（如 ≤ 2,000 字）后，以独占新建模式写入 `memory/inbox/YYYY-MM-DD-<slug>.md`；**不可覆盖既有 `topics/` 或 `MEMORY.md`** |
+
+---
+
+## 5. 手动 `Dream` 巩固引擎与闭合计费设计
+
+### 5.1 输入脱水（避免原始长日志烧钱与稀释注意力）
+
+手动执行 `dream` 时，宿主先加独占文件锁 `memory/.dream/dream.lock`，随后用纯代码收集自 `state.json` 上次游标以来的增量信号：
+- **绝不向 Dream 模型直接灌入原始 `outputItems`**（剔除动辄十几万字符的 `baka_tsuki` / `read_web` 返回原文与数十 KB 的 base64 密码学签名）；
+- 直接调用 `analyzeTurn` 提取每轮的 **用户原话全文 + 终态回答全文 + 机械工具路标（`mechanicalToolStubs`）+ 预热札记（`turn.digest`）**，辅以只读辅助工具 `inspect_turn` 供 Dream 模型在极少数需要核对中间细节时按需点查。单个 `100k+` 会话脱水后仅占 **4k～8k 纯信号 tokens**。
+
+### 5.2 四阶段受控写回与安全回滚
+
+Dream 运行器仅向模型开放受限于 `memory/` 沙箱内的维护工具集（`read_memory`、`inspect_turn`、`write_memory_file`、`remove_inbox_note`）：
+
+1. **Snapshot（前置快照）**：在任何写入发生前，将当前 `MEMORY.md`、`user.md`、`topics/` 与 `inbox/` 完整拷贝至 `.dream/snapshots/<timestamp>/`。
+2. **Audit & Consolidate（审计纠偏与编织）**：
+   - 对照近期会话原话与 `inbox/` 便签，修正旧 `topics/*.md` 中被推翻的推断、合并重复条目、保留用户原创概念原词；
+   - 将所有「昨天」「上周」等相对时间表述锚定为绝对日期（`YYYY-MM-DD`）；
+   - 将已吸收进 `user.md` 或 `topics/*.md` 的 `inbox/*.md` 便签移出清理。
+3. **Prune & Rebuild Index（修剪与目录硬校验）**：
+   - 修剪不再具有未来参考价值的过时琐碎记录，更新 `MEMORY.md` 导航目录；
+   - **代码层守门校验**：提交前校验 `MEMORY.md` 行数 ≤ 200 行且字节数 ≤ 16 KB，超限则退回模型压缩，校验通过后原子替换落盘并刷新 `memory-index.sqlite`。
+4. **Ledger（独立透明记账）**：
+   - 复用 `@mas-chat/protocol` 的统一 `TokenUsage` 结构，将本次 `Dream` 全部子请求的累计 `inputTokens`、`cachedInputTokens`、`reasoningTokens`、`visibleOutputTokens`、所选模型及增删改文件清单追加写入 `memory/.dream/ledger.jsonl`。
+
+---
+
+## 6. 提示词解绑与后续分步落地路线
+
+### 6.1 提示词迁移规格（实施阶段一次性切换）
+
+1. **新建 `prompts/personal-agent.md`（取代并删除 `prompts/literature-reader.md`）**：
+   - `# System`（约 300～400 字）：
+     - **交互姿态**（承接 `prompt-objective.md`）：松弛、自然承接，不把开放式交流当待结案工单；短问短答，值得深挖的议题越过首个浅层结论顺着内在张力与隐含后果继续推进；省去「其实是」「恰恰说明」等解释词与套话。
+     - **工具与记忆引导**（遵循 Anthropic *Steering Law*）：简洁阐明各工具用途——话题涉及既有讨论脉络、个人偏好或持续项目时，先查阅 `MEMORY.md` 索引的专题页或检索历史原话；涉及具体文本出处或外部事实时先核实原文再立论；仅在用户明确嘱咐或形成关键纠偏/阶段判断时记录 `memory.note`。
+   - `# Following`（约 100 字）：保持多轮尺度自适应，已确立前提直接承接不复述。
+2. **初始化种子专题 `memory/topics/reading-craft.md`**：
+   - 完整承接原 `literature-reader.md` 中的查证闭环（先查目录定位置、检索只找行号、关键场次顺读到底、呼应处回翻）、人物当时处境与认知边界分析法、反心理学术语套话清单，以及去解释词的平实白描标尺示例。
+
+### 6.2 演进实施顺序
+
+完整四阶段垂直切片路线（Slice 1 → Slice 4）统一归口于总体架构文档 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 6 节。
+- 长期演进预留（当前阶段暂不实现）：在四层纯文本底座之上，后续将显式状态覆盖跟踪演进为轻量 **State KG**，将高频经验证的决策与查证套路从专题记忆提拔演进为正式的 **Skill Bank（程序性记忆）**。

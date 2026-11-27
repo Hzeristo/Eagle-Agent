@@ -9,18 +9,21 @@
 
 ## Product boundary
 
-This repository is transitioning from a thin chat runtime into a lightweight literature-reader agent built on native OpenAI Responses and Gemini Interactions backends. It is not a coding agent.
+This repository is evolving from a thin reading runtime into a local-first, desktop **resident multi-bot personal agent** built directly on native OpenAI Responses and Gemini Interactions backends (see `docs/daemon-architecture-design.md` and `docs/agent-memory-design.md`). It is **not** a coding agent.
 
 The core must not automatically:
 
-- inspect the current directory, Git repository, or `AGENTS.md` files;
-- expose shell, arbitrary filesystem, patch, test, browser-control, or computer-use tools;
-- create subagents, plans, worktrees, commits, or pull requests;
-- inject bloated hidden system prompts or third-party provider-independent agent frameworks.
+- inspect the host working directory, Git repository, or `AGENTS.md` files;
+- expose host shell, arbitrary host filesystem, code-patch, test-runner, browser-control, or OS computer-use tools;
+- create coding worktrees, commits, or pull requests;
+- inject bloated hidden system prompts, `SOUL.md` persona masks that flatten heterogeneous frontier base models, or third-party provider-independent agent frameworks.
 
-A concise, versioned, visible, user-editable LLM-facing literature-reader prompt (on the order of a few hundred words) and focused reading-tool descriptions are first-class defaults. Provider-hosted tools and local reading tools are configurable per profile: SSRF-checked public HTTP(S) webpage reading & multi-URL search (`read_web`, pure W3C HTML/text without site-specific hacks) and the dedicated Baka-Tsuki MediaWiki reader (`baka_tsuki` for `www.baka-tsuki.org` title search, subpage index, and cached chapter/script reading & multi-page search), backed by a shared write-through `SnapshotStore` (`GEMINI_LOCAL_WEB_TOOLS=true` by default, with optional `GEMINI_BAKA_TSUKI_TOOLS` override). Keep `@mas-chat/web-tools` independent of provider SDKs. Any new tool outside public/managed text reading still requires an architecture decision; general host filesystem or shell tools remain forbidden.
+Concise, versioned, visible, user-editable LLM-facing prompts (`prompts/personal-agent.md` for task-agnostic resident bots and `prompts/worker-executor.md` for non-personalized task workers, replacing `prompts/literature-reader.md` whose reading craft migrates into seed topic memory `memory/topics/reading-craft.md`) and focused tool descriptions are first-class defaults.
 
-Upcoming agent memory capabilities must be designed through a dedicated architecture decision behind narrow, provider-independent ports, keeping the native SDK runtimes, durable WAL journal, and UI cleanly decoupled.
+All tools remain strictly sandboxed behind narrow, provider-independent `LocalToolHost` ports inside `<MAS_CHAT_DATA_DIR>`:
+- Public/managed text reading (`@mas-chat/web-tools`, zero provider-SDK dependencies): SSRF-checked public HTTP(S) webpage reading & multi-URL search (`read_web`, pure W3C HTML/text) and Baka-Tsuki MediaWiki reading (`baka_tsuki`), backed by a zero-RAM `SnapshotStore`.
+- Sandboxed personal memory & system working board (`@mas-chat/memory`, zero provider-SDK dependencies): 4-layer Markdown personal memory (`memory/MEMORY.md` ≤ 200 lines, `user.md`, `topics/*.md`, append-only live `inbox/*.md` + manual `Dream` consolidation) and the slot-free global working board (`board/BOARD.md` ≤ 120 lines with CAS revisioning + kernel-supplied `<live_jobs>`).
+- Non-personalized background task execution (`worker` dispatch in `@mas-chat/daemon-core`): resident bots or the user may dispatch isolated, single-depth (`depth = 1`), non-personalized background `Worker` jobs (`JobBrief` + progressive-inlining `refs` + hard round/token/daily-spend circuit breakers) that deliver structured `Deliverable`s back to the resident bot without mutating committed turn prefixes. Any new tool outside these locked boundaries requires an architecture decision; general host filesystem or shell tools remain forbidden.
 
 ## Architecture rules
 
@@ -28,8 +31,8 @@ Upcoming agent memory capabilities must be designed through a dedicated architec
 - Keep both runtime packages independent of any CLI, web, desktop, React, Ink, or terminal-rendering library, and independent of each other's provider implementation. Shared application, storage, and configuration code must not import provider SDK types.
 - OpenAI and Gemini configuration are peers: load both profiles once under `providers`, use `OPENAI_*` and `GEMINI_*` names, and never select a provider implicitly. Missing credentials are checked only for the provider actually used.
 - Each native runtime owns its SDK client, transport, controller, and typed settings behind its factory. `backends` only selects factories from a readonly configuration snapshot; it must not construct SDK clients or reread configuration. Shared run options must not carry arbitrary vendor parameter bags.
-- Bind each new session to its provider, API, and model. Default configuration changes only affect new sessions; native histories never cross providers implicitly.
-- Use storage schema v3 in `.chat-runtime-v2` by default: canonical append-only `turns.jsonl` (one `turn.committed` line per sealed turn, zero raw SSE delta spam), ephemeral milestone-flushed `inflight.json` (unlinked once sealed), and disposable/rebuildable `node:sqlite` `index.sqlite` (WAL + `busy_timeout = 5000` + FTS5 `trigram`). Reject unmarked or older `format.json` directories without silently rewriting them, and keep idle sessions and `SnapshotStore` at zero permanent V8 heap residency. Preserve unrelated local data.
+- Bind each bot epoch or worker run to its provider, API, and model. Default configuration changes only affect newly opened epochs/runs; native histories never cross providers implicitly (cross-provider continuity goes strictly through human-readable `board/BOARD.md` and `memory/`).
+- Use canonical append-only `turns.jsonl` (one `turn.committed` line per sealed turn with slot-indexed cumulative `TokenUsage`, zero raw SSE delta spam) and ephemeral milestone-flushed `inflight.json` (unlinked once sealed), backed by `node:sqlite` (WAL + `busy_timeout = 5000` + FTS5 `trigram`) in `.chat-runtime-v2` (transitioning from schema v3 single-session `index.sqlite` to schema v4 single-writer daemon `state.sqlite` with explicit migration; never silently rewrite unmarked directories). Keep idle epochs, runs, and `SnapshotStore` at zero permanent V8 heap residency. Preserve unrelated local data.
 - Preserve Responses API structure. Do not flatten reasoning summaries, assistant phases, tool calls, annotations, usage, or terminal statuses into one text string.
 - Every Response request must use `store: false` (with deterministic per-session `prompt_cache_key`). Do not use `previous_response_id` or Conversations as the source of cross-turn state; assemble cross-turn history strictly from locally persisted `turns.jsonl` records (applying monotonic cross-turn trajectory folding when `MAS_CHAT_FOLD_TRIGGER_CHARS` is reached while keeping `user` and `final_answer` items verbatim).
 - Preserve every completed `response.output` item in `turns.jsonl`, including encrypted reasoning content and assistant phase values, before allowing the next turn.
@@ -43,7 +46,7 @@ Upcoming agent memory capabilities must be designed through a dedicated architec
 - Keep provider cursors separate from local event indices. Gemini event IDs are opaque strings; never treat them as OpenAI sequence numbers.
 - Treat `sequence_number` as a non-negative monotonic recovery cursor; provider event numbers may be sparse, so a gap is not by itself a protocol error. Ignore duplicate or replayed events idempotently.
 - Event replay must be idempotent. Duplicate events after reconnect must not duplicate visible text or tool state.
-- Keep the LLM-facing developer/literature-reader prompt concise (a few hundred words), versioned, visible, and user-editable.
+- Keep LLM-facing prompts (`prompts/personal-agent.md` and `prompts/worker-executor.md`) concise (a few hundred words), versioned, visible, and user-editable, and freeze assembled top-level `instructions` across all turns of a single epoch so prefix caches never invalidate at token 0 (deliver mid-epoch `BOARD.md` changes via `<board_delta>` on the input tail).
 - Treat `response.completed`, `response.failed`, `response.incomplete`, and `response.cancelled` as distinct terminal outcomes.
 
 - Validate untrusted data at entry points (environment, HTTP/CLI, provider streams, and persisted journals). Internal typed modules trust each other's results; avoid rechecking bindings, inference settings, and already-reduced events in multiple layers.
