@@ -11,14 +11,23 @@ import {
 import {
   createPromptSource,
   DEFAULT_PROMPT_FILE_PATH,
+  DEFAULT_WORKER_PROMPT_FILE_PATH,
+  SEED_READING_CRAFT_TOPIC_PATH,
   type PromptProfile,
 } from "./prompt-file.js";
 
-export { DEFAULT_PROMPT_FILE_PATH, type PromptProfile } from "./prompt-file.js";
+export {
+  DEFAULT_PROMPT_FILE_PATH,
+  DEFAULT_WORKER_PROMPT_FILE_PATH,
+  SEED_READING_CRAFT_TOPIC_PATH,
+  type PromptProfile,
+} from "./prompt-file.js";
 export { DEFAULT_FOLD_TRIGGER_CHARS } from "@mas-chat/protocol";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
-export const DEFAULT_MAX_TOOL_ROUNDS = 24;
+export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
+export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
+export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
 export const DEFAULT_GEMINI_MAX_TOOL_ROUNDS = DEFAULT_MAX_TOOL_ROUNDS;
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
@@ -83,6 +92,8 @@ export interface AppConfig {
   readonly foldTriggerChars: number | null;
   readonly promptFilePath: string;
   readonly readPrompt: () => PromptProfile;
+  readonly workerPromptFilePath: string;
+  readonly readWorkerPrompt: () => PromptProfile;
   readonly envFileLoaded: boolean;
   readonly envFilePath: string;
 }
@@ -92,6 +103,7 @@ export interface LoadConfigOptions {
   env?: NodeJS.ProcessEnv;
   envFileName?: string;
   promptFilePath?: string;
+  workerPromptFilePath?: string;
 }
 
 export class ConfigError extends Error {
@@ -433,6 +445,13 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     promptFilePath,
     (message) => new ConfigError(message),
   );
+  const workerPromptFilePath = options.workerPromptFilePath
+    ? path.resolve(cwd, options.workerPromptFilePath)
+    : DEFAULT_WORKER_PROMPT_FILE_PATH;
+  const readWorkerPrompt = createPromptSource(
+    workerPromptFilePath,
+    (message) => new ConfigError(message),
+  );
   return {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
@@ -440,6 +459,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     foldTriggerChars,
     promptFilePath,
     readPrompt,
+    workerPromptFilePath,
+    readWorkerPrompt,
     envFileLoaded,
     envFilePath,
   };

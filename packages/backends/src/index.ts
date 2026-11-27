@@ -1,15 +1,20 @@
-import type {
-  BackendProvider,
-  JsonObject,
-  RunBackend,
-  SessionBinding,
-  SidecarGeneratedText,
-  TurnDigestPromptSlice,
+import {
+  composeLocalToolHost,
+  type BackendProvider,
+  type ComposeToolHostOptions,
+  type JsonObject,
+  type LocalToolHost,
+  type RunBackend,
+  type SessionBinding,
+  type SidecarGeneratedText,
+  type ToolPack,
+  type TurnDigestPromptSlice,
 } from "@mas-chat/protocol";
 import {
   requireApiKey,
   type AppConfig,
   type GeminiConfig,
+  type LocalWebToolsConfig,
   type OpenAIConfig,
 } from "@mas-chat/config";
 import {
@@ -17,6 +22,7 @@ import {
   createOpenAIDigestGenerator,
   createOpenAITitleGenerator,
   inspectOpenAIModels,
+  type OpenAIBackendConfig,
   type OpenAIBackendDependencies,
   type OpenAIRunStore,
 } from "@mas-chat/runtime-openai";
@@ -24,9 +30,11 @@ import {
   createGeminiBackend,
   createGeminiDigestGenerator,
   createGeminiTitleGenerator,
+  type GeminiBackendConfig,
   type GeminiBackendDependencies,
   type GeminiRunStore,
 } from "@mas-chat/runtime-gemini";
+import { createWebToolPack } from "@mas-chat/web-tools";
 
 export type BackendRunStore = OpenAIRunStore & GeminiRunStore;
 
@@ -49,7 +57,7 @@ export type DigestGeneratorFn = (
 
 export interface BackendFactories {
   gemini(
-    config: GeminiConfig & { apiKey: string },
+    config: GeminiBackendConfig,
     dependencies: GeminiBackendDependencies,
   ): RunBackend;
   geminiDigest?(config: {
@@ -63,7 +71,7 @@ export interface BackendFactories {
     model: string;
   }): TitleGeneratorFn;
   openai(
-    config: OpenAIConfig & { apiKey: string },
+    config: OpenAIBackendConfig,
     dependencies: OpenAIBackendDependencies,
   ): RunBackend;
   openaiDigest?(config: {
@@ -78,6 +86,11 @@ export interface BackendFactories {
   }): TitleGeneratorFn;
 }
 
+export interface RoleToolHostOptions extends ComposeToolHostOptions {
+  readonly extraPacks?: readonly ToolPack[];
+  readonly provider: BackendProvider;
+}
+
 const factories: BackendFactories = {
   openai: createOpenAIBackend,
   gemini: createGeminiBackend,
@@ -87,15 +100,35 @@ const factories: BackendFactories = {
   geminiDigest: createGeminiDigestGenerator,
 };
 
+function webConfigKey(web: LocalWebToolsConfig): string {
+  return JSON.stringify([web.directory, web.generalWeb, web.bakaTsuki]);
+}
+
+function stripWebToolsProfile<
+  T extends (OpenAIConfig | GeminiConfig) & { apiKey: string },
+>(profile: T): Omit<T, "localWebTools" | "apiKeySource" | "provider" | "api" | "titleModel"> {
+  const {
+    localWebTools: _web,
+    apiKeySource: _src,
+    provider: _prov,
+    api: _api,
+    titleModel: _title,
+    ...rest
+  } = profile;
+  return rest;
+}
+
 /** Readonly configuration in; no SDK construction or environment reads here. */
 export function createBackendRegistry(
   store: BackendRunStore,
   config: AppConfig,
   implementations: BackendFactories = factories,
   observers: BackendRequestObservers = {},
+  extraToolPacks: readonly ToolPack[] = [],
 ) {
   const profiles = config.providers;
   const cached = new Map<string, RunBackend>();
+  const webPacks = new Map<string, ToolPack>();
   let openai: (OpenAIConfig & { apiKey: string }) | undefined;
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
   let openaiTitler: TitleGeneratorFn | undefined;
@@ -103,7 +136,35 @@ export function createBackendRegistry(
   let openaiDigester: DigestGeneratorFn | undefined;
   let geminiDigester: DigestGeneratorFn | undefined;
 
+  function resolveWebPack(provider: BackendProvider): ToolPack | undefined {
+    const webCfg = profiles[provider].localWebTools;
+    if (!webCfg) return undefined;
+    const key = webConfigKey(webCfg);
+    let pack = webPacks.get(key);
+    if (!pack) {
+      pack = createWebToolPack(webCfg);
+      webPacks.set(key, pack);
+    }
+    return pack;
+  }
+
+  function composeForRole(options: RoleToolHostOptions): LocalToolHost | undefined {
+    const webPack = resolveWebPack(options.provider);
+    const packs: ToolPack[] = [
+      ...(webPack ? [webPack] : []),
+      ...extraToolPacks,
+      ...(options.extraPacks ?? []),
+    ];
+    if (packs.length === 0) return undefined;
+    const host = composeLocalToolHost(packs, options);
+    return host.definitions.length > 0 ? host : undefined;
+  }
+
   return {
+    createToolHostForRole(options: RoleToolHostOptions): LocalToolHost | undefined {
+      return composeForRole(options);
+    },
+
     get(binding: SessionBinding): RunBackend {
       const key = JSON.stringify([
         binding.provider,
@@ -118,10 +179,16 @@ export function createBackendRegistry(
           ...profiles.openai,
           apiKey: requireApiKey(profiles.openai),
         };
+        const toolHost = composeForRole({ provider: "openai", actor: "bot" });
         backend = implementations.openai(
-          { ...openai, model: binding.model },
+          {
+            ...stripWebToolsProfile(openai),
+            model: binding.model,
+            ...(toolHost ? { localToolDefinitions: toolHost.definitions } : {}),
+          },
           {
             store,
+            ...(toolHost ? { toolHost } : {}),
             ...(observers.onOpenAIRequest
               ? {
                   onRequest: (req) =>
@@ -135,10 +202,16 @@ export function createBackendRegistry(
           ...profiles.gemini,
           apiKey: requireApiKey(profiles.gemini),
         };
+        const toolHost = composeForRole({ provider: "gemini", actor: "bot" });
         backend = implementations.gemini(
-          { ...gemini, model: binding.model },
+          {
+            ...stripWebToolsProfile(gemini),
+            model: binding.model,
+            ...(toolHost ? { localToolDefinitions: toolHost.definitions } : {}),
+          },
           {
             store,
+            ...(toolHost ? { toolHost } : {}),
             ...(observers.onGeminiRequest
               ? {
                   onRequest: (req) =>
@@ -223,7 +296,7 @@ export function createBackendRegistry(
         ...profiles.openai,
         apiKey: requireApiKey(profiles.openai),
       };
-      return inspectOpenAIModels(openai);
+      return inspectOpenAIModels(stripWebToolsProfile(openai));
     },
   };
 }

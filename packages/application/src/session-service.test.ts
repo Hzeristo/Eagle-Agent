@@ -6,11 +6,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 
 import {
+  createTurnExecutionHandle,
   resolveTurns,
   RunInterruptedError,
+  TurnEventChannel,
+  TurnStateMachine,
   type JsonObject,
   type RunBackend,
   type RunConfigurationSnapshot,
+  type TurnExecution,
 } from "@mas-chat/protocol";
 import {
   createOpenAIBackend,
@@ -189,6 +193,17 @@ afterEach(async () => {
   );
 });
 
+function mockTurnExecution(run: () => Promise<void>): TurnExecution {
+  const fsm = new TurnStateMachine();
+  const channel = new TurnEventChannel(run);
+  return createTurnExecutionHandle({
+    channel,
+    inspectState: () => fsm.inspect(),
+    steer: (items) => fsm.steer(items),
+    interrupt: async () => ({ kind: "aborted_turn", status: "cancelled" }),
+  });
+}
+
 describe("SessionService", () => {
   it("keeps interrupted background tasks owned across attach, cancel and retry failures", async () => {
     const store = await temporaryStore();
@@ -212,12 +227,14 @@ describe("SessionService", () => {
     let creates = 0;
     const backend: RunBackend = {
       promptInput: () => [],
-      start: async function* () {
-        creates++;
-      },
-      attach: async function* () {
-        throw new RunInterruptedError({ message: "read unavailable" });
-      },
+      start: () =>
+        mockTurnExecution(async () => {
+          creates++;
+        }),
+      attach: () =>
+        mockTurnExecution(async () => {
+          throw new RunInterruptedError({ message: "read unavailable" });
+        }),
       cancel: async () => {
         throw new RunInterruptedError({ message: "cancel unconfirmed" });
       },
@@ -261,7 +278,7 @@ describe("SessionService", () => {
     await store.beginInteraction("session", "turn-1", 1, [], config);
     const backend: RunBackend = {
       promptInput: () => [],
-      start: async function* () {},
+      start: () => mockTurnExecution(async () => {}),
       cancel: async () => ({
         kind: "terminal",
         sourceType: "local.abort",
@@ -735,11 +752,6 @@ describe("SessionService", () => {
         model: "gpt-6-astra",
         webSearch: false,
         codeInterpreter: false,
-        localWebTools: {
-          directory: path.join(store.rootDirectory, "web-documents"),
-          generalWeb: true,
-          bakaTsuki: true,
-        },
       },
       {
         store,
@@ -796,7 +808,7 @@ describe("SessionService", () => {
             throw new Error("unused");
           },
         },
-        webTools: {
+        toolHost: {
           definitions: [],
           async execute() {
             return heavyToolResult;
@@ -859,6 +871,125 @@ describe("SessionService", () => {
     );
     expect(forkedTurns.find((t) => t.turnId === "turn-1")?.digest).toBe(
       "- 差量札记：第 312 行提到机场送别时间。",
+    );
+  });
+
+  it("binds TurnExecution on attach() so inspectLiveTurn and steerSession work on reattached background turns", async () => {
+    const store = await temporaryStore();
+    const binding = {
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-astra",
+    } as const;
+    await store.createSession("s-attach", binding);
+    await store.beginTurn(
+      "s-attach",
+      "t-bg-1",
+      [{ role: "user", content: "初始问题" }],
+      {
+        model: "gpt-6-astra",
+        stream: true,
+        store: false,
+        background: true,
+        tools: [],
+      },
+      { parentTurnId: null },
+    );
+    await store.checkpointTurn("s-attach", "t-bg-1", {
+      responseId: "resp-bg-1",
+      status: "in_progress",
+      interactionIndex: 0,
+      reducedItems: [],
+      flush: true,
+    });
+
+    let resumeCount = 0;
+    const capturedContinuations: JsonObject[] = [];
+    const backend = createOpenAIBackend(
+      {
+        apiKey: "test-key",
+        baseURL: "https://api.openai.com/v1",
+        model: "gpt-6-astra",
+        webSearch: false,
+        codeInterpreter: false,
+      },
+      {
+        store,
+        transport: {
+          async create(req) {
+            capturedContinuations.push(req as unknown as JsonObject);
+            return (async function* () {
+              yield {
+                type: "response.created",
+                sequence_number: 0,
+                response: { id: "resp-bg-2", status: "in_progress", output: [] },
+              };
+              yield {
+                type: "response.completed",
+                sequence_number: 1,
+                response: {
+                  id: "resp-bg-2",
+                  status: "completed",
+                  output: [
+                    {
+                      id: "msg-bg-2",
+                      type: "message",
+                      role: "assistant",
+                      phase: "final_answer",
+                      status: "completed",
+                      content: [{ type: "output_text", text: "重连转向后完成。", annotations: [] }],
+                    },
+                  ],
+                },
+              };
+            })();
+          },
+          async resume() {
+            resumeCount += 1;
+            return (async function* () {
+              yield {
+                type: "response.completed",
+                sequence_number: 1,
+                response: {
+                  id: "resp-bg-1",
+                  status: "completed",
+                  output: [
+                    {
+                      id: "msg-bg-1",
+                      type: "message",
+                      role: "assistant",
+                      phase: "commentary",
+                      status: "completed",
+                      content: [{ type: "output_text", text: "第一阶段完成。", annotations: [] }],
+                    },
+                  ],
+                },
+              };
+            })();
+          },
+          async cancel(id) {
+            return { id, status: "cancelled", output: [] };
+          },
+        },
+      },
+    );
+
+    const service = new SessionService(store, () => backend, {});
+    const attached = await service.attach("s-attach");
+
+    // Immediately bound BEFORE iterating!
+    expect(service.inspectLiveTurn("s-attach")).toMatchObject({
+      turnId: "t-bg-1",
+      responseId: "resp-bg-1",
+    });
+    const receipt = await service.steerSession("s-attach", "重连后追加追问");
+    expect(receipt).toEqual({ accepted: true, queuedCount: 1 });
+
+    await consume(attached);
+    expect(resumeCount).toBe(1);
+    expect(capturedContinuations).toHaveLength(1);
+    expect(JSON.stringify(capturedContinuations[0])).toContain(
+      "重连后追加追问",
     );
   });
 });

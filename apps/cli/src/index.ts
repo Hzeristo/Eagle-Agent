@@ -116,9 +116,13 @@ function formatContextInspectionReport(report: SessionContextInspection): string
 
   for (const turn of report.turns) {
     const m = turn.metrics;
+    const steerClause =
+      m.steerCount > 0
+        ? `, steer=${m.steerChars.toLocaleString()} (${m.steerCount})`
+        : "";
     lines.push(
       `#${turn.index + 1} ${turn.turnId} [${turn.status}] zone=${turn.zone} (${turn.retentionReason})`,
-      `   chars: user=${m.userChars.toLocaleString()}, reasoning=${m.reasoningSummaryChars.toLocaleString()}, commentary=${m.commentaryChars.toLocaleString()}, tools=${m.toolPayloadChars.toLocaleString()} (${m.toolCallCount} calls), final=${m.finalAnswerChars.toLocaleString()} -> outbound=${turn.outboundChars.toLocaleString()} | opaqueSig=${m.opaqueSignatureChars.toLocaleString()}`,
+      `   chars: user=${m.userChars.toLocaleString()}${steerClause}, reasoning=${m.reasoningSummaryChars.toLocaleString()}, commentary=${m.commentaryChars.toLocaleString()}, tools=${m.toolPayloadChars.toLocaleString()} (${m.toolCallCount} calls), final=${m.finalAnswerChars.toLocaleString()} -> outbound=${turn.outboundChars.toLocaleString()} | opaqueSig=${m.opaqueSignatureChars.toLocaleString()}`,
     );
     if (turn.usage) {
       const calls = turn.usage.interactions.length;

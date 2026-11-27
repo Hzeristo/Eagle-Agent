@@ -1,4 +1,4 @@
-import type { JsonObject } from "@mas-chat/protocol";
+import type { JsonObject, LocalToolDefinition } from "@mas-chat/protocol";
 import { normalizeBakaTsukiPage } from "./baka-tsuki-source.js";
 import { assertPublicHttpUrl, WebToolError } from "./network.js";
 
@@ -7,11 +7,11 @@ export const MAX_BAKA_TSUKI_PAGES = 24;
 export const MAX_SEARCH_QUERIES = 10;
 export const MAX_CONTEXT_LINES = 20;
 export const DEFAULT_CONTEXT_LINES = 2;
+export const WEB_TOOL_TIMEOUT_MS = 30_000;
 
-export interface WebToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly parameters: JsonObject;
+export interface WebToolDefinition extends LocalToolDefinition {
+  readonly capability: "public_web";
+  readonly mutability: "read_only";
 }
 
 const schema = (properties: JsonObject, required: string[]): JsonObject => ({
@@ -58,6 +58,9 @@ const sharedReadProperties: JsonObject = {
 
 export const readWebToolDefinition: WebToolDefinition = {
   name: "read_web",
+  capability: "public_web",
+  mutability: "read_only",
+  timeoutMs: WEB_TOOL_TIMEOUT_MS,
   description:
     "Read or search public static HTML and plain-text webpages (for www.baka-tsuki.org pages, use baka_tsuki instead). Pass 1 URL in 'urls' without 'queries' to read continuous numbered lines ('1: ...\\n2: ...' in content; starting at line 1 includes the page's heading outline), or set view='links'/'headings' to inspect page structure. Pass 1 to 16 URLs with 'queries' to search literal phrases across pages and locate line numbers before reading a section sequentially. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(
@@ -76,6 +79,9 @@ export const readWebToolDefinition: WebToolDefinition = {
 
 export const bakaTsukiToolDefinition: WebToolDefinition = {
   name: "baka_tsuki",
+  capability: "public_web",
+  mutability: "read_only",
+  timeoutMs: WEB_TOOL_TIMEOUT_MS,
   description:
     "Read and search light novels and visual-novel scripts on Baka-Tsuki (www.baka-tsuki.org), such as Hyouka or White Album 2 (where route scripts live at subpages like 'White Album 2/Script/3907', full scene charts at 'White Album 2/ScriptChart', and side novels like 'White Album 2:雪が解け、そして雪が降るまで'). How to use: (1) Call action='index' on a work's main page or chart page to list its sections, linked pages, and subpage titles instead of guessing page names; use action='search' only to find work or page TITLES (it never searches dialogue or body text). (2) Call action='read' with 1 to 24 pages in 'pages' plus 'queries' to scan chapters/scripts and locate line numbers (note: bilingual JP/EN script tables keep only the original Japanese columns, so query scripts in Japanese). (3) For close reading, call action='read' on 1 page WITHOUT 'queries' (with optional start_line/end_line) to read continuous numbered lines ('1: ...\\n2: ...' in content)—on script pages, line numbers (1..line_count) match the script's own line numbers directly, and any pre-script translation notes appear in document.notes on line 1. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(

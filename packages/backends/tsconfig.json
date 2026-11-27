@@ -5,24 +5,13 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": [
-    "src/**/*.ts"
-  ],
+  "include": ["src/**/*.ts"],
   "references": [
-    {
-      "path": "../protocol"
-    },
-    {
-      "path": "../storage"
-    },
-    {
-      "path": "../runtime-openai"
-    },
-    {
-      "path": "../runtime-gemini"
-    },
-    {
-      "path": "../config"
-    }
+    { "path": "../protocol" },
+    { "path": "../storage" },
+    { "path": "../web-tools" },
+    { "path": "../runtime-openai" },
+    { "path": "../runtime-gemini" },
+    { "path": "../config" }
   ]
 }

@@ -1,5 +1,10 @@
 import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
+import type {
+  LocalToolHost,
+  ToolInvocationContext,
+} from "./tool-host.js";
+import type { TurnExecution } from "./turn-execution.js";
 import type { TokenUsage, TurnUsage } from "./usage.js";
 
 export type JsonPrimitive = boolean | number | string | null;
@@ -78,7 +83,11 @@ export interface SessionTitledRecord extends JournalRecordBase {
   usage?: TokenUsage;
 }
 
-export type TurnForkKind = "edit" | "retry" | "transport_fallback";
+export type TurnForkKind =
+  | "edit"
+  | "retry"
+  | "coalesce"
+  | "transport_fallback";
 
 export interface TurnForkMetadata extends JsonObject {
   kind: TurnForkKind;
@@ -303,33 +312,53 @@ export class RunInterruptedError extends Error {
   }
 }
 
+export type RunScopedToolContext = Partial<
+  Omit<ToolInvocationContext, "invocationId" | "sessionId" | "turnId">
+>;
+
 export interface BackendStartOptions {
   developerPrompt?: string | null;
   foldTriggerChars?: number | null;
   fork?: TurnForkMetadata;
+  maxToolRounds?: number;
   parentTurnId?: string | null;
   session: RunSession;
   sessionFollowingInstruction?: string | null;
   signal?: AbortSignal;
+  toolContext?: RunScopedToolContext;
+  /** Run-scoped local tool host (`null` explicitly disables local tools for this run). */
+  toolHost?: LocalToolHost | null;
+}
+
+export interface BackendAttachOptions {
+  maxToolRounds?: number;
+  signal?: AbortSignal;
+  toolContext?: RunScopedToolContext;
+  toolHost?: LocalToolHost | null;
 }
 
 export type BackendRunPolicy = Omit<
   BackendStartOptions,
-  "session" | "signal" | "parentTurnId" | "fork"
+  | "session"
+  | "signal"
+  | "parentTurnId"
+  | "fork"
+  | "toolHost"
+  | "toolContext"
+  | "maxToolRounds"
 >;
 
 /** Only native protocol implementations depend on vendor SDKs. */
 export interface RunBackend {
   attach?(
     session: RunSession,
-    signal?: AbortSignal,
-  ): AsyncIterable<NormalizedEvent>;
+    options?: AbortSignal | BackendAttachOptions,
+  ): TurnExecution;
+  /** Post-crash orphan recovery cancellation (live active runs use `TurnExecution.interrupt`). */
+  cancelOrphaned?(session: RunSession): Promise<NormalizedEvent>;
   cancel(session: RunSession): Promise<NormalizedEvent>;
   promptInput(prompt: string): NativeItem[];
-  start(
-    items: NativeItem[],
-    options: BackendStartOptions,
-  ): AsyncIterable<NormalizedEvent>;
+  start(items: NativeItem[], options: BackendStartOptions): TurnExecution;
 }
 
 export interface ResolvedTurn {
@@ -352,6 +381,10 @@ export interface ResolvedTurn {
 }
 
 export * from "./usage.js";
+export * from "./entities.js";
+export * from "./tool-host.js";
+export * from "./turn-state-machine.js";
+export * from "./turn-execution.js";
 export * from "./turns.js";
 export * from "./tool-specs.js";
 export * from "./anatomy.js";

@@ -1,10 +1,9 @@
-import type { RunBackend } from "@mas-chat/protocol";
 import {
-  createWebTools,
-  resolveWebToolDefinitions,
-  type LocalWebTools,
-  type WebToolsSettings,
-} from "@mas-chat/web-tools";
+  normalizeLocalToolHost,
+  type LegacyToolExecutorLike,
+  type LocalToolHost,
+  type RunBackend,
+} from "@mas-chat/protocol";
 import { GeminiBackend } from "./backend.js";
 import type { GeminiRequestSettings, buildGeminiRequest } from "./request.js";
 import type { GeminiRunStore } from "./store.js";
@@ -13,14 +12,9 @@ import {
   type GeminiTransport,
 } from "./transport.js";
 
-export interface GeminiBackendConfig
-  extends Omit<
-    GeminiRequestSettings,
-    "localToolDefinitions" | "localWebToolsEnabled"
-  > {
+export interface GeminiBackendConfig extends GeminiRequestSettings {
   apiKey: string;
   baseURL: string;
-  localWebTools?: WebToolsSettings;
   model: string;
 }
 
@@ -28,15 +22,15 @@ export interface GeminiBackendDependencies {
   ids?: () => string;
   onRequest?: (request: ReturnType<typeof buildGeminiRequest>) => void;
   store: GeminiRunStore;
+  toolHost?: LocalToolHost | LegacyToolExecutorLike;
   transport?: GeminiTransport;
-  webTools?: LocalWebTools;
 }
 
 export function createGeminiBackend(
   config: GeminiBackendConfig,
   dependencies: GeminiBackendDependencies,
 ): RunBackend {
-  const { apiKey, baseURL, localWebTools, ...requestSettings } = config;
+  const { apiKey, baseURL, ...requestSettings } = config;
   const nativeTransport =
     dependencies.transport ??
     createGoogleInteractionsTransport(
@@ -57,16 +51,14 @@ export function createGeminiBackend(
       }
     : nativeTransport;
 
-  const webTools = localWebTools
-    ? (dependencies.webTools ?? createWebTools(localWebTools))
-    : undefined;
+  const toolHost = normalizeLocalToolHost(
+    dependencies.toolHost,
+    requestSettings.localToolDefinitions,
+  );
   const settings: GeminiRequestSettings = {
     ...requestSettings,
-    ...(localWebTools && webTools
-      ? {
-          localToolDefinitions:
-            webTools.definitions ?? resolveWebToolDefinitions(localWebTools),
-        }
+    ...(toolHost && requestSettings.localToolDefinitions === undefined
+      ? { localToolDefinitions: toolHost.definitions }
       : {}),
   };
 
@@ -75,6 +67,6 @@ export function createGeminiBackend(
     transport,
     dependencies.ids,
     settings,
-    webTools,
+    toolHost,
   );
 }

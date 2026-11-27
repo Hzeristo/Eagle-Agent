@@ -94,6 +94,36 @@ export function extractToolActivityDescriptor(options: {
   if (typeof args?.query === "string" && args.query.trim()) {
     descriptor.query = args.query.trim();
   }
+  if (typeof args?.path === "string" && args.path.trim()) {
+    descriptor.path = args.path.trim();
+  }
+  if (typeof args?.ref === "string" && args.ref.trim()) {
+    descriptor.ref = args.ref.trim();
+  }
+  if (typeof args?.scope === "string" && args.scope.trim()) {
+    descriptor.scope = args.scope.trim();
+  }
+  if (typeof args?.category === "string" && args.category.trim()) {
+    descriptor.category = args.category.trim();
+  }
+  if (typeof args?.job_id === "string" && args.job_id.trim()) {
+    descriptor.jobId = args.job_id.trim();
+  } else if (typeof args?.jobId === "string" && args.jobId.trim()) {
+    descriptor.jobId = args.jobId.trim();
+  }
+  if (typeof args?.artifact_id === "string" && args.artifact_id.trim()) {
+    descriptor.artifactId = args.artifact_id.trim();
+  } else if (typeof args?.artifactId === "string" && args.artifactId.trim()) {
+    descriptor.artifactId = args.artifactId.trim();
+  }
+  if (typeof args?.skill_id === "string" && args.skill_id.trim()) {
+    descriptor.skillId = args.skill_id.trim();
+  } else if (typeof args?.skillId === "string" && args.skillId.trim()) {
+    descriptor.skillId = args.skillId.trim();
+  }
+
+  const refs = stringList(args?.refs);
+  if (refs.length > 0) descriptor.refs = refs.slice(0, 16);
 
   const pages = stringList(args?.pages);
   if (pages.length > 0) descriptor.pages = pages.slice(0, 24);
@@ -134,6 +164,25 @@ export function extractToolActivityDescriptor(options: {
 
   if (typeof result.ok === "boolean") descriptor.ok = result.ok;
   if (typeof result.has_more === "boolean") descriptor.hasMore = result.has_more;
+  if (typeof result.spilledChars === "number") {
+    descriptor.spilledChars = result.spilledChars;
+  } else if (typeof result.spilled_chars === "number") {
+    descriptor.spilledChars = result.spilled_chars;
+  }
+  if (typeof result.jobId === "string" && result.jobId.trim()) {
+    descriptor.jobId = result.jobId.trim();
+  } else if (typeof result.job_id === "string" && result.job_id.trim()) {
+    descriptor.jobId = result.job_id.trim();
+  }
+  if (typeof result.ref === "string" && result.ref.trim()) {
+    descriptor.ref = result.ref.trim();
+  }
+  if (typeof result.path === "string" && result.path.trim()) {
+    descriptor.path = result.path.trim();
+  }
+  if (typeof result.artifactId === "string" && result.artifactId.trim()) {
+    descriptor.artifactId = result.artifactId.trim();
+  }
   if (typeof result.start_line === "number") {
     descriptor.startLine = result.start_line;
   }
@@ -195,6 +244,9 @@ export function extractToolActivityDescriptor(options: {
       descriptor.hitDocCount = result.results.length;
       descriptor.matchCount = matchCount;
     }
+  } else if (Array.isArray(result.hits)) {
+    descriptor.resultCount = result.hits.length;
+    descriptor.matchCount = result.hits.length;
   }
 
   if (isJsonObject(result.error)) {
@@ -326,10 +378,72 @@ function summarizeReadSpanOutcome(
   return `${rangePart}, ${hasMore ? "has_more=true" : "complete"}`;
 }
 
+function formatStandardFieldFallback(
+  toolName: string,
+  args: JsonObject | undefined,
+  result: JsonObject | undefined,
+  failed: boolean,
+): string {
+  const action =
+    typeof args?.action === "string" && args.action.trim()
+      ? `.${args.action.trim()}`
+      : "";
+  const kv: string[] = [];
+  for (const key of [
+    "ref",
+    "path",
+    "job_id",
+    "jobId",
+    "artifact_id",
+    "artifactId",
+    "skill_id",
+    "skillId",
+    "query",
+    "slug",
+  ] as const) {
+    const val = args?.[key];
+    if (typeof val === "string" && val.trim()) {
+      kv.push(`${key}=${JSON.stringify(clampInline(val, 56))}`);
+    }
+  }
+  const queries = stringList(args?.queries);
+  if (queries.length > 0) {
+    kv.push(`queries=${JSON.stringify(queries.slice(0, 3))}`);
+  }
+  if (typeof args?.offset === "number") {
+    kv.push(`offset=${args.offset}`);
+  }
+
+  const head =
+    kv.length > 0
+      ? `${toolName}${action}(${kv.join(", ")})`
+      : args && Object.keys(args).length > 0
+        ? `${toolName}(${clampInline(JSON.stringify(args), 72)})`
+        : `${toolName}${action}()`;
+
+  if (failed) {
+    return `${head} -> ${describeErrorOutcome(result)}`;
+  }
+
+  const spilled =
+    typeof result?.spilledChars === "number"
+      ? result.spilledChars
+      : typeof result?.spilled_chars === "number"
+        ? result.spilled_chars
+        : 0;
+  if (spilled > 0) {
+    return `${head} -> ok (+${spilled} chars spilled)`;
+  }
+  if (Array.isArray(result?.hits)) {
+    return `${head} -> ${result.hits.length} hits`;
+  }
+  return `${head} -> ok`;
+}
+
 /**
  * Declarative registry of known local & provider-hosted tools (Open-Closed Principle):
- * adding a future tool (e.g. `memory`) requires registering one entry here rather than
- * editing switch chains across `anatomy.ts` and `folding.ts`.
+ * adding a new ToolPack requires either supplying a `ProtocolToolSpec` or relying on
+ * standard-field fallback without touching `runtime-openai`, `runtime-gemini`, `anatomy.ts`, or `folding.ts`.
  */
 export const PROTOCOL_TOOL_SPECS: Readonly<Record<string, ProtocolToolSpec>> = {
   baka_tsuki: {
@@ -406,6 +520,108 @@ export const PROTOCOL_TOOL_SPECS: Readonly<Record<string, ProtocolToolSpec>> = {
     },
   },
 
+  memory: {
+    name: "memory",
+    kind: "local",
+    formatMechanicalStub(part) {
+      const args = part.arguments;
+      const rawResult = parseJsonObject(part.result);
+      const failed = part.isError || rawResult?.ok === false;
+      const action = typeof args?.action === "string" ? args.action.trim() : "";
+      if (action === "read" && typeof args?.path === "string") {
+        return failed
+          ? `memory.read(path=${JSON.stringify(args.path)}) -> ${describeErrorOutcome(rawResult)}`
+          : `memory.read(path=${JSON.stringify(args.path)}) -> ${summarizeReadSpanOutcome(args, rawResult)}`;
+      }
+      if (action === "search") {
+        const queries = stringList(args?.queries);
+        const hits = Array.isArray(rawResult?.hits)
+          ? rawResult.hits.length
+          : Array.isArray(rawResult?.results)
+            ? rawResult.results.length
+            : 0;
+        return failed
+          ? `memory.search(queries=${JSON.stringify(queries.slice(0, 4))}) -> ${describeErrorOutcome(rawResult)}`
+          : `memory.search(queries=${JSON.stringify(queries.slice(0, 4))}) -> ${hits} hits`;
+      }
+      if (action === "note") {
+        const slug = typeof args?.slug === "string" ? args.slug : "";
+        return failed
+          ? `memory.note(slug=${JSON.stringify(slug)}) -> ${describeErrorOutcome(rawResult)}`
+          : `memory.note(slug=${JSON.stringify(slug)}) -> appended`;
+      }
+      if (action === "index") {
+        return failed
+          ? `memory.index() -> ${describeErrorOutcome(rawResult)}`
+          : "memory.index() -> ok";
+      }
+      return formatStandardFieldFallback("memory", args, rawResult, failed);
+    },
+  },
+
+  board: {
+    name: "board",
+    kind: "local",
+    formatMechanicalStub(part) {
+      const args = part.arguments;
+      const rawResult = parseJsonObject(part.result);
+      const failed = part.isError || rawResult?.ok === false;
+      const action =
+        typeof args?.action === "string" ? args.action.trim() : "patch";
+      const rev =
+        typeof rawResult?.revision === "number"
+          ? `rev=${rawResult.revision}`
+          : "ok";
+      return failed
+        ? `board.${action}() -> ${describeErrorOutcome(rawResult)}`
+        : `board.${action}() -> ${rev}`;
+    },
+  },
+
+  worker: {
+    name: "worker",
+    kind: "local",
+    formatMechanicalStub(part) {
+      const args = part.arguments;
+      const rawResult = parseJsonObject(part.result);
+      const failed = part.isError || rawResult?.ok === false;
+      const action =
+        typeof args?.action === "string" ? args.action.trim() : "status";
+      const jobId =
+        (typeof rawResult?.jobId === "string" && rawResult.jobId) ||
+        (typeof args?.jobId === "string" && args.jobId) ||
+        (typeof args?.job_id === "string" && args.job_id) ||
+        "";
+      const label = jobId ? `job=${JSON.stringify(jobId)}` : "";
+      return failed
+        ? `worker.${action}(${label}) -> ${describeErrorOutcome(rawResult)}`
+        : `worker.${action}(${label}) -> ok`;
+    },
+  },
+
+  recall: {
+    name: "recall",
+    kind: "local",
+    formatMechanicalStub(part) {
+      const args = part.arguments;
+      const rawResult = parseJsonObject(part.result);
+      const failed = part.isError || rawResult?.ok === false;
+      const ref = typeof args?.ref === "string" ? args.ref : "";
+      const offsetClause =
+        typeof args?.offset === "number" ? `, offset=${args.offset}` : "";
+      if (failed) {
+        return `recall(ref=${JSON.stringify(ref)}${offsetClause}) -> ${describeErrorOutcome(rawResult)}`;
+      }
+      const spilled =
+        typeof rawResult?.spilledChars === "number"
+          ? rawResult.spilledChars
+          : 0;
+      return spilled > 0
+        ? `recall(ref=${JSON.stringify(ref)}${offsetClause}) -> ok (+${spilled} chars spilled)`
+        : `recall(ref=${JSON.stringify(ref)}${offsetClause}) -> complete`;
+    },
+  },
+
   web_search: {
     name: "web_search",
     kind: "hosted",
@@ -460,8 +676,10 @@ export function formatToolMechanicalStub(
     ToolExchangeTurnPart,
     "arguments" | "descriptor" | "isError" | "origin" | "result" | "toolName"
   >,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): string {
-  const spec = PROTOCOL_TOOL_SPECS[part.toolName];
+  const spec =
+    customSpecs?.[part.toolName] ?? PROTOCOL_TOOL_SPECS[part.toolName];
   if (spec) {
     return spec.formatMechanicalStub(part);
   }
@@ -470,10 +688,10 @@ export function formatToolMechanicalStub(
   }
   const rawResult = parseJsonObject(part.result);
   const failed = part.isError || rawResult?.ok === false;
-  const argPreview = part.arguments
-    ? clampInline(JSON.stringify(part.arguments), 72)
-    : "{}";
-  return failed
-    ? `${part.toolName}(${argPreview}) -> ${describeErrorOutcome(rawResult)}`
-    : `${part.toolName}(${argPreview}) -> ok`;
+  return formatStandardFieldFallback(
+    part.toolName,
+    part.arguments,
+    rawResult,
+    failed,
+  );
 }

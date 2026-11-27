@@ -57,7 +57,8 @@ export function hiddenTransportAttempts(
 ): Set<string> {
   return new Set(
     turns.flatMap((turn) =>
-      turn.lineage.fork?.kind === "transport_fallback"
+      turn.lineage.fork?.kind === "transport_fallback" ||
+      turn.lineage.fork?.kind === "coalesce"
         ? [turn.lineage.fork.sourceTurnId]
         : [],
     ),

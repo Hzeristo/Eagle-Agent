@@ -1,0 +1,260 @@
+export const DEFAULT_INLINE_CHAR_BUDGET = 1_200;
+
+export type EntityNamespace =
+  | "turn"
+  | "epoch"
+  | "job"
+  | "group"
+  | "board"
+  | "archive"
+  | "mem"
+  | "doc"
+  | "vault"
+  | "artifact"
+  | "ext"
+  | "kg"
+  | "skill";
+
+export type EntityRef =
+  | `turn:${string}`
+  | `epoch:${string}`
+  | `job:${string}`
+  | `group:${string}`
+  | `board#${string}`
+  | `archive:${string}`
+  | `mem:${string}`
+  | `doc:${string}`
+  | `vault:${string}`
+  | `artifact:${string}`
+  | `ext:${string}`
+  | `kg:${string}`
+  | `skill:${string}`;
+
+export interface ParsedEntityRef {
+  readonly anchor?: string;
+  readonly namespace: EntityNamespace;
+  readonly raw: EntityRef;
+  readonly target: string;
+}
+
+export class EntityRefError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EntityRefError";
+  }
+}
+
+const VALID_NAMESPACES = new Set<EntityNamespace>([
+  "turn",
+  "epoch",
+  "job",
+  "group",
+  "board",
+  "archive",
+  "mem",
+  "doc",
+  "vault",
+  "artifact",
+  "ext",
+  "kg",
+  "skill",
+]);
+
+const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001f\u007f\s]/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+
+function assertNoHostPathLeak(segment: string, raw: string): void {
+  if (!segment) {
+    throw new EntityRefError(`EntityRef target must not be empty: ${raw}`);
+  }
+  if (
+    segment.startsWith("/") ||
+    segment.startsWith("\\") ||
+    segment.includes("\\") ||
+    WINDOWS_DRIVE_RE.test(segment) ||
+    /^file:/i.test(segment)
+  ) {
+    throw new EntityRefError(
+      `EntityRef must be portable and never persist absolute host paths: ${raw}`,
+    );
+  }
+  const parts = segment.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) {
+    throw new EntityRefError(
+      `EntityRef must not contain empty or traversal path segments: ${raw}`,
+    );
+  }
+}
+
+/**
+ * Validates and parses a portable `EntityRef` (`turn:`, `job:`, `board#`, `mem:`, `doc:`,
+ * `vault:`, `artifact:`, `ext:`, `kg:`, `skill:`), rejecting machine-specific host paths.
+ */
+export function parseEntityRef(raw: string): ParsedEntityRef {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512 || CONTROL_OR_WHITESPACE_RE.test(trimmed)) {
+    throw new EntityRefError(`Invalid EntityRef format: ${JSON.stringify(raw)}`);
+  }
+
+  if (trimmed.startsWith("board#")) {
+    const slug = trimmed.slice("board#".length);
+    if (!slug || slug.includes("#")) {
+      throw new EntityRefError(`board# EntityRef requires a non-empty section slug: ${raw}`);
+    }
+    assertNoHostPathLeak(slug, raw);
+    return {
+      raw: trimmed as EntityRef,
+      namespace: "board",
+      target: "BOARD.md",
+      anchor: slug,
+    };
+  }
+
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx <= 0) {
+    throw new EntityRefError(`EntityRef must start with a recognized namespace: ${raw}`);
+  }
+  const nsCandidate = trimmed.slice(0, colonIdx) as EntityNamespace;
+  if (!VALID_NAMESPACES.has(nsCandidate) || nsCandidate === "board") {
+    throw new EntityRefError(`Unsupported EntityRef namespace '${nsCandidate}': ${raw}`);
+  }
+
+  const rest = trimmed.slice(colonIdx + 1);
+  const hashIdx = rest.indexOf("#");
+  const target = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+  const anchor = hashIdx >= 0 ? rest.slice(hashIdx + 1) : undefined;
+
+  if (anchor !== undefined && (!anchor || anchor.includes("#"))) {
+    throw new EntityRefError(`Invalid EntityRef anchor in: ${raw}`);
+  }
+
+  assertNoHostPathLeak(target, raw);
+
+  if (
+    (nsCandidate === "turn" ||
+      nsCandidate === "vault" ||
+      nsCandidate === "artifact") &&
+    !target.includes("/")
+  ) {
+    throw new EntityRefError(
+      `${nsCandidate}: EntityRef requires '<scope>/<id>' relative addressing: ${raw}`,
+    );
+  }
+  if (nsCandidate === "ext" && !target.includes(":")) {
+    throw new EntityRefError(
+      `ext: EntityRef requires 'ext:<provider>:<id>' addressing: ${raw}`,
+    );
+  }
+
+  return {
+    raw: trimmed as EntityRef,
+    namespace: nsCandidate,
+    target,
+    ...(anchor === undefined ? {} : { anchor }),
+  };
+}
+
+export function assertEntityRef(raw: string): EntityRef {
+  return parseEntityRef(raw).raw;
+}
+
+export function isValidEntityRef(raw: unknown): raw is EntityRef {
+  if (typeof raw !== "string") return false;
+  try {
+    parseEntityRef(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface InlineAndSpillInput {
+  readonly content: string;
+  readonly inlineBudgetChars?: number;
+  readonly offset?: number;
+  readonly ref: EntityRef;
+  readonly relatedRefs?: readonly EntityRef[];
+  readonly summary?: string;
+}
+
+export interface InlineAndSpillEnvelope {
+  readonly formattedBlock: string;
+  readonly hasMore: boolean;
+  readonly inlineText: string;
+  readonly nextOffset?: number;
+  readonly offset: number;
+  readonly ref: EntityRef;
+  readonly relatedRefs: readonly EntityRef[];
+  readonly spilledChars: number;
+  readonly summary?: string;
+  readonly totalChars: number;
+}
+
+function cleanSliceBoundary(text: string, start: number, maxEnd: number): number {
+  if (maxEnd >= text.length) return text.length;
+  let end = maxEnd;
+  // Avoid splitting UTF-16 surrogate pairs.
+  const lead = text.charCodeAt(end - 1);
+  if (lead >= 0xd800 && lead <= 0xdbff) {
+    end -= 1;
+  }
+  const minLineBreak = start + Math.floor((end - start) * 0.65);
+  const newlineIdx = text.lastIndexOf("\n", end);
+  if (newlineIdx >= minLineBreak) {
+    return newlineIdx + 1;
+  }
+  return Math.max(start + 1, end);
+}
+
+/**
+ * Formats any cross-object deliverable, recall node, or event payload following
+ * the `Inline & Spill` locality law (`superagent.md` §3.3): inline summary + bounded
+ * slice + 1-hop `relatedRefs`, spilling excess content behind a deterministic `recall` cursor.
+ */
+export function formatInlineAndSpill(
+  input: InlineAndSpillInput,
+): InlineAndSpillEnvelope {
+  const ref = assertEntityRef(input.ref);
+  const relatedRefs = [...new Set((input.relatedRefs ?? []).map(assertEntityRef))];
+  const budget = Math.max(64, Math.trunc(input.inlineBudgetChars ?? DEFAULT_INLINE_CHAR_BUDGET));
+  const totalChars = input.content.length;
+  const offset = Math.min(totalChars, Math.max(0, Math.trunc(input.offset ?? 0)));
+
+  const end =
+    offset + budget >= totalChars
+      ? totalChars
+      : cleanSliceBoundary(input.content, offset, offset + budget);
+  const inlineText = input.content.slice(offset, end);
+  const spilledChars = Math.max(0, totalChars - end);
+  const hasMore = spilledChars > 0;
+  const summary = input.summary?.trim() || undefined;
+
+  const lines: string[] = [`[ref: ${ref}]`];
+  if (summary && offset === 0) {
+    lines.push(`Summary: ${summary}`);
+  }
+  if (relatedRefs.length > 0) {
+    lines.push(`Related: ${relatedRefs.join(", ")}`);
+  }
+  if (inlineText) {
+    lines.push(inlineText.trimEnd());
+  }
+  if (hasMore) {
+    lines.push(
+      `[... +${spilledChars} chars spilled -> recall(${JSON.stringify(ref)}, offset=${end})]`,
+    );
+  }
+
+  return {
+    ref,
+    relatedRefs,
+    ...(summary === undefined ? {} : { summary }),
+    offset,
+    totalChars,
+    inlineText,
+    spilledChars,
+    hasMore,
+    ...(hasMore ? { nextOffset: end } : {}),
+    formattedBlock: lines.join("\n"),
+  };
+}

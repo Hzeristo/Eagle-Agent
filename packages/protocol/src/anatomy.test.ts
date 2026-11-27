@@ -269,16 +269,40 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       'baka_tsuki.read(pages=2, queries=["曜子"]) -> hits in White_Album_2:Script/3002 lines 118,124',
     );
 
-    const genericStub = formatToolMechanicalStub({
+    const memStub = formatToolMechanicalStub({
       origin: "local",
       toolName: "memory",
       isError: false,
-      arguments: { action: "read", topic: "preferences" },
-      descriptor: { action: "read" },
-      result: { ok: true },
+      arguments: { action: "read", path: "topics/reading-craft.md" },
+      descriptor: { action: "read", path: "topics/reading-craft.md" },
+      result: { ok: true, start_line: 1, end_line: 42, line_count: 42 },
     });
-    expect(genericStub).toBe(
-      'memory({"action":"read","topic":"preferences"}) -> ok',
+    expect(memStub).toBe(
+      'memory.read(path="topics/reading-craft.md") -> lines 1-42 of 42, complete',
+    );
+
+    const recallStub = formatToolMechanicalStub({
+      origin: "local",
+      toolName: "recall",
+      isError: false,
+      arguments: { ref: "job:j_7f2", offset: 0 },
+      descriptor: { ref: "job:j_7f2", spilledChars: 1400 },
+      result: { ok: true, spilledChars: 1400 },
+    });
+    expect(recallStub).toBe(
+      'recall(ref="job:j_7f2", offset=0) -> ok (+1400 chars spilled)',
+    );
+
+    const futurePackStub = formatToolMechanicalStub({
+      origin: "local",
+      toolName: "vault",
+      isError: false,
+      arguments: { action: "open", ref: "vault:lit/stale.pdf" },
+      descriptor: { action: "open", ref: "vault:lit/stale.pdf" },
+      result: { ok: true, spilledChars: 800 },
+    });
+    expect(futurePackStub).toBe(
+      'vault.open(ref="vault:lit/stale.pdf") -> ok (+800 chars spilled)',
     );
 
     const malformedBakaStub = formatToolMechanicalStub({

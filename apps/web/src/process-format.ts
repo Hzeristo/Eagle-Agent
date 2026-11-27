@@ -250,6 +250,12 @@ function summarizeFailure(d: ToolActivityDescriptor | undefined): {
   const code = d?.errorCode;
   const rawMsg = d?.errorMessage;
 
+  if (code === "preempted") {
+    return {
+      detail: "已转向新指令",
+      errorText: "该次未完成的工具调用已被轮内转向指令截断闭合，前序已核实上下文完整保留。",
+    };
+  }
   if (code === "tool_budget_exceeded") {
     return {
       detail: "已达单轮翻阅上限",
@@ -705,12 +711,94 @@ function renderCodeSandbox(
   };
 }
 
+function describeMemoryTool(
+  d: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const action = d?.action ?? "read";
+  if (action === "search") {
+    const q = d?.queries ? formatQueriesPreview(d.queries) : "相关线索";
+    return {
+      icon: "search",
+      title:
+        phase === "active"
+          ? `正在检索记忆与历史脉络「${q}」…`
+          : phase === "failed"
+            ? `检索记忆「${q}」受阻`
+            : `检索了记忆与历史脉络「${q}」`,
+      ...(phase === "failed" ? summarizeFailure(d) : {}),
+    };
+  }
+  if (action === "note") {
+    return {
+      icon: "book",
+      title:
+        phase === "active"
+          ? "正在记录收件箱便签…"
+          : phase === "failed"
+            ? "记录收件箱便签受阻"
+            : "已记录收件箱便签",
+      ...(phase === "failed" ? summarizeFailure(d) : {}),
+    };
+  }
+  const target = d?.path ? clampText(d.path, 32) : "记忆目录";
+  return {
+    icon: action === "index" ? "index" : "book",
+    title:
+      phase === "active"
+        ? `正在查阅记忆〈${target}〉…`
+        : phase === "failed"
+          ? `查阅记忆〈${target}〉受阻`
+          : `查阅了记忆〈${target}〉`,
+    ...(phase === "failed" ? summarizeFailure(d) : {}),
+  };
+}
+
+function describeRecallTool(
+  d: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const ref = d?.ref ? clampText(d.ref, 36) : "上下文引用";
+  return {
+    icon: "book",
+    title:
+      phase === "active"
+        ? `正在链式召回〈${ref}〉…`
+        : phase === "failed"
+          ? `召回〈${ref}〉受阻`
+          : `召回了〈${ref}〉`,
+    ...(phase === "failed" ? summarizeFailure(d) : {}),
+  };
+}
+
+function describeBoardOrWorkerTool(
+  label: string,
+  d: ToolActivityDescriptor | undefined,
+  phase: ToolDisplayPhase,
+): ToolDisplayDescription {
+  const action = d?.action ? ` (${d.action})` : "";
+  return {
+    icon: "tool",
+    title:
+      phase === "active"
+        ? `正在更新${label}${action}…`
+        : phase === "failed"
+          ? `更新${label}${action}受阻`
+          : `已同步${label}${action}`,
+    ...(phase === "failed" ? summarizeFailure(d) : {}),
+  };
+}
+
 /**
  * Declarative presentation registry keyed by canonical tool name (mirrors `PROTOCOL_TOOL_SPECS`).
  */
 const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
   baka_tsuki: describeBakaTsuki,
   read_web: describeReadWeb,
+  memory: describeMemoryTool,
+  recall: describeRecallTool,
+  board: (d, phase) => describeBoardOrWorkerTool("工作白板", d, phase),
+  worker: (d, phase) => describeBoardOrWorkerTool("后台任务", d, phase),
   fetch_page: (d, phase) => describeLegacySnapshotTools("fetch_page", d, phase),
   read_document: (d, phase) =>
     describeLegacySnapshotTools("read_document", d, phase),
@@ -837,6 +925,14 @@ export function projectTurnForWeb(
         title: desc.title,
         ...(desc.detail ? { detail: desc.detail } : {}),
         ...(desc.errorText ? { errorText: desc.errorText } : {}),
+      });
+    } else if (part.kind === "steer") {
+      processSteps.push({
+        kind: "reasoning",
+        id: part.id,
+        title: `转向指令：${clampText(part.text, 64)}`,
+        text: part.text.length > 64 ? part.text : "",
+        expandable: part.text.length > 64,
       });
     } else if (part.kind === "commentary") {
       assistantMessages.push({

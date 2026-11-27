@@ -304,7 +304,7 @@ Layer 5 (端应用入口):
 
 ## 6. 五阶段垂直切片实施路线图（Runtime Infra 先行）
 
-每个切片均须独立通过 `pnpm build && pnpm typecheck && pnpm test` 验收：
+每个切片均须独立通过 `pnpm build && pnpm typecheck && pnpm test` 验收（各切片实时进度、封板前技术债门禁与跨切片过渡接缝台账见 `docs/implementation-plan.md`）：
 
 1. **Slice 1 — Runtime Infra 换代（`TurnStateMachine`、`TurnExecution`、模块化 `ToolPack`/`LocalToolHost`、轮内 `SteerTurnPart` 折叠保真）与提示词正式迁移**
    - 在 `@mas-chat/protocol` 落地显式 8 状态 `TurnStateMachine`、`TurnExecution`、支持 `ToolCapabilityScope` 与 `mutability` 并行分级的模块化 `LocalToolHost`、全命名空间 `EntityRef`（含 `vault:` / `artifact:` / `ext:` / `kg:` / `skill:` 预留）、`Inline & Spill` 纯函数及带通用兜底的 `PROTOCOL_TOOL_SPECS`，并在 `anatomy.ts` / `folding.ts` 支持轮内 `<steer_update>` 节点冷折叠无损保留；

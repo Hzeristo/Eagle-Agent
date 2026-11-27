@@ -132,7 +132,18 @@ describe("stateless Responses request", () => {
       [],
       [{ role: "user", content: "Read 3907" }] as ResponseInputItem[],
       {
-        localWebToolsEnabled: true,
+        localToolDefinitions: [
+          {
+            name: "read_web",
+            description: "Read web",
+            parameters: { type: "object" },
+          },
+          {
+            name: "baka_tsuki",
+            description: "Read Baka-Tsuki",
+            parameters: { type: "object" },
+          },
+        ],
         webSearch: false,
         maxOutputTokens: 131_072,
       },

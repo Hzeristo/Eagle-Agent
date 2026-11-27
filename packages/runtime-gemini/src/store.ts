@@ -27,6 +27,7 @@ export interface GeminiTurnOutputCommit {
   response?: JsonObject;
   responseId?: string;
   status: TerminalStatus;
+  usage?: TokenUsage;
 }
 
 /** Minimal persistence port owned by the Gemini runtime (ISP/DIP). */

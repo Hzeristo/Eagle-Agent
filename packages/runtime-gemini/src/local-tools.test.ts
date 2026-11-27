@@ -9,6 +9,8 @@ import {
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
+  type LegacyToolExecutorLike,
+  type MinimalToolDefinition,
   type NativeItem,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
@@ -16,7 +18,6 @@ import { SessionStore } from "@mas-chat/storage";
 import { GeminiBackend } from "./backend.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
-import type { LocalWebTools } from "@mas-chat/web-tools";
 import { buildGeminiRequest } from "./request.js";
 import { createGeminiBackend } from "./factory.js";
 
@@ -116,6 +117,23 @@ function finalEvents(id: string): JsonObject[] {
     },
   ];
 }
+const TEST_GEMINI_TOOL_DEFS: readonly MinimalToolDefinition[] = [
+  {
+    name: "read_web",
+    capability: "public_web",
+    mutability: "read_only",
+    description: "Read web",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "baka_tsuki",
+    capability: "public_web",
+    mutability: "read_only",
+    description: "Read Baka-Tsuki",
+    parameters: { type: "object", properties: {} },
+  },
+];
+
 async function setup(
   sequence: JsonObject[][] = [callEvents("task-0"), finalEvents("task-1")],
   maxToolRounds = 10,
@@ -142,12 +160,15 @@ async function setup(
       document: { document_id: "d".repeat(64), numbered_row_count: 797 },
     }),
   );
-  const tools: LocalWebTools = { execute };
+  const tools: LegacyToolExecutorLike = {
+    definitions: TEST_GEMINI_TOOL_DEFS,
+    execute,
+  };
   const backend = new GeminiBackend(
     store,
     transport,
     () => "turn",
-    { localWebToolsEnabled: true, maxToolRounds, model: binding.model },
+    { localToolDefinitions: TEST_GEMINI_TOOL_DEFS, maxToolRounds, model: binding.model },
     tools,
   );
   return { store, backend, transport, create, execute, tools };
@@ -182,9 +203,8 @@ describe("Gemini local tool continuations", () => {
           apiKey: "fixture-key",
           baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
           model: binding.model,
-          localWebTools: { directory: path.join(store.rootDirectory, "documents") },
         },
-        { store, webTools: tools },
+        { store, toolHost: tools },
       );
       await collect(
         backend.start(backend.promptInput("Read"), {
@@ -408,7 +428,7 @@ describe("Gemini local tool continuations", () => {
       reopened,
       transport,
       undefined,
-      { localWebToolsEnabled: true, model: binding.model },
+      { localToolDefinitions: TEST_GEMINI_TOOL_DEFS, model: binding.model },
       tools,
     );
     await collect(restored.attach(await reopened.inspectSession("session")));
@@ -447,14 +467,18 @@ describe("Gemini local tool continuations", () => {
       reopened,
       transport,
       undefined,
-      { localWebToolsEnabled: true, model: binding.model },
+      { localToolDefinitions: TEST_GEMINI_TOOL_DEFS, model: binding.model },
       tools,
     );
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     const events = await collect(
       restored.attach(await reopened.inspectSession("session")),
     );
-    expect(transport.resume).toHaveBeenCalledWith("task-1", "text", undefined);
+    expect(transport.resume).toHaveBeenCalledWith(
+      "task-1",
+      "text",
+      expect.any(AbortSignal),
+    );
     expect(events.some((event) => event.kind === "assistant_text")).toBe(false);
     expect(execute).toHaveBeenCalledTimes(1);
     expect(create).toHaveBeenCalledTimes(2);
@@ -592,5 +616,297 @@ describe("Gemini local tool continuations", () => {
       },
     ]);
     expect(accept).not.toHaveBeenCalled();
+  });
+
+  it("supports Gear 2 step-boundary steer, Gear 3 surgical preempt_step preserving 0..k-1 signatures, and parallel read_only tool execution", async () => {
+    const { store, transport } = await setup();
+    let fastDone!: () => void;
+    const fastReady = new Promise<void>((r) => {
+      fastDone = r;
+    });
+    let activeCount = 0;
+    let peakCount = 0;
+
+    const parallelTools: LegacyToolExecutorLike = {
+      definitions: TEST_GEMINI_TOOL_DEFS,
+      async execute(_name, args, _id, signal) {
+        activeCount += 1;
+        peakCount = Math.max(peakCount, activeCount);
+        try {
+          if (args.target === "fast") {
+            await new Promise((r) => setTimeout(r, 10));
+            fastDone();
+            return { ok: true, content: "fast-gemini-result" };
+          }
+          return await new Promise<JsonObject>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("preempted")),
+              { once: true },
+            );
+          });
+        } finally {
+          activeCount -= 1;
+        }
+      },
+    };
+
+    const twoCallsStep: JsonObject[] = [
+      {
+        event_type: "interaction.created",
+        event_id: "c0",
+        interaction: { id: "g-task-0", status: "in_progress" },
+      },
+      {
+        event_type: "step.start",
+        event_id: "s0",
+        index: 0,
+        step: {
+          type: "thought",
+          signature: "sig-thought-0",
+          summary: [{ type: "text", text: "Planning parallel reads" }],
+        },
+      },
+      { event_type: "step.stop", event_id: "st0", index: 0 },
+      {
+        event_type: "step.start",
+        event_id: "s1",
+        index: 1,
+        step: {
+          type: "function_call",
+          id: "gcall-fast",
+          name: "read_web",
+          arguments: { target: "fast" },
+          signature: "sig-call-fast",
+        },
+      },
+      { event_type: "step.stop", event_id: "st1", index: 1 },
+      {
+        event_type: "step.start",
+        event_id: "s2",
+        index: 2,
+        step: {
+          type: "function_call",
+          id: "gcall-slow",
+          name: "read_web",
+          arguments: { target: "slow" },
+          signature: "sig-call-slow",
+        },
+      },
+      { event_type: "step.stop", event_id: "st2", index: 2 },
+      {
+        event_type: "interaction.completed",
+        event_id: "b0",
+        interaction: { id: "g-task-0", status: "requires_action" },
+      },
+    ];
+
+    const capturedRequests: ReturnType<typeof buildGeminiRequest>[] = [];
+    let turnCallIdx = 0;
+    const customTransport: GeminiTransport = {
+      ...transport,
+      async create(req) {
+        capturedRequests.push(structuredClone(req));
+        return stream(
+          turnCallIdx++ === 0 ? twoCallsStep : finalEvents("g-task-1"),
+        );
+      },
+    };
+
+    const gmBackend = new GeminiBackend(
+      store,
+      customTransport,
+      () => "gm-preempt-turn",
+      { localToolDefinitions: TEST_GEMINI_TOOL_DEFS, model: binding.model },
+      parallelTools,
+    );
+
+    const exec = gmBackend.start(gmBackend.promptInput("并行核对两篇"), {
+      session: await store.inspectSession("session"),
+    });
+    const running = collect(exec);
+    await fastReady;
+    expect(peakCount).toBe(2);
+
+    const outcome = await exec.interrupt({
+      kind: "preempt_step",
+      steerItems: gmBackend.promptInput("跳过慢篇，直接根据快篇收束"),
+    });
+    expect(outcome).toEqual({ kind: "preempted_step", interactionIndex: 0 });
+
+    const outEvents = await running;
+    expect(outEvents.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    expect(capturedRequests).toHaveLength(2);
+    const secondInput = capturedRequests[1]!.input as unknown as NativeItem[];
+    expect(secondInput).toContainEqual(
+      expect.objectContaining({
+        type: "thought",
+        signature: "sig-thought-0",
+      }),
+    );
+    expect(secondInput).toContainEqual(
+      expect.objectContaining({
+        type: "function_result",
+        call_id: "gcall-fast",
+        is_error: false,
+      }),
+    );
+    expect(secondInput).toContainEqual(
+      expect.objectContaining({
+        type: "function_result",
+        call_id: "gcall-slow",
+        is_error: true,
+        result: expect.objectContaining({
+          ok: false,
+          error: expect.objectContaining({ code: "preempted" }),
+        }),
+      }),
+    );
+    expect(secondInput.at(-1)).toEqual({
+      type: "user_input",
+      content: [
+        {
+          type: "text",
+          text: "<steer_update>\n跳过慢篇，直接根据快篇收束\n</steer_update>",
+        },
+      ],
+    });
+  });
+
+  it("atomically pre-allocates replacement turnId on Gear 1 coalesce and settles pending interrupt waiters when Gemini stream fails", async () => {
+    const { store, transport } = await setup();
+
+    // Part A: Gear 1 coalesce immediately reports replacement turnId on outcome and exec.turnId
+    let createAttempt = 0;
+    const coalesceTransport: GeminiTransport = {
+      ...transport,
+      async create(_req, signal) {
+        createAttempt += 1;
+        if (createAttempt === 1) {
+          return (async function* () {
+            yield {
+              event_type: "interaction.created",
+              event_id: "c-coal-0",
+              interaction: { id: "g-coal-0", status: "in_progress" },
+            };
+            await new Promise<void>((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => reject(new Error("coalesce-aborted")),
+                { once: true },
+              );
+            });
+          })();
+        }
+        return stream(finalEvents("g-coal-1"));
+      },
+    };
+
+    let gmSeq = 0;
+    const coalBackend = new GeminiBackend(
+      store,
+      coalesceTransport,
+      () => `gm-coal-${++gmSeq}`,
+      { model: binding.model },
+    );
+    const coalExec = coalBackend.start(coalBackend.promptInput("半句"), {
+      session: await store.inspectSession("session"),
+    });
+    await coalExec.next();
+    expect(coalExec.turnId).toBe("gm-coal-1");
+
+    const coalResult = await coalExec.interrupt({
+      kind: "coalesce",
+      mergedInput: coalBackend.promptInput("完整提问"),
+    });
+    expect(coalResult).toEqual({
+      kind: "coalesced",
+      mergedInput: coalBackend.promptInput("完整提问"),
+      turnId: "gm-coal-2",
+    });
+    expect(coalExec.turnId).toBe("gm-coal-2");
+    await collect(coalExec);
+
+    // Part B: Non-retryable Gemini error settles concurrent preempt_step waiter instead of hanging
+    let notifyParked!: () => void;
+    const parkedInStream = new Promise<void>((resolve) => {
+      notifyParked = resolve;
+    });
+    let failStream!: (err: Error) => void;
+
+    const failingTransport: GeminiTransport = {
+      ...transport,
+      async create() {
+        return (async function* () {
+          yield {
+            event_type: "interaction.created",
+            event_id: "c-err-0",
+            interaction: { id: "g-err-0", status: "in_progress" },
+          };
+          yield {
+            event_type: "step.start",
+            event_id: "s-err-0",
+            index: 0,
+            step: { type: "model_output" },
+          };
+          yield {
+            event_type: "step.delta",
+            event_id: "d-err-0",
+            index: 0,
+            delta: { type: "text", text: "Partial" },
+          };
+          notifyParked();
+          await new Promise<void>((_resolve, reject) => {
+            failStream = reject;
+          });
+        })();
+      },
+    };
+
+    let releaseMetadataCheck!: () => void;
+    const enteredFailureCheck = new Promise<void>((resolve) => {
+      const origGetMetadata = store.getMetadata.bind(store);
+      let intercepted = false;
+      vi.spyOn(store, "getMetadata").mockImplementation(async (sid) => {
+        if (!intercepted && sid === "session") {
+          intercepted = true;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseMetadataCheck = r;
+          });
+        }
+        return origGetMetadata(sid);
+      });
+    });
+
+    const errBackend = new GeminiBackend(
+      store,
+      failingTransport,
+      () => "gm-err-turn",
+      { model: binding.model },
+    );
+    const errExec = errBackend.start(errBackend.promptInput("触发断连"), {
+      session: await store.inspectSession("session"),
+    });
+    const tailDrain = collect(errExec);
+    tailDrain.catch(() => {});
+
+    await parkedInStream;
+    failStream(Object.assign(new Error("fatal 401 auth"), { status: 401 }));
+
+    // Wait until #handleFailure is mid-flight, then fire concurrent preempt_step!
+    await enteredFailureCheck;
+    const pendingInterrupt = errExec.interrupt({ kind: "preempt_step" });
+    releaseMetadataCheck();
+
+    await expect(tailDrain).rejects.toBeInstanceOf(RunInterruptedError);
+    await expect(pendingInterrupt).resolves.toEqual({
+      kind: "rejected",
+      phase: "TERMINAL",
+      reason: "already_terminal",
+    });
   });
 });

@@ -1,6 +1,7 @@
 import {
   analyzeTurn,
   analyzeTurnScaffoldingOnly,
+  type SteerTurnPart,
   type ToolExchangeTurnPart,
   type TurnPart,
 } from "./anatomy.js";
@@ -9,7 +10,10 @@ import type {
   NativeItem,
   ResolvedTurn,
 } from "./index.js";
-import { formatToolMechanicalStub } from "./tool-specs.js";
+import {
+  formatToolMechanicalStub,
+  type ProtocolToolSpec,
+} from "./tool-specs.js";
 import { extractPlainTurnText, TurnHistoryError, turnPathFromTurns } from "./turns.js";
 
 /**
@@ -59,6 +63,7 @@ export interface TurnDigestPromptSlice {
   finalAnswerText: string;
   mechanicalCalls: string[];
   scaffoldingExcerpts: string;
+  steerUpdates?: string[];
   userText: string;
 }
 
@@ -99,10 +104,11 @@ export function measureTurnScaffolding(
 
 export function buildMechanicalToolStubsFromParts(
   parts: readonly TurnPart[],
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): string[] {
   return parts
     .filter((part): part is ToolExchangeTurnPart => part.kind === "tool_exchange")
-    .map(formatToolMechanicalStub);
+    .map((part) => formatToolMechanicalStub(part, customSpecs));
 }
 
 /**
@@ -183,7 +189,17 @@ export function foldColdTurn(
 
   if (provider === "openai") {
     const trace = formatFoldedToolTrace(stubs, turn.digest);
-    const messages = turn.outputItems.filter((item) => item.type === "message");
+    const lastSteerIdx = turn.outputItems.findLastIndex(
+      (item) => item.role === "user",
+    );
+    const steerItems = turn.outputItems.filter((item) => item.role === "user");
+    const postSteerMessages = turn.outputItems.filter(
+      (item, index) => item.type === "message" && index > lastSteerIdx,
+    );
+    const messages =
+      postSteerMessages.length > 0
+        ? postSteerMessages
+        : turn.outputItems.filter((item) => item.type === "message");
     const explicitFinals = messages.filter(
       (item) => item.phase === "final_answer",
     );
@@ -208,18 +224,27 @@ export function foldColdTurn(
         ]
       : [];
 
-    return [...turn.inputItems, ...commentaryItems, ...finalMessages];
+    return [
+      ...turn.inputItems,
+      ...steerItems,
+      ...commentaryItems,
+      ...finalMessages,
+    ];
   }
 
   // Gemini Interactions:
   // 1. Strip all ThoughtStep, FunctionCallStep, FunctionResultStep, and hosted tool steps.
-  // 2. Keep final ModelOutputStep 100% pure (no <folded_tool_trace> inside model_output).
-  // 3. Attach <folded_tool_trace> as an archival block on this turn's user_input when tools ran.
+  // 2. Preserve all mid-turn `<steer_update>` `user_input` steps verbatim so course corrections never drop.
+  // 3. Keep final ModelOutputStep 100% pure (no <folded_tool_trace> inside model_output).
+  // 4. Attach <folded_tool_trace> as an archival block on the last user_input before finalModelOutputs.
   const trace = formatFoldedToolTrace(stubs, turn.digest, {
     geminiUserArchival: true,
   });
 
-  let coldInputs = turn.inputItems;
+  const steerSteps = turn.outputItems.filter(
+    (step) => step.type === "user_input",
+  );
+  let coldInputs = [...turn.inputItems, ...steerSteps];
   if (trace !== undefined && coldInputs.length > 0) {
     const lastUserIdx = coldInputs.findLastIndex(
       (step) => step.type === "user_input",
@@ -246,15 +271,17 @@ export function foldColdTurn(
     }
   }
 
-  const lastToolIdx = turn.outputItems.findLastIndex(isGeminiToolStep);
-  const afterTools = turn.outputItems
-    .slice(lastToolIdx + 1)
+  const lastBoundaryIdx = turn.outputItems.findLastIndex(
+    (step) => step.type === "user_input" || isGeminiToolStep(step),
+  );
+  const afterBoundary = turn.outputItems
+    .slice(lastBoundaryIdx + 1)
     .filter((step) => step.type === "model_output");
   const allModelOutputs = turn.outputItems.filter(
     (step) => step.type === "model_output",
   );
   const finalModelOutputs =
-    afterTools.length > 0 ? afterTools : allModelOutputs.slice(-1);
+    afterBoundary.length > 0 ? afterBoundary : allModelOutputs.slice(-1);
 
   return [...coldInputs, ...finalModelOutputs];
 }
@@ -496,9 +523,14 @@ export function buildTurnDigestPromptSlice(
   const { assistantText } = extractPlainTurnText(turn, provider);
   const mechanicalCalls = buildMechanicalToolStubsFromParts(anatomy.parts);
   const scaffoldingExcerpts = collectScaffoldingExcerpts(anatomy.parts);
+  const steerUpdates = anatomy.parts
+    .filter((part): part is SteerTurnPart => part.kind === "steer")
+    .map((part) => part.text.slice(0, 600))
+    .filter((text) => text.length > 0);
 
   return {
     userText: anatomy.userInput.text.slice(0, 1_000),
+    ...(steerUpdates.length > 0 ? { steerUpdates } : {}),
     mechanicalCalls,
     scaffoldingExcerpts,
     finalAnswerText: assistantText.slice(0, 4_000),
@@ -513,8 +545,14 @@ export function formatTurnDigestPrompt(slice: TurnDigestPromptSlice): string {
           .join("\n")
       : "(none)";
 
+  const steerBlock =
+    slice.steerUpdates && slice.steerUpdates.length > 0
+      ? `## 轮内转向指令\n${slice.steerUpdates.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}`
+      : undefined;
+
   return [
     `## 用户提问\n${slice.userText || "(空)"}`,
+    ...(steerBlock ? [steerBlock] : []),
     `## 工具调用清单\n${callsBlock}`,
     `## 中间核查与返回摘录\n${slice.scaffoldingExcerpts || "(无)"}`,
     `## 已成文的最终回答（以下内容已在正文中保留，严禁重复）\n${slice.finalAnswerText || "(空)"}`,

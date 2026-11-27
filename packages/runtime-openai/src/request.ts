@@ -6,15 +6,12 @@ import type {
   ResponseInputItem,
   Tool,
 } from "openai/resources/responses/responses";
-import {
-  webToolDefinitions,
-  type WebToolDefinition,
-} from "@mas-chat/web-tools";
 
 import {
   buildSessionInstructions,
   type BackendRunPolicy,
   type JsonObject,
+  type MinimalToolDefinition,
   type RunConfigurationSnapshot,
 } from "@mas-chat/protocol";
 
@@ -32,8 +29,7 @@ export type BackgroundFallbackPolicy = "never" | "on_unsupported";
 export interface OpenAIRequestSettings {
   backgroundFallback?: BackgroundFallbackPolicy;
   codeInterpreter?: boolean;
-  localToolDefinitions?: readonly WebToolDefinition[];
-  localWebToolsEnabled?: boolean;
+  localToolDefinitions?: readonly MinimalToolDefinition[];
   maxOutputTokens?: number;
   maxToolRounds?: number;
   model?: string;
@@ -57,7 +53,7 @@ export function derivePromptCacheKey(sessionId: string): string {
     .slice(0, 32);
 }
 
-function toFunctionTool(definition: WebToolDefinition): FunctionTool {
+function toFunctionTool(definition: MinimalToolDefinition): FunctionTool {
   return {
     type: "function",
     name: definition.name,
@@ -68,7 +64,7 @@ function toFunctionTool(definition: WebToolDefinition): FunctionTool {
 }
 
 function buildTools(
-  localDefs: readonly WebToolDefinition[],
+  localDefs: readonly MinimalToolDefinition[],
   webSearch: boolean,
   codeInterpreter: boolean,
 ): Tool[] {
@@ -89,9 +85,7 @@ export function buildStatelessResponseRequest(
   background = true,
 ): ResponseCreateParamsStreaming {
   const instructions = buildSessionInstructions(history.length > 0, options);
-  const localDefs =
-    options.localToolDefinitions ??
-    (options.localWebToolsEnabled ? webToolDefinitions : []);
+  const localDefs = options.localToolDefinitions ?? [];
   const tools = buildTools(
     localDefs,
     options.webSearch ?? true,

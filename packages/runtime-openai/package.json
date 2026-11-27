@@ -14,7 +14,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@mas-chat/web-tools": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "openai": "^7.20.0"
   },

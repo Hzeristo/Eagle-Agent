@@ -1,12 +1,11 @@
 import OpenAI from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
-import type { RunBackend } from "@mas-chat/protocol";
 import {
-  createWebTools,
-  resolveWebToolDefinitions,
-  type LocalWebTools,
-  type WebToolsSettings,
-} from "@mas-chat/web-tools";
+  normalizeLocalToolHost,
+  type LegacyToolExecutorLike,
+  type LocalToolHost,
+  type RunBackend,
+} from "@mas-chat/protocol";
 import { OpenAIBackend } from "./backend.js";
 import type { OpenAIRequestSettings } from "./request.js";
 import type { OpenAIRunStore } from "./store.js";
@@ -15,14 +14,9 @@ import {
   type ResponsesTransport,
 } from "./transport.js";
 
-export interface OpenAIBackendConfig
-  extends Omit<
-    OpenAIRequestSettings,
-    "localToolDefinitions" | "localWebToolsEnabled"
-  > {
+export interface OpenAIBackendConfig extends OpenAIRequestSettings {
   apiKey: string;
   baseURL: string;
-  localWebTools?: WebToolsSettings;
   model: string;
 }
 
@@ -30,11 +24,13 @@ export interface OpenAIBackendDependencies {
   ids?: () => string;
   onRequest?: (request: ResponseCreateParamsStreaming) => void;
   store: OpenAIRunStore;
+  toolHost?: LocalToolHost | LegacyToolExecutorLike;
   transport?: ResponsesTransport;
-  webTools?: LocalWebTools;
 }
 
-function createClient(config: Pick<OpenAIBackendConfig, "apiKey" | "baseURL">) {
+function createClient(
+  config: Pick<OpenAIBackendConfig, "apiKey" | "baseURL">,
+) {
   return new OpenAI({
     apiKey: config.apiKey,
     baseURL: config.baseURL,
@@ -57,7 +53,7 @@ export function createOpenAIBackend(
   config: OpenAIBackendConfig,
   dependencies: OpenAIBackendDependencies,
 ): RunBackend {
-  const { apiKey, baseURL, localWebTools, ...requestSettings } = config;
+  const { apiKey, baseURL, ...requestSettings } = config;
   const nativeTransport =
     dependencies.transport ??
     new OpenAIResponsesTransport(createClient({ apiKey, baseURL }));
@@ -73,16 +69,14 @@ export function createOpenAIBackend(
       }
     : nativeTransport;
 
-  const webTools = localWebTools
-    ? (dependencies.webTools ?? createWebTools(localWebTools))
-    : undefined;
+  const toolHost = normalizeLocalToolHost(
+    dependencies.toolHost,
+    requestSettings.localToolDefinitions,
+  );
   const settings: OpenAIRequestSettings = {
     ...requestSettings,
-    ...(localWebTools && webTools
-      ? {
-          localToolDefinitions:
-            webTools.definitions ?? resolveWebToolDefinitions(localWebTools),
-        }
+    ...(toolHost && requestSettings.localToolDefinitions === undefined
+      ? { localToolDefinitions: toolHost.definitions }
       : {}),
   };
 
@@ -91,6 +85,6 @@ export function createOpenAIBackend(
     transport,
     settings,
     dependencies.ids,
-    webTools,
+    toolHost,
   );
 }

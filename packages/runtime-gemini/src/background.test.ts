@@ -172,7 +172,7 @@ describe("Gemini background task lifecycle", () => {
       expect(resume).toHaveBeenCalledWith(
         "interaction-1",
         fixture[count - 1]!.event_id,
-        undefined,
+        expect.any(AbortSignal),
       );
       expect(
         result

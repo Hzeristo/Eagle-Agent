@@ -1,4 +1,9 @@
-import type { JsonObject } from "@mas-chat/protocol";
+import {
+  PROTOCOL_TOOL_SPECS,
+  type JsonObject,
+  type LocalToolHost,
+  type ToolPack,
+} from "@mas-chat/protocol";
 import {
   indexBakaTsukiPage,
   loadBakaTsukiPages,
@@ -7,6 +12,7 @@ import {
 import {
   parseCommand,
   resolveWebToolDefinitions,
+  WEB_TOOL_TIMEOUT_MS,
   type WebToolDefinition,
   type WebToolSelection,
 } from "./commands.js";
@@ -21,6 +27,7 @@ export {
   readWebToolDefinition,
   resolveWebToolDefinitions,
   webToolDefinitions,
+  WEB_TOOL_TIMEOUT_MS,
   type WebToolDefinition,
   type WebToolSelection,
 } from "./commands.js";
@@ -40,22 +47,28 @@ export interface WebToolsSettings extends WebToolSelection {
   readonly directory: string;
 }
 
-const TOOL_TIMEOUT_MS = 30000;
-
-export function createWebTools(
+export function createWebToolPack(
   settings: WebToolsSettings,
   dependencies: { download?: Downloader } = {},
-): LocalWebTools {
+): ToolPack {
   const store = new SnapshotStore(settings.directory);
   const download = dependencies.download ?? downloadPage;
   const definitions = resolveWebToolDefinitions(settings);
 
   return {
+    name: "web-tools",
     definitions,
-    async execute(name, arguments_, _invocationId, parentSignal) {
+    specs: {
+      read_web: PROTOCOL_TOOL_SPECS.read_web!,
+      baka_tsuki: PROTOCOL_TOOL_SPECS.baka_tsuki!,
+    },
+    async execute(name, arguments_, _context, parentSignal) {
       const signal = parentSignal
-        ? AbortSignal.any([parentSignal, AbortSignal.timeout(TOOL_TIMEOUT_MS)])
-        : AbortSignal.timeout(TOOL_TIMEOUT_MS);
+        ? AbortSignal.any([
+            parentSignal,
+            AbortSignal.timeout(WEB_TOOL_TIMEOUT_MS),
+          ])
+        : AbortSignal.timeout(WEB_TOOL_TIMEOUT_MS);
       try {
         const command = parseCommand(name, arguments_, settings);
         signal.throwIfAborted();
@@ -98,6 +111,51 @@ export function createWebTools(
           ),
         };
       }
+    },
+  };
+}
+
+export function createWebTools(
+  settings: WebToolsSettings,
+  dependencies: { download?: Downloader } = {},
+): LocalWebTools & LocalToolHost {
+  const pack = createWebToolPack(settings, dependencies);
+  const definitions = pack.definitions as readonly WebToolDefinition[];
+  const byName = new Map(definitions.map((def) => [def.name, def] as const));
+
+  return {
+    definitions,
+    definitionFor(name: string) {
+      return byName.get(name);
+    },
+    execute(
+      name,
+      arguments_,
+      invocationId,
+      signal?: AbortSignal,
+      context?: Partial<import("@mas-chat/protocol").ToolInvocationContext>,
+    ) {
+      return pack.execute(
+        name,
+        arguments_,
+        {
+          actor: context?.actor ?? "bot",
+          ...(context?.actorId ? { actorId: context.actorId } : {}),
+          invocationId,
+          sessionId: context?.sessionId ?? "",
+          turnId: context?.turnId ?? "",
+          ...(context?.interactionIndex === undefined
+            ? {}
+            : { interactionIndex: context.interactionIndex }),
+          ...(context?.allowedCapabilities === undefined
+            ? {}
+            : { allowedCapabilities: context.allowedCapabilities }),
+          ...(context?.allowedRefs === undefined
+            ? {}
+            : { allowedRefs: context.allowedRefs }),
+        },
+        signal,
+      );
     },
   };
 }

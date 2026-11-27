@@ -4,7 +4,13 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as configBoundary from "@mas-chat/config";
 import { loadConfig, sessionBinding } from "@mas-chat/config";
-import type { RunBackend } from "@mas-chat/protocol";
+import {
+  createTurnExecutionHandle,
+  TurnEventChannel,
+  TurnStateMachine,
+  type RunBackend,
+  type ToolPack,
+} from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { createBackendRegistry, type BackendFactories } from "./index.js";
 
@@ -26,9 +32,19 @@ async function directory() {
 }
 
 function stub(): RunBackend {
+  const emptyExec = () => {
+    const fsm = new TurnStateMachine();
+    const channel = new TurnEventChannel(async () => {});
+    return createTurnExecutionHandle({
+      channel,
+      inspectState: () => fsm.inspect(),
+      steer: (items) => fsm.steer(items),
+      interrupt: async () => ({ kind: "aborted_turn", status: "cancelled" }),
+    });
+  };
   return {
     promptInput: () => [],
-    start: async function* () {},
+    start: () => emptyExec(),
     cancel: async () => ({
       kind: "terminal" as const,
       sourceType: "local.abort",
@@ -75,5 +91,39 @@ describe("backend registry", () => {
       model: "gemini-4-argon",
       apiKey: "fixture-b",
     });
+
+    const memoryPack: ToolPack = {
+      name: "memory",
+      definitions: [
+        {
+          name: "memory",
+          capability: "personal_memory",
+          mutability: "append_only",
+          description: "Memory",
+          parameters: { type: "object" },
+        },
+      ],
+      execute: async () => ({ ok: true }),
+    };
+    const botHost = registry.createToolHostForRole({
+      provider: "openai",
+      actor: "bot",
+      extraPacks: [memoryPack],
+    });
+    const workerHost = registry.createToolHostForRole({
+      provider: "openai",
+      actor: "worker",
+      allowedCapabilities: ["public_web"],
+      extraPacks: [memoryPack],
+    });
+    expect(botHost?.definitions.map((d) => d.name)).toEqual([
+      "read_web",
+      "baka_tsuki",
+      "memory",
+    ]);
+    expect(workerHost?.definitions.map((d) => d.name)).toEqual([
+      "read_web",
+      "baka_tsuki",
+    ]);
   });
 });

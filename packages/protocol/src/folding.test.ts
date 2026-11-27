@@ -225,6 +225,135 @@ describe("Context Folding core (protocol/folding)", () => {
     );
   });
 
+  it("preserves mid-turn <steer_update> items as SteerTurnPart anchors during cold-turn folding on both OpenAI and Gemini", () => {
+    const oaSteered: ResolvedTurn = {
+      ...makeOpenAITurn("oa-steered", null, { userText: "先看 3907" }),
+      outputItems: [
+        {
+          id: "msg_pre",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "旧方向初步回答" }],
+        },
+        {
+          role: "user",
+          content: "<steer_update>\n改查 3908 第 797 行\n</steer_update>",
+        },
+        {
+          id: "fc_3908",
+          type: "function_call",
+          call_id: "c_3908",
+          name: "baka_tsuki",
+          arguments: JSON.stringify({
+            action: "read",
+            pages: ["White_Album_2:Script/3908"],
+          }),
+        },
+        {
+          type: "function_call_output",
+          call_id: "c_3908",
+          output: JSON.stringify({
+            ok: true,
+            start_line: 1,
+            end_line: 797,
+            document: { title: "White_Album_2:Script/3908", line_count: 797 },
+            content: "雪".repeat(15_000),
+          }),
+        },
+        {
+          id: "msg_post",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "转向后核定 3908 第 797 行。" }],
+        },
+      ],
+    };
+
+    const oaFolded = foldColdTurn(oaSteered, "openai");
+    expect(oaFolded).toEqual([
+      { role: "user", content: "先看 3907" },
+      {
+        role: "user",
+        content: "<steer_update>\n改查 3908 第 797 行\n</steer_update>",
+      },
+      expect.objectContaining({
+        type: "message",
+        role: "assistant",
+        phase: "commentary",
+        content: expect.stringContaining("<folded_tool_trace>"),
+      }),
+      expect.objectContaining({
+        id: "msg_post",
+        phase: "final_answer",
+      }),
+    ]);
+    expect(JSON.stringify(oaFolded)).not.toContain("雪".repeat(100));
+    expect(
+      buildTurnDigestPromptSlice(oaSteered, "openai").steerUpdates,
+    ).toEqual(["改查 3908 第 797 行"]);
+
+    const gmSteered: ResolvedTurn = {
+      ...makeGeminiTurn("gm-steered", null, { userText: "先看 3907" }),
+      outputItems: [
+        {
+          type: "thought",
+          signature: "S".repeat(64),
+          summary: [{ type: "text", text: "Step 0 thought" }],
+        },
+        {
+          type: "user_input",
+          content: [
+            {
+              type: "text",
+              text: "<steer_update>\n改查 3908 第 797 行\n</steer_update>",
+            },
+          ],
+        },
+        {
+          type: "function_call",
+          id: "c_3908",
+          name: "baka_tsuki",
+          signature: "C".repeat(64),
+          arguments: { action: "read", pages: ["White_Album_2:Script/3908"] },
+        },
+        {
+          type: "function_result",
+          call_id: "c_3908",
+          name: "baka_tsuki",
+          is_error: false,
+          result: {
+            ok: true,
+            start_line: 1,
+            end_line: 797,
+            content: "冬".repeat(15_000),
+          },
+        },
+        {
+          type: "model_output",
+          content: [{ type: "text", text: "Gemini 转向后最终结论。" }],
+        },
+      ],
+    };
+
+    const gmFolded = foldColdTurn(gmSteered, "gemini");
+    expect(gmFolded).toHaveLength(3);
+    expect(gmFolded[0]).toEqual({
+      type: "user_input",
+      content: [{ type: "text", text: "Ask gm-steered" }].map(() => ({
+        type: "text",
+        text: "先看 3907",
+      })),
+    });
+    expect(JSON.stringify(gmFolded[1])).toContain("改查 3908 第 797 行");
+    expect(JSON.stringify(gmFolded[1])).toContain("<folded_tool_trace>");
+    expect(gmFolded[2]).toEqual({
+      type: "model_output",
+      content: [{ type: "text", text: "Gemini 转向后最终结论。" }],
+    });
+  });
+
   it("protects a heavy working-set anchor turn across subsequent chat and lightweight index turns", () => {
     // T1: old 30k survey turn
     const t1 = makeOpenAITurn("t1", null, {

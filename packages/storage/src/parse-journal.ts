@@ -52,6 +52,7 @@ function isValidLineage(
       !value.fork.sourceTurnId ||
       (value.fork.kind !== "edit" &&
         value.fork.kind !== "retry" &&
+        value.fork.kind !== "coalesce" &&
         value.fork.kind !== "transport_fallback")
     ) {
       return false;

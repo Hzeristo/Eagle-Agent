@@ -9,11 +9,12 @@ import {
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
+  type LegacyToolExecutorLike,
+  type MinimalToolDefinition,
   type NativeItem,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
-import type { LocalWebTools } from "@mas-chat/web-tools";
 import { OpenAIBackend } from "./backend.js";
 import { StreamEndedWithoutTerminalError } from "./errors.js";
 import { createOpenAIBackend } from "./factory.js";
@@ -226,6 +227,23 @@ function finalAnswerEvents(
   ];
 }
 
+const TEST_TOOL_DEFS: readonly MinimalToolDefinition[] = [
+  {
+    name: "read_web",
+    capability: "public_web",
+    mutability: "read_only",
+    description: "Read web",
+    parameters: { type: "object", properties: {} },
+  },
+  {
+    name: "baka_tsuki",
+    capability: "public_web",
+    mutability: "read_only",
+    description: "Read Baka-Tsuki",
+    parameters: { type: "object", properties: {} },
+  },
+];
+
 async function setup(
   sequence: JsonObject[][] = [
     functionCallResponseEvents("resp_0"),
@@ -268,14 +286,17 @@ async function setup(
       content: "1: 春希 | 「……」\n189: 春希 | 「白い、雪だ…」",
     }),
   );
-  const tools: LocalWebTools = { execute };
+  const tools: LegacyToolExecutorLike = {
+    definitions: TEST_TOOL_DEFS,
+    execute,
+  };
   let turnCounter = 0;
   const backend = new OpenAIBackend(
     store,
     transport,
     {
       backgroundFallback: "on_unsupported",
-      localWebToolsEnabled: true,
+      localToolDefinitions: TEST_TOOL_DEFS,
       maxToolRounds: options.maxToolRounds ?? 6,
       model: binding.model,
     },
@@ -326,9 +347,8 @@ describe("OpenAI Responses local tool continuations", () => {
           apiKey: "fixture-openai-key",
           baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
           model: binding.model,
-          localWebTools: { directory: path.join(store.rootDirectory, "web-docs") },
         },
-        { store, webTools: tools, ids: () => `turn-${++turnCounter}` },
+        { store, toolHost: tools, ids: () => `turn-${++turnCounter}` },
       );
 
       const turn1Events = await collect(
@@ -470,7 +490,8 @@ describe("OpenAI Responses local tool continuations", () => {
       resume: resumeMock,
       cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
-    const tools: LocalWebTools = {
+    const tools: LegacyToolExecutorLike = {
+      definitions: TEST_TOOL_DEFS,
       execute: vi.fn(async () => ({
         ok: true,
         start_line: 1,
@@ -531,14 +552,18 @@ describe("OpenAI Responses local tool continuations", () => {
     const resumedBackend = new OpenAIBackend(
       reopened2,
       disconnectingTransport,
-      { localWebToolsEnabled: true },
+      { localToolDefinitions: TEST_TOOL_DEFS },
       () => "unused",
       tools,
     );
     const attachedEvents = await collect(
       resumedBackend.attach(await reopened2.inspectSession("s2")),
     );
-    expect(resumeMock).toHaveBeenCalledWith("resp_1", 2, undefined);
+    expect(resumeMock).toHaveBeenCalledWith(
+      "resp_1",
+      2,
+      expect.any(AbortSignal),
+    );
     expect(
       attachedEvents
         .filter((e) => e.kind === "assistant_text" && e.delta)
@@ -736,5 +761,210 @@ describe("OpenAI Responses local tool continuations", () => {
       status: "completed",
     });
     expect((await store.getMetadata("session")).status).toBe("completed");
+  });
+
+  it("supports Gear 1 coalesce, Gear 2 steer, Gear 3 preempt_step (closing unfinished parallel tool calls), and parallel read_only batching", async () => {
+    const { store, requests, cancel } = await setup();
+
+    // 1. Gear 1 Coalesce while thinking (0 visible chars)
+    let releaseFirstStream!: () => void;
+    const firstStreamBlocked = new Promise<void>((r) => {
+      releaseFirstStream = r;
+    });
+    let reqIdx = 0;
+    const customTransport: ResponsesTransport = {
+      async create(req, signal) {
+        requests.push(structuredClone(req));
+        const current = reqIdx++;
+        if (current === 0) {
+          return (async function* () {
+            yield {
+              type: "response.created",
+              sequence_number: 0,
+              response: { id: "resp_coalesce_0", status: "in_progress", output: [] },
+            };
+            await new Promise<void>((resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(new Error("aborted")), {
+                once: true,
+              });
+              void firstStreamBlocked.then(resolve);
+            });
+          })();
+        }
+        return streamEvents(finalAnswerEvents("resp_coalesced_1", "合并提问后的回答。"));
+      },
+      resume: vi.fn(async () => streamEvents([])),
+      cancel,
+    };
+
+    let idSeq = 0;
+    const oaBackend = new OpenAIBackend(
+      store,
+      customTransport,
+      { localToolDefinitions: TEST_TOOL_DEFS, model: binding.model },
+      () => `t-coal-${++idSeq}`,
+    );
+
+    const exec1 = oaBackend.start(oaBackend.promptInput("半句提问"), {
+      session: await store.inspectSession("session"),
+    });
+    const ev0 = await exec1.next();
+    expect(ev0.value).toMatchObject({ kind: "lifecycle" });
+    expect(exec1.inspectState().canCoalesce).toBe(true);
+
+    const coalOutcome = await exec1.interrupt({
+      kind: "coalesce",
+      mergedInput: oaBackend.promptInput("完整合并后的提问"),
+    });
+    releaseFirstStream();
+    expect(coalOutcome).toMatchObject({
+      kind: "coalesced",
+      turnId: "t-coal-2",
+    });
+    expect(exec1.turnId).toBe("t-coal-2");
+
+    const rest1 = await collect(exec1);
+    expect(rest1.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
+    expect(requests.at(-1)!.input).toEqual([
+      { role: "user", content: "完整合并后的提问" },
+    ]);
+
+    // 2. Parallel read_only execution + Gear 3 preempt_step closing unfinished call_id while preserving completed tool + prefix!
+    let tool1Done!: () => void;
+    const tool1Ready = new Promise<void>((r) => {
+      tool1Done = r;
+    });
+    let concurrentActive = 0;
+    let maxConcurrentSeen = 0;
+
+    const parallelTools: LegacyToolExecutorLike = {
+      definitions: TEST_TOOL_DEFS,
+      async execute(_name, args, _invId, signal) {
+        concurrentActive += 1;
+        maxConcurrentSeen = Math.max(maxConcurrentSeen, concurrentActive);
+        try {
+          if ((args.pages as string[])?.[0] === "fast-page") {
+            await new Promise((r) => setTimeout(r, 10));
+            tool1Done();
+            return { ok: true, start_line: 1, end_line: 50, content: "fast-ok" };
+          }
+          // Slow second tool waits until preempt_step aborts stepController!
+          return await new Promise<JsonObject>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("step-aborted")),
+              { once: true },
+            );
+          });
+        } finally {
+          concurrentActive -= 1;
+        }
+      },
+    };
+
+    const twoCallStep: JsonObject[] = [
+      {
+        type: "response.created",
+        sequence_number: 0,
+        response: { id: "resp_par_0", status: "in_progress", output: [] },
+      },
+      {
+        type: "response.completed",
+        sequence_number: 1,
+        response: {
+          id: "resp_par_0",
+          status: "completed",
+          output: [
+            {
+              id: "rs_par",
+              type: "reasoning",
+              encrypted_content: "enc_preserved",
+              summary: [],
+            },
+            {
+              id: "fc_fast",
+              type: "function_call",
+              call_id: "call_fast",
+              name: "baka_tsuki",
+              arguments: JSON.stringify({ action: "read", pages: ["fast-page"] }),
+              status: "completed",
+            },
+            {
+              id: "fc_slow",
+              type: "function_call",
+              call_id: "call_slow",
+              name: "baka_tsuki",
+              arguments: JSON.stringify({ action: "read", pages: ["slow-page"] }),
+              status: "completed",
+            },
+          ],
+        },
+      },
+    ];
+
+    const parRequests: ResponseCreateParamsStreaming[] = [];
+    let parStep = 0;
+    const parTransport: ResponsesTransport = {
+      async create(req) {
+        parRequests.push(structuredClone(req));
+        return streamEvents(
+          parStep++ === 0
+            ? twoCallStep
+            : finalAnswerEvents("resp_par_1", "保留快页并按转向收束。"),
+        );
+      },
+      resume: vi.fn(async () => streamEvents([])),
+      cancel,
+    };
+
+    const parBackend = new OpenAIBackend(
+      store,
+      parTransport,
+      { localToolDefinitions: TEST_TOOL_DEFS, model: binding.model },
+      () => `t-par-${parStep}`,
+      parallelTools,
+    );
+
+    const exec2 = parBackend.start(parBackend.promptInput("并行读两章"), {
+      session: await store.inspectSession("session"),
+    });
+    const draining = collect(exec2);
+    await tool1Ready;
+    expect(maxConcurrentSeen).toBe(2);
+
+    const preemptRes = await exec2.interrupt({
+      kind: "preempt_step",
+      steerItems: parBackend.promptInput("慢页不用等了，直接看快页作答"),
+    });
+    expect(preemptRes).toEqual({ kind: "preempted_step", interactionIndex: 0 });
+
+    const evs2 = await draining;
+    expect(evs2.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
+    expect(parRequests).toHaveLength(2);
+    const continuationInput = parRequests[1]!.input as NativeItem[];
+    expect(continuationInput).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        encrypted_content: "enc_preserved",
+      }),
+    );
+    expect(continuationInput).toContainEqual(
+      expect.objectContaining({
+        type: "function_call_output",
+        call_id: "call_fast",
+        output: expect.stringContaining("fast-ok"),
+      }),
+    );
+    expect(continuationInput).toContainEqual(
+      expect.objectContaining({
+        type: "function_call_output",
+        call_id: "call_slow",
+        output: expect.stringContaining('"code":"preempted"'),
+      }),
+    );
+    expect(continuationInput.at(-1)).toEqual({
+      role: "user",
+      content: "<steer_update>\n慢页不用等了，直接看快页作答\n</steer_update>",
+    });
   });
 });

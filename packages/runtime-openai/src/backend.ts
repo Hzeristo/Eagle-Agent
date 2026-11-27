@@ -5,26 +5,38 @@ import type {
   ResponseInputItem,
   Tool,
 } from "openai/resources/responses/responses";
-import type { LocalWebTools } from "@mas-chat/web-tools";
 
 import {
   buildFoldedHistoryFromTurns,
-  extractToolActivityDescriptor,
+  ConsumerDetachedError,
+  createTurnExecutionController,
+  DEFAULT_PREEMPT_FALLBACK_NOTE,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
+  normalizeLocalToolHost,
+  normalizeSteerNativeItems,
   normalizeTokenUsage,
   renderHistoryAtWatermark,
   resolveTurns,
   RunInterruptedError,
   toErrorRecord,
+  TurnStateMachine,
+  unpackAttachOptions,
+  type BackendAttachOptions,
   type BackendStartOptions,
   type JsonObject,
+  type LegacyToolExecutorLike,
+  type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
   type RunBackend,
   type RunConfigurationSnapshot,
+  type RunScopedToolContext,
   type RunSession,
+  type TerminalNormalizedEvent,
   type TerminalStatus,
+  type TurnExecution,
+  type TurnExecutionController,
   type TurnLineage,
 } from "@mas-chat/protocol";
 
@@ -34,17 +46,18 @@ import {
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import {
+  executeOpenAILocalToolStep,
+  type ActiveOpenAIRun,
+} from "./local-tool-runner.js";
+import {
   acceptCancellation,
   createResponseProjection,
   extractFunctionCalls,
-  parseToolArguments,
   partialItemsFromProjection,
   reduceResponseEvent,
   restoreOpenAIState,
   serializeOpenAIState,
-  type ExtractedFunctionCall,
   type ResponseProjection,
-  type TerminalResponse,
 } from "./reducer.js";
 import {
   buildStatelessResponseRequest,
@@ -56,8 +69,6 @@ import type { OpenAIRunStore } from "./store.js";
 import type { ResponsesTransport } from "./transport.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
-const TOOL_CALLS_PER_ROUND = 4;
-const TOOL_BUDGET_EXCEEDED_CODE = "tool_budget_exceeded";
 
 interface PreparedTurn {
   background: boolean;
@@ -67,26 +78,25 @@ interface PreparedTurn {
   turnId: string;
 }
 
-interface ActiveOpenAIRun {
-  background: boolean;
-  baseInput: ResponseInputItem[];
-  configuration: RunConfigurationSnapshot;
-  eventIndex: number;
-  interactionIndex: number;
-  prefix: NativeItem[];
-  projection: ResponseProjection;
-  sessionId: string;
-  terminal: TerminalResponse | undefined;
-  toolResults: Map<string, NativeItem>;
-  turnId: string;
+function countVisibleMessageChars(items: readonly NativeItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    if (item.type !== "message" || !Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (isJsonObject(part) && typeof part.text === "string") {
+        total += part.text.length;
+      }
+    }
+  }
+  return total;
 }
 
 function openAIErrorRecord(error: unknown): JsonObject {
   const base = toErrorRecord(error);
   if (!(error instanceof Error)) return base;
   const diagnostic = error as Error & {
-    eventType?: unknown;
     eventKeys?: unknown;
+    eventType?: unknown;
   };
   return {
     ...base,
@@ -121,13 +131,6 @@ function isTransientContinuationError(error: unknown): boolean {
     );
   }
   return /network|timeout|socket|fetch failed|econnreset/i.test(error.message);
-}
-
-function isToolBudgetExceededItem(item: NativeItem): boolean {
-  if (item.type !== "function_call_output") return false;
-  const parsed = parseToolArguments(item.output);
-  if (!parsed || !isJsonObject(parsed.error)) return false;
-  return parsed.error.code === TOOL_BUDGET_EXCEEDED_CODE;
 }
 
 function requestFromSnapshot(
@@ -174,7 +177,12 @@ function requestFromSnapshot(
   };
 }
 
-function restoreActiveTurn(session: RunSession): ActiveOpenAIRun {
+function restoreActiveTurn(
+  session: RunSession,
+  toolHost: LocalToolHost | undefined,
+  maxToolRounds: number,
+  toolContext: RunScopedToolContext | undefined,
+): ActiveOpenAIRun {
   const { metadata, records, inflight } = session;
   if (!inflight) {
     throw new Error(`Session ${metadata.sessionId} has no active turn`);
@@ -214,9 +222,12 @@ function restoreActiveTurn(session: RunSession): ActiveOpenAIRun {
     configuration: inflight.configuration,
     eventIndex: inflight.eventIndex,
     interactionIndex: inflight.interactionIndex,
+    maxToolRounds,
     prefix: [...inflight.prefix],
     projection,
     terminal: restored.terminal,
+    toolContext,
+    toolHost,
     toolResults,
   };
 }
@@ -226,179 +237,83 @@ export class OpenAIBackend implements RunBackend {
   readonly #transport: ResponsesTransport;
   readonly #settings: Readonly<OpenAIRequestSettings>;
   readonly #turnId: () => string;
-  readonly #webTools: LocalWebTools | undefined;
+  readonly #defaultToolHost: LocalToolHost | undefined;
 
   constructor(
     store: OpenAIRunStore,
     transport: ResponsesTransport,
     settings: Readonly<OpenAIRequestSettings> = {},
     turnId: () => string = randomUUID,
-    webTools?: LocalWebTools,
+    toolHost?: LocalToolHost | LegacyToolExecutorLike,
   ) {
     this.#store = store;
     this.#transport = transport;
     this.#settings = settings;
     this.#turnId = turnId;
-    this.#webTools = webTools;
+    this.#defaultToolHost = normalizeLocalToolHost(
+      toolHost,
+      settings.localToolDefinitions,
+    );
   }
 
   promptInput(prompt: string): NativeItem[] {
     return [{ role: "user", content: prompt }];
   }
 
-  async *start(
-    items: NativeItem[],
-    options: BackendStartOptions,
-  ): AsyncGenerator<NormalizedEvent> {
-    const { metadata, records } = options.session;
-    const { sessionId } = metadata;
-    const turns = resolveTurns(records);
-    const parentTurnId =
-      options.parentTurnId === undefined
-        ? latestCompletedTurnIdFromTurns(turns)
-        : options.parentTurnId;
-    const folded = buildFoldedHistoryFromTurns(
-      turns,
-      "openai",
-      parentTurnId,
-      options.foldTriggerChars,
-    );
-    const history = folded.history as ResponseInputItem[];
-    const newItems = items as unknown as ResponseInputItem[];
-    const requestOptions: StatelessRequestOptions = {
-      ...this.#settings,
-      sessionId,
-      foldedThroughTurnId: folded.foldedThroughTurnId,
-      ...(options.foldTriggerChars === undefined
-        ? {}
-        : { foldTriggerChars: options.foldTriggerChars }),
-      ...(options.developerPrompt === undefined
-        ? {}
-        : { developerPrompt: options.developerPrompt }),
-      ...(options.sessionFollowingInstruction === undefined
-        ? {}
-        : { sessionFollowingInstruction: options.sessionFollowingInstruction }),
-    };
-    const lineage: TurnLineage = {
-      parentTurnId,
-      ...(options.fork === undefined ? {} : { fork: options.fork }),
-    };
-
-    const backgroundTurnId = this.#turnId();
-    let prepared: PreparedTurn;
-    try {
-      prepared = await this.#prepareTurn(
-        sessionId,
-        history,
-        newItems,
-        requestOptions,
-        true,
-        lineage,
-        backgroundTurnId,
-        options.signal,
-      );
-    } catch (error) {
-      if (
-        this.#settings.backgroundFallback !== "on_unsupported" ||
-        !isUnsupportedBackgroundError(error)
-      ) {
-        throw error;
-      }
-      prepared = await this.#prepareTurn(
-        sessionId,
-        history,
-        newItems,
-        requestOptions,
-        false,
-        {
-          parentTurnId,
-          fork: {
-            kind: "transport_fallback",
-            sourceTurnId: backgroundTurnId,
-          },
-        },
-        this.#turnId(),
-        options.signal,
-      );
-    }
-
-    const run: ActiveOpenAIRun = {
-      sessionId,
-      turnId: prepared.turnId,
-      background: prepared.background,
-      baseInput: prepared.baseInput,
-      configuration: prepared.configuration,
-      eventIndex: -1,
-      interactionIndex: 0,
-      prefix: [],
-      projection: createResponseProjection(),
-      terminal: undefined,
-      toolResults: new Map(),
-    };
-
-    yield* this.#consume(run, prepared.stream, options.signal);
+  #resolveRunToolHost(
+    override: LocalToolHost | null | undefined,
+  ): LocalToolHost | undefined {
+    if (override === null) return undefined;
+    if (override !== undefined) return normalizeLocalToolHost(override);
+    return this.#defaultToolHost;
   }
 
-  async *attach(
+  start(items: NativeItem[], options: BackendStartOptions): TurnExecution {
+    const machine = new TurnStateMachine({ phase: "PREPARING" });
+    return createTurnExecutionController(machine, options.signal, (ctx) =>
+      this.#driveStart(items, options, ctx),
+    ).execution;
+  }
+
+  attach(
     session: RunSession,
-    signal?: AbortSignal,
-  ): AsyncGenerator<NormalizedEvent> {
-    const { metadata } = session;
-    const { sessionId } = metadata;
-    if (metadata.activeTurnId === undefined || !session.inflight) {
-      throw new Error(`Session ${sessionId} has no resumable response`);
-    }
-
-    const run = restoreActiveTurn(session);
-    const pendingCalls =
-      run.terminal?.status === "completed"
-        ? extractFunctionCalls(run.terminal.items)
-        : [];
-
-    if (run.terminal !== undefined && pendingCalls.length === 0) {
-      const responseId = metadata.responseId ?? run.projection.responseId;
-      await this.#store.recordTurnOutput(sessionId, metadata.activeTurnId, {
-        ...(responseId === undefined ? {} : { responseId }),
-        status: run.terminal.status,
-        items: [...run.prefix, ...run.terminal.items],
-        ...(run.terminal.response === undefined
-          ? {}
-          : { response: run.terminal.response }),
-        interactionIndex: run.interactionIndex,
-      });
-      return;
-    }
-
-    if (!run.background) {
-      throw new ForegroundResponseNotResumableError(sessionId);
-    }
-
-    if (pendingCalls.length > 0) {
-      yield* this.#consume(run, undefined, signal);
-      return;
-    }
-
-    const responseId = metadata.responseId ?? run.projection.responseId;
-    if (responseId === undefined) {
-      throw new Error(`Session ${sessionId} has no resumable response`);
-    }
-
-    const stream = await this.#transport.resume(
-      responseId,
-      run.projection.lastSequenceNumber,
-      signal,
-    );
-    yield* this.#consume(run, stream, signal);
+    rawOptions?: AbortSignal | BackendAttachOptions,
+  ): TurnExecution {
+    const options = unpackAttachOptions(rawOptions);
+    const inflight = session.inflight;
+    const machine = new TurnStateMachine({
+      phase: "STEP_QUEUED_OR_THINKING",
+      turnId: session.metadata.activeTurnId,
+      interactionIndex: inflight?.interactionIndex ?? 0,
+      ...(session.metadata.responseId === undefined
+        ? {}
+        : { responseId: session.metadata.responseId }),
+      visibleChars: inflight
+        ? countVisibleMessageChars(inflight.reducedItems)
+        : 0,
+    });
+    return createTurnExecutionController(machine, options.signal, (ctx) =>
+      this.#driveAttach(session, options, ctx),
+    ).execution;
   }
 
-  async cancel(session: RunSession): Promise<NormalizedEvent> {
+  cancel(session: RunSession): Promise<NormalizedEvent> {
+    return this.cancelOrphaned(session);
+  }
+
+  async cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
     const { metadata } = session;
     const { sessionId } = metadata;
     if (metadata.activeTurnId === undefined || !session.inflight) {
       throw new Error(`Session ${sessionId} has no cancellable response`);
     }
 
-    const run = restoreActiveTurn(session);
+    const run = restoreActiveTurn(
+      session,
+      this.#defaultToolHost,
+      this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
+      undefined,
+    );
     const pendingCalls =
       run.terminal?.status === "completed"
         ? extractFunctionCalls(run.terminal.items)
@@ -499,21 +414,273 @@ export class OpenAIBackend implements RunBackend {
     };
   }
 
-  async *#consume(
+  async #driveStart(
+    initialItems: NativeItem[],
+    options: BackendStartOptions,
+    ctx: TurnExecutionController,
+  ): Promise<void> {
+    const { metadata, records } = options.session;
+    const { sessionId } = metadata;
+    const turns = resolveTurns(records);
+    const parentTurnId =
+      options.parentTurnId === undefined
+        ? latestCompletedTurnIdFromTurns(turns)
+        : options.parentTurnId;
+    const folded = buildFoldedHistoryFromTurns(
+      turns,
+      "openai",
+      parentTurnId,
+      options.foldTriggerChars,
+    );
+    const history = folded.history as ResponseInputItem[];
+    const effectiveToolHost = this.#resolveRunToolHost(options.toolHost);
+    const maxToolRounds =
+      options.maxToolRounds ??
+      this.#settings.maxToolRounds ??
+      DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
+
+    const localToolDefinitions =
+      options.toolHost === null
+        ? []
+        : options.toolHost !== undefined
+          ? (effectiveToolHost?.definitions ?? [])
+          : (this.#settings.localToolDefinitions ??
+            effectiveToolHost?.definitions ??
+            []);
+
+    const requestOptions: StatelessRequestOptions = {
+      ...this.#settings,
+      localToolDefinitions,
+      sessionId,
+      foldedThroughTurnId: folded.foldedThroughTurnId,
+      ...(options.foldTriggerChars === undefined
+        ? {}
+        : { foldTriggerChars: options.foldTriggerChars }),
+      ...(options.developerPrompt === undefined
+        ? {}
+        : { developerPrompt: options.developerPrompt }),
+      ...(options.sessionFollowingInstruction === undefined
+        ? {}
+        : { sessionFollowingInstruction: options.sessionFollowingInstruction }),
+    };
+
+    let currentItems = initialItems as unknown as ResponseInputItem[];
+    let currentLineage: TurnLineage = {
+      parentTurnId,
+      ...(options.fork === undefined ? {} : { fork: options.fork }),
+    };
+    let preallocatedTurnId: string | undefined;
+
+    while (true) {
+      if (
+        ctx.phase() === "CANCELLING_TURN" &&
+        ctx.machine.coalescingInput === undefined
+      ) {
+        ctx.resolveAbortedTurn("cancelled");
+        return;
+      }
+
+      const candidateTurnId = preallocatedTurnId ?? this.#turnId();
+      preallocatedTurnId = undefined;
+      ctx.machine.turnStarted(candidateTurnId, 0);
+
+      let prepared: PreparedTurn;
+      try {
+        prepared = await this.#prepareTurn(
+          sessionId,
+          history,
+          currentItems,
+          requestOptions,
+          true,
+          currentLineage,
+          candidateTurnId,
+          ctx.stepSignal(),
+        );
+      } catch (error) {
+        if (ctx.machine.coalescingInput !== undefined) {
+          const merged = [...ctx.machine.coalescingInput];
+          currentItems = merged as unknown as ResponseInputItem[];
+          currentLineage = {
+            parentTurnId,
+            fork: { kind: "coalesce", sourceTurnId: candidateTurnId },
+          };
+          const replacementTurnId = this.#turnId();
+          preallocatedTurnId = replacementTurnId;
+          ctx.resolveCoalescedRestart(replacementTurnId, merged, 0);
+          continue;
+        }
+        if (ctx.phase() === "CANCELLING_TURN" && ctx.hasAbortWaiters()) {
+          ctx.resolveAbortedTurn("cancelled");
+          return;
+        }
+        if (
+          this.#settings.backgroundFallback !== "on_unsupported" ||
+          !isUnsupportedBackgroundError(error)
+        ) {
+          ctx.machine.markTerminal("failed");
+          throw error;
+        }
+        const fallbackTurnId = this.#turnId();
+        ctx.machine.turnStarted(fallbackTurnId, 0);
+        prepared = await this.#prepareTurn(
+          sessionId,
+          history,
+          currentItems,
+          requestOptions,
+          false,
+          {
+            parentTurnId,
+            fork: {
+              kind: "transport_fallback",
+              sourceTurnId: candidateTurnId,
+            },
+          },
+          fallbackTurnId,
+          ctx.stepSignal(),
+        );
+      }
+
+      const run: ActiveOpenAIRun = {
+        sessionId,
+        turnId: prepared.turnId,
+        background: prepared.background,
+        baseInput: prepared.baseInput,
+        configuration: prepared.configuration,
+        eventIndex: -1,
+        interactionIndex: 0,
+        maxToolRounds,
+        prefix: [],
+        projection: createResponseProjection(),
+        terminal: undefined,
+        toolContext: options.toolContext,
+        toolHost: effectiveToolHost,
+        toolResults: new Map(),
+      };
+
+      const outcome = await this.#consume(run, prepared.stream, ctx);
+      if (outcome.kind === "coalesce_restart") {
+        currentItems = outcome.mergedInput as unknown as ResponseInputItem[];
+        currentLineage = {
+          parentTurnId,
+          fork: { kind: "coalesce", sourceTurnId: run.turnId },
+        };
+        const replacementTurnId = this.#turnId();
+        preallocatedTurnId = replacementTurnId;
+        ctx.resolveCoalescedRestart(replacementTurnId, outcome.mergedInput, 0);
+        continue;
+      }
+      return;
+    }
+  }
+
+  async #driveAttach(
+    session: RunSession,
+    options: BackendAttachOptions,
+    ctx: TurnExecutionController,
+  ): Promise<void> {
+    const { metadata } = session;
+    const { sessionId } = metadata;
+    if (metadata.activeTurnId === undefined || !session.inflight) {
+      throw new Error(`Session ${sessionId} has no resumable response`);
+    }
+
+    const effectiveToolHost = this.#resolveRunToolHost(options.toolHost);
+    const maxToolRounds =
+      options.maxToolRounds ??
+      this.#settings.maxToolRounds ??
+      DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
+
+    const run = restoreActiveTurn(
+      session,
+      effectiveToolHost,
+      maxToolRounds,
+      options.toolContext,
+    );
+    const pendingCalls =
+      run.terminal?.status === "completed"
+        ? extractFunctionCalls(run.terminal.items)
+        : [];
+
+    if (run.terminal !== undefined && pendingCalls.length === 0) {
+      const responseId = metadata.responseId ?? run.projection.responseId;
+      await this.#store.recordTurnOutput(sessionId, metadata.activeTurnId, {
+        ...(responseId === undefined ? {} : { responseId }),
+        status: run.terminal.status,
+        items: [...run.prefix, ...run.terminal.items],
+        ...(run.terminal.response === undefined
+          ? {}
+          : { response: run.terminal.response }),
+        interactionIndex: run.interactionIndex,
+      });
+      ctx.machine.markTerminal(run.terminal.status);
+      return;
+    }
+
+    if (!run.background) {
+      ctx.machine.markTerminal("failed");
+      throw new ForegroundResponseNotResumableError(sessionId);
+    }
+
+    if (pendingCalls.length > 0) {
+      await this.#consume(run, undefined, ctx);
+      return;
+    }
+
+    const responseId = metadata.responseId ?? run.projection.responseId;
+    if (responseId === undefined) {
+      ctx.machine.markTerminal("failed");
+      throw new Error(`Session ${sessionId} has no resumable response`);
+    }
+
+    const stream = await this.#transport.resume(
+      responseId,
+      run.projection.lastSequenceNumber,
+      ctx.stepSignal(),
+    );
+    await this.#consume(run, stream, ctx);
+  }
+
+  async #consume(
     run: ActiveOpenAIRun,
     initialStream: AsyncIterable<JsonObject> | undefined,
-    signal?: AbortSignal,
-  ): AsyncGenerator<NormalizedEvent> {
+    ctx: TurnExecutionController,
+  ): Promise<
+    | { readonly kind: "completed" }
+    | { readonly kind: "coalesce_restart"; readonly mergedInput: NativeItem[] }
+  > {
     let stream = initialStream;
 
     try {
       while (true) {
+        if (ctx.machine.coalescingInput !== undefined) {
+          return await this.#finalizeCoalescedAttempt(run, ctx);
+        }
+        if (ctx.phase() === "CANCELLING_TURN") {
+          await this.#finalizeAbortedTurn(run, ctx);
+          return { kind: "completed" };
+        }
+        if (ctx.phase() === "PREEMPTING_STEP") {
+          stream = await this.#preemptActiveStreamStep(run, ctx);
+          continue;
+        }
+
         if (run.terminal !== undefined) {
           const calls =
             run.terminal.status === "completed"
               ? extractFunctionCalls(run.terminal.items)
               : [];
           if (calls.length === 0) {
+            if (
+              run.terminal.status === "completed" &&
+              ctx.machine.pendingSteerCount > 0
+            ) {
+              stream = await this.#continueWithSteerOnly(
+                run,
+                run.terminal.items,
+                ctx,
+              );
+              continue;
+            }
             await this.#store.recordTurnOutput(run.sessionId, run.turnId, {
               ...(run.projection.responseId === undefined
                 ? {}
@@ -525,11 +692,26 @@ export class OpenAIBackend implements RunBackend {
                 : { response: run.terminal.response }),
               interactionIndex: run.interactionIndex,
             });
-            return;
+            ctx.machine.markTerminal(run.terminal.status);
+            return { kind: "completed" };
           }
 
-          const nextStream = yield* this.#executeLocalTools(run, calls, signal);
-          if (nextStream === "terminated") return;
+          const nextStream = await executeOpenAILocalToolStep(
+            run,
+            calls,
+            ctx,
+            {
+              store: this.#store,
+              requestFromSnapshot,
+              finalizeAbortedTurn: () => this.#finalizeAbortedTurn(run, ctx),
+              abortBetweenInteractions: () =>
+                this.#abortBetweenInteractions(run, ctx),
+              openContinuation: (req) => this.#openContinuation(req, ctx),
+            },
+          );
+          if (nextStream === "terminated") {
+            return { kind: "completed" };
+          }
           stream = nextStream;
         }
 
@@ -542,26 +724,166 @@ export class OpenAIBackend implements RunBackend {
 
         let sawTerminal = false;
         let requiresLocalTools = false;
+        let interruptedMidStream = false;
 
-        for await (const event of stream) {
-          const result = reduceResponseEvent(run.projection, event);
-          run.projection = result.state;
-          if (result.duplicate || result.ignored) continue;
-
-          const responseId = run.projection.responseId!;
-          const functionCalls =
-            result.terminal?.status === "completed"
-              ? extractFunctionCalls(result.terminal.items)
-              : [];
-
-          if (functionCalls.length > 0) {
-            if (!this.#webTools) {
-              throw new Error(
-                "OpenAI response requested unsupported client function execution",
-              );
+        try {
+          for await (const event of stream) {
+            if (
+              ctx.machine.coalescingInput !== undefined ||
+              ctx.phase() === "CANCELLING_TURN" ||
+              ctx.phase() === "PREEMPTING_STEP"
+            ) {
+              interruptedMidStream = true;
+              break;
             }
-            run.terminal = result.terminal;
-            const roundUsage = normalizeTokenUsage(
+
+            const result = reduceResponseEvent(run.projection, event);
+            run.projection = result.state;
+            if (result.duplicate || result.ignored) continue;
+
+            const responseId = run.projection.responseId!;
+            ctx.machine.responseIdAssigned(responseId);
+
+            for (const normalized of result.normalized) {
+              if (
+                normalized.kind === "assistant_text" &&
+                normalized.delta &&
+                normalized.delta.length > 0
+              ) {
+                ctx.machine.visibleTextDelta(normalized.delta.length);
+              }
+            }
+            if (
+              result.terminal &&
+              ctx.machine.inspect().visibleChars === 0
+            ) {
+              const terminalVisible = countVisibleMessageChars(
+                result.terminal.items,
+              );
+              if (terminalVisible > 0) {
+                ctx.machine.visibleTextDelta(terminalVisible);
+              }
+            }
+
+            const functionCalls =
+              result.terminal?.status === "completed"
+                ? extractFunctionCalls(result.terminal.items)
+                : [];
+
+            if (functionCalls.length > 0) {
+              if (!run.toolHost) {
+                throw new Error(
+                  "OpenAI response requested unsupported client function execution",
+                );
+              }
+              run.terminal = result.terminal;
+              const roundUsage = normalizeTokenUsage(
+                run.projection.usage,
+                "openai",
+              );
+              const persisted = await this.#store.checkpointTurn(
+                run.sessionId,
+                run.turnId,
+                {
+                  responseId,
+                  status: "in_progress",
+                  interactionIndex: run.interactionIndex,
+                  reducedItems: result.terminal!.items,
+                  providerState: serializeOpenAIState(
+                    run.projection,
+                    run.terminal,
+                  ),
+                  ...(roundUsage === undefined ? {} : { usage: roundUsage }),
+                  flush: true,
+                  ...(result.unsequenced
+                    ? {}
+                    : { sequenceNumber: run.projection.lastSequenceNumber }),
+                },
+              );
+              run.eventIndex = persisted.lastEventIndex;
+
+              for (const normalized of result.normalized) {
+                if (normalized.kind === "terminal") {
+                  await ctx.channel.emit({
+                    kind: "lifecycle",
+                    sourceType: normalized.sourceType,
+                    responseId,
+                    eventIndex: persisted.lastEventIndex,
+                    ...(normalized.sequenceNumber === undefined
+                      ? {}
+                      : { sequenceNumber: normalized.sequenceNumber }),
+                    status: "in_progress",
+                  });
+                } else {
+                  await ctx.channel.emit({
+                    ...normalized,
+                    eventIndex: persisted.lastEventIndex,
+                  });
+                }
+              }
+              requiresLocalTools = true;
+              break;
+            }
+
+            const hasQueuedSteerOnCompletedStep =
+              result.terminal?.status === "completed" &&
+              ctx.machine.pendingSteerCount > 0 &&
+              ctx.phase() !== "CANCELLING_TURN";
+
+            if (hasQueuedSteerOnCompletedStep) {
+              run.terminal = result.terminal;
+              const stepUsage = normalizeTokenUsage(
+                run.projection.usage,
+                "openai",
+              );
+              const persisted = await this.#store.checkpointTurn(
+                run.sessionId,
+                run.turnId,
+                {
+                  responseId,
+                  status: "in_progress",
+                  interactionIndex: run.interactionIndex,
+                  reducedItems: result.terminal!.items,
+                  providerState: serializeOpenAIState(
+                    run.projection,
+                    result.terminal,
+                  ),
+                  ...(stepUsage === undefined ? {} : { usage: stepUsage }),
+                  flush: true,
+                  ...(result.unsequenced
+                    ? {}
+                    : { sequenceNumber: run.projection.lastSequenceNumber }),
+                },
+              );
+              run.eventIndex = persisted.lastEventIndex;
+
+              for (const normalized of result.normalized) {
+                if (normalized.kind === "terminal") {
+                  await ctx.channel.emit({
+                    kind: "lifecycle",
+                    sourceType: normalized.sourceType,
+                    responseId,
+                    eventIndex: persisted.lastEventIndex,
+                    ...(normalized.sequenceNumber === undefined
+                      ? {}
+                      : { sequenceNumber: normalized.sequenceNumber }),
+                    status: "in_progress",
+                  });
+                } else {
+                  await ctx.channel.emit({
+                    ...normalized,
+                    eventIndex: persisted.lastEventIndex,
+                  });
+                }
+              }
+              requiresLocalTools = true;
+              break;
+            }
+
+            const liveItems =
+              result.terminal?.items ??
+              partialItemsFromProjection(run.projection);
+            const stepUsage = normalizeTokenUsage(
               run.projection.usage,
               "openai",
             );
@@ -570,15 +892,14 @@ export class OpenAIBackend implements RunBackend {
               run.turnId,
               {
                 responseId,
-                status: "in_progress",
+                status: run.projection.status,
                 interactionIndex: run.interactionIndex,
-                reducedItems: result.terminal!.items,
+                reducedItems: liveItems,
                 providerState: serializeOpenAIState(
                   run.projection,
-                  run.terminal,
+                  result.terminal,
                 ),
-                ...(roundUsage === undefined ? {} : { usage: roundUsage }),
-                flush: true,
+                ...(stepUsage === undefined ? {} : { usage: stepUsage }),
                 ...(result.unsequenced
                   ? {}
                   : { sequenceNumber: run.projection.lastSequenceNumber }),
@@ -586,80 +907,72 @@ export class OpenAIBackend implements RunBackend {
             );
             run.eventIndex = persisted.lastEventIndex;
 
-            for (const normalized of result.normalized) {
-              if (normalized.kind === "terminal") {
-                yield {
-                  kind: "lifecycle",
-                  sourceType: normalized.sourceType,
-                  responseId,
-                  eventIndex: persisted.lastEventIndex,
-                  ...(normalized.sequenceNumber === undefined
-                    ? {}
-                    : { sequenceNumber: normalized.sequenceNumber }),
-                  status: "in_progress",
-                };
-              } else {
-                yield {
-                  ...normalized,
-                  eventIndex: persisted.lastEventIndex,
-                };
-              }
+            if (result.terminal) {
+              await this.#store.recordTurnOutput(run.sessionId, run.turnId, {
+                responseId,
+                status: result.terminal.status,
+                items: [...run.prefix, ...result.terminal.items],
+                ...(result.terminal.response === undefined
+                  ? {}
+                  : { response: result.terminal.response }),
+                interactionIndex: run.interactionIndex,
+              });
+              ctx.machine.markTerminal(result.terminal.status);
+              sawTerminal = true;
             }
-            requiresLocalTools = true;
-            break;
+
+            if (result.error) throw result.error;
+
+            for (const normalized of result.normalized) {
+              await ctx.channel.emit({
+                ...normalized,
+                eventIndex: persisted.lastEventIndex,
+              });
+            }
+
+            if (sawTerminal) return { kind: "completed" };
+
+            if (
+              ctx.machine.coalescingInput !== undefined ||
+              ctx.phase() === "CANCELLING_TURN" ||
+              ctx.phase() === "PREEMPTING_STEP"
+            ) {
+              interruptedMidStream = true;
+              break;
+            }
           }
-
-          const liveItems =
-            result.terminal?.items ??
-            partialItemsFromProjection(run.projection);
-          const stepUsage = normalizeTokenUsage(run.projection.usage, "openai");
-          const persisted = await this.#store.checkpointTurn(
-            run.sessionId,
-            run.turnId,
-            {
-              responseId,
-              status: run.projection.status,
-              interactionIndex: run.interactionIndex,
-              reducedItems: liveItems,
-              providerState: serializeOpenAIState(
-                run.projection,
-                result.terminal,
-              ),
-              ...(stepUsage === undefined ? {} : { usage: stepUsage }),
-              ...(result.unsequenced
-                ? {}
-                : { sequenceNumber: run.projection.lastSequenceNumber }),
-            },
-          );
-          run.eventIndex = persisted.lastEventIndex;
-
-          if (result.terminal) {
-            await this.#store.recordTurnOutput(run.sessionId, run.turnId, {
-              responseId,
-              status: result.terminal.status,
-              items: [...run.prefix, ...result.terminal.items],
-              ...(result.terminal.response === undefined
-                ? {}
-                : { response: result.terminal.response }),
-              interactionIndex: run.interactionIndex,
-            });
-            sawTerminal = true;
+        } catch (streamErr) {
+          if (streamErr instanceof ConsumerDetachedError) {
+            throw streamErr;
           }
-
-          if (result.error) throw result.error;
-
-          for (const normalized of result.normalized) {
-            yield {
-              ...normalized,
-              eventIndex: persisted.lastEventIndex,
-            };
+          if (ctx.machine.coalescingInput !== undefined) {
+            return await this.#finalizeCoalescedAttempt(run, ctx);
           }
-
-          if (sawTerminal) return;
+          if (ctx.phase() === "CANCELLING_TURN" && ctx.hasAbortWaiters()) {
+            await this.#finalizeAbortedTurn(run, ctx);
+            return { kind: "completed" };
+          }
+          if (ctx.phase() === "PREEMPTING_STEP") {
+            stream = await this.#preemptActiveStreamStep(run, ctx);
+            continue;
+          }
+          throw streamErr;
         }
 
         stream = undefined;
-        if (requiresLocalTools) continue;
+        if (interruptedMidStream || requiresLocalTools) continue;
+
+        if (ctx.machine.coalescingInput !== undefined) {
+          return await this.#finalizeCoalescedAttempt(run, ctx);
+        }
+        if (ctx.phase() === "CANCELLING_TURN") {
+          await this.#finalizeAbortedTurn(run, ctx);
+          return { kind: "completed" };
+        }
+        if (ctx.phase() === "PREEMPTING_STEP") {
+          stream = await this.#preemptActiveStreamStep(run, ctx);
+          continue;
+        }
 
         throw new StreamEndedWithoutTerminalError(
           run.projection.lastSequenceNumber,
@@ -667,155 +980,185 @@ export class OpenAIBackend implements RunBackend {
         );
       }
     } catch (error) {
+      if (error instanceof ConsumerDetachedError) {
+        throw error;
+      }
       await this.#store.failTurnIfActive(
         run.sessionId,
         run.turnId,
         openAIErrorRecord(error),
       );
+      ctx.settleRemainingWaiters("failed");
       throw error;
     } finally {
       await this.#store.flushTurn(run.sessionId, run.turnId);
     }
   }
 
-  async *#executeLocalTools(
+  async #finalizeCoalescedAttempt(
     run: ActiveOpenAIRun,
-    calls: readonly ExtractedFunctionCall[],
-    signal?: AbortSignal,
-  ): AsyncGenerator<
-    NormalizedEvent,
-    "terminated" | AsyncIterable<JsonObject>
-  > {
-    if (!this.#webTools) {
-      throw new Error(
-        "OpenAI response requested unsupported client function execution",
-      );
+    ctx: TurnExecutionController,
+  ): Promise<{
+    readonly kind: "coalesce_restart";
+    readonly mergedInput: NativeItem[];
+  }> {
+    const mergedInput = [...(ctx.machine.coalescingInput ?? [])];
+    let cancelUsage;
+    const responseId = run.projection.responseId;
+    if (responseId !== undefined && run.background) {
+      try {
+        const cancelled = await this.#transport.cancel(responseId);
+        cancelUsage = normalizeTokenUsage(cancelled.usage, "openai");
+      } catch {
+        // Best-effort remote cancel before superseding with coalesced turn.
+      }
+    }
+    const current = await this.#store.getMetadata(run.sessionId);
+    if (current.activeTurnId === run.turnId) {
+      await this.#store.recordTurnOutput(run.sessionId, run.turnId, {
+        ...(responseId === undefined ? {} : { responseId }),
+        status: "cancelled",
+        items: [],
+        response: { localStop: true, coalesced: true },
+        interactionIndex: run.interactionIndex,
+        ...(cancelUsage === undefined ? {} : { usage: cancelUsage }),
+      });
+    }
+    return { kind: "coalesce_restart", mergedInput };
+  }
+
+  async #finalizeAbortedTurn(
+    run: ActiveOpenAIRun,
+    ctx: TurnExecutionController,
+  ): Promise<void> {
+    const current = await this.#store.getMetadata(run.sessionId);
+    if (current.activeTurnId !== run.turnId) {
+      const status =
+        current.status === "completed" ||
+        current.status === "failed" ||
+        current.status === "incomplete" ||
+        current.status === "cancelled"
+          ? current.status
+          : "cancelled";
+      ctx.resolveAbortedTurn(status);
+      return;
     }
 
-    const priorOutputs = run.prefix.filter(
-      (item) => item.type === "function_call_output",
-    );
-    if (priorOutputs.some(isToolBudgetExceededItem)) {
-      const persisted = await this.#store.recordTurnOutput(
-        run.sessionId,
-        run.turnId,
-        {
-          ...(run.projection.responseId === undefined
-            ? {}
-            : { responseId: run.projection.responseId }),
-          status: "incomplete",
-          items: [...run.prefix, ...run.terminal!.items],
-          response: {
-            ...run.terminal?.response,
-            localTermination: "tool_round_limit",
+    const responseId = run.projection.responseId ?? current.responseId;
+    const pendingCalls =
+      run.terminal?.status === "completed"
+        ? extractFunctionCalls(run.terminal.items)
+        : [];
+    const canRemoteCancel =
+      responseId !== undefined &&
+      run.background &&
+      pendingCalls.length === 0 &&
+      run.terminal === undefined;
+
+    if (canRemoteCancel) {
+      try {
+        const response = await this.#transport.cancel(responseId);
+        const terminal = acceptCancellation(response, responseId);
+        const cancellationCalls =
+          terminal.status === "completed"
+            ? extractFunctionCalls(terminal.items)
+            : [];
+        const finalStatus: TerminalStatus =
+          cancellationCalls.length > 0 ? "cancelled" : terminal.status;
+        const cancelUsage = normalizeTokenUsage(response.usage, "openai");
+        const persisted = await this.#store.recordTurnOutput(
+          run.sessionId,
+          run.turnId,
+          {
+            responseId,
+            status: finalStatus,
+            items: [...run.prefix, ...terminal.items],
+            response,
+            interactionIndex: run.interactionIndex,
+            ...(cancelUsage === undefined ? {} : { usage: cancelUsage }),
           },
-          interactionIndex: run.interactionIndex,
-        },
-      );
-      run.eventIndex = persisted.lastEventIndex;
-      yield {
-        kind: "terminal",
-        sourceType: "local.tool_round_limit",
-        ...(run.projection.responseId === undefined
-          ? {}
-          : { responseId: run.projection.responseId }),
-        eventIndex: run.eventIndex,
-        status: "incomplete",
-      };
-      return "terminated";
-    }
-
-    const maxToolRounds =
-      this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
-    const budgetExceeded =
-      run.interactionIndex >= maxToolRounds ||
-      priorOutputs.length + calls.length > maxToolRounds * TOOL_CALLS_PER_ROUND;
-
-    for (const call of calls) {
-      if (signal?.aborted) {
-        return yield* this.#abortBetweenInteractions(run);
-      }
-      const latestMeta = await this.#store.getMetadata(run.sessionId);
-      if (latestMeta.activeTurnId !== run.turnId) {
-        return "terminated";
-      }
-
-      if (run.toolResults.has(call.callId)) continue;
-
-      const parsedArgs = parseToolArguments(call.rawArguments);
-      let result: JsonObject;
-      if (parsedArgs === undefined) {
-        result = {
-          ok: false,
-          error: {
-            code: "arguments",
-            message: "Function tool arguments must be a valid JSON object",
-          },
-        };
-      } else if (budgetExceeded) {
-        result = {
-          ok: false,
-          error: {
-            code: TOOL_BUDGET_EXCEEDED_CODE,
-            message:
-              "Local tool budget reached for this turn. Stop calling local web tools and answer directly from the evidence already gathered.",
-          },
-        };
-      } else {
-        result = await this.#webTools.execute(
-          call.name,
-          parsedArgs,
-          `${run.sessionId}:${run.turnId}:${run.interactionIndex}:${call.callId}`,
-          signal,
         );
+        const terminalEvent: TerminalNormalizedEvent = {
+          kind: "terminal",
+          sourceType: "response.cancel",
+          responseId,
+          eventIndex: persisted.lastEventIndex,
+          ...(run.projection.lastSequenceNumber >= 0
+            ? { sequenceNumber: run.projection.lastSequenceNumber }
+            : {}),
+          status: finalStatus,
+        };
+        ctx.channel.emitBuffered(terminalEvent);
+        ctx.resolveAbortedTurn(finalStatus, terminalEvent);
+        return;
+      } catch {
+        // Fall through to local stop seal if remote cancel fails.
       }
-
-      const outputItem: NativeItem = {
-        type: "function_call_output",
-        call_id: call.callId,
-        output: JSON.stringify(result),
-      };
-      const metadata = await this.#store.recordToolResult(
-        run.sessionId,
-        run.turnId,
-        run.interactionIndex,
-        call.callId,
-        outputItem,
-      );
-      run.eventIndex = metadata.lastEventIndex;
-      run.toolResults.set(call.callId, outputItem);
-
-      yield {
-        kind: "tool",
-        sourceType: "local.tool.result",
-        eventIndex: run.eventIndex,
-        itemId: call.itemId,
-        callId: call.callId,
-        toolType: "function_result",
-        name: call.name,
-        status: result.ok === false ? "failed" : "completed",
-        descriptor: extractToolActivityDescriptor({
-          toolType: "function_result",
-          name: call.name,
-          ...(parsedArgs ? { arguments: parsedArgs } : {}),
-          result,
-        }),
-      };
     }
 
-    if (signal?.aborted) {
-      return yield* this.#abortBetweenInteractions(run);
-    }
-    const postToolsMeta = await this.#store.getMetadata(run.sessionId);
-    if (postToolsMeta.activeTurnId !== run.turnId) {
-      return "terminated";
-    }
-
-    const completed = [
-      ...run.terminal!.items,
-      ...calls.map((call) => run.toolResults.get(call.callId)!),
+    const partialItems = [
+      ...run.prefix,
+      ...(run.terminal?.items ?? partialItemsFromProjection(run.projection)),
+      ...run.toolResults.values(),
     ];
-    run.prefix = [...run.prefix, ...completed];
+    const persisted = await this.#store.recordTurnOutput(
+      run.sessionId,
+      run.turnId,
+      {
+        ...(responseId === undefined ? {} : { responseId }),
+        status: "cancelled",
+        items: partialItems,
+        response: { localStop: true },
+        interactionIndex: run.interactionIndex,
+      },
+    );
+    const terminalEvent: TerminalNormalizedEvent = {
+      kind: "terminal",
+      sourceType: "local.abort",
+      ...(responseId === undefined ? {} : { responseId }),
+      eventIndex: persisted.lastEventIndex,
+      status: "cancelled",
+    };
+    ctx.channel.emitBuffered(terminalEvent);
+    ctx.resolveAbortedTurn("cancelled", terminalEvent);
+  }
+
+  async #preemptActiveStreamStep(
+    run: ActiveOpenAIRun,
+    ctx: TurnExecutionController,
+  ): Promise<AsyncIterable<JsonObject>> {
+    const preemptedInteraction = run.interactionIndex;
+    const responseId = run.projection.responseId;
+    if (responseId !== undefined && run.background) {
+      try {
+        const cancelled = await this.#transport.cancel(responseId);
+        const cancelUsage = normalizeTokenUsage(cancelled.usage, "openai");
+        if (cancelUsage !== undefined) {
+          const meta = await this.#store.checkpointTurn(
+            run.sessionId,
+            run.turnId,
+            {
+              responseId,
+              status: "in_progress",
+              interactionIndex: run.interactionIndex,
+              usage: cancelUsage,
+            },
+          );
+          run.eventIndex = meta.lastEventIndex;
+        }
+      } catch {
+        // Best-effort remote step cancel; prefix from 0..k-1 remains clean.
+      }
+    }
+
+    ctx.machine.enterStepBoundary();
+    const rawSteer = ctx.machine.drainSteerQueue();
+    const normalizedSteer = normalizeSteerNativeItems(
+      rawSteer,
+      "openai",
+      DEFAULT_PREEMPT_FALLBACK_NOTE,
+    );
+    run.prefix = [...run.prefix, ...normalizedSteer];
     run.interactionIndex += 1;
 
     const nextInput = [
@@ -844,12 +1187,59 @@ export class OpenAIBackend implements RunBackend {
     run.terminal = undefined;
     run.toolResults.clear();
 
-    return await this.#openContinuation(nextRequest, signal);
+    ctx.rotateStepController();
+    ctx.machine.beginNextStep(run.interactionIndex);
+    ctx.resolvePreemptedStep(preemptedInteraction);
+
+    return this.#openContinuation(nextRequest, ctx);
   }
 
-  async *#abortBetweenInteractions(
+  async #continueWithSteerOnly(
     run: ActiveOpenAIRun,
-  ): AsyncGenerator<NormalizedEvent, "terminated"> {
+    completedStepItems: readonly NativeItem[],
+    ctx: TurnExecutionController,
+  ): Promise<AsyncIterable<JsonObject>> {
+    ctx.machine.enterStepBoundary();
+    const rawSteer = ctx.machine.drainSteerQueue();
+    const normalizedSteer = normalizeSteerNativeItems(rawSteer, "openai");
+    run.prefix = [...run.prefix, ...completedStepItems, ...normalizedSteer];
+    run.interactionIndex += 1;
+
+    const nextInput = [
+      ...run.baseInput,
+      ...(run.prefix as unknown as ResponseInputItem[]),
+    ];
+    const nextRequest = requestFromSnapshot(
+      run.configuration,
+      nextInput,
+      run.background,
+    );
+    const nextConfiguration = snapshotRunConfiguration(
+      nextRequest,
+      run.configuration.foldedThroughTurnId,
+    );
+    const metadata = await this.#store.beginInteraction(
+      run.sessionId,
+      run.turnId,
+      run.interactionIndex,
+      run.prefix,
+      nextConfiguration,
+    );
+    run.eventIndex = metadata.lastEventIndex;
+    run.configuration = nextConfiguration;
+    run.projection = createResponseProjection();
+    run.terminal = undefined;
+    run.toolResults.clear();
+
+    ctx.rotateStepController();
+    ctx.machine.beginNextStep(run.interactionIndex);
+    return this.#openContinuation(nextRequest, ctx);
+  }
+
+  async #abortBetweenInteractions(
+    run: ActiveOpenAIRun,
+    ctx: TurnExecutionController,
+  ): Promise<void> {
     const current = await this.#store.getMetadata(run.sessionId);
     if (current.activeTurnId === run.turnId) {
       const persisted = await this.#store.recordTurnOutput(
@@ -869,7 +1259,8 @@ export class OpenAIBackend implements RunBackend {
           interactionIndex: run.interactionIndex,
         },
       );
-      yield {
+      ctx.machine.markTerminal("cancelled");
+      await ctx.channel.emit({
         kind: "terminal",
         sourceType: "local.abort",
         ...(run.projection.responseId === undefined
@@ -877,17 +1268,17 @@ export class OpenAIBackend implements RunBackend {
           : { responseId: run.projection.responseId }),
         eventIndex: persisted.lastEventIndex,
         status: "cancelled",
-      };
+      });
     }
-    return "terminated";
   }
 
   async #openContinuation(
     request: ResponseCreateParamsStreaming,
-    signal?: AbortSignal,
+    ctx: TurnExecutionController,
   ): Promise<AsyncIterable<JsonObject>> {
     let attempts = 0;
     while (true) {
+      const signal = ctx.stepSignal();
       signal?.throwIfAborted();
       try {
         return await this.#transport.create(request, signal);

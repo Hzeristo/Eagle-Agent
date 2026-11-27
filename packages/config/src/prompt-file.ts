@@ -2,7 +2,15 @@ import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export const DEFAULT_PROMPT_FILE_PATH = fileURLToPath(
-  new URL("../../../prompts/literature-reader.md", import.meta.url),
+  new URL("../../../prompts/personal-agent.md", import.meta.url),
+);
+
+export const DEFAULT_WORKER_PROMPT_FILE_PATH = fileURLToPath(
+  new URL("../../../prompts/worker-executor.md", import.meta.url),
+);
+
+export const SEED_READING_CRAFT_TOPIC_PATH = fileURLToPath(
+  new URL("../../../prompts/topics/reading-craft.md", import.meta.url),
 );
 
 export interface PromptProfile {

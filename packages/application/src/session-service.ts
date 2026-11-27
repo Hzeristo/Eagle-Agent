@@ -17,6 +17,9 @@ import {
   type BackendRunPolicy as RunPolicy,
   type HistoricalJournalRecord,
   type InspectSessionContextOptions,
+  type InterruptOutcome,
+  type InterruptRequest,
+  type LiveTurnState,
   type NormalizedEvent,
   type ResolvedTurn,
   type RunBackend,
@@ -27,8 +30,10 @@ import {
   type SessionSearchHit,
   type SessionSummary,
   type SidecarGeneratedText,
+  type SteerReceipt,
   type StoredSessionSnapshot,
   type TurnDigestPromptSlice,
+  type TurnExecution,
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 
@@ -358,13 +363,58 @@ export class SessionService {
   }
 
   async attach(sessionId: string): Promise<AsyncIterable<NormalizedEvent>> {
-    return this.#ownedStream(sessionId, (signal) =>
-      this.#attachWithFailureHandling(sessionId, signal),
-    );
+    return this.#ownedStream(sessionId, async (signal, bindExecution) => {
+      const snapshot = await this.#store.inspectSession(sessionId);
+      const activeTurnId = snapshot.metadata.activeTurnId;
+      const backend = this.#resolveBackend(snapshot.metadata.binding);
+      if (!backend.attach) {
+        throw new SessionCommandConflictError(
+          "This backend does not support attach",
+        );
+      }
+      let execution: TurnExecution;
+      try {
+        execution = backend.attach(snapshot, signal);
+      } catch (error) {
+        await this.#recordAttachFailure(sessionId, activeTurnId, error);
+        throw error;
+      }
+      bindExecution(execution);
+      return this.#wrapAttachStream(sessionId, activeTurnId, execution);
+    });
   }
 
   cancel(sessionId: string): Promise<NormalizedEvent> {
     return this.#stopActiveTurn(sessionId);
+  }
+
+  inspectLiveTurn(sessionId: string): LiveTurnState | undefined {
+    return this.#registry.execution(sessionId)?.inspectState();
+  }
+
+  async steerSession(sessionId: string, prompt: string): Promise<SteerReceipt> {
+    const execution = this.#registry.execution(sessionId);
+    if (!execution) {
+      throw new SessionCommandConflictError(
+        `Session ${sessionId} has no locally active turn to steer`,
+      );
+    }
+    const snapshot = await this.#store.inspectSession(sessionId);
+    const backend = this.#resolveBackend(snapshot.metadata.binding);
+    return execution.steer(backend.promptInput(prompt));
+  }
+
+  async interruptSession(
+    sessionId: string,
+    request: InterruptRequest,
+  ): Promise<InterruptOutcome> {
+    const execution = this.#registry.execution(sessionId);
+    if (!execution) {
+      throw new SessionCommandConflictError(
+        `Session ${sessionId} has no locally active turn to interrupt`,
+      );
+    }
+    return execution.interrupt(request);
   }
 
   async #branchTurn(
@@ -410,30 +460,31 @@ export class SessionService {
     });
   }
 
-  async *#attachWithFailureHandling(
+  async *#wrapAttachStream(
     sessionId: string,
-    signal: AbortSignal,
+    activeTurnId: string | undefined,
+    execution: TurnExecution,
   ): AsyncGenerator<NormalizedEvent> {
-    const snapshot = await this.#store.inspectSession(sessionId);
-    const activeTurnId = snapshot.metadata.activeTurnId;
     try {
-      const backend = this.#resolveBackend(snapshot.metadata.binding);
-      if (!backend.attach) {
-        throw new SessionCommandConflictError(
-          "This backend does not support attach",
-        );
-      }
-      yield* backend.attach(snapshot, signal);
+      yield* execution;
     } catch (error) {
-      if (error instanceof RunInterruptedError) throw error;
-      if (activeTurnId !== undefined) {
-        await this.#store.failTurnIfActive(sessionId, activeTurnId, {
-          name: "RemoteResponseError",
-          message: "The remote response cannot be attached",
-          cause: toErrorRecord(error),
-        });
-      }
+      await this.#recordAttachFailure(sessionId, activeTurnId, error);
       throw error;
+    }
+  }
+
+  async #recordAttachFailure(
+    sessionId: string,
+    activeTurnId: string | undefined,
+    error: unknown,
+  ): Promise<void> {
+    if (error instanceof RunInterruptedError) return;
+    if (activeTurnId !== undefined) {
+      await this.#store.failTurnIfActive(sessionId, activeTurnId, {
+        name: "RemoteResponseError",
+        message: "The remote response cannot be attached",
+        cause: toErrorRecord(error),
+      });
     }
   }
 
@@ -499,13 +550,18 @@ export class SessionService {
     sessionId: string,
     create: (
       signal: AbortSignal,
+      bindExecution: (execution: TurnExecution) => void,
     ) =>
       | AsyncIterable<NormalizedEvent>
-      | Promise<AsyncIterable<NormalizedEvent>>,
+      | TurnExecution
+      | Promise<AsyncIterable<NormalizedEvent> | TurnExecution>,
   ): Promise<AsyncIterable<NormalizedEvent>> {
     const handle = this.#registry.claim(sessionId);
     try {
-      const events = await create(handle.signal);
+      const events = await create(handle.signal, handle.bindExecution);
+      if ("inspectState" in events && typeof events.inspectState === "function") {
+        handle.bindExecution(events);
+      }
       return this.#releaseAfter(sessionId, events, handle.release);
     } catch (error) {
       handle.release();

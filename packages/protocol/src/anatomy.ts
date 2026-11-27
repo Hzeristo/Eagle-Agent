@@ -12,6 +12,7 @@ import {
   extractToolActivityDescriptor,
   resolveCanonicalToolName,
 } from "./tool-specs.js";
+import { extractMidTurnSteerText } from "./turn-state-machine.js";
 import type {
   AssistantMessagePhase,
   BackendProvider,
@@ -45,6 +46,8 @@ import { buildSessionInstructions, isJsonObject } from "./utils.js";
  */
 export interface ToolActivityDescriptor {
   action?: string;
+  artifactId?: string;
+  category?: string;
   documentIdCount?: number;
   documentTitle?: string;
   endLine?: number;
@@ -54,16 +57,23 @@ export interface ToolActivityDescriptor {
   failedTargets?: string[];
   hasMore?: boolean;
   hitDocCount?: number;
+  jobId?: string;
   lineCount?: number;
   matchCount?: number;
   ok?: boolean;
   page?: string;
   pages?: string[];
+  path?: string;
   queries?: string[];
   query?: string;
+  ref?: string;
+  refs?: string[];
   resultCount?: number;
+  scope?: string;
   sectionCount?: number;
+  skillId?: string;
   sourceCount?: number;
+  spilledChars?: number;
   startLine?: number;
   subpageCount?: number;
   url?: string;
@@ -86,6 +96,14 @@ export interface CommentaryTurnPart {
   chars: number;
   id: string;
   kind: "commentary";
+  text: string;
+}
+
+export interface SteerTurnPart {
+  chars: number;
+  id: string;
+  kind: "steer";
+  rawText: string;
   text: string;
 }
 
@@ -118,6 +136,7 @@ export interface FinalAnswerTurnPart {
 export type TurnPart =
   | ReasoningTurnPart
   | CommentaryTurnPart
+  | SteerTurnPart
   | ToolExchangeTurnPart
   | FinalAnswerTurnPart;
 
@@ -129,6 +148,8 @@ export interface TurnAnatomyMetrics {
   plainTotalChars: number;
   reasoningSummaryChars: number;
   scaffoldingChars: number;
+  steerChars: number;
+  steerCount: number;
   toolCallCount: number;
   toolPayloadChars: number;
   userChars: number;
@@ -308,13 +329,22 @@ function analyzeOpenAITurnItems(
   const openCalls = new Map<string, number>();
 
   // Identify which message items represent final answers vs intermediate commentary.
+  const lastSteerIdx = turn.outputItems.findLastIndex(
+    (item) => item.role === "user",
+  );
   const messageIndices: number[] = [];
-  const explicitFinalIndices = new Set<number>();
-  const nonCommentaryIndices = new Set<number>();
   for (let i = 0; i < turn.outputItems.length; i += 1) {
     const item = turn.outputItems[i]!;
     if (item.type !== "message") continue;
     messageIndices.push(i);
+  }
+  const postSteerMessages = messageIndices.filter((idx) => idx > lastSteerIdx);
+  const candidateMessageIndices =
+    postSteerMessages.length > 0 ? postSteerMessages : messageIndices;
+  const explicitFinalIndices = new Set<number>();
+  const nonCommentaryIndices = new Set<number>();
+  for (const i of candidateMessageIndices) {
+    const item = turn.outputItems[i]!;
     if (item.phase === "final_answer") explicitFinalIndices.add(i);
     if (item.phase !== "commentary") nonCommentaryIndices.add(i);
   }
@@ -323,10 +353,12 @@ function analyzeOpenAITurnItems(
       ? explicitFinalIndices
       : nonCommentaryIndices.size > 0
         ? nonCommentaryIndices
-        : new Set(messageIndices.slice(-1));
+        : new Set(candidateMessageIndices.slice(-1));
 
   let reasoningSummaryChars = 0;
   let commentaryChars = 0;
+  let steerCount = 0;
+  let steerChars = 0;
   let toolCallCount = 0;
   let toolPayloadChars = 0;
   let finalAnswerChars = 0;
@@ -334,6 +366,24 @@ function analyzeOpenAITurnItems(
 
   for (const [index, item] of turn.outputItems.entries()) {
     opaqueSignatureChars += opaqueCharsInObject(item);
+    if (item.role === "user") {
+      const steer = extractMidTurnSteerText(item, "openai");
+      if (steer) {
+        steerCount += 1;
+        steerChars += steer.cleanText.length;
+        parts.push({
+          kind: "steer",
+          id:
+            typeof item.id === "string"
+              ? item.id
+              : `${turn.turnId}:steer:${index}`,
+          text: steer.cleanText,
+          rawText: steer.rawText,
+          chars: steer.cleanText.length,
+        });
+      }
+      continue;
+    }
     const itemType = typeof item.type === "string" ? item.type : "";
 
     if (itemType === "reasoning") {
@@ -520,13 +570,16 @@ function analyzeOpenAITurnItems(
     finalAnswers,
     metrics: {
       userChars: userText.length,
+      steerCount,
+      steerChars,
       reasoningSummaryChars,
       commentaryChars,
       toolCallCount,
       toolPayloadChars,
       scaffoldingChars,
       finalAnswerChars,
-      plainTotalChars: userText.length + scaffoldingChars + finalAnswerChars,
+      plainTotalChars:
+        userText.length + steerChars + scaffoldingChars + finalAnswerChars,
       opaqueSignatureChars,
       hasTools: toolCallCount > 0 || toolPayloadChars > 0,
     },
@@ -548,18 +601,20 @@ function analyzeGeminiTurnSteps(
     .trim();
 
   const turnActive = turn.status === "queued" || turn.status === "in_progress";
-  const lastToolIdx = turn.outputItems.findLastIndex(
-    (step) => typeof step.type === "string" && GEMINI_TOOL_TYPES.has(step.type),
+  const lastBoundaryIdx = turn.outputItems.findLastIndex(
+    (step) =>
+      step.type === "user_input" ||
+      (typeof step.type === "string" && GEMINI_TOOL_TYPES.has(step.type)),
   );
   const allModelIndices = turn.outputItems
     .map((step, idx) => (step.type === "model_output" ? idx : -1))
     .filter((idx) => idx >= 0);
-  const afterToolModelIndices = allModelIndices.filter(
-    (idx) => idx > lastToolIdx,
+  const afterBoundaryModelIndices = allModelIndices.filter(
+    (idx) => idx > lastBoundaryIdx,
   );
   const finalModelIndexSet = new Set(
-    afterToolModelIndices.length > 0
-      ? afterToolModelIndices
+    afterBoundaryModelIndices.length > 0
+      ? afterBoundaryModelIndices
       : allModelIndices.slice(-1),
   );
 
@@ -568,6 +623,8 @@ function analyzeGeminiTurnSteps(
 
   let reasoningSummaryChars = 0;
   let commentaryChars = 0;
+  let steerCount = 0;
+  let steerChars = 0;
   let toolCallCount = 0;
   let toolPayloadChars = 0;
   let finalAnswerChars = 0;
@@ -577,6 +634,22 @@ function analyzeGeminiTurnSteps(
     const stepSigLen = opaqueCharsInObject(step);
     opaqueSignatureChars += stepSigLen;
     const stepType = typeof step.type === "string" ? step.type : "";
+
+    if (stepType === "user_input") {
+      const steer = extractMidTurnSteerText(step, "gemini");
+      if (steer) {
+        steerCount += 1;
+        steerChars += steer.cleanText.length;
+        parts.push({
+          kind: "steer",
+          id: `${turn.turnId}:step:${index}`,
+          text: steer.cleanText,
+          rawText: steer.rawText,
+          chars: steer.cleanText.length,
+        });
+      }
+      continue;
+    }
 
     if (stepType === "thought") {
       const summaryText = extractText(step.summary).trim();
@@ -738,13 +811,16 @@ function analyzeGeminiTurnSteps(
     finalAnswers,
     metrics: {
       userChars: userText.length,
+      steerCount,
+      steerChars,
       reasoningSummaryChars,
       commentaryChars,
       toolCallCount,
       toolPayloadChars,
       scaffoldingChars,
       finalAnswerChars,
-      plainTotalChars: userText.length + scaffoldingChars + finalAnswerChars,
+      plainTotalChars:
+        userText.length + steerChars + scaffoldingChars + finalAnswerChars,
       opaqueSignatureChars,
       hasTools: toolCallCount > 0 || toolPayloadChars > 0,
     },

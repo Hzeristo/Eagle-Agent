@@ -121,6 +121,9 @@ importers:
       '@mas-chat/runtime-openai':
         specifier: workspace:*
         version: link:../runtime-openai
+      '@mas-chat/web-tools':
+        specifier: workspace:*
+        version: link:../web-tools
     devDependencies:
       '@mas-chat/storage':
         specifier: workspace:*
@@ -142,9 +145,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@mas-chat/web-tools':
-        specifier: workspace:*
-        version: link:../web-tools
     devDependencies:
       '@mas-chat/storage':
         specifier: workspace:*
@@ -155,9 +155,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@mas-chat/web-tools':
-        specifier: workspace:*
-        version: link:../web-tools
       openai:
         specifier: ^7.20.0
         version: 7.20.0(undici@7.30.1)(ws@8.22.0)

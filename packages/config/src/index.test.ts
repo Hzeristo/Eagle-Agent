@@ -1,9 +1,13 @@
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ConfigError,
+  DEFAULT_BOT_MAX_TOOL_ROUNDS,
+  DEFAULT_WORKER_MAX_TOOL_ROUNDS,
+  SEED_READING_CRAFT_TOPIC_PATH,
   loadConfig,
   requireApiKey,
   sessionBinding,
@@ -227,7 +231,16 @@ describe("peer backend configuration", () => {
     expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
-    expect(prompt.version).toBe("2026-11-24.13");
+    expect(prompt.version).toBe("2026-11-27.1");
+    const workerPrompt = config.readWorkerPrompt();
+    expect(workerPrompt.version).toBe("2026-11-27.1");
+    expect(workerPrompt.developerPrompt).toContain("JobBrief");
+    expect(DEFAULT_BOT_MAX_TOOL_ROUNDS).toBe(6);
+    expect(DEFAULT_WORKER_MAX_TOOL_ROUNDS).toBe(24);
+    expect(existsSync(SEED_READING_CRAFT_TOPIC_PATH)).toBe(true);
+    expect(readFileSync(SEED_READING_CRAFT_TOPIC_PATH, "utf8")).toContain(
+      'kind: "rubric"',
+    );
     expect(config.foldTriggerChars).toBe(180_000);
     expect(conversationPolicy(config)).toEqual({
       developerPrompt: prompt.developerPrompt,

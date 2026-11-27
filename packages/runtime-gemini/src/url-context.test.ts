@@ -180,7 +180,7 @@ describe("Gemini URL Context", () => {
     expect(vi.mocked(transport.resume)).toHaveBeenCalledWith(
       "interaction-url",
       "url:source-status",
-      undefined,
+      expect.any(AbortSignal),
     );
     expect(accept.mock.calls.map(([event]) => event)).toEqual(
       fixture.slice(13),

@@ -5,16 +5,9 @@
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": [
-    "src/**/*.ts"
-  ],
+  "include": ["src/**/*.ts"],
   "references": [
-    { "path": "../web-tools" },
-    {
-      "path": "../protocol"
-    },
-    {
-      "path": "../storage"
-    }
+    { "path": "../protocol" },
+    { "path": "../storage" }
   ]
 }
