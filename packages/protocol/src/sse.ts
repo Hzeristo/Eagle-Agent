@@ -34,6 +34,9 @@ export async function* parseSseStream(
 ): AsyncGenerator<ParsedSseFrame, void, undefined> {
   const maxFrameBytes = options?.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
   const utf8Decoder = new TextDecoder();
+  const utf8Encoder = new TextEncoder();
+  const utf8ByteLength = (text: string): number =>
+    utf8Encoder.encode(text).byteLength;
   let sawFirstChunk = false;
   let buffer = "";
   let currentId: string | undefined;
@@ -72,7 +75,7 @@ export async function* parseSseStream(
   > {
     let newlineIdx = buffer.indexOf("\n");
     if (newlineIdx === -1) {
-      assertWithinFrameBudget(Buffer.byteLength(buffer, "utf8"));
+      assertWithinFrameBudget(utf8ByteLength(buffer));
       return;
     }
 
@@ -87,7 +90,7 @@ export async function* parseSseStream(
         const frame = flushFrame();
         if (frame) yield frame;
       } else if (!line.startsWith(":")) {
-        const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+        const lineBytes = utf8ByteLength(line) + 1;
         assertWithinFrameBudget(lineBytes);
         accumulatedFrameBytes += lineBytes;
 
@@ -110,7 +113,7 @@ export async function* parseSseStream(
     }
 
     if (buffer.length > 0) {
-      assertWithinFrameBudget(Buffer.byteLength(buffer, "utf8"));
+      assertWithinFrameBudget(utf8ByteLength(buffer));
     }
   };
 
@@ -127,9 +130,7 @@ export async function* parseSseStream(
     }
     if (text.length === 0) continue;
     if (!text.includes("\n")) {
-      assertWithinFrameBudget(
-        Buffer.byteLength(buffer, "utf8") + Buffer.byteLength(text, "utf8"),
-      );
+      assertWithinFrameBudget(utf8ByteLength(buffer) + utf8ByteLength(text));
     }
     buffer += text;
     yield* processAvailableLines();

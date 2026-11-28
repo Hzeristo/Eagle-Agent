@@ -23,16 +23,15 @@ importers:
       '@mas-chat/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@mas-chat/loopback':
+        specifier: workspace:*
+        version: link:../../packages/loopback
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
       '@mas-chat/storage':
         specifier: workspace:*
         version: link:../../packages/storage
-    devDependencies:
-      '@mas-chat/daemon-core':
-        specifier: workspace:*
-        version: link:../../packages/daemon-core
 
   apps/daemon:
     dependencies:
@@ -42,6 +41,9 @@ importers:
       '@mas-chat/daemon-core':
         specifier: workspace:*
         version: link:../../packages/daemon-core
+      '@mas-chat/loopback':
+        specifier: workspace:*
+        version: link:../../packages/loopback
       '@mas-chat/memory':
         specifier: workspace:*
         version: link:../../packages/memory
@@ -70,6 +72,9 @@ importers:
       '@mas-chat/config':
         specifier: workspace:*
         version: link:../../packages/config
+      '@mas-chat/loopback':
+        specifier: workspace:*
+        version: link:../../packages/loopback
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -160,6 +165,15 @@ importers:
       '@mas-chat/runtime-openai':
         specifier: workspace:*
         version: link:../runtime-openai
+
+  packages/loopback:
+    dependencies:
+      '@mas-chat/config':
+        specifier: workspace:*
+        version: link:../config
+      '@mas-chat/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
   packages/memory:
     dependencies:

@@ -391,7 +391,7 @@ describe("peer backend configuration", () => {
     const defaults = loadConfig({ cwd: dir, env: {} });
     expect(defaults.daemon).toEqual({
       host: "127.0.0.1",
-      port: 8787,
+      port: 4319,
       autoDream: "manual",
       botMaxToolRounds: DEFAULT_BOT_MAX_TOOL_ROUNDS,
       workerMaxToolRounds: DEFAULT_WORKER_MAX_TOOL_ROUNDS,
@@ -435,6 +435,50 @@ describe("peer backend configuration", () => {
     ).toThrow(ConfigError);
     expect(() =>
       loadConfig({ cwd: dir, env: { MAS_CHAT_DAEMON_HOST: "0.0.0.0" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, env: { MAS_CHAT_DAEMON_PORT: "abc" } }),
+    ).toThrow(ConfigError);
+
+    await writeFile(
+      path.join(dir, ".env"),
+      "MAS_CHAT_DATA_DIR=dotenv-dir\nMAS_CHAT_DAEMON_PORT=4399\nMAS_CHAT_DAEMON_HOST=127.0.0.1\nMAS_CHAT_WEB_PORT=8899\nMAS_CHAT_WEB_HOST=localhost\n",
+      "utf8",
+    );
+    const cliOverridden = loadConfig({
+      cwd: dir,
+      env: {
+        MAS_CHAT_DATA_DIR: "env-dir",
+        MAS_CHAT_DAEMON_PORT: "4400",
+        MAS_CHAT_WEB_PORT: "8900",
+      },
+      overrides: { dataDir: "cli-dir", daemonHost: "localhost", daemonPort: 0 },
+    });
+    expect(cliOverridden.dataDirectory).toBe(path.join(dir, "cli-dir"));
+    expect(cliOverridden.providers.openai.localWebTools?.directory).toBe(
+      path.join(dir, "cli-dir", "web-documents"),
+    );
+    expect(cliOverridden.daemon.host).toBe("localhost");
+    expect(cliOverridden.daemon.port).toBe(0);
+    expect(cliOverridden.web).toEqual({ host: "localhost", port: 8899 });
+    expect(() =>
+      loadConfig({ cwd: dir, envFileName: ".none", env: { MAS_CHAT_WEB_PORT: "abc" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({
+        cwd: dir,
+        envFileName: ".none",
+        env: { MAS_CHAT_WEB_HOST: "0.0.0.0" },
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, overrides: { daemonPort: "not-a-port" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, overrides: { daemonHost: "0.0.0.0" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, overrides: { dataDir: "   " } }),
     ).toThrow(ConfigError);
   });
 });

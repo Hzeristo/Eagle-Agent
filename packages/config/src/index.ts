@@ -28,7 +28,8 @@ export {
 export { DEFAULT_FOLD_TRIGGER_CHARS } from "@mas-chat/protocol";
 
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
-export const DEFAULT_DAEMON_PORT = 8787;
+export const DEFAULT_DAEMON_PORT = 4319;
+export const DEFAULT_WEB_PORT = 8787;
 export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
 export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
 export const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
@@ -41,7 +42,7 @@ export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
 
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
 
 export type AutoDreamMode = "manual" | "auto" | "off";
 
@@ -56,6 +57,11 @@ export interface DaemonRuntimeConfig {
   readonly port: number;
   readonly workerMaxToolRounds: number;
   readonly workerUncachedTokenLimit: number;
+}
+
+export interface WebRuntimeConfig {
+  readonly host: string;
+  readonly port: number;
 }
 
 export type ApiKeySource = ".env" | "environment" | "missing";
@@ -137,6 +143,7 @@ export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
   readonly daemon: DaemonRuntimeConfig;
+  readonly web: WebRuntimeConfig;
   readonly dataDirectory: string;
   readonly foldTriggerChars: number | null;
   readonly promptFilePath: string;
@@ -147,10 +154,17 @@ export interface AppConfig {
   readonly envFilePath: string;
 }
 
+export interface ConfigCliOverrides {
+  readonly daemonHost?: string;
+  readonly daemonPort?: number | string;
+  readonly dataDir?: string;
+}
+
 export interface LoadConfigOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   envFileName?: string;
+  overrides?: ConfigCliOverrides;
   promptFilePath?: string;
   workerPromptFilePath?: string;
 }
@@ -245,17 +259,47 @@ function optionalIntegerValue(
   return value;
 }
 
+export function parseLoopbackPort(
+  raw: string | undefined,
+  name: string,
+  fallback: number,
+): number {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed === "") return fallback;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new ConfigError(`${name} must be an integer port from 0 to 65535`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 65_535) {
+    throw new ConfigError(`${name} must be an integer port from 0 to 65535`);
+  }
+  return value;
+}
+
+export function parseLoopbackHost(
+  raw: string | undefined,
+  name: string,
+  fallback: string,
+): string {
+  const candidate = raw === undefined ? fallback : raw.trim();
+  if (!candidate) {
+    throw new ConfigError(`${name} must not be empty`);
+  }
+  const lowered = candidate.toLowerCase();
+  if (!LOOPBACK_HOSTS.has(lowered)) {
+    throw new ConfigError(
+      `${name} must be a loopback address (127.0.0.1, ::1, or localhost)`,
+    );
+  }
+  return lowered === "[::1]" ? "::1" : lowered;
+}
+
 function portValue(
   values: Record<string, string>,
   name: string,
   fallback: number,
 ): number {
-  const raw = values[name]?.trim();
-  const value = raw === undefined || raw === "" ? fallback : Number(raw);
-  if (!Number.isSafeInteger(value) || value < 0 || value > 65_535) {
-    throw new ConfigError(`${name} must be an integer port from 0 to 65535`);
-  }
-  return value;
+  return parseLoopbackPort(values[name], name, fallback);
 }
 
 function loopbackHostValue(
@@ -263,13 +307,7 @@ function loopbackHostValue(
   name: string,
   fallback: string,
 ): string {
-  const host = stringValue(values, name, fallback).toLowerCase();
-  if (!LOOPBACK_HOSTS.has(host)) {
-    throw new ConfigError(
-      `${name} must be a loopback address (127.0.0.1, ::1, or localhost)`,
-    );
-  }
-  return host;
+  return parseLoopbackHost(values[name], name, fallback);
 }
 
 function dailyBudgetUsdValue(values: Record<string, string>): number | null {
@@ -421,9 +459,36 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       throw new ConfigError(`Cannot parse ${envFilePath}`);
     }
   }
+  const cliValues: Record<string, string> = {};
+  if (options.overrides?.dataDir !== undefined) {
+    const trimmedDir = options.overrides.dataDir.trim();
+    if (!trimmedDir) {
+      throw new ConfigError("--data-dir must be a non-empty path");
+    }
+    cliValues.MAS_CHAT_DATA_DIR = trimmedDir;
+  }
+  if (options.overrides?.daemonHost !== undefined) {
+    cliValues.MAS_CHAT_DAEMON_HOST = parseLoopbackHost(
+      options.overrides.daemonHost,
+      "--host",
+      DEFAULT_DAEMON_HOST,
+    );
+  }
+  if (options.overrides?.daemonPort !== undefined) {
+    const rawPort =
+      typeof options.overrides.daemonPort === "number"
+        ? Number.isSafeInteger(options.overrides.daemonPort)
+          ? String(options.overrides.daemonPort)
+          : "invalid"
+        : options.overrides.daemonPort;
+    cliValues.MAS_CHAT_DAEMON_PORT = String(
+      parseLoopbackPort(rawPort, "--port", DEFAULT_DAEMON_PORT),
+    );
+  }
   const values = {
     ...definedEnvironment(options.env ?? process.env),
     ...dotEnv,
+    ...cliValues,
   };
   const dataDirectory = path.resolve(
     cwd,
@@ -594,6 +659,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
     daemon: parseDaemonRuntimeConfig(values),
+    web: {
+      host: loopbackHostValue(values, "MAS_CHAT_WEB_HOST", DEFAULT_DAEMON_HOST),
+      port: portValue(values, "MAS_CHAT_WEB_PORT", DEFAULT_WEB_PORT),
+    },
     dataDirectory,
     foldTriggerChars,
     promptFilePath,
@@ -613,6 +682,62 @@ export function requireApiKey(config: ProviderConfig): string {
     );
   }
   return config.apiKey!;
+}
+
+export interface ResolveAmbientProviderOptions {
+  readonly activeBots?: ReadonlyArray<{
+    readonly binding: SessionBinding;
+    readonly updatedAt: string;
+  }>;
+  readonly allowUnconfiguredFallback?: boolean;
+  readonly explicitProvider?: BackendProvider;
+}
+
+/**
+ * Symmetric peer provider resolution without hardcoded `"openai"` bias:
+ * 1. Explicit provider argument (`explicitProvider`);
+ * 2. Configured `MAS_CHAT_BACKEND` (`config.selectedBackend`);
+ * 3. Most recently updated workspace Resident Bot seat with configured credentials;
+ * 4. Sole configured peer credential (`OPENAI_API_KEY` xor `GEMINI_API_KEY`);
+ * 5. Most recently updated workspace Resident Bot seat (if any);
+ * 6. Throws `ConfigError` when both or neither peer is configured without disambiguation
+ *    (unless `allowUnconfiguredFallback` is explicitly requested for read-only tool catalog inspection).
+ */
+export function resolveAmbientProvider(
+  config: AppConfig,
+  options?: ResolveAmbientProviderOptions,
+): BackendProvider {
+  if (options?.explicitProvider !== undefined) {
+    return options.explicitProvider;
+  }
+  if (config.selectedBackend !== undefined) {
+    return config.selectedBackend;
+  }
+
+  const hasOpenAI = config.providers.openai.apiKeySource !== "missing";
+  const hasGemini = config.providers.gemini.apiKeySource !== "missing";
+
+  if (options?.activeBots && options.activeBots.length > 0) {
+    const sorted = [...options.activeBots].sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt),
+    );
+    const configuredSeat = sorted.find((bot) =>
+      bot.binding.provider === "openai" ? hasOpenAI : hasGemini,
+    );
+    if (configuredSeat) return configuredSeat.binding.provider;
+    if (sorted[0]) return sorted[0].binding.provider;
+  }
+
+  if (hasOpenAI && !hasGemini) return "openai";
+  if (hasGemini && !hasOpenAI) return "gemini";
+
+  if (options?.allowUnconfiguredFallback) {
+    return "openai";
+  }
+
+  throw new ConfigError(
+    "Select openai or gemini explicitly with --backend, the request body, or MAS_CHAT_BACKEND",
+  );
 }
 
 export function sessionBinding(

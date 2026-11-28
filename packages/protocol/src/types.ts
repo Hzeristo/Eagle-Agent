@@ -103,6 +103,8 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   error?: JsonObject;
   inputItems: NativeItem[];
   kind: "turn.committed";
+  lastEventIndex?: number;
+  lastSequenceNumber?: number;
   lineage: TurnLineage;
   outputItems: NativeItem[];
   response?: JsonObject;

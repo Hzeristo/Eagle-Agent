@@ -199,6 +199,28 @@ export function isValidEntityRef(raw: unknown): raw is EntityRef {
   }
 }
 
+const TRAILING_INLINE_REF_PUNCTUATION_RE =
+  /[.,;:!?)'"\]，。；：！？、）》」』】]+$/u;
+
+/**
+ * Extracts deduplicated valid `EntityRef` tokens appearing in prose, markdown, or
+ * deliverable blocks (including Unicode/CJK `board#<slug>`, `archive:YYYY-MM#<slug>`,
+ * and `#L<start>-L<end>` spans) using a per-call regex cursor (zero shared `/g` state).
+ */
+export function extractInlineEntityRefs(text: string): EntityRef[] {
+  if (!text) return [];
+  const candidateRe =
+    /(?:^|[^\p{L}\p{N}_/\\])((?:mem|doc|turn|epoch|job|group|board|archive|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
+  const seen = new Set<EntityRef>();
+  for (const match of text.matchAll(candidateRe)) {
+    const cleaned = match[1]?.replace(TRAILING_INLINE_REF_PUNCTUATION_RE, "");
+    if (cleaned && isValidEntityRef(cleaned)) {
+      seen.add(cleaned);
+    }
+  }
+  return [...seen];
+}
+
 export interface InlineAndSpillInput {
   readonly content: string;
   readonly inlineBudgetChars?: number;

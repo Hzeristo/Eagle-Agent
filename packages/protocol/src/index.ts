@@ -20,6 +20,8 @@ export * from "./turn-driver.js";
 export * from "./turns.js";
 export * from "./tool-specs.js";
 export * from "./anatomy.js";
+export * from "./turn-projection.js";
+export * from "./turn-envelope.js";
 export * from "./session-inspector.js";
 export * from "./folding.js";
 export * from "./citations.js";

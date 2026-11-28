@@ -25,6 +25,7 @@ export type ToolCapabilityScope =
 
 export type ToolMutability = "read_only" | "append_only" | "state_mutating";
 export type ToolActorKind = "bot" | "worker" | "dream";
+export type RecallActorKind = "user" | ToolActorKind;
 export type ToolExposureMode = "top_level" | "sdk_only" | "both";
 
 export type PtcFailureKind =
@@ -96,7 +97,7 @@ export type ToolInvocationHookResult =
 export type ToolInvocationHook = (attempt: ToolInvocationAttempt) => ToolInvocationHookResult;
 
 export interface ToolInvocationContext {
-  readonly actor: ToolActorKind;
+  readonly actor: RecallActorKind;
   readonly actorId?: string;
   readonly allowedCapabilities?: ReadonlySet<ToolCapabilityScope>;
   readonly allowedRefs?: ReadonlySet<string>;

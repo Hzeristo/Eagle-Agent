@@ -134,4 +134,34 @@ describe("parseSseStream (`@mas-chat/protocol`)", () => {
       expect(caught.domainCategory).toBe("payload_too_large");
     }
   });
+
+  it("parses SSE frames in pure Web/Browser runtimes where Node global Buffer is undefined", async () => {
+    const originalBuffer = globalThis.Buffer;
+    Object.defineProperty(globalThis, "Buffer", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const encoder = new TextEncoder();
+      async function* browserChunks() {
+        yield encoder.encode('event: stream_handshake\ndata: {"bootId":"b1"}');
+        yield encoder.encode("\n\nid: 5\ndata: 浏览器纯标准流\n\n");
+      }
+      const frames: ParsedSseFrame[] = [];
+      for await (const frame of parseSseStream(browserChunks())) {
+        frames.push(frame);
+      }
+      expect(frames).toEqual([
+        { event: "stream_handshake", data: '{"bootId":"b1"}' },
+        { id: "5", event: "message", data: "浏览器纯标准流" },
+      ]);
+    } finally {
+      Object.defineProperty(globalThis, "Buffer", {
+        value: originalBuffer,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });

@@ -37,6 +37,7 @@ function serializeErrorRecordInner(
     const details = error as {
       cause?: unknown;
       code?: unknown;
+      details?: unknown;
       errno?: unknown;
       message?: unknown;
       name?: unknown;
@@ -71,6 +72,7 @@ function serializeErrorRecordInner(
         ? { syscall: details.syscall }
         : {}),
       ...(typeof details.type === "string" ? { errorType: details.type } : {}),
+      ...(isJsonObject(details.details) ? { details: details.details } : {}),
       ...(details.cause !== undefined &&
       details.cause !== null &&
       remainingDepth > 0

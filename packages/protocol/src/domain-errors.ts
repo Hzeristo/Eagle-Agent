@@ -1,4 +1,8 @@
-import type { ToolActorKind, ToolCapabilityScope } from "./tool-host.js";
+import type {
+  RecallActorKind,
+  ToolActorKind,
+  ToolCapabilityScope,
+} from "./tool-host.js";
 import type { JsonObject } from "./types.js";
 
 /**
@@ -88,6 +92,61 @@ export const TOOL_ACTOR_KINDS = exhaustiveTuple<ToolActorKind>()([
   "bot",
   "worker",
   "dream",
+]);
+
+export const RECALL_ACTOR_KINDS = exhaustiveTuple<RecallActorKind>()([
+  "user",
+  "dream",
+  "bot",
+  "worker",
+]);
+
+/**
+ * Only active task-executing agents (`bot` | `worker`) contribute to `recall_hit`
+ * telemetry; human (`user`) inspection and `dream` consolidation reads never pollute
+ * zero-hit pruning signals.
+ */
+export function shouldRecordRecallHit(
+  actor: RecallActorKind,
+): actor is "bot" | "worker" {
+  return actor === "bot" || actor === "worker";
+}
+
+export type InboxCategory = "user" | "feedback" | "project" | "reference";
+
+export const INBOX_CATEGORIES = exhaustiveTuple<InboxCategory>()([
+  "user",
+  "feedback",
+  "project",
+  "reference",
+]);
+
+export type EpochRolloverReason =
+  | "idle"
+  | "ceiling"
+  | "manual"
+  | "migrated_v3";
+
+export const EPOCH_ROLLOVER_REASONS = exhaustiveTuple<EpochRolloverReason>()([
+  "idle",
+  "ceiling",
+  "manual",
+  "migrated_v3",
+]);
+
+export type UsageLedgerRole =
+  | "bot"
+  | "worker"
+  | "handover"
+  | "dream"
+  | "sidecar";
+
+export const USAGE_LEDGER_ROLES = exhaustiveTuple<UsageLedgerRole>()([
+  "bot",
+  "worker",
+  "handover",
+  "dream",
+  "sidecar",
 ]);
 
 /** Reading stopped, but the remote task still owns this turn and may be attached. */

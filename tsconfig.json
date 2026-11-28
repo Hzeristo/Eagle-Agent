@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/web-tools" },
     { "path": "./packages/memory" },
+    { "path": "./packages/loopback" },
     {
       "path": "./packages/protocol"
     },
