@@ -1,9 +1,58 @@
+import type { ToolIconKind } from "../process-format.js";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-/**
- * Unified 24x24 Lucide-grid stroke icons (stroke-width 1.75, round caps/joins).
- */
-const ICON_NODES = {
+export type IconName =
+  | "chevron-right"
+  | "chevron-left"
+  | "chevron-down"
+  | "arrow-up"
+  | "arrow-down"
+  | "plus"
+  | "square-stop"
+  | "copy"
+  | "check"
+  | "x"
+  | "pencil"
+  | "rotate-cw"
+  | "git-branch"
+  | "layers"
+  | "archive"
+  | "sparkles"
+  | "search"
+  | "list-tree"
+  | "book-open"
+  | "globe"
+  | "terminal"
+  | "cpu"
+  | "bot"
+  | "zap"
+  | "corner-down-right"
+  | "scale"
+  | "panel-left"
+  | "panel-right"
+  | "clipboard-list"
+  | "brain"
+  | "coins"
+  | "bell"
+  | "file-text"
+  | "alert-circle";
+
+type SvgShapeSpec = readonly [string, Readonly<Record<string, string>>];
+
+export interface MinimalDomElement {
+  append(...nodes: unknown[]): void;
+  className: string;
+  dataset: Record<string, string | undefined>;
+  setAttribute(name: string, value: string): void;
+}
+
+export interface MinimalDomDocument {
+  createElement(tag: string): MinimalDomElement;
+  createElementNS?(ns: string, tag: string): MinimalDomElement;
+}
+
+const ICON_NODES: Readonly<Record<IconName, readonly SvgShapeSpec[]>> = {
   "chevron-right": [["path", { d: "m9 18 6-6-6-6" }]],
   "chevron-left": [["path", { d: "m15 18-6-6 6-6" }]],
   "chevron-down": [["path", { d: "m6 9 6 6 6-6" }]],
@@ -65,7 +114,12 @@ const ICON_NODES = {
     ["path", { d: "M18 9a9 9 0 0 1-9 9" }],
   ],
   layers: [
-    ["path", { d: "m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" }],
+    [
+      "path",
+      {
+        d: "m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z",
+      },
+    ],
     ["path", { d: "m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" }],
     ["path", { d: "m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" }],
   ],
@@ -116,7 +170,10 @@ const ICON_NODES = {
   cpu: [
     ["rect", { x: "4", y: "4", width: "16", height: "16", rx: "2" }],
     ["rect", { x: "9", y: "9", width: "6", height: "6", rx: "1" }],
-    ["path", { d: "M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2" }],
+    [
+      "path",
+      { d: "M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2" },
+    ],
   ],
   bot: [
     ["path", { d: "M12 8V4H8" }],
@@ -150,12 +207,27 @@ const ICON_NODES = {
   ],
   "clipboard-list": [
     ["rect", { width: "8", height: "4", x: "8", y: "2", rx: "1", ry: "1" }],
-    ["path", { d: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" }],
+    [
+      "path",
+      {
+        d: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2",
+      },
+    ],
     ["path", { d: "M12 11h4M12 16h4M8 11h.01M8 16h.01" }],
   ],
   brain: [
-    ["path", { d: "M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" }],
-    ["path", { d: "M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" }],
+    [
+      "path",
+      {
+        d: "M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z",
+      },
+    ],
+    [
+      "path",
+      {
+        d: "M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z",
+      },
+    ],
     ["path", { d: "M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" }],
   ],
   coins: [
@@ -168,7 +240,10 @@ const ICON_NODES = {
     ["path", { d: "M10.3 21a1.94 1.94 0 0 0 3.4 0" }],
   ],
   "file-text": [
-    ["path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }],
+    [
+      "path",
+      { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" },
+    ],
     ["path", { d: "M14 2v4a2 2 0 0 0 2 2h4" }],
     ["path", { d: "M10 9H8M16 13H8M16 17H8" }],
   ],
@@ -179,7 +254,7 @@ const ICON_NODES = {
   ],
 };
 
-export function toolIconName(toolIconKind) {
+export function toolIconName(toolIconKind: ToolIconKind | string | undefined): IconName {
   switch (toolIconKind) {
     case "search":
       return "search";
@@ -198,17 +273,22 @@ export function toolIconName(toolIconKind) {
   }
 }
 
-export function createIcon(name, className = "ui-icon", doc = document) {
+export function createIcon(
+  name: IconName,
+  className = "ui-icon",
+  doc: Document | MinimalDomDocument = document,
+): Element {
+  const dom = doc as MinimalDomDocument;
   const shapes = ICON_NODES[name] ?? ICON_NODES["book-open"];
-  if (typeof doc.createElementNS !== "function") {
-    const fallback = doc.createElement("span");
+  if (typeof dom.createElementNS !== "function") {
+    const fallback = dom.createElement("span");
     fallback.className = className;
     fallback.dataset.icon = name;
     fallback.setAttribute("aria-hidden", "true");
-    return fallback;
+    return fallback as unknown as Element;
   }
 
-  const svg = doc.createElementNS(SVG_NS, "svg");
+  const svg = dom.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
@@ -221,11 +301,11 @@ export function createIcon(name, className = "ui-icon", doc = document) {
   svg.dataset.icon = name;
 
   for (const [tag, attrs] of shapes) {
-    const child = doc.createElementNS(SVG_NS, tag);
+    const child = dom.createElementNS(SVG_NS, tag);
     for (const [k, v] of Object.entries(attrs)) {
       child.setAttribute(k, v);
     }
     svg.append(child);
   }
-  return svg;
+  return svg as unknown as Element;
 }

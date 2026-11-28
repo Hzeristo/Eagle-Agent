@@ -80,7 +80,19 @@ export interface BoardWorkbenchView {
   readonly conflict?: BoardConflictView;
   readonly content: string;
   readonly dirtyDraft?: string;
+  /**
+   * Frozen CAS base revision captured at the moment the user began editing `dirtyDraft`.
+   * Never overwritten by remote `board_updated` or `BOARD_LOADED` events while `dirtyDraft`
+   * is active, ensuring concurrent edits always go through server 3-way merge (`P0-3`).
+   */
+  readonly draftBaseRevision?: number;
   readonly liveStateXml: string;
+  /**
+   * Latest known remote head revision observed via SSE (`board_updated`) before `BOARD_LOADED`
+   * refreshes `content` + `revision` atomically, preserving the invariant that `revision`
+   * always matches `content`.
+   */
+  readonly remoteRevision?: number;
   readonly revision: number;
   readonly sections: readonly BoardSectionSummary[];
   readonly updatedAt: string;
@@ -133,6 +145,7 @@ export interface WorkbenchState {
       };
   readonly bannerError: string | null;
   readonly board: BoardWorkbenchView | null;
+  readonly bootId: string | null;
   readonly botSignalCounts: Readonly<
     Record<string, { readonly pending: number; readonly staged: number }>
   >;
@@ -142,7 +155,7 @@ export interface WorkbenchState {
   readonly contextReport: SessionContextInspection | null;
   readonly contextTargetId: string | null;
   readonly dailyBackgroundCostUsd: number;
-  readonly dailyWorkerBudgetUsd: number;
+  readonly dailyWorkerBudgetUsd: number | null;
   readonly dataDirectory: string;
   readonly dreamRunning: boolean;
   readonly epochCeilingChars: number;
@@ -175,6 +188,7 @@ export interface WorkbenchState {
 
 export interface KernelSseEnvelope {
   readonly at: string;
+  readonly bootId?: string;
   readonly botId?: string;
   readonly epochId?: string;
   readonly jobId?: string;
@@ -187,6 +201,12 @@ export type WorkbenchAction =
   | {
       readonly payload: JsonObject;
       readonly type: "BOOTSTRAP_LOADED";
+    }
+  | {
+      readonly bootId: string;
+      readonly latestSeq: number;
+      readonly resetSeq: boolean;
+      readonly type: "STREAM_HANDSHAKE_RECEIVED";
     }
   | {
       readonly status: WorkbenchConnectionStatus;
@@ -215,8 +235,15 @@ export type WorkbenchAction =
   | {
       readonly botId: string;
       readonly isRunning: boolean;
-      readonly visibleCharsDelta?: number;
+      readonly turnId?: string;
       readonly type: "BOT_LIVE_RUNNING_CHANGED";
+      readonly visibleCharsDelta?: number;
+    }
+  | {
+      readonly botId: string;
+      readonly event: NormalizedEvent;
+      readonly turnId?: string;
+      readonly type: "BOT_DIRECT_TURN_EVENT";
     }
   | {
       readonly armed: boolean;
@@ -303,6 +330,7 @@ export function createInitialWorkbenchState(options?: {
 }): WorkbenchState {
   return {
     connection: "connecting",
+    bootId: null,
     lastEventSeq: 0,
     bannerError: null,
     dataDirectory: "",
@@ -381,6 +409,15 @@ function applyDaemonStatusPayload(
   state: WorkbenchState,
   daemon: JsonObject,
 ): WorkbenchState {
+  const incomingBootId =
+    typeof daemon.bootId === "string" && daemon.bootId
+      ? daemon.bootId
+      : state.bootId;
+  const bootReset =
+    Boolean(state.bootId) &&
+    Boolean(incomingBootId) &&
+    state.bootId !== incomingBootId;
+
   const bots = Array.isArray(daemon.bots)
     ? (daemon.bots as unknown as BotRecord[])
     : state.bots;
@@ -392,14 +429,16 @@ function applyDaemonStatusPayload(
     : state.usageByRole;
   const latestSeq =
     typeof daemon.latestEventSeq === "number"
-      ? Math.max(state.lastEventSeq, daemon.latestEventSeq)
+      ? bootReset
+        ? daemon.latestEventSeq
+        : Math.max(state.lastEventSeq, daemon.latestEventSeq)
       : state.lastEventSeq;
 
   const rawCounts = isJsonObject(daemon.botSignalCounts)
     ? daemon.botSignalCounts
     : undefined;
   const botSignalCounts: Record<string, { pending: number; staged: number }> = {
-    ...state.botSignalCounts,
+    ...(bootReset ? {} : state.botSignalCounts),
   };
   if (rawCounts) {
     for (const [botId, entry] of Object.entries(rawCounts)) {
@@ -424,6 +463,7 @@ function applyDaemonStatusPayload(
 
   return {
     ...state,
+    bootId: incomingBootId,
     lastEventSeq: latestSeq,
     dataDirectory:
       typeof daemon.dataDirectory === "string"
@@ -440,6 +480,7 @@ function applyDaemonStatusPayload(
         ? daemon.dailyBackgroundCostUsd
         : state.dailyBackgroundCostUsd,
     dailyWorkerBudgetUsd:
+      daemon.dailyWorkerBudgetUsd === null ||
       typeof daemon.dailyWorkerBudgetUsd === "number"
         ? daemon.dailyWorkerBudgetUsd
         : state.dailyWorkerBudgetUsd,
@@ -459,35 +500,116 @@ function applyDaemonStatusPayload(
   };
 }
 
+function stepLiveTurnState(
+  prevLive: LiveTurnState | undefined,
+  payload: NormalizedEvent,
+): LiveTurnState | undefined {
+  if (payload.kind === "terminal" || payload.kind === "error") {
+    return undefined;
+  }
+  const prevInteraction = prevLive?.interactionIndex ?? 0;
+  const prevVisible = prevLive?.visibleChars ?? 0;
+  const prevResponseId = prevLive?.responseId;
+  const eventRespId = payload.responseId;
+
+  let nextInteraction = prevInteraction;
+  if (
+    eventRespId &&
+    prevResponseId &&
+    eventRespId !== prevResponseId &&
+    payload.kind === "lifecycle"
+  ) {
+    nextInteraction = prevInteraction + 1;
+  }
+
+  let nextVisible = prevVisible;
+  let nextPhase: LiveTurnState["phase"] =
+    prevLive?.phase ?? "STEP_QUEUED_OR_THINKING";
+
+  if (payload.kind === "tool") {
+    nextPhase =
+      payload.status === "in_progress" || payload.status === "searching"
+        ? "EXECUTING_LOCAL_TOOLS"
+        : nextPhase;
+    if (payload.status === "completed") {
+      nextInteraction = Math.max(nextInteraction, 1);
+    }
+  } else if (
+    payload.kind === "assistant_text" &&
+    payload.phase !== "commentary" &&
+    typeof payload.delta === "string" &&
+    payload.delta.length > 0
+  ) {
+    nextVisible += payload.delta.length;
+    nextPhase = "STEP_STREAMING_TEXT";
+  }
+
+  const resolvedResponseId = eventRespId ?? prevResponseId;
+  return {
+    phase: nextPhase,
+    interactionIndex: nextInteraction,
+    visibleChars: nextVisible,
+    pendingSteerCount: prevLive?.pendingSteerCount ?? 0,
+    canCoalesce: nextInteraction === 0 && nextVisible === 0,
+    ...(prevLive?.turnId ? { turnId: prevLive.turnId } : {}),
+    ...(resolvedResponseId ? { responseId: resolvedResponseId } : {}),
+  };
+}
+
 function reduceKernelEvent(
   state: WorkbenchState,
   ev: KernelSseEnvelope,
 ): WorkbenchState {
-  // Monotonic idempotent cursor guard: ignore duplicate or replayed SSE sequence numbers.
-  if (ev.seq <= state.lastEventSeq) {
+  // Monotonic idempotent cursor guard (reset only when `bootId` explicitly changed).
+  const bootChanged =
+    Boolean(state.bootId) && Boolean(ev.bootId) && state.bootId !== ev.bootId;
+  if (!bootChanged && ev.seq <= state.lastEventSeq) {
     return state;
   }
   let next: WorkbenchState = {
     ...state,
+    ...(ev.bootId ? { bootId: ev.bootId } : {}),
     lastEventSeq: ev.seq,
   };
 
   if (ev.kind === "signal_enqueued" && ev.botId) {
     const prev = next.botSignalCounts[ev.botId] ?? { pending: 0, staged: 0 };
+    const countsObj =
+      isJsonObject(ev.payload) && isJsonObject(ev.payload.counts)
+        ? ev.payload.counts
+        : undefined;
     const sigStatus = isJsonObject(ev.payload) ? ev.payload.status : undefined;
+    const nextCounts = countsObj
+      ? {
+          pending:
+            typeof countsObj.pending === "number" ? countsObj.pending : 0,
+          staged: typeof countsObj.staged === "number" ? countsObj.staged : 0,
+        }
+      : {
+          pending: prev.pending + (sigStatus === "pending" ? 1 : 0),
+          staged: prev.staged + (sigStatus === "staged" ? 1 : 0),
+        };
     next = {
       ...next,
       botSignalCounts: {
         ...next.botSignalCounts,
-        [ev.botId]: {
-          pending: prev.pending + (sigStatus === "pending" ? 1 : 0),
-          staged: prev.staged + (sigStatus === "staged" ? 1 : 0),
-        },
+        [ev.botId]: nextCounts,
       },
     };
   } else if (ev.kind === "bot_turn_event" && ev.botId) {
     const payload = ev.payload as NormalizedEvent;
     const isTerminal = payload.kind === "terminal" || payload.kind === "error";
+    const prevTimeline = next.timelinesByBot[ev.botId];
+    const nextLive = stepLiveTurnState(prevTimeline?.liveState, payload);
+    let updatedTimeline: BotTimelineView | undefined;
+    if (prevTimeline) {
+      const { liveState: _prevLive, ...restTimeline } = prevTimeline;
+      updatedTimeline = {
+        ...restTimeline,
+        isRunning: !isTerminal,
+        ...(nextLive ? { liveState: nextLive } : {}),
+      };
+    }
     next = {
       ...next,
       bots: next.bots.map((bot) =>
@@ -496,6 +618,14 @@ function reduceKernelEvent(
           : bot,
       ),
       ...(isTerminal ? { coalesceArmed: false } : {}),
+      ...(updatedTimeline
+        ? {
+            timelinesByBot: {
+              ...next.timelinesByBot,
+              [ev.botId]: updatedTimeline,
+            },
+          }
+        : {}),
     };
   } else if (ev.kind === "worker_turn_event" && ev.jobId) {
     const detail = next.jobDetailsById[ev.jobId];
@@ -578,13 +708,16 @@ function reduceKernelEvent(
         ? ev.payload.toRevision
         : undefined;
     if (toRevision !== undefined && next.board) {
-      next = {
-        ...next,
-        board: {
-          ...next.board,
-          revision: Math.max(next.board.revision, toRevision),
-        },
-      };
+      const prevRemote = next.board.remoteRevision ?? next.board.revision;
+      if (toRevision > prevRemote) {
+        next = {
+          ...next,
+          board: {
+            ...next.board,
+            remoteRevision: toRevision,
+          },
+        };
+      }
     }
   } else if (ev.kind === "dream_completed" && isJsonObject(ev.payload)) {
     next = {
@@ -631,11 +764,23 @@ export function reduceWorkbenchAction(
         connection: "live",
         providers,
         preferredBackend,
+        dailyWorkerBudgetUsd:
+          payload.dailyWorkerBudgetUsd === null ||
+          typeof payload.dailyWorkerBudgetUsd === "number"
+            ? payload.dailyWorkerBudgetUsd
+            : state.dailyWorkerBudgetUsd,
       };
       return isJsonObject(payload.daemon)
         ? applyDaemonStatusPayload(nextBase, payload.daemon)
         : nextBase;
     }
+
+    case "STREAM_HANDSHAKE_RECEIVED":
+      return {
+        ...state,
+        bootId: action.bootId || state.bootId,
+        ...(action.resetSeq ? { lastEventSeq: action.latestSeq } : {}),
+      };
 
     case "CONNECTION_CHANGED":
       return { ...state, connection: action.status };
@@ -688,8 +833,41 @@ export function reduceWorkbenchAction(
     case "BOT_LIVE_RUNNING_CHANGED": {
       const prevTimeline = state.timelinesByBot[action.botId];
       const prevLive = prevTimeline?.liveState;
+      const isNewTurn =
+        Boolean(action.turnId) &&
+        Boolean(prevLive?.turnId) &&
+        action.turnId !== prevLive?.turnId;
+      const baseLive = isNewTurn ? undefined : prevLive;
+      const nextInteraction = baseLive?.interactionIndex ?? 0;
       const nextVisibleChars =
-        (prevLive?.visibleChars ?? 0) + (action.visibleCharsDelta ?? 0);
+        (baseLive?.visibleChars ?? 0) + (action.visibleCharsDelta ?? 0);
+      const resolvedTurnId = action.turnId ?? baseLive?.turnId;
+      let updatedTimeline: BotTimelineView | undefined;
+      if (prevTimeline) {
+        const { liveState: _old, ...rest } = prevTimeline;
+        updatedTimeline = {
+          ...rest,
+          isRunning: action.isRunning,
+          ...(action.isRunning
+            ? {
+                liveState: {
+                  phase:
+                    nextVisibleChars > 0
+                      ? "STEP_STREAMING_TEXT"
+                      : (baseLive?.phase ?? "STEP_QUEUED_OR_THINKING"),
+                  interactionIndex: nextInteraction,
+                  visibleChars: nextVisibleChars,
+                  pendingSteerCount: baseLive?.pendingSteerCount ?? 0,
+                  canCoalesce: nextInteraction === 0 && nextVisibleChars === 0,
+                  ...(resolvedTurnId ? { turnId: resolvedTurnId } : {}),
+                  ...(baseLive?.responseId
+                    ? { responseId: baseLive.responseId }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+      }
       return {
         ...state,
         bots: state.bots.map((b) =>
@@ -698,34 +876,58 @@ export function reduceWorkbenchAction(
             : b,
         ),
         ...(action.isRunning ? {} : { coalesceArmed: false }),
-        ...(prevTimeline
+        ...(updatedTimeline
           ? {
               timelinesByBot: {
                 ...state.timelinesByBot,
-                [action.botId]: {
-                  ...prevTimeline,
-                  isRunning: action.isRunning,
-                  ...(action.isRunning
-                    ? {
-                        liveState: {
-                          phase:
-                            nextVisibleChars > 0
-                              ? "STEP_STREAMING_TEXT"
-                              : "STEP_QUEUED_OR_THINKING",
-                          interactionIndex: prevLive?.interactionIndex ?? 0,
-                          visibleChars: nextVisibleChars,
-                          pendingSteerCount: prevLive?.pendingSteerCount ?? 0,
-                          canCoalesce:
-                            (prevLive?.interactionIndex ?? 0) === 0 &&
-                            nextVisibleChars === 0,
-                          ...(prevLive?.turnId ? { turnId: prevLive.turnId } : {}),
-                        },
-                      }
-                    : {}),
-                },
+                [action.botId]: updatedTimeline,
               },
             }
           : {}),
+      };
+    }
+
+    case "BOT_DIRECT_TURN_EVENT": {
+      const prevTimeline = state.timelinesByBot[action.botId];
+      if (!prevTimeline) return state;
+      const prevLive = prevTimeline.liveState;
+      if (state.connection === "live" && prevLive?.canCoalesce === false) {
+        return state;
+      }
+      const nextLive = stepLiveTurnState(
+        prevLive
+          ? prevLive
+          : action.turnId
+            ? {
+                phase: "STEP_QUEUED_OR_THINKING",
+                interactionIndex: 0,
+                visibleChars: 0,
+                pendingSteerCount: 0,
+                canCoalesce: true,
+                turnId: action.turnId,
+              }
+            : undefined,
+        action.event,
+      );
+      const isTerminal =
+        action.event.kind === "terminal" || action.event.kind === "error";
+      const { liveState: _old, ...rest } = prevTimeline;
+      return {
+        ...state,
+        bots: state.bots.map((b) =>
+          b.botId === action.botId
+            ? { ...b, status: isTerminal ? "idle" : "running" }
+            : b,
+        ),
+        ...(isTerminal ? { coalesceArmed: false } : {}),
+        timelinesByBot: {
+          ...state.timelinesByBot,
+          [action.botId]: {
+            ...rest,
+            isRunning: !isTerminal,
+            ...(nextLive ? { liveState: nextLive } : {}),
+          },
+        },
       };
     }
 
@@ -734,24 +936,46 @@ export function reduceWorkbenchAction(
 
     case "BOARD_LOADED": {
       const preserveDraft = state.board?.dirtyDraft;
+      const preserveBaseRev = state.board?.draftBaseRevision;
+      const maxRemote = Math.max(
+        action.board.revision,
+        state.board?.remoteRevision ?? 0,
+      );
       return {
         ...state,
         board: {
           ...action.board,
-          ...(preserveDraft !== undefined ? { dirtyDraft: preserveDraft } : {}),
+          ...(maxRemote > action.board.revision
+            ? { remoteRevision: maxRemote }
+            : {}),
+          ...(preserveDraft !== undefined
+            ? {
+                dirtyDraft: preserveDraft,
+                draftBaseRevision:
+                  preserveBaseRev ?? state.board?.revision ?? action.board.revision,
+              }
+            : {}),
         },
       };
     }
 
     case "BOARD_DRAFT_CHANGED": {
       if (!state.board) return state;
-      const { dirtyDraft: _prev, ...rest } = state.board;
+      const {
+        dirtyDraft: _prevDraft,
+        draftBaseRevision: prevBaseRev,
+        ...rest
+      } = state.board;
+      if (action.draft === undefined) {
+        return { ...state, board: rest };
+      }
       return {
         ...state,
-        board:
-          action.draft === undefined
-            ? rest
-            : { ...rest, dirtyDraft: action.draft },
+        board: {
+          ...rest,
+          dirtyDraft: action.draft,
+          draftBaseRevision: prevBaseRev ?? state.board.revision,
+        },
       };
     }
 
@@ -870,13 +1094,6 @@ export function reduceWorkbenchAction(
   }
 }
 
-/**
- * Pure 4-Gear Composer decision function (`docs/daemon-architecture-design.md` §3.3):
- * - Idle -> `"say"`
- * - Running + `modKey` (`Ctrl/Cmd+Enter`) -> Gear 3 `"preempt_step"` (preserves `0..k-1` prefix)
- * - Running + `coalesceArmed` (while `interactionIndex === 0 && visibleChars === 0`) -> Gear 1 `"coalesce"`
- * - Running + plain `Enter` -> Gear 2 `"steer"` (non-disruptive `STEP_BOUNDARY` `<steer_update>`)
- */
 export function resolveComposerSubmitGear(options: {
   readonly coalesceArmed: boolean;
   readonly isBotRunning: boolean;
@@ -902,7 +1119,9 @@ export function resolveComposerSubmitGear(options: {
 export interface WorkbenchStore {
   dispatch(action: WorkbenchAction): WorkbenchState;
   getState(): WorkbenchState;
-  subscribe(listener: (state: WorkbenchState, action: WorkbenchAction) => void): () => void;
+  subscribe(
+    listener: (state: WorkbenchState, action: WorkbenchAction) => void,
+  ): () => void;
 }
 
 export function createWorkbenchStore(

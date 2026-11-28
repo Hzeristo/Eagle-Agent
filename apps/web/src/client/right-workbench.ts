@@ -1,51 +1,123 @@
-import { createIcon } from "./icons.js";
+import {
+  INBOX_CATEGORIES,
+  isJsonObject,
+  type InboxCategory,
+  type JsonObject,
+  type SessionContextInspection,
+  type ToolStatus,
+} from "@mas-chat/protocol";
+import type { WorkerJobRecord } from "@mas-chat/storage";
+import { projectSanitizedPartsForWeb } from "../process-format.js";
+import type { WorkbenchApiClient } from "../workbench-client.js";
+import type {
+  BoardConflictView,
+  BoardSectionSummary,
+  BoardWorkbenchView,
+  ProjectedTurnView,
+  RightWorkbenchTab,
+  WorkbenchState,
+  WorkbenchStore,
+} from "../workbench-store.js";
+import type { WorkbenchElements } from "./dom-types.js";
 import { renderRichText } from "./markdown.js";
-import { createProcessTimeline } from "./process.js";
-import { projectSanitizedPartsForWeb } from "../dist/process-format.js";
+import { createProcessTimeline, type ProcessTimelineHandle } from "./process.js";
 
-function utf8ByteLength(text) {
-  return new TextEncoder().encode(text).byteLength;
+const TEXT_ENCODER = new TextEncoder();
+
+function utf8ByteLength(text: string): number {
+  return TEXT_ENCODER.encode(text).byteLength;
 }
 
-function formatUsd(amount) {
-  const num = typeof amount === "number" && Number.isFinite(amount) ? amount : 0;
+function formatUsd(amount: unknown): string {
+  const num =
+    typeof amount === "number" && Number.isFinite(amount) ? amount : 0;
   return `$${num.toFixed(4)}`;
 }
 
-function formatInt(num) {
+function formatInt(num: unknown): string {
   return typeof num === "number" && Number.isFinite(num)
     ? num.toLocaleString("en-US")
     : "0";
 }
 
-function roleDisplayName(role) {
+function roleDisplayName(role: string): string {
   switch (role) {
     case "bot":
       return "常驻席位 (Resident Bot)";
     case "worker":
       return "后台任务 (Worker)";
+    case "dream":
+      return "离线反刍 (Dream)";
     case "sidecar":
-      return "摘要与反刍 (Sidecar / Dream)";
+      return "摘要旁路 (Sidecar)";
     default:
-      return String(role);
+      return role;
   }
 }
 
-/**
- * Right Pane 4-Tab Workbench Inspector:
- * 1. `board`: `BOARD.md` Live 3-Way Editor + `409` Conflict Resolver + Section Archive + `<live_state>`;
- * 2. `jobs`: Worker Task Console (Direct Dispatch, Status Filter, Live Step Peek, Steer/Preempt/Cancel, Disposition);
- * 3. `memory`: 4-Layer Memory Browser & Managed Editor, Quick Inbox Note, Panoramic Search, Manual `Dream` Consolidation;
- * 4. `billing`: Daily Worker Spend Breaker, 3D Role-Segmented Usage Ledger, & `180k` Context Folding Water-Level Inspector.
- */
-export function createRightWorkbenchController({
-  elements,
-  store,
-  api,
-  onOpenRef,
-  onRefreshStatus,
-  reportError,
-}) {
+const INBOX_CATEGORY_LABELS: Readonly<Record<InboxCategory, string>> = {
+  user: "用户背景与偏好 (user)",
+  feedback: "审读反馈与纠偏 (feedback)",
+  project: "考据课题与脉络 (project)",
+  reference: "书签与文献线索 (reference)",
+};
+
+function extractBoardConflict(
+  error: unknown,
+  fallbackRevision: number,
+): BoardConflictView | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const errRec = error as {
+    message?: string;
+    payload?: JsonObject;
+    status?: number;
+  };
+  if (errRec.status !== 409 || !errRec.payload) return undefined;
+  const payload = errRec.payload;
+  const details =
+    isJsonObject(payload.error) && isJsonObject(payload.error.details)
+      ? payload.error.details
+      : payload;
+  const rawConflicts = Array.isArray(payload.conflicts)
+    ? payload.conflicts
+    : Array.isArray(details.conflicts)
+      ? details.conflicts
+      : [];
+  return {
+    headRevision: Number(
+      payload.headRevision ?? details.headRevision ?? fallbackRevision,
+    ),
+    headContent: String(payload.headContent ?? details.headContent ?? ""),
+    conflicts: rawConflicts.filter(isJsonObject),
+    message: errRec.message ?? "BOARD.md revision conflict",
+  };
+}
+
+export interface RightWorkbenchController {
+  inspectContextTarget(targetId: string): Promise<void>;
+  loadBoard(): Promise<void>;
+  loadJobDetail(jobId: string): Promise<void>;
+  loadJobs(): Promise<void>;
+  loadMemoryIndex(): Promise<void>;
+}
+
+export function createRightWorkbenchController(options: {
+  readonly api: WorkbenchApiClient;
+  readonly elements: WorkbenchElements;
+  readonly onOpenRef: (ref: string) => void;
+  readonly onRefreshStatus: () => Promise<void>;
+  readonly reportError: (message: string) => void;
+  readonly store: WorkbenchStore;
+}): RightWorkbenchController {
+  const {
+    elements,
+    store,
+    api,
+    onOpenRef,
+    onRefreshStatus,
+    reportError,
+  } = options;
+
   elements.rightCloseBtn.addEventListener("click", () => {
     store.dispatch({ type: "TOGGLE_PANE", pane: "right", collapsed: true });
   });
@@ -65,17 +137,19 @@ export function createRightWorkbenchController({
     });
   }
 
-  async function loadBoard() {
+  async function loadBoard(): Promise<void> {
     if (store.getState().connection === "migration_required") return;
     try {
       const res = await api.requestJson("/api/board");
-      const boardObj = res.board ?? {};
+      const boardObj = isJsonObject(res.board) ? res.board : {};
       store.dispatch({
         type: "BOARD_LOADED",
         board: {
           content: String(boardObj.content ?? ""),
           revision: Number(boardObj.revision ?? 0),
-          sections: Array.isArray(boardObj.sections) ? boardObj.sections : [],
+          sections: Array.isArray(boardObj.sections)
+            ? (boardObj.sections as unknown as BoardSectionSummary[])
+            : [],
           updatedAt: String(boardObj.updatedAt ?? ""),
           liveStateXml: String(res.liveStateXml ?? ""),
         },
@@ -85,14 +159,15 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function loadJobs() {
+  async function loadJobs(): Promise<void> {
     if (store.getState().connection === "migration_required") return;
     try {
       const res = await api.requestJson("/api/jobs?limit=100");
       if (Array.isArray(res.jobs)) {
-        store.dispatch({ type: "JOBS_LOADED", jobs: res.jobs });
+        const jobs = res.jobs as unknown as WorkerJobRecord[];
+        store.dispatch({ type: "JOBS_LOADED", jobs });
         const selected =
-          store.getState().selectedJobId ?? res.jobs[0]?.jobId ?? null;
+          store.getState().selectedJobId ?? jobs[0]?.jobId ?? null;
         if (selected) {
           await loadJobDetail(selected);
         }
@@ -102,23 +177,27 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function loadJobDetail(jobId) {
+  async function loadJobDetail(jobId: string): Promise<void> {
     if (!jobId || store.getState().connection === "migration_required") return;
     try {
       const res = await api.requestJson(
         `/api/jobs/${encodeURIComponent(jobId)}?includeTurns=1`,
       );
-      if (res.job) {
+      if (isJsonObject(res.job)) {
         store.dispatch({
           type: "JOB_DETAIL_LOADED",
           detail: {
-            job: res.job,
+            job: res.job as unknown as WorkerJobRecord,
             isRunning: res.isRunning === true,
-            ...(res.deliverable !== undefined
+            ...(isJsonObject(res.deliverable)
               ? { deliverable: res.deliverable }
               : {}),
-            ...(Array.isArray(res.turns) ? { turns: res.turns } : {}),
-            relatedRefs: Array.isArray(res.relatedRefs) ? res.relatedRefs : [],
+            ...(Array.isArray(res.turns)
+              ? { turns: res.turns as unknown as ProjectedTurnView[] }
+              : {}),
+            relatedRefs: Array.isArray(res.relatedRefs)
+              ? res.relatedRefs.filter((r): r is string => typeof r === "string")
+              : [],
             liveSteps: [],
             liveAnswerText: "",
           },
@@ -129,7 +208,7 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function loadMemoryIndex() {
+  async function loadMemoryIndex(): Promise<void> {
     if (store.getState().connection === "migration_required") return;
     try {
       const index = await api.requestJson("/api/memory/index");
@@ -142,17 +221,25 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function loadMemoryFile(relPath) {
+  async function loadMemoryFile(relPath: string): Promise<void> {
     try {
-      const span = await api.requestJson(
-        `/api/memory/read?path=${encodeURIComponent(relPath)}`,
+      // Load raw unnumbered, untruncated file via CQS `GET /api/memory/file` (`P0-2`).
+      const rawDoc = await api.requestJson(
+        `/api/memory/file?path=${encodeURIComponent(relPath)}`,
       );
+      const content = String(rawDoc.content ?? "");
+      const lineCount =
+        typeof rawDoc.lineCount === "number"
+          ? rawDoc.lineCount
+          : content === ""
+            ? 0
+            : content.split("\n").length;
       store.dispatch({
         type: "MEMORY_FILE_LOADED",
         file: {
-          path: String(span.path ?? relPath),
-          content: String(span.content ?? ""),
-          totalLines: Number(span.totalLines ?? 0),
+          path: String(rawDoc.path ?? relPath),
+          content,
+          totalLines: lineCount,
         },
       });
     } catch (error) {
@@ -160,7 +247,7 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function inspectContextTarget(targetId) {
+  async function inspectContextTarget(targetId: string): Promise<void> {
     if (!targetId) return;
     store.dispatch({ type: "SET_RIGHT_TAB", tab: "billing" });
     try {
@@ -170,7 +257,9 @@ export function createRightWorkbenchController({
       store.dispatch({
         type: "CONTEXT_REPORT_LOADED",
         targetId,
-        report: res.report ?? null,
+        report: isJsonObject(res.report)
+          ? (res.report as unknown as SessionContextInspection)
+          : null,
       });
     } catch (error) {
       store.dispatch({
@@ -182,7 +271,7 @@ export function createRightWorkbenchController({
     }
   }
 
-  async function ensureTabDataLoaded(tab) {
+  async function ensureTabDataLoaded(tab: RightWorkbenchTab): Promise<void> {
     if (tab === "board") await loadBoard();
     else if (tab === "jobs") await loadJobs();
     else if (tab === "memory") await loadMemoryIndex();
@@ -195,7 +284,7 @@ export function createRightWorkbenchController({
   }
 
   /* ========================= TAB 1: BOARD.md + <live_state> ========================= */
-  function buildBoardDom() {
+  function buildBoardDom(): (board: BoardWorkbenchView | null) => void {
     const pane = elements.boardPane;
     pane.innerHTML = `
       <div class="wb-section-head">
@@ -224,19 +313,29 @@ export function createRightWorkbenchController({
       </details>
     `;
 
-    const editor = pane.querySelector("#wb-board-editor");
-    const linesEl = pane.querySelector("#wb-board-lines");
-    const bytesEl = pane.querySelector("#wb-board-bytes");
-    const revEl = pane.querySelector("#wb-board-rev");
-    const conflictBox = pane.querySelector("#wb-board-conflict");
-    const sectionSelect = pane.querySelector("#wb-board-section-select");
-    const archiveNote = pane.querySelector("#wb-board-archive-note");
-    const archiveBtn = pane.querySelector("#wb-board-archive-btn");
-    const refreshBtn = pane.querySelector("#wb-board-refresh");
-    const saveBtn = pane.querySelector("#wb-board-save");
-    const liveStatePre = pane.querySelector("#wb-live-state-pre");
+    const editor = pane.querySelector("#wb-board-editor") as HTMLTextAreaElement;
+    const linesEl = pane.querySelector("#wb-board-lines") as HTMLElement;
+    const bytesEl = pane.querySelector("#wb-board-bytes") as HTMLElement;
+    const revEl = pane.querySelector("#wb-board-rev") as HTMLElement;
+    const conflictBox = pane.querySelector("#wb-board-conflict") as HTMLElement;
+    const sectionSelect = pane.querySelector(
+      "#wb-board-section-select",
+    ) as HTMLSelectElement;
+    const archiveNote = pane.querySelector(
+      "#wb-board-archive-note",
+    ) as HTMLInputElement;
+    const archiveBtn = pane.querySelector(
+      "#wb-board-archive-btn",
+    ) as HTMLButtonElement;
+    const refreshBtn = pane.querySelector(
+      "#wb-board-refresh",
+    ) as HTMLButtonElement;
+    const saveBtn = pane.querySelector("#wb-board-save") as HTMLButtonElement;
+    const liveStatePre = pane.querySelector(
+      "#wb-live-state-pre",
+    ) as HTMLPreElement;
 
-    function updateMetrics(text) {
+    function updateMetrics(text: string): void {
       const lineCount = text === "" ? 0 : text.split("\n").length;
       const byteCount = utf8ByteLength(text);
       linesEl.textContent = `${lineCount} / 120 行`;
@@ -261,15 +360,18 @@ export function createRightWorkbenchController({
       void loadBoard();
     });
 
-    async function submitBoardPatch(baseRevisionOverride) {
+    async function submitBoardPatch(baseRevisionOverride?: number): Promise<void> {
       const board = store.getState().board;
       if (!board) return;
+      // Anchor to frozen `draftBaseRevision` so concurrent Bot writes trigger 3-way merge (`P0-3`)!
+      const effectiveBaseRev =
+        baseRevisionOverride ?? board.draftBaseRevision ?? board.revision;
       saveBtn.disabled = true;
       try {
         await api.requestJson("/api/board/patch", {
           method: "POST",
           body: {
-            baseRevision: baseRevisionOverride ?? board.revision,
+            baseRevision: effectiveBaseRev,
             content: editor.value,
             author: "user",
           },
@@ -278,17 +380,11 @@ export function createRightWorkbenchController({
         store.dispatch({ type: "BOARD_CONFLICT_CHANGED", conflict: undefined });
         await loadBoard();
       } catch (error) {
-        if (error?.status === 409 && error?.payload) {
+        const conflict = extractBoardConflict(error, board.revision);
+        if (conflict) {
           store.dispatch({
             type: "BOARD_CONFLICT_CHANGED",
-            conflict: {
-              headRevision: Number(error.payload.headRevision ?? board.revision),
-              headContent: String(error.payload.headContent ?? ""),
-              conflicts: Array.isArray(error.payload.conflicts)
-                ? error.payload.conflicts
-                : [],
-              message: error.message,
-            },
+            conflict,
           });
         } else {
           reportError(error instanceof Error ? error.message : String(error));
@@ -310,7 +406,7 @@ export function createRightWorkbenchController({
           method: "POST",
           body: {
             section,
-            baseRevision: board.revision,
+            baseRevision: board.draftBaseRevision ?? board.revision,
             ...(archiveNote.value.trim()
               ? { summaryNote: archiveNote.value.trim() }
               : {}),
@@ -319,17 +415,37 @@ export function createRightWorkbenchController({
         });
         archiveNote.value = "";
         store.dispatch({ type: "BOARD_DRAFT_CHANGED", draft: undefined });
+        store.dispatch({ type: "BOARD_CONFLICT_CHANGED", conflict: undefined });
         await loadBoard();
       } catch (error) {
-        reportError(error instanceof Error ? error.message : String(error));
+        const conflict = extractBoardConflict(error, board.revision);
+        if (conflict) {
+          store.dispatch({
+            type: "BOARD_CONFLICT_CHANGED",
+            conflict,
+          });
+        } else {
+          reportError(error instanceof Error ? error.message : String(error));
+        }
       } finally {
         archiveBtn.disabled = false;
       }
     });
 
-    return function syncBoardView(board) {
+    return function syncBoardView(board: BoardWorkbenchView | null): void {
       if (!board) return;
-      revEl.textContent = `rev ${board.revision}`;
+      const headRevision = Math.max(
+        board.revision,
+        board.remoteRevision ?? board.revision,
+      );
+      const remoteAdvanced =
+        board.dirtyDraft !== undefined &&
+        board.draftBaseRevision !== undefined &&
+        board.draftBaseRevision < headRevision;
+      revEl.textContent = remoteAdvanced
+        ? `rev ${headRevision} · 草稿基线 rev ${board.draftBaseRevision}`
+        : `rev ${headRevision}`;
+
       const displayContent = board.dirtyDraft ?? board.content;
       if (editor.value !== displayContent && document.activeElement !== editor) {
         editor.value = displayContent;
@@ -356,9 +472,10 @@ export function createRightWorkbenchController({
       conflictBox.hidden = !board.conflict;
       conflictBox.replaceChildren();
       if (board.conflict) {
+        const conflict = board.conflict;
         const msg = document.createElement("div");
         msg.className = "wb-conflict-title";
-        msg.textContent = `并发写冲突（远端已推进至 rev ${board.conflict.headRevision}）`;
+        msg.textContent = `并发写冲突（远端已推进至 rev ${conflict.headRevision}）`;
         const btnRow = document.createElement("div");
         btnRow.className = "wb-row-actions";
 
@@ -378,9 +495,9 @@ export function createRightWorkbenchController({
         const forceBtn = document.createElement("button");
         forceBtn.type = "button";
         forceBtn.className = "wb-mini-btn primary";
-        forceBtn.textContent = `以当前草稿基于 rev ${board.conflict.headRevision} 提交`;
+        forceBtn.textContent = `以当前草稿基于 rev ${conflict.headRevision} 提交`;
         forceBtn.addEventListener("click", () =>
-          void submitBoardPatch(board.conflict.headRevision),
+          void submitBoardPatch(conflict.headRevision),
         );
 
         btnRow.append(adoptHeadBtn, forceBtn);
@@ -390,7 +507,7 @@ export function createRightWorkbenchController({
   }
 
   /* ========================= TAB 2: WORKER TASK CONSOLE ========================= */
-  function buildJobsDom() {
+  function buildJobsDom(): (state: WorkbenchState) => void {
     const pane = elements.jobsPane;
     pane.innerHTML = `
       <details id="wb-job-dispatch-details" class="wb-details-block">
@@ -436,13 +553,24 @@ export function createRightWorkbenchController({
       <div id="wb-job-inspector" class="wb-job-inspector"></div>
     `;
 
-    const form = pane.querySelector("#wb-job-form");
-    const rubricsInput = pane.querySelector("#wb-job-rubrics");
-    const addRubricBtn = pane.querySelector("#wb-add-reading-rubric");
-    const refreshBtn = pane.querySelector("#wb-jobs-refresh");
-    const jobListEl = pane.querySelector("#wb-job-list");
-    const inspectorEl = pane.querySelector("#wb-job-inspector");
-    const filterBtns = [...pane.querySelectorAll(".wb-seg-btn[data-filter]")];
+    const dispatchDetails = pane.querySelector(
+      "#wb-job-dispatch-details",
+    ) as HTMLDetailsElement;
+    const form = pane.querySelector("#wb-job-form") as HTMLFormElement;
+    const rubricsInput = pane.querySelector(
+      "#wb-job-rubrics",
+    ) as HTMLInputElement;
+    const addRubricBtn = pane.querySelector(
+      "#wb-add-reading-rubric",
+    ) as HTMLButtonElement;
+    const refreshBtn = pane.querySelector(
+      "#wb-jobs-refresh",
+    ) as HTMLButtonElement;
+    const jobListEl = pane.querySelector("#wb-job-list") as HTMLElement;
+    const inspectorEl = pane.querySelector("#wb-job-inspector") as HTMLElement;
+    const filterBtns = [
+      ...pane.querySelectorAll<HTMLButtonElement>(".wb-seg-btn[data-filter]"),
+    ];
 
     addRubricBtn.addEventListener("click", () => {
       const token = "mem:topics/reading-craft.md";
@@ -454,7 +582,15 @@ export function createRightWorkbenchController({
 
     for (const btn of filterBtns) {
       btn.addEventListener("click", () => {
-        store.dispatch({ type: "SET_JOB_FILTER", filter: btn.dataset.filter });
+        const filter = btn.dataset.filter;
+        if (
+          filter === "all" ||
+          filter === "active" ||
+          filter === "pending_disposition" ||
+          filter === "terminal"
+        ) {
+          store.dispatch({ type: "SET_JOB_FILTER", filter });
+        }
       });
     }
 
@@ -465,9 +601,10 @@ export function createRightWorkbenchController({
       const fd = new FormData(form);
       const objective = String(fd.get("objective") ?? "").trim();
       if (!objective) return;
+      const state = store.getState();
       const ownerBotId =
         String(fd.get("ownerBotId") ?? "").trim() ||
-        store.getState().selectedBotId ||
+        state.selectedBotId ||
         undefined;
       const deliveryPolicy = String(fd.get("deliveryPolicy") ?? "notify");
       const visibility = String(fd.get("visibility") ?? "standard");
@@ -490,23 +627,40 @@ export function createRightWorkbenchController({
             visibility,
             refs,
             rubricRefs,
-            ...(ownerBotId ? { ownerBotId } : {}),
+            ...(ownerBotId
+              ? { ownerBotId }
+              : state.preferredBackend
+                ? { backend: state.preferredBackend }
+                : {}),
             ...(groupId ? { groupId } : {}),
           },
         });
         form.reset();
-        pane.querySelector("#wb-job-dispatch-details").open = false;
+        dispatchDetails.open = false;
         await loadJobs();
-        if (created.job?.jobId) {
-          store.dispatch({ type: "SELECT_JOB", jobId: created.job.jobId });
-          await loadJobDetail(created.job.jobId);
+        const createdJob = isJsonObject(created.job) ? created.job : undefined;
+        if (typeof createdJob?.jobId === "string") {
+          store.dispatch({ type: "SELECT_JOB", jobId: createdJob.jobId });
+          await loadJobDetail(createdJob.jobId);
         }
       } catch (error) {
         reportError(error instanceof Error ? error.message : String(error));
       }
     });
 
-    return function syncJobsView(state) {
+    // Persistent Worker Inspector DOM state so live 60Hz SSE never destroys focused steer <input>!
+    let mountedInspector: {
+      blockedHost: HTMLElement;
+      isActive: boolean;
+      jobId: string;
+      liveTimeline: ProcessTimelineHandle<HTMLElement> | null;
+      mdHost: HTMLElement;
+      refsHost: HTMLElement;
+      renderedSummaryMd: string;
+      stepsHost: HTMLElement;
+    } | null = null;
+
+    return function syncJobsView(state: WorkbenchState): void {
       for (const btn of filterBtns) {
         btn.classList.toggle("active", btn.dataset.filter === state.jobFilter);
       }
@@ -562,7 +716,7 @@ export function createRightWorkbenchController({
 
           const obj = document.createElement("div");
           obj.className = "wb-job-objective";
-          obj.textContent = job.objective;
+          obj.textContent = job.brief.objective;
 
           const meta = document.createElement("div");
           meta.className = "wb-muted-meta";
@@ -573,141 +727,199 @@ export function createRightWorkbenchController({
         }
       }
 
-      inspectorEl.replaceChildren();
       const selectedId = state.selectedJobId;
       const detail = selectedId ? state.jobDetailsById[selectedId] : undefined;
-      if (!detail) return;
+      if (!detail) {
+        inspectorEl.replaceChildren();
+        mountedInspector = null;
+        return;
+      }
 
       const { job } = detail;
-      const head = document.createElement("div");
-      head.className = "wb-section-head";
-      const title = document.createElement("strong");
-      title.textContent = `任务详情 · ${job.jobId}`;
-      const waterBtn = document.createElement("button");
-      waterBtn.type = "button";
-      waterBtn.className = "wb-mini-btn";
-      waterBtn.textContent = "180k 水位";
-      waterBtn.addEventListener("click", () =>
-        void inspectContextTarget(job.jobId),
-      );
-      head.append(title, waterBtn);
-      inspectorEl.append(head);
-
       const isActive =
         job.status === "queued" || job.status === "running" || detail.isRunning;
-      if (isActive) {
-        const steerBox = document.createElement("div");
-        steerBox.className = "wb-worker-steer-box";
-        const input = document.createElement("input");
-        input.className = "wb-input compact";
-        input.placeholder = "向运行中 Worker 发送空中纠偏指令…";
-        const btnRow = document.createElement("div");
-        btnRow.className = "wb-row-actions";
 
-        const sendWorkerSteer = async (mode) => {
-          const message = input.value.trim();
-          if (!message) return;
-          try {
-            await api.requestJson(
-              `/api/jobs/${encodeURIComponent(job.jobId)}/steer`,
-              { method: "POST", body: { message, mode } },
-            );
-            input.value = "";
-            await loadJobDetail(job.jobId);
-          } catch (error) {
-            reportError(error instanceof Error ? error.message : String(error));
-          }
-        };
+      if (
+        !mountedInspector ||
+        mountedInspector.jobId !== job.jobId ||
+        mountedInspector.isActive !== isActive
+      ) {
+        inspectorEl.replaceChildren();
 
-        const steerBtn = document.createElement("button");
-        steerBtn.type = "button";
-        steerBtn.className = "wb-mini-btn";
-        steerBtn.textContent = "步间纠偏";
-        steerBtn.addEventListener("click", () => void sendWorkerSteer("steer"));
-
-        const preemptBtn = document.createElement("button");
-        preemptBtn.type = "button";
-        preemptBtn.className = "wb-mini-btn";
-        preemptBtn.textContent = "保前缀抢占";
-        preemptBtn.addEventListener(
-          "click",
-          () => void sendWorkerSteer("preempt_step"),
+        const head = document.createElement("div");
+        head.className = "wb-section-head";
+        const title = document.createElement("strong");
+        title.textContent = `任务详情 · ${job.jobId}`;
+        const waterBtn = document.createElement("button");
+        waterBtn.type = "button";
+        waterBtn.className = "wb-mini-btn";
+        waterBtn.textContent = "180k 水位";
+        waterBtn.addEventListener("click", () =>
+          void inspectContextTarget(job.jobId),
         );
+        head.append(title, waterBtn);
+        inspectorEl.append(head);
 
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "wb-mini-btn danger";
-        cancelBtn.textContent = "取消任务";
-        cancelBtn.addEventListener("click", async () => {
-          try {
-            await api.requestJson(
-              `/api/jobs/${encodeURIComponent(job.jobId)}/cancel`,
-              { method: "POST", body: {} },
-            );
-            await loadJobs();
-          } catch (error) {
-            reportError(error instanceof Error ? error.message : String(error));
-          }
-        });
+        if (isActive) {
+          const steerBox = document.createElement("div");
+          steerBox.className = "wb-worker-steer-box";
+          const input = document.createElement("input");
+          input.className = "wb-input compact";
+          input.placeholder = "向运行中 Worker 发送空中纠偏指令…";
+          const btnRow = document.createElement("div");
+          btnRow.className = "wb-row-actions";
 
-        btnRow.append(steerBtn, preemptBtn, cancelBtn);
-        steerBox.append(input, btnRow);
-        inspectorEl.append(steerBox);
-      } else {
-        const dispBar = document.createElement("div");
-        dispBar.className = "wb-disposition-row";
-        const lbl = document.createElement("span");
-        lbl.className = "wb-mini-label";
-        lbl.textContent = `交付处置 (${job.disposition})：`;
-        dispBar.append(lbl);
-        for (const [key, text] of [
-          ["adopted", "采纳"],
-          ["archived", "归档"],
-          ["dismissed", "忽略"],
-        ]) {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.className = `wb-mini-btn${job.disposition === key ? " active" : ""}`;
-          b.textContent = text;
-          b.addEventListener("click", async () => {
+          const sendWorkerSteer = async (mode: "steer" | "preempt_step") => {
+            const message = input.value.trim();
+            if (!message) return;
             try {
               await api.requestJson(
-                `/api/jobs/${encodeURIComponent(job.jobId)}/disposition`,
-                { method: "POST", body: { disposition: key } },
+                `/api/jobs/${encodeURIComponent(job.jobId)}/steer`,
+                { method: "POST", body: { message, mode } },
               );
+              input.value = "";
               await loadJobDetail(job.jobId);
             } catch (error) {
               reportError(
                 error instanceof Error ? error.message : String(error),
               );
             }
+          };
+
+          input.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" && !ev.isComposing) {
+              ev.preventDefault();
+              void sendWorkerSteer(
+                ev.ctrlKey || ev.metaKey ? "preempt_step" : "steer",
+              );
+            }
           });
-          dispBar.append(b);
+
+          const steerBtn = document.createElement("button");
+          steerBtn.type = "button";
+          steerBtn.className = "wb-mini-btn";
+          steerBtn.textContent = "步间纠偏";
+          steerBtn.addEventListener("click", () => void sendWorkerSteer("steer"));
+
+          const preemptBtn = document.createElement("button");
+          preemptBtn.type = "button";
+          preemptBtn.className = "wb-mini-btn";
+          preemptBtn.textContent = "保前缀抢占";
+          preemptBtn.addEventListener(
+            "click",
+            () => void sendWorkerSteer("preempt_step"),
+          );
+
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "wb-mini-btn danger";
+          cancelBtn.textContent = "取消任务";
+          cancelBtn.addEventListener("click", async () => {
+            try {
+              await api.requestJson(
+                `/api/jobs/${encodeURIComponent(job.jobId)}/cancel`,
+                { method: "POST", body: {} },
+              );
+              await loadJobs();
+            } catch (error) {
+              reportError(
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          });
+
+          btnRow.append(steerBtn, preemptBtn, cancelBtn);
+          steerBox.append(input, btnRow);
+          inspectorEl.append(steerBox);
+        } else {
+          const dispBar = document.createElement("div");
+          dispBar.className = "wb-disposition-row";
+          dispBar.dataset.role = "disposition-bar";
+          inspectorEl.append(dispBar);
         }
-        inspectorEl.append(dispBar);
+
+        const blockedHost = document.createElement("div");
+        const mdHost = document.createElement("div");
+        const refsHost = document.createElement("div");
+        refsHost.className = "wb-inline-refs-row";
+        const stepsHost = document.createElement("div");
+        inspectorEl.append(blockedHost, mdHost, refsHost, stepsHost);
+
+        mountedInspector = {
+          jobId: job.jobId,
+          isActive,
+          blockedHost,
+          mdHost,
+          refsHost,
+          stepsHost,
+          liveTimeline: null,
+          renderedSummaryMd: "",
+        };
       }
 
+      if (!isActive) {
+        const dispBar = inspectorEl.querySelector(
+          '[data-role="disposition-bar"]',
+        );
+        if (dispBar) {
+          dispBar.replaceChildren();
+          const lbl = document.createElement("span");
+          lbl.className = "wb-mini-label";
+          lbl.textContent = `交付处置 (${job.disposition})：`;
+          dispBar.append(lbl);
+          for (const [key, text] of [
+            ["adopted", "采纳"],
+            ["archived", "归档"],
+            ["dismissed", "忽略"],
+          ] as const) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = `wb-mini-btn${job.disposition === key ? " active" : ""}`;
+            b.textContent = text;
+            b.addEventListener("click", async () => {
+              try {
+                await api.requestJson(
+                  `/api/jobs/${encodeURIComponent(job.jobId)}/disposition`,
+                  { method: "POST", body: { disposition: key } },
+                );
+                await loadJobDetail(job.jobId);
+              } catch (error) {
+                reportError(
+                  error instanceof Error ? error.message : String(error),
+                );
+              }
+            });
+            dispBar.append(b);
+          }
+        }
+      }
+
+      mountedInspector.blockedHost.replaceChildren();
       if (job.blockedReason) {
         const alert = document.createElement("div");
         alert.className = "wb-inline-alert warn";
         alert.textContent = `受阻原因：${job.blockedReason}`;
-        inspectorEl.append(alert);
+        mountedInspector.blockedHost.append(alert);
       }
 
       const summaryMd =
         (typeof detail.deliverable?.summary === "string" &&
           detail.deliverable.summary) ||
         job.deliverableSummary ||
-        detail.liveAnswerText;
-      if (summaryMd) {
-        const mdBox = document.createElement("div");
-        mdBox.className = "wb-deliverable-body message-bubble";
-        renderRichText(mdBox, summaryMd);
-        inspectorEl.append(mdBox);
+        detail.liveAnswerText ||
+        "";
+      if (summaryMd !== mountedInspector.renderedSummaryMd) {
+        mountedInspector.renderedSummaryMd = summaryMd;
+        mountedInspector.mdHost.replaceChildren();
+        if (summaryMd) {
+          const mdBox = document.createElement("div");
+          mdBox.className = "wb-deliverable-body message-bubble";
+          renderRichText(mdBox, summaryMd);
+          mountedInspector.mdHost.append(mdBox);
+        }
       }
 
-      const refChipRow = document.createElement("div");
-      refChipRow.className = "wb-inline-refs-row";
+      mountedInspector.refsHost.replaceChildren();
       const jobSelfRef = `job:${job.jobId}`;
       const allRefs = [jobSelfRef, ...detail.relatedRefs];
       for (const r of [...new Set(allRefs)]) {
@@ -716,35 +928,42 @@ export function createRightWorkbenchController({
         c.className = "wb-entity-chip";
         c.textContent = r;
         c.addEventListener("click", () => onOpenRef(r));
-        refChipRow.append(c);
+        mountedInspector.refsHost.append(c);
       }
-      inspectorEl.append(refChipRow);
 
       if (detail.liveSteps.length > 0) {
-        const liveTimeline = createProcessTimeline({
-          renderRichText,
-          initialSteps: detail.liveSteps.map((s) =>
-            s.kind === "reasoning"
-              ? {
-                  kind: "reasoning",
-                  id: s.id,
-                  title: s.title,
-                  text: s.text ?? "",
-                  expandable: Boolean(s.text && s.text.length > 72),
-                }
-              : {
-                  kind: "tool",
-                  id: s.id,
-                  toolType: "tool",
-                  status: s.status ?? "in_progress",
-                  icon: "tool",
-                  title: s.title,
-                },
-          ),
-          active: true,
-        });
-        inspectorEl.append(liveTimeline.element);
+        if (!mountedInspector.liveTimeline) {
+          mountedInspector.stepsHost.replaceChildren();
+          mountedInspector.liveTimeline = createProcessTimeline({
+            renderRichText,
+            active: true,
+          });
+          mountedInspector.stepsHost.append(
+            mountedInspector.liveTimeline.element,
+          );
+        }
+        for (const s of detail.liveSteps) {
+          if (s.kind === "reasoning") {
+            mountedInspector.liveTimeline.upsertReasoning({
+              key: s.id,
+              title: s.title,
+              text: s.text ?? "",
+              expandable: Boolean(s.text && s.text.length > 72),
+              streaming: isActive,
+            });
+          } else {
+            mountedInspector.liveTimeline.upsertTool({
+              key: s.id,
+              toolType: "tool",
+              status: (s.status as ToolStatus | undefined) ?? "in_progress",
+              icon: "tool",
+              title: s.title,
+            });
+          }
+        }
       } else if (Array.isArray(detail.turns) && detail.turns.length > 0) {
+        mountedInspector.liveTimeline = null;
+        mountedInspector.stepsHost.replaceChildren();
         for (const t of detail.turns) {
           const projected = projectSanitizedPartsForWeb(t.parts, t.provider);
           if (projected.processSteps && projected.processSteps.length > 0) {
@@ -753,16 +972,23 @@ export function createRightWorkbenchController({
               initialSteps: projected.processSteps,
               active: t.status === "in_progress" || t.status === "queued",
             });
-            inspectorEl.append(tl.element);
+            mountedInspector.stepsHost.append(tl.element);
           }
         }
+      } else {
+        mountedInspector.liveTimeline = null;
+        mountedInspector.stepsHost.replaceChildren();
       }
     };
   }
 
   /* ========================= TAB 3: MEMORY & DREAM ========================= */
-  function buildMemoryDom() {
+  function buildMemoryDom(): (state: WorkbenchState) => void {
     const pane = elements.memoryPane;
+    const categoryOptionsHtml = INBOX_CATEGORIES.map(
+      (cat) => `<option value="${cat}">${INBOX_CATEGORY_LABELS[cat]}</option>`,
+    ).join("");
+
     pane.innerHTML = `
       <div class="wb-dream-card">
         <div class="wb-section-head">
@@ -785,10 +1011,7 @@ export function createRightWorkbenchController({
         <form id="wb-inbox-form" class="wb-stack-form">
           <div class="wb-field-grid">
             <select name="category" class="wb-select compact">
-              <option value="observation">观察 (observation)</option>
-              <option value="preference">偏好 (preference)</option>
-              <option value="correction">纠偏 (correction)</option>
-              <option value="bookmark">书签 (bookmark)</option>
+              ${categoryOptionsHtml}
             </select>
             <input name="slug" class="wb-input compact" required placeholder="短标题 slug (如 wa2-notes)" />
           </div>
@@ -825,28 +1048,77 @@ export function createRightWorkbenchController({
       </div>
     `;
 
-    const frictionEl = pane.querySelector("#wb-friction-badge");
-    const dreamForce = pane.querySelector("#wb-dream-force");
-    const dreamBtn = pane.querySelector("#wb-dream-run");
-    const dreamOutcomeEl = pane.querySelector("#wb-dream-outcome");
-    const inboxForm = pane.querySelector("#wb-inbox-form");
-    const searchForm = pane.querySelector("#wb-mem-search-form");
-    const searchQ = pane.querySelector("#wb-mem-search-q");
-    const searchScope = pane.querySelector("#wb-mem-search-scope");
-    const searchResultsEl = pane.querySelector("#wb-mem-search-results");
-    const refreshBtn = pane.querySelector("#wb-mem-refresh");
-    const filesRow = pane.querySelector("#wb-mem-files");
-    const editorWrap = pane.querySelector("#wb-mem-editor-wrap");
-    const activePathEl = pane.querySelector("#wb-mem-active-path");
-    const saveFileBtn = pane.querySelector("#wb-mem-save-btn");
-    const fileEditor = pane.querySelector("#wb-mem-editor");
+    const frictionEl = pane.querySelector("#wb-friction-badge") as HTMLElement;
+    const dreamForce = pane.querySelector(
+      "#wb-dream-force",
+    ) as HTMLInputElement;
+    const dreamBtn = pane.querySelector("#wb-dream-run") as HTMLButtonElement;
+    const dreamOutcomeEl = pane.querySelector(
+      "#wb-dream-outcome",
+    ) as HTMLElement;
+    const inboxForm = pane.querySelector("#wb-inbox-form") as HTMLFormElement;
+    const searchForm = pane.querySelector(
+      "#wb-mem-search-form",
+    ) as HTMLFormElement;
+    const searchQ = pane.querySelector("#wb-mem-search-q") as HTMLInputElement;
+    const searchScope = pane.querySelector(
+      "#wb-mem-search-scope",
+    ) as HTMLSelectElement;
+    const searchResultsEl = pane.querySelector(
+      "#wb-mem-search-results",
+    ) as HTMLElement;
+    const refreshBtn = pane.querySelector(
+      "#wb-mem-refresh",
+    ) as HTMLButtonElement;
+    const filesRow = pane.querySelector("#wb-mem-files") as HTMLElement;
+    const editorWrap = pane.querySelector(
+      "#wb-mem-editor-wrap",
+    ) as HTMLElement;
+    const activePathEl = pane.querySelector(
+      "#wb-mem-active-path",
+    ) as HTMLElement;
+    const saveFileBtn = pane.querySelector(
+      "#wb-mem-save-btn",
+    ) as HTMLButtonElement;
+    const fileEditor = pane.querySelector(
+      "#wb-mem-editor",
+    ) as HTMLTextAreaElement;
+
+    let loadedFilePath = "";
+    let loadedFileContent = "";
+    let memoryDirty = false;
+
+    fileEditor.addEventListener("input", () => {
+      memoryDirty = fileEditor.value !== loadedFileContent;
+      const active = store.getState().memoryActiveFile;
+      if (active) {
+        activePathEl.textContent = `${active.path} (${active.totalLines} 行)${memoryDirty ? " · 未保存草稿" : ""}`;
+      }
+    });
+
+    async function switchMemoryFile(nextPath: string): Promise<void> {
+      if (
+        memoryDirty &&
+        loadedFilePath &&
+        loadedFilePath !== nextPath &&
+        !window.confirm(`当前文件 ${loadedFilePath} 有未保存修改，确定放弃并切换吗？`)
+      ) {
+        return;
+      }
+      memoryDirty = false;
+      await loadMemoryFile(nextPath);
+    }
 
     dreamBtn.addEventListener("click", async () => {
+      const preferredBackend = store.getState().preferredBackend;
       store.dispatch({ type: "DREAM_STATE_CHANGED", running: true });
       try {
         const outcome = await api.requestJson("/api/dream", {
           method: "POST",
-          body: { force: dreamForce.checked },
+          body: {
+            force: dreamForce.checked,
+            ...(preferredBackend ? { backend: preferredBackend } : {}),
+          },
         });
         store.dispatch({
           type: "DREAM_STATE_CHANGED",
@@ -867,14 +1139,16 @@ export function createRightWorkbenchController({
         const created = await api.requestJson("/api/memory/note", {
           method: "POST",
           body: {
-            category: String(fd.get("category") ?? "observation"),
+            category: String(fd.get("category") ?? "project"),
             slug: String(fd.get("slug") ?? "").trim(),
             content: String(fd.get("content") ?? "").trim(),
           },
         });
         inboxForm.reset();
         await loadMemoryIndex();
-        if (created.path) await loadMemoryFile(created.path);
+        if (typeof created.path === "string" && !memoryDirty) {
+          await loadMemoryFile(created.path);
+        }
       } catch (error) {
         reportError(error instanceof Error ? error.message : String(error));
       }
@@ -892,9 +1166,13 @@ export function createRightWorkbenchController({
           method: "POST",
           body: { queries: [q], scope: searchScope.value },
         });
-        const cards = [
-          ...(Array.isArray(res.memoryHits) ? res.memoryHits : []),
-          ...(Array.isArray(res.transcriptHits) ? res.transcriptHits : []),
+        const cards: JsonObject[] = [
+          ...(Array.isArray(res.memoryHits)
+            ? res.memoryHits.filter(isJsonObject)
+            : []),
+          ...(Array.isArray(res.transcriptHits)
+            ? res.transcriptHits.filter(isJsonObject)
+            : []),
         ];
         store.dispatch({ type: "MEMORY_SEARCH_LOADED", hits: cards });
       } catch (error) {
@@ -902,7 +1180,20 @@ export function createRightWorkbenchController({
       }
     });
 
-    refreshBtn.addEventListener("click", () => void loadMemoryIndex());
+    refreshBtn.addEventListener("click", () => {
+      if (
+        memoryDirty &&
+        !window.confirm(`当前文件 ${loadedFilePath} 有未保存修改，确定重新载入吗？`)
+      ) {
+        return;
+      }
+      memoryDirty = false;
+      const activePath = store.getState().memoryActiveFile?.path;
+      void Promise.all([
+        loadMemoryIndex(),
+        activePath ? loadMemoryFile(activePath) : Promise.resolve(),
+      ]);
+    });
 
     saveFileBtn.addEventListener("click", async () => {
       const active = store.getState().memoryActiveFile;
@@ -913,6 +1204,7 @@ export function createRightWorkbenchController({
           method: "POST",
           body: { path: active.path, content: fileEditor.value },
         });
+        memoryDirty = false;
         await Promise.all([loadMemoryIndex(), loadMemoryFile(active.path)]);
       } catch (error) {
         reportError(error instanceof Error ? error.message : String(error));
@@ -921,9 +1213,7 @@ export function createRightWorkbenchController({
       }
     });
 
-    let lastLoadedFileKey = "";
-
-    return function syncMemoryView(state) {
+    return function syncMemoryView(state: WorkbenchState): void {
       frictionEl.textContent = `待消费摩擦信号 ${state.unconsumedFrictionCount} 条`;
       dreamBtn.disabled = state.dreamRunning;
       dreamBtn.textContent = state.dreamRunning ? "反刍运行中…" : "触发 Dream";
@@ -931,8 +1221,17 @@ export function createRightWorkbenchController({
       if (state.lastDreamOutcome) {
         dreamOutcomeEl.hidden = false;
         const st = String(state.lastDreamOutcome.status ?? "completed");
-        const summary = String(state.lastDreamOutcome.summary ?? "");
-        dreamOutcomeEl.textContent = `最近结果 (${st})：${summary || "已完成索引同步"}`;
+        const modCount =
+          typeof state.lastDreamOutcome.modifiedCount === "number"
+            ? state.lastDreamOutcome.modifiedCount
+            : Array.isArray(state.lastDreamOutcome.modifiedFiles)
+              ? state.lastDreamOutcome.modifiedFiles.length
+              : 0;
+        const summary =
+          typeof state.lastDreamOutcome.summary === "string"
+            ? state.lastDreamOutcome.summary
+            : `已更新 ${modCount} 份受管记忆文件`;
+        dreamOutcomeEl.textContent = `最近结果 (${st})：${summary}`;
       } else {
         dreamOutcomeEl.hidden = true;
       }
@@ -956,7 +1255,7 @@ export function createRightWorkbenchController({
             refBtn.textContent = ref;
             refBtn.addEventListener("click", () => {
               if (typeof hit.path === "string") {
-                void loadMemoryFile(hit.path);
+                void switchMemoryFile(hit.path);
               } else if (ref) {
                 onOpenRef(ref);
               }
@@ -974,13 +1273,13 @@ export function createRightWorkbenchController({
 
       filesRow.replaceChildren();
       const idx = state.memoryIndex;
-      const paths = [
+      const paths: Array<{ label: string; path: string }> = [
         { path: "MEMORY.md", label: "MEMORY.md" },
         { path: "user.md", label: "user.md" },
       ];
       if (idx && Array.isArray(idx.topics)) {
         for (const t of idx.topics) {
-          if (typeof t.path === "string") {
+          if (isJsonObject(t) && typeof t.path === "string") {
             paths.push({
               path: t.path,
               label: `${t.path.replace(/^topics\//, "")}${t.kind === "rubric" ? " [标尺]" : ""}`,
@@ -990,7 +1289,7 @@ export function createRightWorkbenchController({
       }
       if (idx && Array.isArray(idx.inbox)) {
         for (const n of idx.inbox) {
-          if (typeof n.path === "string") {
+          if (isJsonObject(n) && typeof n.path === "string") {
             paths.push({
               path: n.path,
               label: `inbox/${n.path.replace(/^inbox\//, "")}`,
@@ -1004,7 +1303,7 @@ export function createRightWorkbenchController({
         chip.type = "button";
         chip.className = `wb-file-pill${state.memoryActiveFile?.path === item.path ? " active" : ""}`;
         chip.textContent = item.label;
-        chip.addEventListener("click", () => void loadMemoryFile(item.path));
+        chip.addEventListener("click", () => void switchMemoryFile(item.path));
         filesRow.append(chip);
       }
 
@@ -1012,20 +1311,24 @@ export function createRightWorkbenchController({
       editorWrap.hidden = !active;
       if (active) {
         const isInbox = active.path.startsWith("inbox/");
-        activePathEl.textContent = `${active.path} (${active.totalLines} 行)`;
         saveFileBtn.hidden = isInbox;
         fileEditor.readOnly = isInbox;
-        const fileKey = `${active.path}:${active.content.length}:${active.content.slice(0, 32)}`;
-        if (fileKey !== lastLoadedFileKey) {
-          lastLoadedFileKey = fileKey;
+
+        const pathChanged = active.path !== loadedFilePath;
+        const contentChanged = active.content !== loadedFileContent;
+        if (pathChanged || (contentChanged && !memoryDirty)) {
+          loadedFilePath = active.path;
+          loadedFileContent = active.content;
+          memoryDirty = false;
           fileEditor.value = active.content;
         }
+        activePathEl.textContent = `${active.path} (${active.totalLines} 行)${memoryDirty ? " · 未保存草稿" : ""}`;
       }
     };
   }
 
   /* ========================= TAB 4: 3D BILLING & 180k CONTEXT ========================= */
-  function buildBillingDom() {
+  function buildBillingDom(): (state: WorkbenchState) => void {
     const pane = elements.billingPane;
     pane.innerHTML = `
       <div class="wb-meter-card">
@@ -1055,13 +1358,23 @@ export function createRightWorkbenchController({
       <div id="wb-context-inspector" class="wb-context-inspector"></div>
     `;
 
-    const budgetLabel = pane.querySelector("#wb-budget-label");
-    const budgetBar = pane.querySelector("#wb-budget-bar");
-    const refreshBtn = pane.querySelector("#wb-billing-refresh");
-    const ledgerWrap = pane.querySelector("#wb-ledger-table-wrap");
-    const inspectSelect = pane.querySelector("#wb-inspect-select");
-    const inspectBtn = pane.querySelector("#wb-inspect-btn");
-    const contextBox = pane.querySelector("#wb-context-inspector");
+    const budgetLabel = pane.querySelector("#wb-budget-label") as HTMLElement;
+    const budgetBar = pane.querySelector("#wb-budget-bar") as HTMLElement;
+    const refreshBtn = pane.querySelector(
+      "#wb-billing-refresh",
+    ) as HTMLButtonElement;
+    const ledgerWrap = pane.querySelector(
+      "#wb-ledger-table-wrap",
+    ) as HTMLElement;
+    const inspectSelect = pane.querySelector(
+      "#wb-inspect-select",
+    ) as HTMLSelectElement;
+    const inspectBtn = pane.querySelector(
+      "#wb-inspect-btn",
+    ) as HTMLButtonElement;
+    const contextBox = pane.querySelector(
+      "#wb-context-inspector",
+    ) as HTMLElement;
 
     refreshBtn.addEventListener("click", () => void onRefreshStatus());
     inspectBtn.addEventListener("click", () => {
@@ -1075,14 +1388,24 @@ export function createRightWorkbenchController({
       }
     });
 
-    return function syncBillingView(state) {
-      const cap = state.dailyWorkerBudgetUsd > 0 ? state.dailyWorkerBudgetUsd : 2;
+    return function syncBillingView(state: WorkbenchState): void {
+      const cap = state.dailyWorkerBudgetUsd;
       const spent = state.dailyBackgroundCostUsd;
-      const pct = Math.min(100, Math.round((spent / cap) * 1000) / 10);
-      budgetLabel.textContent = `${formatUsd(spent)} / $${cap.toFixed(2)} (${pct}%)`;
-      budgetBar.style.width = `${pct}%`;
-      budgetBar.dataset.level =
-        pct >= 100 ? "danger" : pct >= 75 ? "warn" : "ok";
+      if (cap === null) {
+        budgetLabel.textContent = `${formatUsd(spent)} · 未设上限 (off)`;
+        budgetBar.style.width = "0%";
+        budgetBar.dataset.level = "ok";
+      } else if (cap === 0) {
+        budgetLabel.textContent = `${formatUsd(spent)} / $0.00 (已熔断 100%)`;
+        budgetBar.style.width = "100%";
+        budgetBar.dataset.level = "danger";
+      } else {
+        const pct = Math.min(100, Math.round((spent / cap) * 1000) / 10);
+        budgetLabel.textContent = `${formatUsd(spent)} / $${cap.toFixed(2)} (${pct}%)`;
+        budgetBar.style.width = `${pct}%`;
+        budgetBar.dataset.level =
+          pct >= 100 ? "danger" : pct >= 75 ? "warn" : "ok";
+      }
 
       ledgerWrap.replaceChildren();
       const table = document.createElement("table");
@@ -1101,23 +1424,26 @@ export function createRightWorkbenchController({
 
       let totalCost = 0;
       let totalTurns = 0;
-      const rows = state.usageByRole.length > 0
-        ? state.usageByRole
-        : [
-            {
-              role: "bot",
-              turnCount: 0,
-              inputTokens: 0,
-              cachedInputTokens: 0,
-              outputTokens: 0,
-              reasoningTokens: 0,
-              estimatedCostUsd: 0,
-            },
-          ];
+      const rows =
+        state.usageByRole.length > 0
+          ? state.usageByRole
+          : [
+              {
+                role: "bot" as const,
+                callCount: 0,
+                inputTokens: 0,
+                cachedInputTokens: 0,
+                visibleOutputTokens: 0,
+                reasoningTokens: 0,
+                toolUseTokens: 0,
+                totalTokens: 0,
+                estimatedCostUsd: 0,
+              },
+            ];
 
       for (const r of rows) {
         totalCost += r.estimatedCostUsd ?? 0;
-        totalTurns += r.turnCount ?? 0;
+        totalTurns += r.callCount ?? 0;
         const hitPct =
           r.inputTokens > 0
             ? `${Math.round(((r.cachedInputTokens ?? 0) / r.inputTokens) * 100)}%`
@@ -1125,9 +1451,9 @@ export function createRightWorkbenchController({
         const tr = document.createElement("tr");
         const cols = [
           roleDisplayName(r.role),
-          formatInt(r.turnCount),
+          formatInt(r.callCount),
           `${formatInt(r.inputTokens)} (${hitPct})`,
-          `${formatInt(r.outputTokens)} / ${formatInt(r.reasoningTokens)}`,
+          `${formatInt(r.visibleOutputTokens)} / ${formatInt(r.reasoningTokens)}`,
           formatUsd(r.estimatedCostUsd),
         ];
         for (const text of cols) {
@@ -1186,10 +1512,12 @@ export function createRightWorkbenchController({
         return;
       }
 
-      const totals = report.totals ?? {};
+      const totals = report.totals;
       const trigger =
         report.watermark?.foldTriggerChars ?? state.foldTriggerChars ?? 180_000;
-      const outbound = Number(totals.outboundChars ?? 0);
+      const outbound =
+        Number(report.systemInstructionChars ?? 0) +
+        Number(totals.outboundChars ?? 0);
       const waterPct =
         trigger && trigger > 0
           ? Math.min(100, Math.round((outbound / trigger) * 1000) / 10)
@@ -1200,7 +1528,7 @@ export function createRightWorkbenchController({
       const h = document.createElement("div");
       h.className = "wb-section-head";
       const lbl = document.createElement("strong");
-      lbl.textContent = `${state.contextTargetId} · 外发上下文水位`;
+      lbl.textContent = `${state.contextTargetId ?? ""} · 外发上下文水位`;
       const num = document.createElement("span");
       num.className = "session-tag";
       num.textContent = `${formatInt(outbound)} / ${formatInt(trigger)} 字 (${waterPct}%)`;
@@ -1228,6 +1556,22 @@ export function createRightWorkbenchController({
   const syncMemory = buildMemoryDom();
   const syncBilling = buildBillingDom();
 
+  let prevBoardRef: WorkbenchState["board"] | undefined = undefined;
+  let prevJobsSliceKey: readonly unknown[] | null = null;
+  let prevMemorySliceKey: readonly unknown[] | null = null;
+  let prevBillingSliceKey: readonly unknown[] | null = null;
+
+  function tupleEquals(
+    a: readonly unknown[] | null,
+    b: readonly unknown[],
+  ): boolean {
+    if (!a || a.length !== b.length) return false;
+    for (let i = 0; i < b.length; i += 1) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
   store.subscribe((state, action) => {
     elements.appFrame.classList.toggle("right-collapsed", state.rightCollapsed);
     for (const btn of elements.tabButtons) {
@@ -1242,8 +1586,7 @@ export function createRightWorkbenchController({
 
     if (
       action.type === "KERNEL_EVENT_RECEIVED" &&
-      action.event.kind === "board_updated" &&
-      state.rightTab === "board"
+      action.event.kind === "board_updated"
     ) {
       void loadBoard();
     }
@@ -1254,10 +1597,57 @@ export function createRightWorkbenchController({
       void loadJobs();
     }
 
-    syncBoard(state.board);
-    syncJobs(state);
-    syncMemory(state);
-    syncBilling(state);
+    if (state.rightCollapsed) return;
+
+    if (state.rightTab === "board" && state.board !== prevBoardRef) {
+      prevBoardRef = state.board;
+      syncBoard(state.board);
+    }
+
+    const jobsKey = [
+      state.jobs,
+      state.jobFilter,
+      state.selectedJobId,
+      state.selectedJobId ? state.jobDetailsById[state.selectedJobId] : null,
+    ];
+    if (state.rightTab === "jobs" && !tupleEquals(prevJobsSliceKey, jobsKey)) {
+      prevJobsSliceKey = jobsKey;
+      syncJobs(state);
+    }
+
+    const memoryKey = [
+      state.unconsumedFrictionCount,
+      state.dreamRunning,
+      state.lastDreamOutcome,
+      state.memorySearchHits,
+      state.memoryIndex,
+      state.memoryActiveFile,
+    ];
+    if (
+      state.rightTab === "memory" &&
+      !tupleEquals(prevMemorySliceKey, memoryKey)
+    ) {
+      prevMemorySliceKey = memoryKey;
+      syncMemory(state);
+    }
+
+    const billingKey = [
+      state.dailyWorkerBudgetUsd,
+      state.dailyBackgroundCostUsd,
+      state.usageByRole,
+      state.bots,
+      state.jobs,
+      state.contextTargetId,
+      state.contextReport,
+      state.foldTriggerChars,
+    ];
+    if (
+      state.rightTab === "billing" &&
+      !tupleEquals(prevBillingSliceKey, billingKey)
+    ) {
+      prevBillingSliceKey = billingKey;
+      syncBilling(state);
+    }
   });
 
   return {

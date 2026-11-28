@@ -1,18 +1,36 @@
+import type { JsonObject } from "@mas-chat/protocol";
+import type { WorkbenchApiClient } from "../workbench-client.js";
+import type { RecallDrawerState, WorkbenchStore } from "../workbench-store.js";
 import { createIcon } from "./icons.js";
 import { renderRichText } from "./markdown.js";
+import type { TooltipController } from "./tooltip.js";
 
-function extractSliceText(chunk) {
+function extractSliceText(chunk: JsonObject): string {
+  // Prefer pure `inline_text` over LLM-scaffolded `<recalled_entity>` `content` (`P0-2`).
+  if (typeof chunk.inline_text === "string") return chunk.inline_text;
+  if (typeof chunk.inlineText === "string") return chunk.inlineText;
   if (typeof chunk.content === "string") return chunk.content;
   if (typeof chunk.slice === "string") return chunk.slice;
   if (typeof chunk.summary === "string") return chunk.summary;
   return JSON.stringify(chunk, null, 2);
 }
 
+export interface RecallDrawerController {
+  closeDrawer(): void;
+  openRef(ref: string): Promise<void>;
+}
+
 /**
  * Slide-over Chain-of-Recall Drawer (`POST /api/recall`) for paginating spilled `EntityRef`s
  * (`job:*`, `doc:*`, `mem:*`, `board#*`, `archive:*`, `turn:*`, `epoch:*`, `artifact:*`).
  */
-export function createRecallDrawerController({ store, api, tooltip }) {
+export function createRecallDrawerController(options: {
+  readonly api: WorkbenchApiClient;
+  readonly store: WorkbenchStore;
+  readonly tooltip: TooltipController;
+}): RecallDrawerController {
+  const { store, api, tooltip } = options;
+
   const backdrop = document.createElement("div");
   backdrop.className = "wb-drawer-backdrop";
   backdrop.dataset.open = "false";
@@ -70,7 +88,7 @@ export function createRecallDrawerController({ store, api, tooltip }) {
   panel.append(header, body, footer);
   document.body.append(backdrop, panel);
 
-  function closeDrawer() {
+  function closeDrawer(): void {
     store.dispatch({ type: "SET_RECALL_DRAWER", drawer: null });
   }
 
@@ -89,7 +107,7 @@ export function createRecallDrawerController({ store, api, tooltip }) {
     }
   });
 
-  async function openRef(ref) {
+  async function openRef(ref: string): Promise<void> {
     if (!ref) return;
     store.dispatch({
       type: "SET_RECALL_DRAWER",
@@ -103,7 +121,11 @@ export function createRecallDrawerController({ store, api, tooltip }) {
     await fetchRecallSlice(ref, 0, []);
   }
 
-  async function fetchRecallSlice(ref, offset, existingChunks) {
+  async function fetchRecallSlice(
+    ref: string,
+    offset: number,
+    existingChunks: readonly JsonObject[],
+  ): Promise<void> {
     try {
       const result = await api.requestJson("/api/recall", {
         method: "POST",
@@ -156,7 +178,7 @@ export function createRecallDrawerController({ store, api, tooltip }) {
     );
   });
 
-  let lastDrawerRef = null;
+  let lastDrawerRef: RecallDrawerState | null = null;
   store.subscribe((state) => {
     const drawer = state.recallDrawer;
     if (drawer === lastDrawerRef) return;
@@ -189,8 +211,8 @@ export function createRecallDrawerController({ store, api, tooltip }) {
     }
 
     let combinedText = "";
-    let totalChars = null;
-    const relatedRefs = new Set();
+    let totalChars: number | null = null;
+    const relatedRefs = new Set<string>();
 
     for (const chunk of drawer.chunks) {
       combinedText += (combinedText ? "\n" : "") + extractSliceText(chunk);

@@ -1,17 +1,128 @@
 import {
   splitReasoningHeadline,
   summarizeProcessSteps,
-} from "../dist/process-format.js";
-import { createIcon, toolIconName } from "./icons.js";
+  type ToolIconKind,
+  type TurnProcessStep,
+} from "../process-format.js";
+import {
+  createIcon,
+  toolIconName,
+  type MinimalDomDocument,
+} from "./icons.js";
 
-function visualToolState(toolType, status) {
+type VisualToolState = "active" | "done" | "failed";
+
+export interface ProcessNodeLike {
+  addEventListener(type: string, handler: () => void): void;
+  append(...nodes: ProcessNodeLike[]): void;
+  children: readonly ProcessNodeLike[] | HTMLCollection;
+  className: string;
+  dataset: Record<string, string | undefined>;
+  hidden: boolean;
+  inert?: boolean;
+  parentNode: unknown;
+  remove(): void;
+  replaceChildren(...nodes: ProcessNodeLike[]): void;
+  setAttribute(name: string, value: string): void;
+  textContent: string | null;
+  type?: string;
+}
+
+export interface ProcessDocLike {
+  createElement(tag: string): ProcessNodeLike;
+  createElementNS?(ns: string, tag: string): ProcessNodeLike;
+}
+
+export interface UpsertReasoningInput {
+  readonly delta?: string;
+  readonly expandable?: boolean;
+  readonly key: string;
+  readonly streaming?: boolean;
+  readonly text?: string;
+  readonly title?: string;
+}
+
+export interface UpsertToolInput {
+  readonly detail?: string | undefined;
+  readonly errorText?: string | undefined;
+  readonly icon?: ToolIconKind | string | undefined;
+  readonly key: string;
+  readonly status?: string | undefined;
+  readonly title?: string | undefined;
+  readonly toolType?: string | undefined;
+}
+
+export interface ProcessTimelineHandle<TEl = HTMLElement> {
+  addError(message: string): void;
+  collapseAfterAnswer(): void;
+  readonly collapseShell: TEl;
+  readonly element: TEl;
+  finalize(terminalStatus?: string): void;
+  hasSteps(): boolean;
+  readonly stepList: TEl;
+  readonly summaryLabel: TEl;
+  readonly summaryToggle: TEl;
+  upsertReasoning(input: UpsertReasoningInput): void;
+  upsertTool(input: UpsertToolInput): void;
+}
+
+interface ReasoningStepEntry {
+  allowExpand: boolean;
+  bodyEl: ProcessNodeLike | null;
+  bodyOpen: boolean;
+  bodyShell: ProcessNodeLike | null;
+  readonly container: ProcessNodeLike;
+  expandable: boolean;
+  iconSlot: ProcessNodeLike | null;
+  readonly key: string;
+  readonly kind: "reasoning";
+  raw: string;
+  renderedText: string;
+  streaming: boolean;
+  text: string;
+  title: string;
+  titleEl: ProcessNodeLike | null;
+  toggleBtn: ProcessNodeLike | null;
+}
+
+interface ToolStepEntry {
+  bodyShell: ProcessNodeLike | null;
+  readonly container: ProcessNodeLike;
+  detail: string;
+  detailEl: ProcessNodeLike | null;
+  errorBodyEl: ProcessNodeLike | null;
+  errorOpen: boolean;
+  errorText: string;
+  iconKind: string;
+  iconSlot: ProcessNodeLike | null;
+  readonly key: string;
+  readonly kind: "tool";
+  primaryIcon: ProcessNodeLike | null;
+  state: VisualToolState;
+  status: string;
+  title: string;
+  titleEl: ProcessNodeLike | null;
+}
+
+interface ErrorStepEntry {
+  readonly container: ProcessNodeLike;
+  readonly kind: "error";
+}
+
+type AnyStepEntry = ReasoningStepEntry | ToolStepEntry | ErrorStepEntry;
+
+function visualToolState(toolType: string, status: string): VisualToolState {
   if (status === "failed") return "failed";
   if (toolType === "function_call") return "active";
   if (status === "completed") return "done";
   return "active";
 }
 
-function buildIconSlot(doc, iconKind, state) {
+function buildIconSlot(
+  doc: ProcessDocLike,
+  iconKind: string,
+  state: VisualToolState,
+): { primary: ProcessNodeLike; slot: ProcessNodeLike } {
   const slot = doc.createElement("span");
   slot.className = "process-icon-slot";
   slot.dataset.iconKind = iconKind;
@@ -20,29 +131,44 @@ function buildIconSlot(doc, iconKind, state) {
 
   const primaryName =
     iconKind === "thought" ? "sparkles" : toolIconName(iconKind);
-  const primary = createIcon(primaryName, "ui-icon icon-primary", doc);
-  const alert = createIcon("alert-circle", "ui-icon icon-alert", doc);
+  const primary = createIcon(
+    primaryName,
+    "ui-icon icon-primary",
+    doc as unknown as MinimalDomDocument,
+  ) as unknown as ProcessNodeLike;
+  const alert = createIcon(
+    "alert-circle",
+    "ui-icon icon-alert",
+    doc as unknown as MinimalDomDocument,
+  ) as unknown as ProcessNodeLike;
   slot.append(primary, alert);
   return { slot, primary };
 }
 
-function setShellOpen(shell, open) {
+function setShellOpen(shell: ProcessNodeLike, open: boolean): void {
   shell.dataset.open = String(Boolean(open));
   if ("inert" in shell) {
     shell.inert = !open;
   }
 }
 
-export function createProcessTimeline({
-  doc = document,
-  renderRichText,
-  initialSteps = [],
-  active = false,
-  onMutate,
-} = {}) {
+export function createProcessTimeline<TEl = HTMLElement>(options: {
+  readonly active?: boolean;
+  readonly doc?: Document | ProcessDocLike;
+  readonly initialSteps?: readonly TurnProcessStep[];
+  readonly onMutate?: () => void;
+  readonly renderRichText?: (el: TEl, text: string) => void;
+} = {}): ProcessTimelineHandle<TEl> {
+  const doc = (options.doc ?? document) as unknown as ProcessDocLike;
+  const renderRichText = options.renderRichText as
+    | ((el: ProcessNodeLike, text: string) => void)
+    | undefined;
+  const initialSteps = options.initialSteps ?? [];
+  const onMutate = options.onMutate;
+
   const root = doc.createElement("section");
   root.className = "process-stream";
-  root.dataset.active = String(Boolean(active));
+  root.dataset.active = String(Boolean(options.active));
   root.dataset.collapsed = "false";
   root.dataset.summaryShown = "false";
 
@@ -57,7 +183,11 @@ export function createProcessTimeline({
   summaryToggle.className = "process-summary-toggle";
   summaryToggle.setAttribute("aria-expanded", "true");
 
-  const chevron = createIcon("chevron-right", "ui-icon process-chevron", doc);
+  const chevron = createIcon(
+    "chevron-right",
+    "ui-icon process-chevron",
+    doc as unknown as MinimalDomDocument,
+  ) as unknown as ProcessNodeLike;
   const summaryLabel = doc.createElement("span");
   summaryLabel.className = "process-summary-label";
   summaryToggle.append(chevron, summaryLabel);
@@ -85,16 +215,17 @@ export function createProcessTimeline({
 
   root.append(summaryShell, collapseShell);
 
-  const entries = [];
-  const toolMap = new Map();
-  const reasoningMap = new Map();
-  let isActive = Boolean(active);
+  const entries: AnyStepEntry[] = [];
+  const toolMap = new Map<string, ToolStepEntry>();
+  const reasoningMap = new Map<string, ReasoningStepEntry>();
+  let isActive = Boolean(options.active);
   let isCollapsed = false;
   let userToggled = false;
 
-  function syncHeaderAndVisibility() {
+  function syncHeaderAndVisibility(): void {
     const countable = entries.filter(
-      (entry) => entry.kind === "tool" || entry.kind === "reasoning",
+      (entry): entry is ReasoningStepEntry | ToolStepEntry =>
+        entry.kind === "tool" || entry.kind === "reasoning",
     );
     const hasSteps = entries.length > 0;
 
@@ -137,11 +268,11 @@ export function createProcessTimeline({
     syncHeaderAndVisibility();
   });
 
-  function renderReasoningRow(entry) {
+  function renderReasoningRow(entry: ReasoningStepEntry): void {
     entry.container.replaceChildren();
     entry.container.dataset.expandable = String(entry.expandable);
 
-    const state = entry.streaming ? "active" : "done";
+    const state: VisualToolState = entry.streaming ? "active" : "done";
     const { slot: iconSlot } = buildIconSlot(doc, "thought", state);
 
     if (!entry.expandable) {
@@ -172,8 +303,8 @@ export function createProcessTimeline({
     const subChevron = createIcon(
       "chevron-right",
       "ui-icon process-sub-chevron",
-      doc,
-    );
+      doc as unknown as MinimalDomDocument,
+    ) as unknown as ProcessNodeLike;
     button.append(iconSlot, title, subChevron);
 
     const bodyShell = doc.createElement("div");
@@ -214,7 +345,7 @@ export function createProcessTimeline({
     entry.toggleBtn = button;
   }
 
-  function markPreviousThoughtsIdle(exceptKey) {
+  function markPreviousThoughtsIdle(exceptKey: string | null): void {
     for (const [key, candidate] of reasoningMap) {
       if (key !== exceptKey && candidate.streaming) {
         candidate.streaming = false;
@@ -223,14 +354,15 @@ export function createProcessTimeline({
     }
   }
 
-  function upsertReasoning({
-    key,
-    delta = "",
-    title,
-    text,
-    expandable = false,
-    streaming = false,
-  }) {
+  function upsertReasoning(input: UpsertReasoningInput): void {
+    const {
+      key,
+      delta = "",
+      title,
+      text,
+      expandable = false,
+      streaming = false,
+    } = input;
     markPreviousThoughtsIdle(key);
     let entry = reasoningMap.get(key);
     if (!entry) {
@@ -305,7 +437,7 @@ export function createProcessTimeline({
     onMutate?.();
   }
 
-  function renderToolRow(entry) {
+  function renderToolRow(entry: ToolStepEntry): void {
     entry.container.replaceChildren();
     entry.container.dataset.state = entry.state;
     entry.container.dataset.expandable = String(Boolean(entry.errorText));
@@ -352,8 +484,8 @@ export function createProcessTimeline({
     const subChevron = createIcon(
       "chevron-right",
       "ui-icon process-sub-chevron",
-      doc,
-    );
+      doc as unknown as MinimalDomDocument,
+    ) as unknown as ProcessNodeLike;
     button.append(iconSlot, titleEl, detailEl, subChevron);
 
     const bodyShell = doc.createElement("div");
@@ -379,15 +511,16 @@ export function createProcessTimeline({
     entry.errorBodyEl = errorBody;
   }
 
-  function upsertTool({
-    key,
-    toolType = "tool",
-    status = "completed",
-    icon = "book",
-    title,
-    detail,
-    errorText,
-  }) {
+  function upsertTool(input: UpsertToolInput): void {
+    const {
+      key,
+      toolType = "tool",
+      status = "completed",
+      icon = "book",
+      title,
+      detail,
+      errorText,
+    } = input;
     markPreviousThoughtsIdle(null);
     const state = visualToolState(toolType, status);
     const iconKind = icon || "book";
@@ -444,13 +577,20 @@ export function createProcessTimeline({
         const nextPrimary = createIcon(
           toolIconName(entry.iconKind),
           "ui-icon icon-primary",
-          doc,
-        );
+          doc as unknown as MinimalDomDocument,
+        ) as unknown as ProcessNodeLike;
         entry.primaryIcon.remove();
+        const existingAlert = (
+          entry.iconSlot.children as unknown as readonly ProcessNodeLike[]
+        )[0];
         entry.iconSlot.replaceChildren(
           nextPrimary,
-          entry.iconSlot.children[0] ??
-            createIcon("alert-circle", "ui-icon icon-alert", doc),
+          existingAlert ??
+            (createIcon(
+              "alert-circle",
+              "ui-icon icon-alert",
+              doc as unknown as MinimalDomDocument,
+            ) as unknown as ProcessNodeLike),
         );
         entry.primaryIcon = nextPrimary;
       }
@@ -477,7 +617,7 @@ export function createProcessTimeline({
     onMutate?.();
   }
 
-  function addError(message) {
+  function addError(message: string): void {
     markPreviousThoughtsIdle(null);
     const container = doc.createElement("div");
     container.className = "process-step";
@@ -499,7 +639,7 @@ export function createProcessTimeline({
     onMutate?.();
   }
 
-  function collapseAfterAnswer() {
+  function collapseAfterAnswer(): void {
     markPreviousThoughtsIdle(null);
     if (entries.length === 0) {
       isActive = false;
@@ -515,7 +655,7 @@ export function createProcessTimeline({
     syncHeaderAndVisibility();
   }
 
-  function finalize(terminalStatus = "completed") {
+  function finalize(terminalStatus = "completed"): void {
     isActive = false;
     root.dataset.active = "false";
     markPreviousThoughtsIdle(null);
@@ -567,11 +707,11 @@ export function createProcessTimeline({
   syncHeaderAndVisibility();
 
   return {
-    element: root,
-    summaryToggle,
-    summaryLabel,
-    collapseShell,
-    stepList: list,
+    element: root as unknown as TEl,
+    summaryToggle: summaryToggle as unknown as TEl,
+    summaryLabel: summaryLabel as unknown as TEl,
+    collapseShell: collapseShell as unknown as TEl,
+    stepList: list as unknown as TEl,
     hasSteps: () => entries.length > 0,
     upsertReasoning,
     upsertTool,

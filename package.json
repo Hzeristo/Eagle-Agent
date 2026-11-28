@@ -13,9 +13,9 @@
     "daemon": "pnpm run build && node --use-env-proxy apps/daemon/dist/index.js",
     "web": "pnpm run build && node --use-env-proxy apps/web/dist/server.js",
     "test": "pnpm run build && vitest run",
-    "typecheck": "tsc -b --pretty false",
-    "smoke:gemini": "pnpm run build && node --use-env-proxy apps/cli/dist/gemini-smoke.js",
-    "smoke:openai": "pnpm run build && node --use-env-proxy apps/cli/dist/api-smoke.js"
+    "typecheck": "tsc -b --pretty false && pnpm -r run typecheck:test",
+    "smoke:gemini": "pnpm run build && node --use-env-proxy apps/daemon/dist/gemini-smoke.js",
+    "smoke:openai": "pnpm run build && node --use-env-proxy apps/daemon/dist/api-smoke.js"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

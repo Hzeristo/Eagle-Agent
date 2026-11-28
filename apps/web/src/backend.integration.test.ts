@@ -5,7 +5,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,12 +13,99 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   RunJournalStore,
-  SessionStore,
   StateStore,
 } from "@mas-chat/storage";
-import { JOURNAL_SCHEMA_VERSION, type JsonObject } from "@mas-chat/protocol";
-import { GeminiAssembler } from "../../../packages/runtime-gemini/src/reducer.js";
+import {
+  isJsonObject,
+  JOURNAL_SCHEMA_VERSION,
+  type JsonObject,
+} from "@mas-chat/protocol";
 import { WORKBENCH_TOKEN_HEADER } from "./workbench-client.js";
+
+function appendMockTextPart(
+  step: JsonObject,
+  field: "content" | "summary",
+  text: string,
+): void {
+  const list = Array.isArray(step[field]) ? (step[field] as JsonObject[]) : [];
+  const last = list.at(-1);
+  if (last && last.type === "text" && typeof last.text === "string") {
+    last.text += text;
+  } else {
+    list.push({ type: "text", text });
+  }
+  step[field] = list;
+}
+
+function foldMockGeminiEvents(events: readonly JsonObject[]): {
+  status: string;
+  steps: JsonObject[];
+} {
+  let status = "in_progress";
+  const steps = new Map<number, JsonObject>();
+  for (const event of events) {
+    if (
+      isJsonObject(event.interaction) &&
+      typeof event.interaction.status === "string"
+    ) {
+      status = event.interaction.status;
+    }
+    if (
+      event.event_type === "step.start" &&
+      typeof event.index === "number" &&
+      isJsonObject(event.step)
+    ) {
+      steps.set(event.index, structuredClone(event.step));
+      continue;
+    }
+    if (
+      event.event_type === "step.delta" &&
+      typeof event.index === "number" &&
+      isJsonObject(event.delta)
+    ) {
+      const step = steps.get(event.index);
+      if (!step) continue;
+      const delta = event.delta;
+      if (
+        delta.type === "thought_summary" &&
+        isJsonObject(delta.content) &&
+        typeof delta.content.text === "string"
+      ) {
+        appendMockTextPart(step, "summary", delta.content.text);
+      } else if (
+        delta.type === "thought_signature" &&
+        typeof delta.signature === "string"
+      ) {
+        step.signature = delta.signature;
+      } else if (delta.type === "text" && typeof delta.text === "string") {
+        appendMockTextPart(step, "content", delta.text);
+      } else if (
+        delta.type === "text_annotation_delta" &&
+        Array.isArray(delta.annotations)
+      ) {
+        const list = Array.isArray(step.content)
+          ? (step.content as JsonObject[])
+          : [];
+        const last = list.at(-1);
+        if (last) {
+          last.annotations = structuredClone(delta.annotations);
+        }
+      } else if (delta.type === step.type) {
+        for (const [k, v] of Object.entries(delta)) {
+          if (k !== "type" && v !== undefined) {
+            step[k] = structuredClone(v);
+          }
+        }
+      }
+    }
+  }
+  return {
+    status,
+    steps: [...steps.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, step]) => step),
+  };
+}
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(
@@ -34,7 +121,6 @@ const fixture = await readFile(
 );
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  SessionStore.closeAll();
   StateStore.closeAll();
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
@@ -76,20 +162,19 @@ async function nativeEndpoint() {
         );
         return;
       }
-      const assembler = new GeminiAssembler();
-      for (const event of customEvents ??
-        fixture
-          .trim()
-          .split("\n")
-          .map((line) => JSON.parse(line) as JsonObject)) {
-        assembler.accept(event, 0);
-      }
+      const folded = foldMockGeminiEvents(
+        customEvents ??
+          fixture
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line) as JsonObject),
+      );
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(
         JSON.stringify({
           id: "interaction-1",
-          status: cancelled ? "cancelled" : assembler.status,
-          steps: assembler.output(),
+          status: cancelled ? "cancelled" : folded.status,
+          steps: folded.steps,
         }),
       );
       return;
@@ -472,36 +557,61 @@ describe("native SDK through v4 daemon, web workbench, and CLI entry points", ()
     const context = await environment(endpoint.url);
 
     // Seed a legacy Schema v3 session before starting web
-    const v3Store = new SessionStore(context.data);
-    await v3Store.ensureFormat();
     const sid = "legacy-v3-session";
-    await v3Store.createSession(sid, {
-      provider: "gemini",
-      api: "interactions",
-      model: "gemini-4-argon",
-    });
-    await v3Store.beginTurn(
-      sid,
-      "v3-turn-1",
-      [{ type: "user_input", content: [{ type: "text", text: "Legacy v3 question" }] }],
-      {
-        model: "gemini-4-argon",
-        background: true,
-        stream: true,
-        store: true,
-        tools: [],
-      },
+    const v3At = "2026-11-27T00:00:00.000Z";
+    const v3SessionDir = path.join(context.data, "sessions", sid);
+    await mkdir(v3SessionDir, { recursive: true });
+    await writeFile(
+      path.join(context.data, "format.json"),
+      JSON.stringify({ schemaVersion: 3 }),
+      "utf8",
     );
-    await v3Store.recordTurnOutput(sid, "v3-turn-1", {
-      status: "completed",
-      items: [
-        {
-          type: "model_output",
-          content: [{ type: "text", text: "Legacy v3 answer" }],
-        },
-      ],
-    });
-    v3Store.close();
+    await writeFile(
+      path.join(v3SessionDir, "turns.jsonl"),
+      `${[
+        JSON.stringify({
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
+          kind: "session.created",
+          sessionId: sid,
+          at: v3At,
+          binding: {
+            provider: "gemini",
+            api: "interactions",
+            model: "gemini-4-argon",
+          },
+        }),
+        JSON.stringify({
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
+          kind: "turn.committed",
+          sessionId: sid,
+          turnId: "v3-turn-1",
+          startedAt: v3At,
+          at: v3At,
+          lineage: { parentTurnId: null },
+          configuration: {
+            model: "gemini-4-argon",
+            background: true,
+            stream: true,
+            store: true,
+            tools: [],
+          },
+          inputItems: [
+            {
+              type: "user_input",
+              content: [{ type: "text", text: "Legacy v3 question" }],
+            },
+          ],
+          status: "completed",
+          outputItems: [
+            {
+              type: "model_output",
+              content: [{ type: "text", text: "Legacy v3 answer" }],
+            },
+          ],
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
 
     const web = await startWeb(context.env, context.cwd);
     const boot = (await (
@@ -1113,7 +1223,7 @@ describe("native SDK through v4 daemon, web workbench, and CLI entry points", ()
     endpoint.setBehavior("fail");
     const context = await environment(endpoint.url);
     const script = fileURLToPath(
-      new URL("../../cli/dist/gemini-smoke.js", import.meta.url),
+      new URL("../../daemon/dist/gemini-smoke.js", import.meta.url),
     );
     let stderr = "";
     try {
@@ -1178,7 +1288,7 @@ describe("native SDK through v4 daemon, web workbench, and CLI entry points", ()
     const endpoint = await nativeEndpoint();
     const context = await environment(endpoint.url);
     const script = fileURLToPath(
-      new URL("../../cli/dist/gemini-smoke.js", import.meta.url),
+      new URL("../../daemon/dist/gemini-smoke.js", import.meta.url),
     );
     const result = await exec(process.execPath, [script], {
       ...context,

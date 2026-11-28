@@ -19,7 +19,8 @@ flowchart TB
     CFG --> PROTO
   end
 
-  subgraph L1["Layer 1 — 沙箱工具包与持久化存储（零厂商 SDK）"]
+  subgraph L1["Layer 1 — 环回边界、沙箱工具包与持久化存储（零厂商 SDK）"]
+    LOOPBACK["@mas-chat/loopback (Zero-SQLite Loopback Perimeter, CLI Discovery & Backpressure Proxy)"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
     STORE["@mas-chat/storage (Schema v4 state.sqlite + RunJournalStore + v3->v4 Migrator)"]
@@ -40,11 +41,13 @@ flowchart TB
   end
 
   subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
-    DAEMON["@mas-chat/daemon (127.0.0.1 Single-Writer HTTP + Multiplexed SSE)"]
-    WEB["@mas-chat/web (Lock-Free Loopback Gateway & 3-Pane Full-Duplex Workbench)"]
-    CLI["@mas-chat/cli (Lock-Free Thin HTTP/SSE Client)"]
+    DAEMON["@mas-chat/daemon (127.0.0.1:4319 Single-Writer HTTP + Multiplexed SSE)"]
+    WEB["@mas-chat/web (127.0.0.1:8787 Lock-Free Loopback Gateway & Full-TS 3-Pane Workbench)"]
+    CLI["@mas-chat/cli (Zero-SQLite Thin HTTP/SSE Client)"]
   end
 
+  LOOPBACK --> PROTO
+  LOOPBACK --> CFG
   WEBTOOLS --> PROTO
   MEM --> PROTO
   STORE --> PROTO
@@ -70,27 +73,29 @@ flowchart TB
   CORE --> BACKENDS
 
   CLI --> CFG
+  CLI --> LOOPBACK
   CLI --> PROTO
-  CLI --> STORE
   WEB --> CFG
+  WEB --> LOOPBACK
   WEB --> PROTO
   WEB --> STORE
 
   DAEMON --> CORE
   DAEMON --> CFG
+  DAEMON --> LOOPBACK
   DAEMON --> MEM
   DAEMON --> PROTO
   DAEMON --> STORE
-  WEB -.->|"HTTP/SSE (daemon.json)"| DAEMON
-  CLI -.->|"HTTP/SSE (daemon.json)"| DAEMON
+  WEB -.->|"HTTP/SSE (daemon.json :4319)"| DAEMON
+  CLI -.->|"HTTP/SSE (daemon.json :4319)"| DAEMON
 
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**硬性架构红线**：
-1. `@mas-chat/protocol` 运行时 `dependencies` 必须为空，严禁模块级可变单例或硬编码具名业务工具。
-2. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）。
-3. 除 Layer 2 两个运行时包外，全仓任何其他包的生产 `dependencies` 均严禁出现 `openai` 或 `@google/genai`。
+**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 五道门禁实时锁死）：
+1. `@mas-chat/protocol` 运行时 `dependencies` 必须为空，严禁模块级可变单例或硬编码具名业务工具；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
+2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol` 与 `@mas-chat/config`（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
+3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
 
 ---
 

@@ -6,12 +6,14 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-public.mjs && node scripts/bundle-client.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "node --use-env-proxy dist/server.js"
+    "start": "node --use-env-proxy dist/server.js",
+    "typecheck:test": "tsc -p tsconfig.test.json --noEmit"
   },
   "dependencies": {
     "@fontsource/libertinus-sans": "^5.3.0",
     "@fontsource/libertinus-serif": "^5.3.0",
     "@mas-chat/config": "workspace:*",
+    "@mas-chat/loopback": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/storage": "workspace:*",
     "@tiptap/core": "^3.31.3",

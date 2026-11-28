@@ -22,6 +22,9 @@
       "path": "../../packages/config"
     },
     {
+      "path": "../../packages/loopback"
+    },
+    {
       "path": "../../packages/protocol"
     },
     {

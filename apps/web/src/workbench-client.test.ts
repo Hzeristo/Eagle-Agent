@@ -143,4 +143,63 @@ describe("WorkbenchApiClient SSE & zero-trust header lifecycle", () => {
     expect(onEvent).not.toHaveBeenCalled();
     expect(reader.releaseLock).toHaveBeenCalledOnce();
   });
+
+  it("handles stream_handshake bootId & resetRequired in connectMultiplexedEvents", async () => {
+    const done = deferred<void>();
+    const onHandshake = vi.fn();
+    let disconnect!: () => void;
+    const onResyncRequired = vi.fn(() => {
+      disconnect();
+      done.resolve();
+    });
+    const onEvent = vi.fn();
+
+    const reader = {
+      read: vi
+        .fn()
+        .mockResolvedValueOnce({
+          done: false,
+          value: new TextEncoder().encode(
+            'event: stream_handshake\ndata: {"bootId":"boot-new","latestSeq":25,"oldestBufferedSeq":10,"afterSeq":5,"resetRequired":true}\n\n',
+          ),
+        })
+        .mockResolvedValue({ done: true }),
+      cancel: vi.fn(async () => {}),
+      releaseLock: vi.fn(),
+    };
+
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ "X-Mas-Boot-Id": "boot-new" }),
+      body: { getReader: () => reader },
+    } as unknown as Response);
+
+    const api = createWorkbenchApiClient({
+      fetchImpl: fetchMock,
+      getToken: () => "wb-token",
+    });
+
+    disconnect = api.connectMultiplexedEvents({
+      getLastSeq: () => 5,
+      getKnownBootId: () => "boot-old",
+      onHandshake,
+      onResyncRequired,
+      onEvent,
+    });
+
+    await done.promise;
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
+      "/api/events?afterSeq=5&handshake=1",
+    );
+    expect(onHandshake).toHaveBeenCalledWith({
+      bootId: "boot-new",
+      latestSeq: 25,
+      oldestBufferedSeq: 10,
+      afterSeq: 5,
+      resetRequired: true,
+    });
+    expect(onResyncRequired).toHaveBeenCalledOnce();
+  });
 });

@@ -2,7 +2,14 @@ import { randomBytes } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadConfig, publicConfig, type AppConfig } from "@mas-chat/config";
+import {
+  DEFAULT_WEB_PORT,
+  loadConfig,
+  parseLoopbackHost,
+  parseLoopbackPort,
+  publicConfig,
+  type AppConfig,
+} from "@mas-chat/config";
 import { DaemonBridge } from "./daemon-bridge.js";
 import {
   assertLoopbackBindHost,
@@ -14,9 +21,6 @@ import {
   statusForError,
   verifyWorkbenchApiAuth,
 } from "./http.js";
-
-const DEFAULT_HOST = "127.0.0.1";
-const DEFAULT_PORT = 8787;
 
 export interface WorkbenchServerHandle {
   readonly baseUrl: string;
@@ -53,18 +57,33 @@ export async function startWorkbenchServer(
 ): Promise<WorkbenchServerHandle> {
   const env = options.env ?? process.env;
   const config = options.config ?? loadConfig({ env });
-  const rawHost = options.host ?? env.MAS_CHAT_WEB_HOST?.trim() ?? DEFAULT_HOST;
-  const bindHost = assertLoopbackBindHost(rawHost);
+  const bindHost =
+    options.host !== undefined
+      ? assertLoopbackBindHost(options.host)
+      : options.config !== undefined && options.env?.MAS_CHAT_WEB_HOST !== undefined
+        ? assertLoopbackBindHost(
+            parseLoopbackHost(
+              options.env.MAS_CHAT_WEB_HOST,
+              "MAS_CHAT_WEB_HOST",
+              config.web.host,
+            ),
+          )
+        : assertLoopbackBindHost(config.web.host);
 
-  const rawPort =
-    options.port ??
-    (env.MAS_CHAT_WEB_PORT !== undefined
-      ? Number(env.MAS_CHAT_WEB_PORT)
-      : DEFAULT_PORT);
   const port =
-    Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535
-      ? rawPort
-      : DEFAULT_PORT;
+    options.port !== undefined
+      ? parseLoopbackPort(
+          Number.isSafeInteger(options.port) ? String(options.port) : "invalid",
+          "port",
+          DEFAULT_WEB_PORT,
+        )
+      : options.config !== undefined && options.env?.MAS_CHAT_WEB_PORT !== undefined
+        ? parseLoopbackPort(
+            options.env.MAS_CHAT_WEB_PORT,
+            "MAS_CHAT_WEB_PORT",
+            config.web.port,
+          )
+        : config.web.port;
 
   const publicDirectory =
     options.publicDirectory ??

@@ -7,7 +7,7 @@ const root = path.resolve(directory, "..");
 
 await build({
   bundle: true,
-  entryPoints: [path.join(root, "public", "app.js")],
+  entryPoints: [path.join(root, "src", "client", "app.ts")],
   format: "esm",
   outfile: path.join(root, "dist", "public", "app.js"),
   platform: "browser",

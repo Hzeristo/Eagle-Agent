@@ -4,9 +4,32 @@ import Placeholder from "@tiptap/extension-placeholder";
 import { Markdown } from "@tiptap/markdown";
 import StarterKit from "@tiptap/starter-kit";
 
-const markdownEditors = new WeakMap();
+type EditorView = Editor["view"];
+type ProseMirrorNode = Editor["state"]["doc"];
+type ProseMirrorMark = ProseMirrorNode["marks"][number];
 
-function visibleOffsetAtCursor(source, rendered, cursor) {
+export interface PromptMarkdownEditorOptions {
+  readonly initialValue?: string;
+  readonly minHeight?: string;
+  readonly onCancel?: () => void;
+  readonly onChange?: () => void;
+  readonly onEscape?: () => boolean;
+  readonly onModSubmit?: () => void;
+  readonly onSubmit?: () => void;
+  readonly placeholder?: string;
+}
+
+export type PromptMarkdownEditor = Editor & {
+  setPlaceholder: (nextText: string) => void;
+};
+
+const markdownEditors = new WeakMap<HTMLElement, PromptMarkdownEditor>();
+
+function visibleOffsetAtCursor(
+  source: string,
+  rendered: string,
+  cursor: number,
+): number {
   let renderedOffset = 0;
   for (const character of source.slice(0, cursor)) {
     if (character === rendered[renderedOffset]) renderedOffset += 1;
@@ -14,13 +37,18 @@ function visibleOffsetAtCursor(source, rendered, cursor) {
   return renderedOffset;
 }
 
-function parseMarkdownAtCursor(editor) {
+function parseMarkdownAtCursor(editor: Editor): {
+  readonly contentEnd: number;
+  readonly contentStart: number;
+  readonly nextCursor: number;
+  readonly parsedBlock: ProseMirrorNode;
+} | null {
   const { selection } = editor.state;
   if (!selection.empty) return null;
   const { $from } = selection;
   const block = $from.parent;
   if (!block.isTextblock || block.type.name === "codeBlock") return null;
-  let textNode = null;
+  let textNode: ProseMirrorNode | null = null;
   let textOffset = 0;
   block.forEach((node, offset) => {
     if (!node.isText || node.marks.length > 0) return;
@@ -33,15 +61,18 @@ function parseMarkdownAtCursor(editor) {
     textNode = node;
     textOffset = offset;
   });
-  if (!textNode) return null;
+  const foundTextNode = textNode as ProseMirrorNode | null;
+  if (!foundTextNode || !foundTextNode.text) return null;
 
-  const source = textNode.text.trim();
+  const rawText = foundTextNode.text;
+  const source = rawText.trim();
   if (!source) return null;
-  const leadingWhitespace =
-    textNode.text.length - textNode.text.trimStart().length;
+  const leadingWhitespace = rawText.length - rawText.trimStart().length;
   const contentStart = $from.start() + textOffset + leadingWhitespace;
   const contentEnd = contentStart + source.length;
   if ($from.pos < contentStart || $from.pos > contentEnd) return null;
+  if (!editor.markdown) return null;
+
   const parsedDocument = editor.schema.nodeFromJSON(
     editor.markdown.parse(source),
   );
@@ -65,7 +96,7 @@ function parseMarkdownAtCursor(editor) {
   return { parsedBlock, contentStart, contentEnd, nextCursor };
 }
 
-function normalizeMarkdownInput(editor) {
+function normalizeMarkdownInput(editor: Editor): void {
   const parsed = parseMarkdownAtCursor(editor);
   if (!parsed) return;
   editor
@@ -86,13 +117,17 @@ function normalizeMarkdownInput(editor) {
     .run();
 }
 
-function insertSpaceAndExitMarks(view, from, to) {
+function insertSpaceAndExitMarks(
+  view: EditorView,
+  from: number,
+  to: number,
+): boolean {
   if (from !== to || view.composing) return false;
   const activeMarks =
     view.state.storedMarks ?? view.state.doc.resolve(from).marks();
   if (
     activeMarks.length === 0 ||
-    activeMarks.some((mark) => mark.type.spec.code)
+    activeMarks.some((mark: ProseMirrorMark) => Boolean(mark.type.spec.code))
   ) {
     return false;
   }
@@ -107,8 +142,10 @@ function insertSpaceAndExitMarks(view, from, to) {
 }
 
 export function createMarkdownEditor(
-  host,
-  {
+  host: HTMLElement,
+  options: PromptMarkdownEditorOptions = {},
+): PromptMarkdownEditor {
+  const {
     initialValue = "",
     minHeight = "30px",
     placeholder = "输入消息…… (Enter 发送，Shift+Enter 换行)",
@@ -117,17 +154,17 @@ export function createMarkdownEditor(
     onCancel,
     onEscape,
     onChange,
-  } = {},
-) {
-  let editor;
+  } = options;
+
+  let editor!: PromptMarkdownEditor;
   let skipNormalization = false;
   let normalizing = false;
   let compositionActive = false;
-  let compositionEndTimer = null;
+  let compositionEndTimer: number | null = null;
   let hasPendingInput = false;
   let dynamicPlaceholder = placeholder;
 
-  function flushMarkdownInput() {
+  function flushMarkdownInput(): void {
     if (
       !hasPendingInput ||
       normalizing ||
@@ -152,10 +189,12 @@ export function createMarkdownEditor(
     }
   }
 
-  function beginComposition() {
+  function beginComposition(): boolean {
     compositionActive = true;
-    window.clearTimeout(compositionEndTimer);
-    compositionEndTimer = null;
+    if (compositionEndTimer !== null) {
+      window.clearTimeout(compositionEndTimer);
+      compositionEndTimer = null;
+    }
     return false;
   }
 
@@ -169,7 +208,7 @@ export function createMarkdownEditor(
           .focus()
           .insertContentAt(
             { from: pos, to: pos + node.nodeSize },
-            `$${node.attrs.latex}$`,
+            `$${String(node.attrs.latex ?? "")}$`,
           )
           .run();
         queueMicrotask(() => {
@@ -180,7 +219,7 @@ export function createMarkdownEditor(
     katexOptions: { throwOnError: false },
   });
 
-  editor = new Editor({
+  const baseEditor = new Editor({
     element: host,
     injectCSS: false,
     extensions: [
@@ -204,7 +243,9 @@ export function createMarkdownEditor(
         compositionstart: beginComposition,
         compositionupdate: beginComposition,
         compositionend: () => {
-          window.clearTimeout(compositionEndTimer);
+          if (compositionEndTimer !== null) {
+            window.clearTimeout(compositionEndTimer);
+          }
           compositionEndTimer = window.setTimeout(() => {
             compositionEndTimer = null;
             compositionActive = false;
@@ -266,6 +307,16 @@ export function createMarkdownEditor(
     },
   });
 
+  editor = Object.assign(baseEditor, {
+    setPlaceholder(nextText: string): void {
+      if (dynamicPlaceholder === nextText) return;
+      dynamicPlaceholder = nextText;
+      if (!editor.isDestroyed) {
+        editor.view.dispatch(editor.state.tr);
+      }
+    },
+  });
+
   editor.on("update", ({ transaction }) => {
     if (!transaction.docChanged) return;
     if (!normalizing) {
@@ -275,7 +326,9 @@ export function createMarkdownEditor(
     onChange?.();
   });
   editor.on("destroy", () => {
-    window.clearTimeout(compositionEndTimer);
+    if (compositionEndTimer !== null) {
+      window.clearTimeout(compositionEndTimer);
+    }
   });
   host.style.setProperty("--editor-min-height", minHeight);
   host.addEventListener(
@@ -301,22 +354,18 @@ export function createMarkdownEditor(
     },
     true,
   );
-  editor.setPlaceholder = (nextText) => {
-    if (dynamicPlaceholder === nextText) return;
-    dynamicPlaceholder = nextText;
-    if (!editor.isDestroyed) {
-      editor.view.dispatch(editor.state.tr);
-    }
-  };
+
   markdownEditors.set(host, editor);
   return editor;
 }
 
-export function getMarkdownEditor(host) {
+export function getMarkdownEditor(
+  host: HTMLElement,
+): PromptMarkdownEditor | undefined {
   return markdownEditors.get(host);
 }
 
-export function destroyMarkdownEditor(host) {
+export function destroyMarkdownEditor(host: HTMLElement): void {
   markdownEditors.get(host)?.destroy();
   markdownEditors.delete(host);
 }

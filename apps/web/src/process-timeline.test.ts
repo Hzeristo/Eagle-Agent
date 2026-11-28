@@ -1,22 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-
-const { createProcessTimeline } = (await import(
-  new URL("../public/process.js", import.meta.url).href
-)) as {
-  createProcessTimeline(options: Record<string, unknown>): {
-    element: FakeElement;
-    summaryToggle: FakeElement;
-    summaryLabel: FakeElement;
-    collapseShell: FakeElement;
-    stepList: FakeElement;
-    hasSteps(): boolean;
-    upsertReasoning(opts: Record<string, unknown>): void;
-    upsertTool(opts: Record<string, unknown>): void;
-    addError(msg: string): void;
-    collapseAfterAnswer(): void;
-    finalize(status?: string): void;
-  };
-};
+import {
+  createProcessTimeline,
+  type ProcessNodeLike,
+} from "./client/process.js";
 
 class FakeClassList {
   readonly #set = new Set<string>();
@@ -47,10 +33,10 @@ class FakeClassList {
   }
 }
 
-class FakeElement {
+class FakeElement implements ProcessNodeLike {
   children: FakeElement[] = [];
   parentNode: FakeElement | null = null;
-  dataset: Record<string, string> = {};
+  dataset: Record<string, string | undefined> = {};
   attributes = new Map<string, string>();
   listeners = new Map<string, Array<() => void>>();
   hidden = false;
@@ -84,14 +70,15 @@ class FakeElement {
   getAttribute(name: string) {
     return this.attributes.get(name) ?? null;
   }
-  append(...nodes: FakeElement[]) {
-    for (const node of nodes) {
+  append(...nodes: ProcessNodeLike[]) {
+    for (const rawNode of nodes) {
+      const node = rawNode as FakeElement;
       node.remove();
       node.parentNode = this;
       this.children.push(node);
     }
   }
-  replaceChildren(...nodes: FakeElement[]) {
+  replaceChildren(...nodes: ProcessNodeLike[]) {
     for (const child of this.children) child.parentNode = null;
     this.children = [];
     this.append(...nodes);
@@ -131,7 +118,7 @@ describe("two-level smooth accordion & Option B semantic process icons", () => {
       el.textContent = text;
     });
 
-    const timeline = createProcessTimeline({
+    const timeline = createProcessTimeline<FakeElement>({
       doc,
       renderRichText,
       active: true,

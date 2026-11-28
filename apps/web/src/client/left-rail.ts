@@ -1,14 +1,20 @@
+import type { SignalRecord } from "@mas-chat/storage";
+import type { WorkbenchApiClient } from "../workbench-client.js";
+import type { WorkbenchState, WorkbenchStore } from "../workbench-store.js";
+import type { WorkbenchElements } from "./dom-types.js";
 import { createIcon } from "./icons.js";
 
 const THEME_STORAGE_KEY = "mas-chat.theme";
 
-function applyTheme(theme) {
+function applyTheme(theme: "light" | "dark"): void {
   const root = document.documentElement;
   root.dataset.themeSwitching = "true";
   root.dataset.theme = theme;
   try {
     localStorage.setItem(THEME_STORAGE_KEY, theme);
-  } catch {}
+  } catch {
+    /* ignore storage restrictions */
+  }
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
     meta.setAttribute("content", theme === "light" ? "#f6f4ef" : "#121315");
@@ -20,20 +26,30 @@ function applyTheme(theme) {
   });
 }
 
-/**
- * Left Pane Controller: Resident Multi-Bot Seat Switcher, Live Pulse,
- * Unread/Staged Signal Tray (`Promote`), Manual `Rollover`, & `+ New Bot` Modal.
- */
-export function createLeftRailController({
-  elements,
-  store,
-  api,
-  onSelectBot,
-  onOpenRef,
-  onInspectBotContext,
-  reportError,
-}) {
-  function syncThemeButton() {
+export interface LeftRailController {
+  renderCreateBotModal(modalHost: HTMLElement): void;
+}
+
+export function createLeftRailController(options: {
+  readonly api: WorkbenchApiClient;
+  readonly elements: WorkbenchElements;
+  readonly onInspectBotContext: (botId: string) => void;
+  readonly onOpenRef: (ref: string) => void;
+  readonly onSelectBot: (botId: string | null) => Promise<void>;
+  readonly reportError: (message: string) => void;
+  readonly store: WorkbenchStore;
+}): LeftRailController {
+  const {
+    elements,
+    store,
+    api,
+    onSelectBot,
+    onOpenRef,
+    onInspectBotContext,
+    reportError,
+  } = options;
+
+  function syncThemeButton(): void {
     const isLight = document.documentElement.dataset.theme === "light";
     const label = isLight ? "切换至夜间墨色" : "切换至日间暖纸";
     elements.themeToggle.setAttribute("aria-label", label);
@@ -86,7 +102,68 @@ export function createLeftRailController({
     }
   });
 
-  function renderBotSeats(state) {
+  function renderSignalsTray(signals: readonly SignalRecord[]): void {
+    const actionable = signals.filter(
+      (s) => s.status === "pending" || s.status === "staged",
+    );
+    elements.signalTray.replaceChildren();
+    elements.signalTrayWrap.hidden = actionable.length === 0;
+    if (actionable.length === 0) return;
+
+    elements.signalTrayTitle.textContent = `未决信号 (${actionable.length})`;
+
+    for (const sig of actionable) {
+      const row = document.createElement("div");
+      row.className = "wb-signal-row";
+
+      const top = document.createElement("div");
+      top.className = "wb-signal-row-top";
+
+      const kindBadge = document.createElement("span");
+      kindBadge.className = `session-tag ${sig.status === "staged" ? "warn" : ""}`;
+      kindBadge.textContent =
+        sig.status === "staged" ? `静默 · ${sig.kind}` : `待读 · ${sig.kind}`;
+      top.append(kindBadge);
+
+      if (sig.ref) {
+        const refVal = sig.ref;
+        const refBtn = document.createElement("button");
+        refBtn.type = "button";
+        refBtn.className = "wb-entity-chip";
+        refBtn.textContent = refVal;
+        refBtn.addEventListener("click", () => onOpenRef(refVal));
+        top.append(refBtn);
+      }
+
+      if (sig.status === "staged") {
+        const promoteBtn = document.createElement("button");
+        promoteBtn.type = "button";
+        promoteBtn.className = "wb-mini-btn primary";
+        promoteBtn.textContent = "晋升唤醒";
+        promoteBtn.addEventListener("click", async () => {
+          promoteBtn.disabled = true;
+          try {
+            await api.requestJson(
+              `/api/signals/${encodeURIComponent(String(sig.signalId))}/promote`,
+              { method: "POST", body: {} },
+            );
+            const botId = store.getState().selectedBotId;
+            if (botId) await onSelectBot(botId);
+          } catch (error) {
+            reportError(error instanceof Error ? error.message : String(error));
+          } finally {
+            promoteBtn.disabled = false;
+          }
+        });
+        top.append(promoteBtn);
+      }
+
+      row.append(top);
+      elements.signalTray.append(row);
+    }
+  }
+
+  function renderBotSeats(state: WorkbenchState): void {
     elements.botList.replaceChildren();
 
     if (state.bots.length === 0) {
@@ -186,71 +263,11 @@ export function createLeftRailController({
     }
   }
 
-  function renderSignalsTray(signals) {
-    const actionable = signals.filter(
-      (s) => s.status === "pending" || s.status === "staged",
-    );
-    elements.signalTray.replaceChildren();
-    elements.signalTrayWrap.hidden = actionable.length === 0;
-    if (actionable.length === 0) return;
-
-    elements.signalTrayTitle.textContent = `未决信号 (${actionable.length})`;
-
-    for (const sig of actionable) {
-      const row = document.createElement("div");
-      row.className = "wb-signal-row";
-
-      const top = document.createElement("div");
-      top.className = "wb-signal-row-top";
-
-      const kindBadge = document.createElement("span");
-      kindBadge.className = `session-tag ${sig.status === "staged" ? "warn" : ""}`;
-      kindBadge.textContent =
-        sig.status === "staged" ? `静默 · ${sig.kind}` : `待读 · ${sig.kind}`;
-      top.append(kindBadge);
-
-      if (sig.ref) {
-        const refBtn = document.createElement("button");
-        refBtn.type = "button";
-        refBtn.className = "wb-entity-chip";
-        refBtn.textContent = sig.ref;
-        refBtn.addEventListener("click", () => onOpenRef(sig.ref));
-        top.append(refBtn);
-      }
-
-      if (sig.status === "staged") {
-        const promoteBtn = document.createElement("button");
-        promoteBtn.type = "button";
-        promoteBtn.className = "wb-mini-btn primary";
-        promoteBtn.textContent = "晋升唤醒";
-        promoteBtn.addEventListener("click", async () => {
-          promoteBtn.disabled = true;
-          try {
-            await api.requestJson(
-              `/api/signals/${encodeURIComponent(String(sig.signalId))}/promote`,
-              { method: "POST", body: {} },
-            );
-            const botId = store.getState().selectedBotId;
-            if (botId) await onSelectBot(botId);
-          } catch (error) {
-            reportError(error instanceof Error ? error.message : String(error));
-          } finally {
-            promoteBtn.disabled = false;
-          }
-        });
-        top.append(promoteBtn);
-      }
-
-      row.append(top);
-      elements.signalTray.append(row);
-    }
-  }
-
-  let prevBots = null;
-  let prevSelected = undefined;
-  let prevCounts = null;
-  let prevTimelines = null;
-  let prevConnection = null;
+  let prevBots: WorkbenchState["bots"] | null = null;
+  let prevSelected: string | null | undefined = undefined;
+  let prevCounts: WorkbenchState["botSignalCounts"] | null = null;
+  let prevTimelines: WorkbenchState["timelinesByBot"] | null = null;
+  let prevConnection: WorkbenchState["connection"] | null = null;
 
   store.subscribe((state) => {
     elements.appFrame.classList.toggle("sidebar-collapsed", state.leftCollapsed);
@@ -284,11 +301,7 @@ export function createLeftRailController({
     }
   });
 
-  return {
-    renderCreateBotModal,
-  };
-
-  function renderCreateBotModal(modalHost) {
+  function renderCreateBotModal(modalHost: HTMLElement): void {
     const state = store.getState();
     const defaultBackend =
       state.preferredBackend ??
@@ -345,11 +358,21 @@ export function createLeftRailController({
       </label>
     `;
 
-    const backendSelect = body.querySelector('select[name="backend"]');
-    const modelInput = body.querySelector('input[name="model"]');
-    const botIdInput = body.querySelector('input[name="botId"]');
-    const optOpenAI = backendSelect.querySelector('option[value="openai"]');
-    const optGemini = backendSelect.querySelector('option[value="gemini"]');
+    const backendSelect = body.querySelector(
+      'select[name="backend"]',
+    ) as HTMLSelectElement;
+    const modelInput = body.querySelector(
+      'input[name="model"]',
+    ) as HTMLInputElement;
+    const botIdInput = body.querySelector(
+      'input[name="botId"]',
+    ) as HTMLInputElement | null;
+    const optOpenAI = backendSelect.querySelector(
+      'option[value="openai"]',
+    ) as HTMLOptionElement;
+    const optGemini = backendSelect.querySelector(
+      'option[value="gemini"]',
+    ) as HTMLOptionElement;
     optOpenAI.textContent = `OpenAI Responses ${state.providers.openai.apiKeyConfigured ? "✓" : "(未配 Key)"}`;
     optGemini.textContent = `Gemini Interactions ${state.providers.gemini.apiKeyConfigured ? "✓" : "(未配 Key)"}`;
     backendSelect.value = defaultBackend;
@@ -414,4 +437,8 @@ export function createLeftRailController({
     modalHost.replaceChildren(card);
     requestAnimationFrame(() => botIdInput?.focus());
   }
+
+  return {
+    renderCreateBotModal,
+  };
 }

@@ -1,38 +1,75 @@
-import { renderSources, updateCitations } from "./citations.js";
-import { createMarkdownEditor } from "./editor.js";
-import { createIcon } from "./icons.js";
-import { renderRichText } from "./markdown.js";
-import { createProcessTimeline } from "./process.js";
+import {
+  extractInlineEntityRefs,
+  parseComposedUserEnvelope,
+  type AssistantMessagePhase,
+  type EpochRolloverReason,
+  type JsonObject,
+  type NormalizedEvent,
+  type ParsedNeutralReview,
+  type ParsedTriggerItem,
+  type RunStatus,
+  type SourceCitation,
+} from "@mas-chat/protocol";
 import {
   describeToolActivity,
   projectSanitizedPartsForWeb,
   visualToolPhase,
-} from "../dist/process-format.js";
+} from "../process-format.js";
+import type { WorkbenchApiClient } from "../workbench-client.js";
 import {
-  extractInlineEntityRefs,
-  parseComposedUserEnvelope,
-} from "../dist/turn-envelope.js";
-import { resolveComposerSubmitGear } from "../dist/workbench-store.js";
+  resolveComposerSubmitGear,
+  type BotTimelineView,
+  type ProjectedTurnView,
+  type WorkbenchState,
+  type WorkbenchStore,
+} from "../workbench-store.js";
+import { renderSources, updateCitations } from "./citations.js";
+import type { WorkbenchElements } from "./dom-types.js";
+import { createMarkdownEditor } from "./editor.js";
+import { createIcon, type IconName } from "./icons.js";
+import { renderRichText } from "./markdown.js";
+import { createProcessTimeline, type ProcessTimelineHandle } from "./process.js";
+import type { TooltipController } from "./tooltip.js";
 
-function createActionIconBtn({ action, icon, label, disabled = false }) {
+interface AssistantBubbleNode {
+  readonly bubble: HTMLDivElement;
+  readonly citations: Map<string, SourceCitation>;
+  dirty: boolean;
+  followAfterRender: boolean;
+  readonly id: string;
+  raw: string;
+  readonly refsRow: HTMLDivElement;
+  readonly sources: HTMLDivElement;
+  readonly wrapper: HTMLElement;
+}
+
+function createActionIconBtn(options: {
+  readonly action: string;
+  readonly disabled?: boolean;
+  readonly icon: IconName;
+  readonly label: string;
+}): HTMLButtonElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "message-icon-btn";
-  btn.dataset.action = action;
-  btn.setAttribute("aria-label", label);
-  btn.dataset.tooltip = label;
-  btn.disabled = Boolean(disabled);
-  btn.append(createIcon(icon, "ui-icon"));
+  btn.dataset.action = options.action;
+  btn.setAttribute("aria-label", options.label);
+  btn.dataset.tooltip = options.label;
+  btn.disabled = Boolean(options.disabled);
+  btn.append(createIcon(options.icon, "ui-icon"));
   return btn;
 }
 
-function createCopyMorphBtn({ action, label }) {
+function createCopyMorphBtn(options: {
+  readonly action: string;
+  readonly label: string;
+}): HTMLButtonElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "message-icon-btn copy-morph-btn";
-  btn.dataset.action = action;
-  btn.setAttribute("aria-label", label);
-  btn.dataset.tooltip = label;
+  btn.dataset.action = options.action;
+  btn.setAttribute("aria-label", options.label);
+  btn.dataset.tooltip = options.label;
   btn.append(
     createIcon("copy", "ui-icon icon-copy"),
     createIcon("check", "ui-icon icon-check"),
@@ -40,7 +77,7 @@ function createCopyMorphBtn({ action, label }) {
   return btn;
 }
 
-function statusNoticeForTurn(status) {
+function statusNoticeForTurn(status: RunStatus | string): string | null {
   switch (status) {
     case "queued":
     case "in_progress":
@@ -56,9 +93,9 @@ function statusNoticeForTurn(status) {
   }
 }
 
-function statusDetailForTurn(turn) {
-  if (turn.status === "failed" && turn.error?.message) {
-    const clean = String(turn.error.message).replace(/\s+/g, " ").trim();
+function statusDetailForTurn(turn: ProjectedTurnView): string | null {
+  if (turn.status === "failed" && typeof turn.error?.message === "string") {
+    const clean = turn.error.message.replace(/\s+/g, " ").trim();
     return clean.length <= 96 ? clean : `${clean.slice(0, 95)}…`;
   }
   if (
@@ -70,11 +107,11 @@ function statusDetailForTurn(turn) {
   return null;
 }
 
-function epochReasonLabel(reason) {
+function epochReasonLabel(reason: EpochRolloverReason | string | undefined): string {
   switch (reason) {
     case "manual":
       return "手动换帧";
-    case "idle_stale":
+    case "idle":
       return "静默换帧";
     case "ceiling":
       return "触顶换帧";
@@ -85,34 +122,70 @@ function epochReasonLabel(reason) {
   }
 }
 
-/**
- * Center Pane Controller:
- * - Continuous Cross-Epoch Literary Stream (`projectSanitizedPartsForWeb` + `parseComposedUserEnvelope`);
- * - Embedded `Inline & Spill` Deliverable & Signal Cards (`Adopt / Archive / Dismiss` + `Recall` Drawer);
- * - Selection-Safe rAF Streaming (`flushAssistantRenders`);
- * - 4-Gear Full-Duplex Composer (`Enter` Say / Gear 2 Soft Steer, `Ctrl/Cmd+Enter` Gear 3 Surgical Preempt,
- *   Gear 1 Coalesce toggle, `Esc` / Stop Gear 4 Abort);
- * - Neutral Cross-Bot Second Opinion (`独立二审`) Modal & Schema v3 Migration Card.
- */
-export function createCenterPaneController({
-  elements,
-  store,
-  api,
-  tooltip,
-  onSelectBot,
-  onReloadBotTimeline,
-  onOpenRef,
-  onDispositionJob,
-  onInspectBotContext,
-  onRunMigration,
-  reportError,
-}) {
-  const runtime = {
+export interface CenterPaneController {
+  focusPrompt(): void;
+  hasActiveDirectStream(botId: string): boolean;
+  renderNeutralReviewModal(
+    modalHost: HTMLElement,
+    modalSpec: {
+      readonly defaultRefs: readonly string[];
+      readonly kind: "neutral_review";
+      readonly sourceBotId: string;
+    },
+  ): void;
+}
+
+export function createCenterPaneController(options: {
+  readonly api: WorkbenchApiClient;
+  readonly elements: WorkbenchElements;
+  readonly onDispositionJob: (
+    jobId: string,
+    disposition: "adopted" | "archived" | "dismissed",
+  ) => Promise<void>;
+  readonly onInspectBotContext: (botId: string) => void;
+  readonly onOpenRef: (ref: string) => void;
+  readonly onReloadBotTimeline: (botId: string) => Promise<void>;
+  readonly onRunMigration: () => Promise<void>;
+  readonly onSelectBot: (botId: string | null) => Promise<void>;
+  readonly reportError: (message: string) => void;
+  readonly store: WorkbenchStore;
+  readonly tooltip: TooltipController;
+}): CenterPaneController {
+  const {
+    elements,
+    store,
+    api,
+    tooltip,
+    onSelectBot,
+    onReloadBotTimeline,
+    onOpenRef,
+    onDispositionJob,
+    onInspectBotContext,
+    onRunMigration,
+    reportError,
+  } = options;
+
+  interface ActiveDirectBotStream {
+    acknowledged: boolean;
+    readonly bufferedEvents: NormalizedEvent[];
+    readonly controller: AbortController;
+    readonly displayUserText: string;
+    startedTurnId: string;
+    readonly token: symbol;
+  }
+
+  const runtime: {
+    readonly activeStreamsByBot: Map<string, ActiveDirectBotStream>;
+    readonly assistantNodes: Map<string, AssistantBubbleNode>;
+    liveProcess: ProcessTimelineHandle<HTMLElement> | null;
+    mountedLiveBotId: string | null;
+    rafId: number | null;
+    renderedBotKey: string;
+  } = {
     assistantNodes: new Map(),
     liveProcess: null,
-    activeStreamBotId: null,
-    streamController: null,
-    streamGeneration: 0,
+    activeStreamsByBot: new Map(),
+    mountedLiveBotId: null,
     rafId: null,
     renderedBotKey: "",
   };
@@ -131,30 +204,29 @@ export function createCenterPaneController({
     onChange: () => syncComposerChrome(),
   });
 
-  function isSelectedBotRunning() {
+  function isSelectedBotRunning(): boolean {
     const state = store.getState();
     const botId = state.selectedBotId;
     if (!botId) return false;
     const bot = state.bots.find((b) => b.botId === botId);
     const tl = state.timelinesByBot[botId];
     return (
-      runtime.activeStreamBotId === botId ||
+      runtime.activeStreamsByBot.has(botId) ||
       bot?.status === "running" ||
       tl?.isRunning === true
     );
   }
 
-  function isNearBottom() {
+  function isNearBottom(): boolean {
     const el = elements.messages;
     return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
   }
 
-  function updateScrollPill() {
-    if (!elements.scrollBottom) return;
+  function updateScrollPill(): void {
     elements.scrollBottom.dataset.visible = String(!isNearBottom());
   }
 
-  function scrollMessagesToBottom(smooth = false) {
+  function scrollMessagesToBottom(smooth = false): void {
     if (smooth && typeof elements.messages.scrollTo === "function") {
       elements.messages.scrollTo({
         top: elements.messages.scrollHeight,
@@ -166,14 +238,14 @@ export function createCenterPaneController({
     updateScrollPill();
   }
 
-  function maybeFollowBottom() {
+  function maybeFollowBottom(): void {
     if (isNearBottom()) {
       elements.messages.scrollTop = elements.messages.scrollHeight;
     }
     updateScrollPill();
   }
 
-  function hasActiveSelectionInside(container) {
+  function hasActiveSelectionInside(container: HTMLElement): boolean {
     const selection = window.getSelection?.();
     if (!selection || selection.isCollapsed) return false;
     return (
@@ -182,7 +254,7 @@ export function createCenterPaneController({
     );
   }
 
-  function flushAssistantRenders(force = false) {
+  function flushAssistantRenders(force = false): void {
     if (runtime.rafId !== null) {
       cancelAnimationFrame(runtime.rafId);
       runtime.rafId = null;
@@ -208,7 +280,10 @@ export function createCenterPaneController({
     updateScrollPill();
   }
 
-  function scheduleAssistantRender(node, follow) {
+  function scheduleAssistantRender(
+    node: AssistantBubbleNode,
+    follow: boolean,
+  ): void {
     node.dirty = true;
     if (follow) node.followAfterRender = true;
     if (runtime.rafId === null) {
@@ -275,10 +350,13 @@ export function createCenterPaneController({
     void handleComposerSubmit(false);
   });
 
-  function renderEntityRefChips(container, refs) {
+  function renderEntityRefChips(
+    container: HTMLElement,
+    refs: readonly string[],
+  ): void {
     container.replaceChildren();
-    container.hidden = !refs || refs.length === 0;
-    if (!refs || refs.length === 0) return;
+    container.hidden = refs.length === 0;
+    if (refs.length === 0) return;
     for (const ref of refs) {
       const chip = document.createElement("button");
       chip.type = "button";
@@ -292,7 +370,7 @@ export function createCenterPaneController({
     }
   }
 
-  function renderTriggerDeliveryCard(trigger) {
+  function renderTriggerDeliveryCard(trigger: ParsedTriggerItem): HTMLElement {
     const card = document.createElement("section");
     card.className = "wb-deliverable-card";
 
@@ -352,7 +430,7 @@ export function createCenterPaneController({
         ["adopted", "采纳"],
         ["archived", "归档"],
         ["dismissed", "忽略"],
-      ]) {
+      ] as const) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = `wb-mini-btn${currentDisp === dispKey ? " active" : ""}`;
@@ -368,7 +446,9 @@ export function createCenterPaneController({
     return card;
   }
 
-  function renderNeutralReviewCard(neutralReview) {
+  function renderNeutralReviewCard(
+    neutralReview: ParsedNeutralReview,
+  ): HTMLElement {
     const card = document.createElement("div");
     card.className = "wb-review-packet-card";
     const head = document.createElement("div");
@@ -390,7 +470,13 @@ export function createCenterPaneController({
     return card;
   }
 
-  function appendUserBubble({ text, turnId, botId, boardSynced }) {
+  function appendUserBubble(input: {
+    readonly boardSynced: boolean;
+    readonly botId: string;
+    readonly text: string;
+    readonly turnId: string;
+  }): void {
+    const { text, turnId, botId, boardSynced } = input;
     const wrapper = document.createElement("article");
     wrapper.className = "message user";
     if (turnId) wrapper.dataset.turnId = turnId;
@@ -432,14 +518,15 @@ export function createCenterPaneController({
     elements.messages.append(wrapper);
   }
 
-  function appendAssistantBubble({
-    id,
-    phase,
-    text,
-    citations,
-    turnId,
-    botId,
-  }) {
+  function appendAssistantBubble(input: {
+    readonly botId: string;
+    readonly citations?: readonly SourceCitation[] | undefined;
+    readonly id: string;
+    readonly phase: AssistantMessagePhase;
+    readonly text: string;
+    readonly turnId: string;
+  }): AssistantBubbleNode {
+    const { id, phase, text, citations, turnId, botId } = input;
     const wrapper = document.createElement("article");
     wrapper.className = `message assistant${phase === "commentary" ? " commentary" : ""}`;
     wrapper.dataset.messageId = id;
@@ -458,7 +545,7 @@ export function createCenterPaneController({
     const extractedRefs = extractInlineEntityRefs(text);
     renderEntityRefChips(refsRow, extractedRefs);
 
-    const node = {
+    const node: AssistantBubbleNode = {
       id,
       wrapper,
       bubble,
@@ -505,12 +592,16 @@ export function createCenterPaneController({
     return node;
   }
 
-  function appendTurnStatusRow(status, text, detail) {
+  function appendTurnStatusRow(
+    status: string,
+    text: string,
+    detail: string | null,
+  ): void {
     const row = document.createElement("div");
     row.className = "response-status";
     row.dataset.status = status;
     row.setAttribute("role", "status");
-    const iconName =
+    const iconName: IconName =
       status === "failed" || status === "incomplete"
         ? "alert-circle"
         : status === "cancelled"
@@ -529,7 +620,7 @@ export function createCenterPaneController({
     elements.messages.append(row);
   }
 
-  function ensureLiveProcess() {
+  function ensureLiveProcess(): ProcessTimelineHandle<HTMLElement> {
     if (runtime.liveProcess) return runtime.liveProcess;
     elements.messages.querySelector(".empty-state")?.remove();
     const follow = isNearBottom();
@@ -544,7 +635,8 @@ export function createCenterPaneController({
     return timeline;
   }
 
-  function renderMigrationCard() {
+  function renderMigrationCard(): void {
+    runtime.mountedLiveBotId = null;
     elements.messages.replaceChildren();
     const card = document.createElement("section");
     card.className = "empty-state wb-migration-card";
@@ -572,7 +664,8 @@ export function createCenterPaneController({
     elements.messages.append(card);
   }
 
-  function renderZeroBotsOnboarding(state) {
+  function renderZeroBotsOnboarding(state: WorkbenchState): void {
+    runtime.mountedLiveBotId = null;
     elements.messages.replaceChildren();
     const wrap = document.createElement("section");
     wrap.className = "empty-state";
@@ -585,7 +678,11 @@ export function createCenterPaneController({
     const row = document.createElement("div");
     row.className = "wb-quick-seat-row";
 
-    const quickCreate = async (botId, displayName, backend) => {
+    const quickCreate = async (
+      botId: string,
+      displayName: string,
+      backend: "openai" | "gemini",
+    ) => {
       try {
         await api.requestJson("/api/bots", {
           method: "POST",
@@ -627,13 +724,16 @@ export function createCenterPaneController({
     elements.messages.append(wrap);
   }
 
-  function renderBotTimeline(timeline) {
+  function renderBotTimeline(timeline: BotTimelineView): void {
     flushAssistantRenders(true);
     elements.messages.replaceChildren();
     runtime.assistantNodes.clear();
     runtime.liveProcess = null;
+    runtime.mountedLiveBotId = timeline.isRunning ? timeline.bot.botId : null;
 
     const botId = timeline.bot.botId;
+    const activeStream = runtime.activeStreamsByBot.get(botId);
+    let renderedActiveStreamTurn = false;
     let totalTurnsRendered = 0;
 
     for (const [idx, block] of timeline.epochs.entries()) {
@@ -666,13 +766,27 @@ export function createCenterPaneController({
           boardSynced: Boolean(envelope.boardDeltaXml),
         });
 
+        const turnActive =
+          turn.status === "in_progress" || turn.status === "queued";
+        if (
+          turnActive &&
+          activeStream?.acknowledged &&
+          activeStream.startedTurnId === turn.turnId
+        ) {
+          renderedActiveStreamTurn = true;
+          ensureLiveProcess();
+          for (const ev of activeStream.bufferedEvents) {
+            handleLiveNormalizedEvent(ev, botId, activeStream.startedTurnId);
+          }
+          flushAssistantRenders(true);
+          continue;
+        }
+
         const projected = projectSanitizedPartsForWeb(
           turn.parts,
           turn.provider,
           envelope.cleanUserText,
         );
-        const turnActive =
-          turn.status === "in_progress" || turn.status === "queued";
 
         if (
           (projected.processSteps && projected.processSteps.length > 0) ||
@@ -708,6 +822,23 @@ export function createCenterPaneController({
       }
     }
 
+    if (activeStream?.acknowledged && !renderedActiveStreamTurn) {
+      totalTurnsRendered += 1;
+      if (activeStream.displayUserText) {
+        appendUserBubble({
+          text: activeStream.displayUserText,
+          turnId: activeStream.startedTurnId,
+          botId,
+          boardSynced: false,
+        });
+      }
+      ensureLiveProcess();
+      for (const ev of activeStream.bufferedEvents) {
+        handleLiveNormalizedEvent(ev, botId, activeStream.startedTurnId);
+      }
+      flushAssistantRenders(true);
+    }
+
     if (totalTurnsRendered === 0) {
       const empty = document.createElement("section");
       empty.className = "empty-state";
@@ -722,7 +853,15 @@ export function createCenterPaneController({
     requestAnimationFrame(() => scrollMessagesToBottom(false));
   }
 
-  function handleLiveNormalizedEvent(event, botId, activeTurnId = "") {
+  /**
+   * Pure DOM updater for live normalized turn events.
+   * Never calls `store.dispatch` synchronously (`LiveTurnState` steps inside `reduceKernelEvent`).
+   */
+  function handleLiveNormalizedEvent(
+    event: NormalizedEvent,
+    botId: string,
+    activeTurnId = "",
+  ): void {
     if (store.getState().selectedBotId !== botId) return;
 
     if (event.kind === "lifecycle") {
@@ -741,7 +880,7 @@ export function createCenterPaneController({
         toolType: event.toolType,
         ...(event.name ? { name: event.name } : {}),
         phase: visualToolPhase(event.toolType, event.status),
-        descriptor: event.descriptor,
+        ...(event.descriptor ? { descriptor: event.descriptor } : {}),
       });
       ensureLiveProcess().upsertTool({
         key: event.callId || event.itemId,
@@ -771,12 +910,6 @@ export function createCenterPaneController({
       if (typeof event.delta === "string" && event.delta.length > 0) {
         if (event.phase !== "commentary") {
           runtime.liveProcess?.collapseAfterAnswer();
-          store.dispatch({
-            type: "BOT_LIVE_RUNNING_CHANGED",
-            botId,
-            isRunning: true,
-            visibleCharsDelta: event.delta.length,
-          });
         }
         const follow = isNearBottom();
         node.raw += event.delta;
@@ -799,73 +932,140 @@ export function createCenterPaneController({
       flushAssistantRenders(true);
       runtime.liveProcess?.finalize(event.status);
     } else if (event.kind === "error") {
-      ensureLiveProcess().addError(event.error?.message || "stream error");
+      ensureLiveProcess().addError(
+        typeof event.error?.message === "string"
+          ? event.error.message
+          : "stream error",
+      );
     }
   }
 
-  async function driveBotSayOrReviewStream(botId, endpointUrl, body, displayUserText) {
-    runtime.streamController?.abort();
+  async function driveBotSayOrReviewStream(
+    botId: string,
+    endpointUrl: string,
+    body: JsonObject,
+    displayUserText: string,
+    onAcknowledged?: () => void,
+  ): Promise<void> {
+    runtime.activeStreamsByBot.get(botId)?.controller.abort();
     const controller = new AbortController();
-    runtime.streamController = controller;
-    runtime.activeStreamBotId = botId;
-    const myGen = ++runtime.streamGeneration;
+    const token = Symbol(`direct-stream:${botId}`);
+    const streamRecord: ActiveDirectBotStream = {
+      acknowledged: false,
+      bufferedEvents: [],
+      controller,
+      displayUserText,
+      startedTurnId: "",
+      token,
+    };
+    runtime.activeStreamsByBot.set(botId, streamRecord);
 
-    store.dispatch({
-      type: "BOT_LIVE_RUNNING_CHANGED",
-      botId,
-      isRunning: true,
-    });
-
-    if (store.getState().selectedBotId === botId) {
-      elements.messages.querySelector(".empty-state")?.remove();
-      runtime.liveProcess = null;
-      if (displayUserText) {
-        appendUserBubble({
-          text: displayUserText,
-          turnId: "",
-          botId,
-          boardSynced: false,
-        });
+    const markAcknowledged = () => {
+      if (streamRecord.acknowledged) return;
+      streamRecord.acknowledged = true;
+      onAcknowledged?.();
+      store.dispatch({
+        type: "BOT_LIVE_RUNNING_CHANGED",
+        botId,
+        isRunning: true,
+        ...(streamRecord.startedTurnId
+          ? { turnId: streamRecord.startedTurnId }
+          : {}),
+      });
+      if (store.getState().selectedBotId === botId) {
+        elements.messages.querySelector(".empty-state")?.remove();
+        runtime.liveProcess = null;
+        runtime.mountedLiveBotId = botId;
+        runtime.renderedBotKey = `${botId}:__live__`;
+        if (displayUserText) {
+          appendUserBubble({
+            text: displayUserText,
+            turnId: streamRecord.startedTurnId,
+            botId,
+            boardSynced: false,
+          });
+        }
+        ensureLiveProcess();
+        scrollMessagesToBottom(false);
       }
-      ensureLiveProcess();
-      scrollMessagesToBottom(false);
-    }
-    syncComposerChrome();
+      syncComposerChrome();
+    };
 
-    let startedTurnId = "";
     try {
       await api.streamBotTurn(endpointUrl, body, {
         signal: controller.signal,
         onStarted: ({ turnId }) => {
-          startedTurnId = turnId;
+          streamRecord.startedTurnId = turnId;
+          markAcknowledged();
         },
         onEvent: (ev) => {
-          if (runtime.streamGeneration !== myGen) return;
-          handleLiveNormalizedEvent(ev, botId, startedTurnId);
+          if (runtime.activeStreamsByBot.get(botId)?.token !== token) return;
+          markAcknowledged();
+          streamRecord.bufferedEvents.push(ev);
+          if (
+            (ev.kind === "assistant_text" &&
+              ev.phase !== "commentary" &&
+              typeof ev.delta === "string" &&
+              ev.delta.length > 0) ||
+            (ev.kind === "tool" && ev.status === "completed") ||
+            ev.kind === "lifecycle"
+          ) {
+            store.dispatch({
+              type: "BOT_DIRECT_TURN_EVENT",
+              botId,
+              event: ev,
+              ...(streamRecord.startedTurnId
+                ? { turnId: streamRecord.startedTurnId }
+                : {}),
+            });
+          }
+          if (runtime.mountedLiveBotId === botId) {
+            handleLiveNormalizedEvent(ev, botId, streamRecord.startedTurnId);
+          }
         },
       });
     } catch (error) {
-      if (controller.signal.aborted || runtime.streamGeneration !== myGen) {
+      if (
+        controller.signal.aborted ||
+        runtime.activeStreamsByBot.get(botId)?.token !== token
+      ) {
         return;
       }
       reportError(error instanceof Error ? error.message : String(error));
     } finally {
-      if (runtime.streamGeneration === myGen) {
-        runtime.streamController = null;
-        runtime.activeStreamBotId = null;
-        store.dispatch({
-          type: "BOT_LIVE_RUNNING_CHANGED",
-          botId,
-          isRunning: false,
-        });
-        await onReloadBotTimeline(botId);
+      if (runtime.activeStreamsByBot.get(botId)?.token === token) {
+        runtime.activeStreamsByBot.delete(botId);
+        if (runtime.mountedLiveBotId === botId) {
+          runtime.mountedLiveBotId = null;
+        }
+        if (streamRecord.acknowledged) {
+          store.dispatch({
+            type: "BOT_LIVE_RUNNING_CHANGED",
+            botId,
+            isRunning: false,
+          });
+          await onReloadBotTimeline(botId);
+        }
         syncComposerChrome();
-        promptEditor.commands.focus();
+        const curState = store.getState();
+        const activeEl = document.activeElement;
+        const composerOrBodyFocused =
+          activeEl === null ||
+          activeEl === document.body ||
+          elements.composer.contains(activeEl);
+        if (
+          curState.selectedBotId === botId &&
+          curState.activeModal === null &&
+          curState.recallDrawer === null &&
+          composerOrBodyFocused
+        ) {
+          promptEditor.commands.focus();
+        }
       }
     }
   }
 
-  async function handleComposerSubmit(modKey) {
+  async function handleComposerSubmit(modKey: boolean): Promise<void> {
     const state = store.getState();
     if (state.connection === "migration_required") return;
 
@@ -908,15 +1108,17 @@ export function createCenterPaneController({
       ...(liveState ? { liveState } : {}),
     });
 
-    promptEditor.commands.clearContent(false);
-    syncComposerChrome();
-
     if (gear === "say") {
       await driveBotSayOrReviewStream(
         botId,
         `/api/bots/${encodeURIComponent(botId)}/say`,
         { prompt: text },
         text,
+        () => {
+          // Clear composer ONLY after `/say` turn is acknowledged (`P1-3`)!
+          promptEditor.commands.clearContent(false);
+          syncComposerChrome();
+        },
       );
       return;
     }
@@ -927,6 +1129,8 @@ export function createCenterPaneController({
           `/api/bots/${encodeURIComponent(botId)}/steer`,
           { method: "POST", body: { text } },
         );
+        promptEditor.commands.clearContent(false);
+        syncComposerChrome();
         ensureLiveProcess().upsertReasoning({
           key: `local-steer-${Date.now()}`,
           title: receipt.accepted
@@ -937,13 +1141,6 @@ export function createCenterPaneController({
           streaming: false,
         });
       } else if (gear === "preempt_step") {
-        ensureLiveProcess().upsertReasoning({
-          key: `local-preempt-${Date.now()}`,
-          title: `触发保前缀抢占 (Gear 3)：${text.slice(0, 56)}`,
-          text: text.length > 56 ? text : "",
-          expandable: text.length > 56,
-          streaming: false,
-        });
         await api.requestJson(
           `/api/bots/${encodeURIComponent(botId)}/interrupt`,
           {
@@ -951,15 +1148,16 @@ export function createCenterPaneController({
             body: { kind: "preempt_step", steerPrompt: text },
           },
         );
-      } else if (gear === "coalesce") {
-        store.dispatch({ type: "SET_COALESCE_ARMED", armed: false });
+        promptEditor.commands.clearContent(false);
+        syncComposerChrome();
         ensureLiveProcess().upsertReasoning({
-          key: `local-coalesce-${Date.now()}`,
-          title: `触发首字前无感合流重发 (Gear 1)：${text.slice(0, 52)}`,
-          text: "",
-          expandable: false,
+          key: `local-preempt-${Date.now()}`,
+          title: `触发保前缀抢占 (Gear 3)：${text.slice(0, 56)}`,
+          text: text.length > 56 ? text : "",
+          expandable: text.length > 56,
           streaming: false,
         });
+      } else if (gear === "coalesce") {
         await api.requestJson(
           `/api/bots/${encodeURIComponent(botId)}/interrupt`,
           {
@@ -967,13 +1165,23 @@ export function createCenterPaneController({
             body: { kind: "coalesce", mergedPrompt: text },
           },
         );
+        promptEditor.commands.clearContent(false);
+        store.dispatch({ type: "SET_COALESCE_ARMED", armed: false });
+        syncComposerChrome();
+        ensureLiveProcess().upsertReasoning({
+          key: `local-coalesce-${Date.now()}`,
+          title: `触发首字前无感合流重发 (Gear 1)：${text.slice(0, 52)}`,
+          text: "",
+          expandable: false,
+          streaming: false,
+        });
       }
     } catch (error) {
       reportError(error instanceof Error ? error.message : String(error));
     }
   }
 
-  async function triggerAbortTurn() {
+  async function triggerAbortTurn(): Promise<void> {
     const botId = store.getState().selectedBotId;
     if (!botId || !isSelectedBotRunning()) return;
     elements.stop.disabled = true;
@@ -989,7 +1197,7 @@ export function createCenterPaneController({
     }
   }
 
-  function syncComposerChrome() {
+  function syncComposerChrome(): void {
     const state = store.getState();
     const migrationBlocked = state.connection === "migration_required";
     const running = isSelectedBotRunning();
@@ -1012,8 +1220,9 @@ export function createCenterPaneController({
     elements.duplexBar.hidden = !running;
     if (running) {
       const canCoalesce =
-        (liveState?.interactionIndex ?? 0) === 0 &&
-        (liveState?.visibleChars ?? 0) === 0;
+        liveState?.canCoalesce ??
+        ((liveState?.interactionIndex ?? 0) === 0 &&
+          (liveState?.visibleChars ?? 0) === 0);
       elements.gearCoalesceBtn.disabled = !canCoalesce;
       elements.gearCoalesceBtn.dataset.armed = String(
         state.coalesceArmed && canCoalesce,
@@ -1028,7 +1237,7 @@ export function createCenterPaneController({
     elements.stop.disabled = !running;
   }
 
-  function syncTopHeader(state) {
+  function syncTopHeader(state: WorkbenchState): void {
     const activeBot = state.bots.find((b) => b.botId === state.selectedBotId);
     const timeline = state.selectedBotId
       ? state.timelinesByBot[state.selectedBotId]
@@ -1062,13 +1271,18 @@ export function createCenterPaneController({
   }
 
   elements.messages.addEventListener("click", async (event) => {
-    const refChip = event.target.closest?.(".wb-entity-chip[data-ref]");
-    if (refChip) {
+    const target = event.target instanceof Element ? event.target : null;
+    const refChip = target?.closest(
+      ".wb-entity-chip[data-ref]",
+    ) as HTMLElement | null;
+    if (refChip?.dataset.ref) {
       onOpenRef(refChip.dataset.ref);
       return;
     }
 
-    const button = event.target.closest?.("button[data-action]");
+    const button = target?.closest(
+      "button[data-action]",
+    ) as HTMLButtonElement | null;
     if (!button) return;
 
     if (button.dataset.action === "copy-code") {
@@ -1077,7 +1291,8 @@ export function createCenterPaneController({
       return;
     }
     if (button.dataset.action === "copy-assistant") {
-      const node = runtime.assistantNodes.get(button.dataset.messageId);
+      const msgId = button.dataset.messageId ?? "";
+      const node = runtime.assistantNodes.get(msgId);
       if (node) await tooltip.copyWithFeedback(button, node.raw);
       return;
     }
@@ -1106,7 +1321,12 @@ export function createCenterPaneController({
     if (button.dataset.action === "job-disposition") {
       const jobId = button.dataset.jobId;
       const disposition = button.dataset.disposition;
-      if (jobId && disposition) {
+      if (
+        jobId &&
+        (disposition === "adopted" ||
+          disposition === "archived" ||
+          disposition === "dismissed")
+      ) {
         await onDispositionJob(jobId, disposition);
       }
     }
@@ -1133,35 +1353,45 @@ export function createCenterPaneController({
     }
 
     const botId = state.selectedBotId;
-    const timeline = botId ? state.timelinesByBot[botId] : undefined;
+    if (!botId) return;
+    const timeline = state.timelinesByBot[botId];
 
-    // Forward background / CLI-triggered live SSE events when we don't own a direct POST stream
     if (
       action.type === "KERNEL_EVENT_RECEIVED" &&
       action.event.kind === "bot_turn_event" &&
       action.event.botId === botId &&
-      runtime.activeStreamBotId !== botId
+      !runtime.activeStreamsByBot.has(botId)
     ) {
-      handleLiveNormalizedEvent(action.event.payload, botId);
-      if (
-        action.event.payload.kind === "terminal" ||
-        action.event.payload.kind === "error"
-      ) {
+      const evPayload = action.event.payload as NormalizedEvent;
+      runtime.mountedLiveBotId = botId;
+      handleLiveNormalizedEvent(evPayload, botId);
+      if (evPayload.kind === "terminal" || evPayload.kind === "error") {
+        runtime.mountedLiveBotId = null;
         void onReloadBotTimeline(botId);
       }
       return;
     }
 
-    if (timeline && runtime.activeStreamBotId !== botId) {
+    if (timeline) {
       const renderKey = `${botId}:${timeline.loadedAt}`;
-      if (runtime.renderedBotKey !== renderKey) {
+      const alreadyMountedLive =
+        runtime.mountedLiveBotId === botId &&
+        (runtime.activeStreamsByBot.has(botId) || timeline.isRunning);
+      if (!alreadyMountedLive && runtime.renderedBotKey !== renderKey) {
         runtime.renderedBotKey = renderKey;
         renderBotTimeline(timeline);
       }
     }
   });
 
-  function renderNeutralReviewModal(modalHost, modalSpec) {
+  function renderNeutralReviewModal(
+    modalHost: HTMLElement,
+    modalSpec: {
+      readonly defaultRefs: readonly string[];
+      readonly kind: "neutral_review";
+      readonly sourceBotId: string;
+    },
+  ): void {
     const state = store.getState();
     const otherBots = state.bots.filter(
       (b) => b.botId !== modalSpec.sourceBotId,
@@ -1215,9 +1445,15 @@ export function createCenterPaneController({
       </label>
     `;
 
-    const reviewerInput = body.querySelector('input[name="reviewerBotId"]');
-    const refsTextarea = body.querySelector('textarea[name="refs"]');
-    const questionTextarea = body.querySelector('textarea[name="question"]');
+    const reviewerInput = body.querySelector(
+      'input[name="reviewerBotId"]',
+    ) as HTMLInputElement;
+    const refsTextarea = body.querySelector(
+      'textarea[name="refs"]',
+    ) as HTMLTextAreaElement;
+    const questionTextarea = body.querySelector(
+      'textarea[name="question"]',
+    ) as HTMLTextAreaElement | null;
     reviewerInput.value = suggestedReviewer;
     refsTextarea.value = modalSpec.defaultRefs.join(", ");
 
@@ -1300,7 +1536,11 @@ export function createCenterPaneController({
   }
 
   return {
-    focusPrompt: () => promptEditor.commands.focus(),
+    focusPrompt: () => {
+      promptEditor.commands.focus();
+    },
+    hasActiveDirectStream: (botId: string) =>
+      runtime.activeStreamsByBot.has(botId),
     renderNeutralReviewModal,
   };
 }

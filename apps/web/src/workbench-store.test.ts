@@ -220,4 +220,195 @@ describe("WorkbenchStore single-store projection & 4-Gear Composer invariants", 
     ).toBe(502);
     expect(statusForError(new Error("unexpected internal bug"))).toBe(500);
   });
+
+  it("freezes BoardWorkbenchView.draftBaseRevision across concurrent board updates until dirtyDraft clears", () => {
+    const store = createWorkbenchStore(createInitialWorkbenchState());
+    store.dispatch({
+      type: "BOARD_LOADED",
+      board: {
+        revision: 0,
+        content: "## Active Focus\nInitial\n",
+        sections: [],
+        liveStateXml: "<live_state />",
+        updatedAt: "2026-11-28T00:00:00.000Z",
+      },
+    });
+    expect(store.getState().board?.draftBaseRevision).toBeUndefined();
+
+    // User starts editing at revision 0 -> draftBaseRevision freezes at 0
+    store.dispatch({
+      type: "BOARD_DRAFT_CHANGED",
+      draft: "## Active Focus\nUser local edit\n",
+    });
+    expect(store.getState().board?.revision).toBe(0);
+    expect(store.getState().board?.draftBaseRevision).toBe(0);
+
+    // Concurrent bot commits revision 1 + background BOARD_LOADED refreshes head
+    store.dispatch({
+      type: "KERNEL_EVENT_RECEIVED",
+      event: {
+        seq: 1,
+        at: "2026-11-28T00:02:00.000Z",
+        kind: "board_updated",
+        payload: { toRevision: 1 },
+      },
+    });
+    store.dispatch({
+      type: "BOARD_LOADED",
+      board: {
+        revision: 1,
+        content: "## Active Focus\nInitial\n\n## Bot Section\nAdded\n",
+        sections: [],
+        liveStateXml: "<live_state />",
+        updatedAt: "2026-11-28T00:02:00.000Z",
+      },
+    });
+    expect(store.getState().board?.revision).toBe(1);
+    expect(store.getState().board?.draftBaseRevision).toBe(0);
+    expect(store.getState().board?.dirtyDraft).toBe(
+      "## Active Focus\nUser local edit\n",
+    );
+
+    // Further typing while dirty keeps draftBaseRevision anchored at 0
+    store.dispatch({
+      type: "BOARD_DRAFT_CHANGED",
+      draft: "## Active Focus\nUser local edit v2\n",
+    });
+    expect(store.getState().board?.draftBaseRevision).toBe(0);
+
+    // Clearing draft resets draftBaseRevision to undefined
+    store.dispatch({ type: "BOARD_DRAFT_CHANGED", draft: undefined });
+    expect(store.getState().board?.draftBaseRevision).toBeUndefined();
+
+    // Race check: board_updated(toRevision: 2) arrives BEFORE BOARD_LOADED(rev 2) resolves,
+    // and user begins typing against the still-displayed rev 1 content -> draftBaseRevision MUST anchor at 1!
+    store.dispatch({
+      type: "KERNEL_EVENT_RECEIVED",
+      event: {
+        seq: 2,
+        at: "2026-11-28T00:03:00.000Z",
+        kind: "board_updated",
+        payload: { toRevision: 2 },
+      },
+    });
+    expect(store.getState().board?.revision).toBe(1);
+    expect(store.getState().board?.remoteRevision).toBe(2);
+    store.dispatch({
+      type: "BOARD_DRAFT_CHANGED",
+      draft: "## Active Focus\nEdited from rev 1 text\n",
+    });
+    expect(store.getState().board?.draftBaseRevision).toBe(1);
+  });
+
+  it("steps liveState purely inside reduceKernelEvent and preserves null/0 dailyWorkerBudgetUsd", () => {
+    const store = createWorkbenchStore(createInitialWorkbenchState());
+    const bot = {
+      botId: "astra",
+      displayName: "Astra",
+      binding: {
+        provider: "openai" as const,
+        api: "responses" as const,
+        model: "gpt-6-astra",
+      },
+      status: "running" as const,
+      maxToolRounds: 6,
+      createdAt: "2026-11-28T00:00:00.000Z",
+      updatedAt: "2026-11-28T00:00:00.000Z",
+    };
+    store.dispatch({
+      type: "BOOTSTRAP_LOADED",
+      payload: {
+        migrationRequired: false,
+        dailyWorkerBudgetUsd: null,
+        daemon: {
+          bootId: "boot-1",
+          bots: [bot],
+          jobs: [],
+          usageByRole: [],
+          latestEventSeq: 0,
+        },
+      },
+    });
+    store.dispatch({
+      type: "BOT_TIMELINE_LOADED",
+      timeline: {
+        bot,
+        epochs: [],
+        isRunning: true,
+        loadedAt: 1,
+        signals: [],
+        totalEpochCount: 1,
+      },
+    });
+    expect(store.getState().bootId).toBe("boot-1");
+    expect(store.getState().dailyWorkerBudgetUsd).toBeNull();
+
+    // First thinking delta before visible text -> canCoalesce stays true
+    store.dispatch({
+      type: "KERNEL_EVENT_RECEIVED",
+      event: {
+        seq: 1,
+        at: "2026-11-28T00:01:00.000Z",
+        kind: "bot_turn_event",
+        botId: "astra",
+        payload: {
+          kind: "reasoning",
+          delta: "Thinking...",
+          eventIndex: 0,
+          itemId: "r1",
+          sourceType: "response.reasoning_summary_text.delta",
+        },
+      },
+    });
+    expect(store.getState().timelinesByBot.astra?.liveState).toMatchObject({
+      phase: "STEP_QUEUED_OR_THINKING",
+      interactionIndex: 0,
+      visibleChars: 0,
+      canCoalesce: true,
+    });
+
+    // Assistant visible text arrives -> pure reducer flips phase & canCoalesce = false
+    store.dispatch({
+      type: "KERNEL_EVENT_RECEIVED",
+      event: {
+        seq: 2,
+        at: "2026-11-28T00:01:01.000Z",
+        kind: "bot_turn_event",
+        botId: "astra",
+        payload: {
+          kind: "assistant_text",
+          delta: "Hello world",
+          phase: "final_answer",
+          eventIndex: 1,
+          itemId: "m1",
+          sourceType: "response.output_text.delta",
+        },
+      },
+    });
+    expect(store.getState().timelinesByBot.astra?.liveState).toMatchObject({
+      phase: "STEP_STREAMING_TEXT",
+      visibleChars: 11,
+      canCoalesce: false,
+    });
+
+    // Authoritative signal_enqueued counts replace optimistic counter drift
+    store.dispatch({
+      type: "KERNEL_EVENT_RECEIVED",
+      event: {
+        seq: 3,
+        at: "2026-11-28T00:01:02.000Z",
+        kind: "signal_enqueued",
+        botId: "astra",
+        payload: {
+          signalId: 42,
+          status: "pending",
+          counts: { pending: 2, staged: 0 },
+        },
+      },
+    });
+    expect(store.getState().botSignalCounts.astra).toEqual({
+      pending: 2,
+      staged: 0,
+    });
+  });
 });

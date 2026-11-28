@@ -1,23 +1,11 @@
 import { describe, expect, it } from "vitest";
+import {
+  updateCitations,
+  type CitationAnchorLike,
+  type CitationStreamEvent,
+} from "./client/citations.js";
 
-const { updateCitations } = (await import(
-  new URL("../public/citations.js", import.meta.url).href
-)) as {
-  updateCitations(
-    event: object,
-    deps: {
-      getAssistantNode(itemId: string): unknown;
-      ensureAssistantNode(itemId: string): unknown;
-      doc: { createElement(tag: string): Link };
-    },
-  ): void;
-};
-
-type Link = {
-  href?: string;
-  textContent?: string;
-  target?: string;
-  rel?: string;
+type Link = CitationAnchorLike & {
   innerHTML?: string;
 };
 
@@ -29,14 +17,14 @@ function harness() {
       replaceChildren: () => {
         links.length = 0;
       },
-      append: (link: Link) => {
+      append: (link: CitationAnchorLike) => {
         links.push(link);
       },
     },
     citations: new Map<string, { url: string; title: string }>(),
   };
   const nodes = new Map([["message", node]]);
-  const update = (event: object) =>
+  const update = (event: CitationStreamEvent) =>
     updateCitations(event, {
       getAssistantNode: (itemId) => nodes.get(itemId),
       ensureAssistantNode: (itemId) => {
@@ -51,7 +39,7 @@ function harness() {
 describe("browser source links", () => {
   it("renders titles as text, rejects unsafe schemes, and deduplicates repeated annotations", () => {
     const { update, links } = harness();
-    const event = {
+    const event: CitationStreamEvent = {
       kind: "annotation",
       itemId: "message",
       annotation: {

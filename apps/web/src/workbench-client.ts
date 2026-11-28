@@ -23,6 +23,14 @@ export interface TurnStreamCallbacks {
   readonly signal?: AbortSignal;
 }
 
+export interface StreamHandshakePayload {
+  readonly afterSeq: number;
+  readonly bootId: string;
+  readonly latestSeq: number;
+  readonly oldestBufferedSeq: number;
+  readonly resetRequired: boolean;
+}
+
 function readMetaTokenFromDom(): string {
   if (typeof document === "undefined") return "";
   const el = document.querySelector('meta[name="mas-wb-token"]');
@@ -52,7 +60,33 @@ async function iterableFromReadableStream(
   };
 }
 
-export function createWorkbenchApiClient(options: WorkbenchClientOptions = {}) {
+export interface WorkbenchApiClient {
+  connectMultiplexedEvents(options: {
+    readonly getKnownBootId?: () => string | null;
+    readonly getLastSeq: () => number;
+    readonly onConnectionState?: (state: "live" | "reconnecting") => void;
+    readonly onEvent: (event: KernelSseEnvelope) => void;
+    readonly onHandshake?: (handshake: StreamHandshakePayload) => void;
+    readonly onResyncRequired?: (handshake: StreamHandshakePayload) => void;
+  }): () => void;
+  requestJson<T = JsonObject>(
+    url: string,
+    init?: {
+      readonly body?: unknown;
+      readonly method?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<T>;
+  streamBotTurn(
+    url: string,
+    body: JsonObject,
+    callbacks?: TurnStreamCallbacks,
+  ): Promise<{ terminal: boolean; terminalStatus?: string }>;
+}
+
+export function createWorkbenchApiClient(
+  options: WorkbenchClientOptions = {},
+): WorkbenchApiClient {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const getToken = options.getToken ?? readMetaTokenFromDom;
 
@@ -182,9 +216,12 @@ export function createWorkbenchApiClient(options: WorkbenchClientOptions = {}) {
   }
 
   function connectMultiplexedEvents(options: {
+    readonly getKnownBootId?: () => string | null;
     readonly getLastSeq: () => number;
     readonly onConnectionState?: (state: "live" | "reconnecting") => void;
     readonly onEvent: (event: KernelSseEnvelope) => void;
+    readonly onHandshake?: (handshake: StreamHandshakePayload) => void;
+    readonly onResyncRequired?: (handshake: StreamHandshakePayload) => void;
   }): () => void {
     const controller = new AbortController();
     let stopped = false;
@@ -195,7 +232,7 @@ export function createWorkbenchApiClient(options: WorkbenchClientOptions = {}) {
         const afterSeq = options.getLastSeq();
         try {
           const response = await fetchImpl(
-            `/api/events?afterSeq=${encodeURIComponent(String(afterSeq))}`,
+            `/api/events?afterSeq=${encodeURIComponent(String(afterSeq))}&handshake=1`,
             {
               method: "GET",
               headers: authHeaders({
@@ -218,6 +255,23 @@ export function createWorkbenchApiClient(options: WorkbenchClientOptions = {}) {
             if (stopped || controller.signal.aborted) break;
             if (!frame.data) continue;
             const parsed = JSON.parse(frame.data) as unknown;
+            if (frame.event === "stream_handshake" && isJsonObject(parsed)) {
+              const hs: StreamHandshakePayload = {
+                bootId: String(parsed.bootId ?? ""),
+                latestSeq: Number(parsed.latestSeq ?? 0),
+                oldestBufferedSeq: Number(parsed.oldestBufferedSeq ?? 1),
+                afterSeq: Number(parsed.afterSeq ?? afterSeq),
+                resetRequired: parsed.resetRequired === true,
+              };
+              const knownBootId = options.getKnownBootId?.() ?? null;
+              const bootChanged =
+                Boolean(knownBootId) && Boolean(hs.bootId) && knownBootId !== hs.bootId;
+              options.onHandshake?.(hs);
+              if (bootChanged || hs.resetRequired) {
+                options.onResyncRequired?.(hs);
+              }
+              continue;
+            }
             if (isJsonObject(parsed) && typeof parsed.seq === "number") {
               options.onEvent(parsed as unknown as KernelSseEnvelope);
             }
