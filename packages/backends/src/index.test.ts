@@ -103,12 +103,26 @@ describe("backend registry", () => {
           parameters: { type: "object" },
         },
       ],
+      specs: {
+        worker: {
+          name: "worker",
+          kind: "local",
+          formatMechanicalStub: () => "worker() -> ok",
+        },
+      },
       execute: async () => ({ ok: true }),
     };
+    const attempts: Array<{ canonicalArgs: string; toolName: string }> = [];
     const botHost = registry.createToolHostForRole({
       provider: "openai",
       actor: "bot",
       extraPacks: [workerPack],
+      onToolInvocationAttempt: ({ toolName, canonicalArgs }) => {
+        attempts.push({ toolName, canonicalArgs });
+        if (canonicalArgs.includes('"block_me":true')) {
+          return { blocked: true, code: "loop_detected", message: "blocked by hook" };
+        }
+      },
     });
     // Even without explicit allowedCapabilities, actor="worker" automatically strips memory & board!
     const workerHost = registry.createToolHostForRole({
@@ -123,10 +137,20 @@ describe("backend registry", () => {
       "board",
       "worker",
     ]);
+    expect(botHost?.specs).toMatchObject({
+      read_web: expect.objectContaining({ name: "read_web" }),
+      baka_tsuki: expect.objectContaining({ name: "baka_tsuki" }),
+      worker: expect.objectContaining({ name: "worker" }),
+    });
     expect(workerHost?.definitions.map((d) => d.name)).toEqual([
       "read_web",
       "baka_tsuki",
     ]);
+    expect(workerHost?.specs).toMatchObject({
+      read_web: expect.objectContaining({ name: "read_web" }),
+      baka_tsuki: expect.objectContaining({ name: "baka_tsuki" }),
+      worker: expect.objectContaining({ name: "worker" }),
+    });
 
     // Verify seeded reading-craft rubric is live through built-in memory pack
     const indexRes = await botHost!.execute(
@@ -142,6 +166,38 @@ describe("backend registry", () => {
           kind: "rubric",
         }),
       ],
+    });
+    expect(attempts).toEqual([
+      { toolName: "memory", canonicalArgs: '{"action":"index"}' },
+    ]);
+
+    const blockedRes = await botHost!.execute(
+      "worker",
+      { block_me: true },
+      "inv-blocked",
+    );
+    expect(blockedRes).toEqual({
+      ok: false,
+      error: { code: "loop_detected", message: "blocked by hook" },
+    });
+
+    // Context-level onToolInvocationAttempt overrides host-level hook:
+    const contextOverrideRes = await botHost!.execute(
+      "worker",
+      { block_me: true },
+      "inv-override",
+      undefined,
+      {
+        onToolInvocationAttempt: () => ({
+          blocked: true,
+          code: "ctx_blocked",
+          message: "overridden by context",
+        }),
+      },
+    );
+    expect(contextOverrideRes).toEqual({
+      ok: false,
+      error: { code: "ctx_blocked", message: "overridden by context" },
     });
     registry.close();
   });

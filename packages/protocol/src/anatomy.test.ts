@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   analyzeTurn,
+  describeToolErrorOutcome,
   extractToolActivityDescriptor,
   formatToolMechanicalStub,
   inspectSessionContext,
   JOURNAL_SCHEMA_VERSION,
+  parseToolResultObject,
+  PROTOCOL_TOOL_SPECS,
   resolveCanonicalToolName,
+  stringListFromJson,
+  summarizeReadSpanOutcome,
+  summarizeSearchResultStub,
   type JournalRecord,
+  type ProtocolToolSpec,
   type ResolvedTurn,
   type RunConfigurationSnapshot,
 } from "./index.js";
@@ -241,47 +248,93 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     ]);
   });
 
-  it("formats declarative tool mechanical stubs (including doc.target hits and generic future tools) and redacts hosted payloads", () => {
+  it("keeps PROTOCOL_TOOL_SPECS pure (hosted tools only) and formats IoC customSpecs + generic fallback stubs", () => {
+    expect(Object.keys(PROTOCOL_TOOL_SPECS).sort()).toEqual([
+      "code_execution",
+      "code_interpreter",
+      "google_search",
+      "url_context",
+      "web_search",
+    ]);
     expect(resolveCanonicalToolName("google_search_call")).toBe("google_search");
     expect(resolveCanonicalToolName("function_call", "memory")).toBe("memory");
 
-    const searchStub = formatToolMechanicalStub({
-      origin: "local",
-      toolName: "baka_tsuki",
-      isError: false,
-      arguments: {
-        action: "read",
-        pages: ["White_Album_2:Script/3001", "White_Album_2:Script/3002"],
-        queries: ["曜子"],
+    const customSpecs: Record<string, ProtocolToolSpec> = {
+      baka_tsuki: {
+        name: "baka_tsuki",
+        kind: "local",
+        foldHint: "re-read cached Baka-Tsuki lines via baka_tsuki",
+        formatMechanicalStub(part) {
+          const args = part.arguments;
+          const res = parseToolResultObject(part.result);
+          const rawAction =
+            typeof args?.action === "string" ? args.action.trim() : "";
+          if (!rawAction && (part.isError || res?.ok === false)) {
+            return `baka_tsuki() -> ${describeToolErrorOutcome(res)}`;
+          }
+          const pages = stringListFromJson(args?.pages);
+          const queries = stringListFromJson(args?.queries);
+          return summarizeSearchResultStub(
+            `baka_tsuki.read(pages=${pages.length}`,
+            queries,
+            res,
+          );
+        },
       },
-      descriptor: { action: "read", queries: ["曜子"] },
-      result: {
-        ok: true,
-        results: [
-          {
-            target: "White_Album_2:Script/3002",
-            matches: [{ match_lines: [118, 124] }],
-          },
-        ],
+      memory: {
+        name: "memory",
+        kind: "local",
+        formatMechanicalStub(part) {
+          const res = parseToolResultObject(part.result);
+          return `memory.read(path=${JSON.stringify(part.arguments?.path)}) -> ${summarizeReadSpanOutcome(part.arguments, res)}`;
+        },
       },
-    });
+    };
+
+    const searchStub = formatToolMechanicalStub(
+      {
+        origin: "local",
+        toolName: "baka_tsuki",
+        isError: false,
+        arguments: {
+          action: "read",
+          pages: ["White_Album_2:Script/3001", "White_Album_2:Script/3002"],
+          queries: ["曜子"],
+        },
+        descriptor: { action: "read", queries: ["曜子"] },
+        result: {
+          ok: true,
+          results: [
+            {
+              target: "White_Album_2:Script/3002",
+              matches: [{ match_lines: [118, 124] }],
+            },
+          ],
+        },
+      },
+      customSpecs,
+    );
     expect(searchStub).toBe(
       'baka_tsuki.read(pages=2, queries=["曜子"]) -> hits in White_Album_2:Script/3002 lines 118,124',
     );
 
-    const memStub = formatToolMechanicalStub({
-      origin: "local",
-      toolName: "memory",
-      isError: false,
-      arguments: { action: "read", path: "topics/reading-craft.md" },
-      descriptor: { action: "read", path: "topics/reading-craft.md" },
-      result: { ok: true, start_line: 1, end_line: 42, line_count: 42 },
-    });
+    const memStub = formatToolMechanicalStub(
+      {
+        origin: "local",
+        toolName: "memory",
+        isError: false,
+        arguments: { action: "read", path: "topics/reading-craft.md" },
+        descriptor: { action: "read", path: "topics/reading-craft.md" },
+        result: { ok: true, start_line: 1, end_line: 42, line_count: 42 },
+      },
+      customSpecs,
+    );
     expect(memStub).toBe(
       'memory.read(path="topics/reading-craft.md") -> lines 1-42 of 42, complete',
     );
 
-    const recallStub = formatToolMechanicalStub({
+    // Unregistered local tools use generic standard-field fallback cleanly:
+    const recallFallbackStub = formatToolMechanicalStub({
       origin: "local",
       toolName: "recall",
       isError: false,
@@ -289,7 +342,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       descriptor: { ref: "job:j_7f2", spilledChars: 1400 },
       result: { ok: true, spilled_chars: 1400 },
     });
-    expect(recallStub).toBe(
+    expect(recallFallbackStub).toBe(
       'recall(ref="job:j_7f2", offset=0) -> ok (+1400 chars spilled)',
     );
 
@@ -305,17 +358,23 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       'vault.open(ref="vault:lit/stale.pdf") -> ok (+800 chars spilled)',
     );
 
-    const malformedBakaStub = formatToolMechanicalStub({
-      origin: "local",
-      toolName: "baka_tsuki",
-      isError: true,
-      arguments: {},
-      descriptor: { ok: false, errorCode: "arguments" },
-      result: {
-        ok: false,
-        error: { code: "arguments", message: "action must be 'search', 'index', or 'read'" },
+    const malformedBakaStub = formatToolMechanicalStub(
+      {
+        origin: "local",
+        toolName: "baka_tsuki",
+        isError: true,
+        arguments: {},
+        descriptor: { ok: false, errorCode: "arguments" },
+        result: {
+          ok: false,
+          error: {
+            code: "arguments",
+            message: "action must be 'search', 'index', or 'read'",
+          },
+        },
       },
-    });
+      customSpecs,
+    );
     expect(malformedBakaStub).toBe(
       "baka_tsuki() -> FAILED (arguments: action must be 'search', 'index', or 'read')",
     );

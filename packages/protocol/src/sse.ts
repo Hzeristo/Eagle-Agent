@@ -1,25 +1,56 @@
+import type { CodedDomainError, DomainErrorCategory } from "./domain-errors.js";
+
 export interface ParsedSseFrame {
   readonly data: string;
   readonly event: string;
   readonly id?: string;
 }
 
+export const MAX_SSE_FRAME_BYTES = 4 * 1024 * 1024;
+
+export interface ParseSseStreamOptions {
+  readonly maxFrameBytes?: number;
+}
+
+export class SseStreamError extends Error implements CodedDomainError {
+  readonly code = "sse_frame_too_large" as const;
+  readonly domainCategory: DomainErrorCategory = "payload_too_large";
+
+  constructor(message: string) {
+    super(message);
+    this.name = "SseStreamError";
+  }
+}
+
 /**
- * Pure, stateless, runtime-agnostic W3C Server-Sent Events parser handling arbitrary chunk
- * boundaries (including multi-byte UTF-8 sequences split across chunks), `\r\n` / `\n` line
- * endings, leading UTF-8 BOM stripping, multi-line `data:` blocks, and `:` keepalive comments.
+ * Pure, stateless, runtime-agnostic W3C Server-Sent Events parser:
+ * - Isolates per-stream `TextDecoder` state across arbitrary multi-byte UTF-8 chunk boundaries;
+ * - Enforces a hard `4 MiB` (`maxFrameBytes`) ceiling on buffered single-frame bytes;
+ * - Discards unterminated trailing data at EOF lacking `\n\n` per W3C SSE §9.2.6 (`P1-3`).
  */
 export async function* parseSseStream(
   chunks: AsyncIterable<Uint8Array | string>,
+  options?: ParseSseStreamOptions,
 ): AsyncGenerator<ParsedSseFrame, void, undefined> {
+  const maxFrameBytes = options?.maxFrameBytes ?? MAX_SSE_FRAME_BYTES;
   const utf8Decoder = new TextDecoder();
   let sawFirstChunk = false;
   let buffer = "";
   let currentId: string | undefined;
   let currentEvent = "message";
   let dataLines: string[] = [];
+  let accumulatedFrameBytes = 0;
+
+  const assertWithinFrameBudget = (extraBytes: number): void => {
+    if (accumulatedFrameBytes + extraBytes > maxFrameBytes) {
+      throw new SseStreamError(
+        `SSE buffered frame exceeded maximum size of ${maxFrameBytes} bytes`,
+      );
+    }
+  };
 
   const flushFrame = (): ParsedSseFrame | undefined => {
+    accumulatedFrameBytes = 0;
     if (dataLines.length === 0) {
       currentEvent = "message";
       return undefined;
@@ -34,20 +65,17 @@ export async function* parseSseStream(
     return frame;
   };
 
-  for await (const rawChunk of chunks) {
-    let text =
-      typeof rawChunk === "string"
-        ? rawChunk
-        : utf8Decoder.decode(rawChunk, { stream: true });
-    if (!sawFirstChunk && text.length > 0) {
-      sawFirstChunk = true;
-      if (text.startsWith("\uFEFF")) {
-        text = text.slice(1);
-      }
-    }
-    buffer += text;
-
+  const processAvailableLines = function* (): Generator<
+    ParsedSseFrame,
+    void,
+    undefined
+  > {
     let newlineIdx = buffer.indexOf("\n");
+    if (newlineIdx === -1) {
+      assertWithinFrameBudget(Buffer.byteLength(buffer, "utf8"));
+      return;
+    }
+
     while (newlineIdx !== -1) {
       let line = buffer.slice(0, newlineIdx);
       buffer = buffer.slice(newlineIdx + 1);
@@ -59,6 +87,10 @@ export async function* parseSseStream(
         const frame = flushFrame();
         if (frame) yield frame;
       } else if (!line.startsWith(":")) {
+        const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+        assertWithinFrameBudget(lineBytes);
+        accumulatedFrameBytes += lineBytes;
+
         const colonIdx = line.indexOf(":");
         const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
         let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
@@ -76,16 +108,37 @@ export async function* parseSseStream(
 
       newlineIdx = buffer.indexOf("\n");
     }
+
+    if (buffer.length > 0) {
+      assertWithinFrameBudget(Buffer.byteLength(buffer, "utf8"));
+    }
+  };
+
+  for await (const rawChunk of chunks) {
+    let text =
+      typeof rawChunk === "string"
+        ? rawChunk
+        : utf8Decoder.decode(rawChunk, { stream: true });
+    if (!sawFirstChunk && text.length > 0) {
+      sawFirstChunk = true;
+      if (text.startsWith("\uFEFF")) {
+        text = text.slice(1);
+      }
+    }
+    if (text.length === 0) continue;
+    if (!text.includes("\n")) {
+      assertWithinFrameBudget(
+        Buffer.byteLength(buffer, "utf8") + Buffer.byteLength(text, "utf8"),
+      );
+    }
+    buffer += text;
+    yield* processAvailableLines();
   }
 
-  buffer += utf8Decoder.decode();
-  if (buffer.length > 0) {
-    const trailing = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-    if (trailing.startsWith("data:")) {
-      const val = trailing.slice(5);
-      dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
-    }
+  const tail = utf8Decoder.decode();
+  if (tail.length > 0) {
+    buffer += tail;
+    yield* processAvailableLines();
   }
-  const tailFrame = flushFrame();
-  if (tailFrame) yield tailFrame;
+  // W3C SSE §9.2.6: any incomplete frame at EOF without a terminating blank line (`\n\n`) is discarded.
 }

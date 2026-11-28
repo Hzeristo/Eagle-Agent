@@ -244,8 +244,21 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       error: { code: "mutating_tool_forbidden_in_sdk" },
     });
 
-    // Read-only SDK dispatch injects `action: "read"` transparently and mints `doc:` refs live:
+    // Top-level execute rejects sdk_only tools strictly:
+    const topLevelBlocked = await host.execute(
+      "baka_tsuki",
+      { action: "read", pages: ["White Album 2"] },
+      "top-sdk-only",
+    );
+    expect(topLevelBlocked).toMatchObject({
+      ok: false,
+      error: { code: "tool_not_exposed_top_level" },
+    });
+
+    // Read-only SDK dispatch injects `action: "read"` transparently and mints `doc:` refs live
+    // into host's private Set WITHOUT mutating caller's `allowedRefs` Set (P2-3):
     const progressEvents: string[] = [];
+    let hostSawMintedRef = false;
     const btRes = await host.executeSdkOperation(
       "baka_tsuki_read",
       { pages: ["White Album 2"] },
@@ -255,13 +268,27 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
         emitProgress: (ev) => progressEvents.push(`${ev.operationId}:${ev.status}`),
       },
     );
+    await host.executeSdkOperation(
+      "memory_read",
+      { path: "user.md" },
+      "sdk-check-refs",
+      undefined,
+      {
+        onToolInvocationAttempt: ({ context }) => {
+          hostSawMintedRef = Boolean(
+            context.allowedRefs?.has("doc:0123456789abcdef"),
+          );
+        },
+      },
+    );
     expect(btRes).toEqual({ ok: true, ref: "doc:0123456789abcdef" });
     expect(progressEvents).toEqual([
       "baka_tsuki_read:in_progress",
       "baka_tsuki_read:completed",
     ]);
     expect(mintedLog).toEqual(["doc:0123456789abcdef"]);
-    expect(allowedRefs.has("doc:0123456789abcdef")).toBe(true);
+    expect(allowedRefs.has("doc:0123456789abcdef")).toBe(false);
+    expect(hostSawMintedRef).toBe(true);
 
     const pyStubs = compilePythonToolStubs(host.sdkOperations);
     expect(pyStubs).toContain("class MemoryReadResult(TypedDict):");
@@ -498,5 +525,243 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       workspace_files: ["draft.json"],
       artifacts: ["artifact:job-1/table.csv"],
     });
+  });
+
+  it("enforces single-source-of-truth JSON Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
+    const attempts: string[] = [];
+    const strictPack: ToolPack = {
+      name: "strict",
+      definitions: [
+        {
+          name: "search_docs",
+          capability: "public_web",
+          mutability: "read_only",
+          description: "Strict search tool.",
+          parameters: {
+            type: "object",
+            additionalProperties: false,
+            required: ["queries"],
+            properties: {
+              queries: {
+                type: "array",
+                items: { type: "string", minLength: 1 },
+                minItems: 1,
+                maxItems: 3,
+              },
+              limit: { type: "integer", minimum: 1, maximum: 50 },
+              mode: { type: "string", enum: ["fast", "deep"] },
+            },
+          },
+          returns: {
+            type: "object",
+            required: ["ok", "count"],
+            properties: {
+              ok: { type: "boolean" },
+              count: { type: "integer" },
+            },
+          },
+        },
+      ],
+      async execute(_name, args) {
+        if (args.mode === "deep") {
+          return { ok: true, count: "bad_return_type" as unknown as number };
+        }
+        return { ok: true, count: (args.queries as string[]).length };
+      },
+    };
+
+    let streak = 0;
+    let lastFingerprint = "";
+    const host = composeLocalToolHost([strictPack], {
+      actor: "worker",
+      allowedCapabilities: ["public_web"],
+      validateReturns: true,
+      onToolInvocationAttempt: ({ toolName, canonicalArgs }) => {
+        const fp = `${toolName}:${canonicalArgs}`;
+        attempts.push(fp);
+        streak = fp === lastFingerprint ? streak + 1 : 1;
+        lastFingerprint = fp;
+        if (streak >= 3) {
+          return { blocked: true, message: "Repeated identical call blocked" };
+        }
+      },
+    });
+
+    // Invalid inputs fail closed BEFORE pack.execute, and key order canonicalizes identically:
+    expect(
+      await host.execute(
+        "search_docs",
+        { limit: "10", queries: ["a"] } as unknown as JsonObject,
+        "bad-1",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
+    expect(
+      await host.execute(
+        "search_docs",
+        { queries: ["a"], limit: "10" } as unknown as JsonObject,
+        "bad-2",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
+    // 3rd identical invalid call triggers loop blocker before schema check:
+    expect(
+      await host.execute(
+        "search_docs",
+        { queries: ["a"], limit: "10" } as unknown as JsonObject,
+        "bad-3",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "tool_loop_blocked" } });
+    expect(attempts[0]).toBe(attempts[1]);
+
+    // Additional strict rejections: unknown prop, null optional, float int, empty array, enum mismatch
+    for (const badArgs of [
+      { queries: ["x"], extra: true },
+      { queries: ["x"], limit: null },
+      { queries: ["x"], limit: 2.5 },
+      { queries: ["x"], limit: 0 },
+      { queries: [] },
+      { queries: [""] },
+      { queries: ["x"], mode: "invalid" },
+    ]) {
+      expect(
+        await host.execute(
+          "search_docs",
+          badArgs as unknown as JsonObject,
+          "bad-case",
+        ),
+      ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
+    }
+
+    // Valid call passes both input and return schema gates:
+    expect(
+      await host.execute("search_docs", { queries: ["ok"], limit: 5 }, "ok-1"),
+    ).toEqual({ ok: true, count: 1 });
+
+    // Return schema violation throws when validateReturns: true:
+    await expect(
+      host.execute(
+        "search_docs",
+        { queries: ["ok"], mode: "deep" },
+        "bad-ret",
+      ),
+    ).rejects.toThrow(/return payload violated schema/);
+
+    // Subcall thrown exception emits status: "failed" subresult, and distinct sub.callIds map to :sub:1, :sub:2:
+    const throwingPack: ToolPack = {
+      name: "throwing",
+      definitions: [
+        {
+          name: "boom_read",
+          capability: "public_web",
+          mutability: "read_only",
+          description: "Throws inside SDK.",
+          parameters: {
+            type: "object",
+            additionalProperties: false,
+            properties: { id: { type: "string" } },
+            required: ["id"],
+          },
+        },
+        {
+          name: "orchestrator",
+          capability: "sandbox_artifact",
+          mutability: "read_only",
+          description: "Runs two subcalls.",
+          parameters: { type: "object" },
+        },
+      ],
+      async execute(name, args, context) {
+        if (name === "boom_read") {
+          if (args.id === "explode") throw new Error("socket reset");
+          return { ok: true, id: String(args.id) };
+        }
+        await subHost.executeSdkOperation(
+          "boom_read",
+          { id: "first" },
+          "ptc-sub-a",
+          undefined,
+          context.emitProgress ? { emitProgress: context.emitProgress } : {},
+        );
+        await expect(
+          subHost.executeSdkOperation(
+            "boom_read",
+            { id: "explode" },
+            "ptc-sub-b",
+            undefined,
+            context.emitProgress ? { emitProgress: context.emitProgress } : {},
+          ),
+        ).rejects.toThrow("socket reset");
+        return { ok: true };
+      },
+    };
+    const subHost = composeLocalToolHost([throwingPack]);
+    const machine = new TurnStateMachine({ turnId: "t-sub" });
+    const mockStore: TurnRunStore = {
+      beginTurn: vi.fn(),
+      checkpointTurn: vi.fn(),
+      flushTurn: vi.fn(),
+      beginInteraction: vi.fn(),
+      recordToolResult: vi.fn(async () => ({
+        sessionId: "s",
+        activeTurnId: "t-sub",
+        status: "in_progress",
+        lastEventIndex: 2,
+      })) as unknown as TurnRunStore["recordToolResult"],
+      recordTurnOutput: vi.fn(),
+      failTurnIfActive: vi.fn(),
+      abortTurnIfActive: vi.fn(),
+      stopTurn: vi.fn(),
+      getMetadata: vi.fn(async () => ({
+        sessionId: "s",
+        activeTurnId: "t-sub",
+        status: "in_progress",
+        lastEventIndex: 1,
+      })) as unknown as TurnRunStore["getMetadata"],
+    };
+
+    const { execution } = createTurnExecutionController(
+      machine,
+      undefined,
+      async (controller) => {
+        machine.turnStarted("t-sub", 0);
+        machine.enterLocalTools();
+        await executeSandboxedToolBatches({
+          budgetExceeded: false,
+          calls: [{ callId: "parent-1", name: "orchestrator" }],
+          ctx: controller,
+          interactionIndex: 0,
+          sessionId: "s",
+          store: mockStore,
+          toolContext: undefined,
+          toolHost: subHost,
+          toolResults: new Map(),
+          turnId: "t-sub",
+          getCallId: (c) => c.callId,
+          getToolName: (c) => c.name,
+          parseArguments: () => ({ ok: true, args: {} }),
+          buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
+          buildOutputItem: (c, res) =>
+            ({ type: "function_call_output", call_id: c.callId, output: res }) as unknown as NativeItem,
+          onEventIndex: () => undefined,
+          onCancelTurn: async () => undefined,
+          onCallerAborted: async () => "terminated",
+        });
+        machine.markTerminal("completed");
+      },
+    );
+
+    const events: NormalizedEvent[] = [];
+    for await (const ev of execution) events.push(ev);
+    const subItems = events
+      .filter(
+        (e): e is Extract<NormalizedEvent, { kind: "tool" }> =>
+          e.kind === "tool" && e.sourceType.startsWith("local.tool.sub"),
+      )
+      .map((e) => `${e.itemId}:${e.callId}:${e.status}`);
+    expect(subItems).toEqual([
+      "item-parent-1:sub:1:ptc-sub-a:in_progress",
+      "item-parent-1:sub:1:ptc-sub-a:completed",
+      "item-parent-1:sub:2:ptc-sub-b:in_progress",
+      "item-parent-1:sub:2:ptc-sub-b:failed",
+    ]);
   });
 });

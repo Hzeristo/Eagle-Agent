@@ -8,9 +8,15 @@ import type {
 } from "openai/resources/responses/responses";
 
 import {
+  buildFoldedHistoryFromTurns,
   buildSessionInstructions,
+  isJsonObject,
+  latestCompletedTurnIdFromTurns,
+  renderHistoryAtWatermark,
   type BackendRunPolicy,
   type JsonObject,
+  type ProtocolToolSpec,
+  type ResolvedTurn,
   type RunConfigurationSnapshot,
   type ToolSchemaDefinition,
 } from "@mas-chat/protocol";
@@ -46,11 +52,56 @@ export interface StatelessRequestOptions
   sessionId?: string;
 }
 
+export interface BuildOpenAIInputOptions {
+  readonly customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
+  readonly foldTriggerChars?: number | null;
+  readonly parentTurnId?: string | null;
+}
+
 export function derivePromptCacheKey(sessionId: string): string {
   return createHash("sha256")
     .update(`mas-chat-cache:${sessionId}`)
     .digest("hex")
     .slice(0, 32);
+}
+
+export function buildOpenAIInput(
+  turns: readonly ResolvedTurn[],
+  options: BuildOpenAIInputOptions = {},
+): {
+  readonly foldedThroughTurnId: string | null;
+  readonly history: ResponseInputItem[];
+} {
+  const parentTurnId =
+    options.parentTurnId === undefined
+      ? latestCompletedTurnIdFromTurns(turns)
+      : options.parentTurnId;
+  const folded = buildFoldedHistoryFromTurns(
+    turns,
+    "openai",
+    parentTurnId,
+    options.foldTriggerChars,
+    options.customSpecs,
+  );
+  return {
+    foldedThroughTurnId: folded.foldedThroughTurnId,
+    history: folded.history as ResponseInputItem[],
+  };
+}
+
+export function renderOpenAIHistoryAtWatermark(
+  turns: readonly ResolvedTurn[],
+  parentTurnId: string | null,
+  foldedThroughTurnId: string | null | undefined,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+): ResponseInputItem[] {
+  return renderHistoryAtWatermark(
+    turns,
+    "openai",
+    parentTurnId,
+    foldedThroughTurnId,
+    customSpecs,
+  ) as ResponseInputItem[];
 }
 
 function toFunctionTool(definition: ToolSchemaDefinition): FunctionTool {
@@ -84,7 +135,7 @@ export function buildStatelessResponseRequest(
   options: StatelessRequestOptions = {},
   background = true,
 ): ResponseCreateParamsStreaming {
-  const instructions = buildSessionInstructions(history.length > 0, options);
+  const instructions = buildSessionInstructions(options);
   const localDefs = options.localToolDefinitions ?? [];
   const tools = buildTools(
     localDefs,
@@ -152,5 +203,49 @@ export function snapshotRunConfiguration(
     text: (request.text ?? {}) as JsonObject,
     tools: (request.tools ?? []) as unknown as JsonObject[],
     include: request.include ?? [],
+  };
+}
+
+export function requestFromSnapshot(
+  configuration: RunConfigurationSnapshot,
+  input: ResponseInputItem[],
+  background: boolean,
+): ResponseCreateParamsStreaming {
+  const include = Array.isArray(configuration.include)
+    ? (configuration.include.filter(
+        (entry): entry is string => typeof entry === "string",
+      ) as NonNullable<ResponseCreateParamsStreaming["include"]>)
+    : undefined;
+  return {
+    model: configuration.model,
+    ...(background ? { background: true as const } : {}),
+    stream: true,
+    store: false,
+    input,
+    ...(typeof configuration.prompt_cache_key === "string"
+      ? { prompt_cache_key: configuration.prompt_cache_key }
+      : {}),
+    ...(typeof configuration.instructions === "string"
+      ? { instructions: configuration.instructions }
+      : {}),
+    ...(typeof configuration.max_output_tokens === "number"
+      ? { max_output_tokens: configuration.max_output_tokens }
+      : {}),
+    ...(isJsonObject(configuration.reasoning)
+      ? {
+          reasoning: configuration.reasoning as NonNullable<
+            ResponseCreateParamsStreaming["reasoning"]
+          >,
+        }
+      : {}),
+    ...(isJsonObject(configuration.text)
+      ? {
+          text: configuration.text as NonNullable<
+            ResponseCreateParamsStreaming["text"]
+          >,
+        }
+      : {}),
+    tools: (configuration.tools ?? []) as unknown as Tool[],
+    ...(include ? { include } : {}),
   };
 }

@@ -827,4 +827,163 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       ),
     ).rejects.toThrow("stopped");
   });
+
+  it("satisfies ToolOperationSpec.returns schema contract under validateReturns: true across read_web and baka_tsuki (search, index, read)", async () => {
+    const root = await directory();
+    const download = vi.fn(async (url: URL) => {
+      if (url.hostname === "example.com") {
+        return {
+          url: url.href,
+          contentType: "text/html; charset=utf-8",
+          body: Buffer.from(generalHtml),
+        };
+      }
+      const action = url.searchParams.get("action");
+      if (action === "opensearch") {
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify([
+              "White Album 2",
+              ["White Album 2", "White Album 2/ScriptChart"],
+              ["", ""],
+              [
+                "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+                "https://www.baka-tsuki.org/project/index.php?title=White_Album_2/ScriptChart",
+              ],
+            ]),
+          ),
+        };
+      }
+      if (action === "query" && url.searchParams.get("list") === "search") {
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify({
+              query: {
+                search: [
+                  {
+                    title: "White Album 2",
+                    snippet: "Visual novel translation project.",
+                  },
+                ],
+              },
+            }),
+          ),
+        };
+      }
+      if (action === "query" && url.searchParams.get("list") === "allpages") {
+        return {
+          url: url.href,
+          contentType: "application/json; charset=utf-8",
+          body: Buffer.from(
+            JSON.stringify({
+              query: {
+                allpages: [
+                  { title: "White Album 2" },
+                  { title: "White Album 2/ScriptChart" },
+                ],
+              },
+            }),
+          ),
+        };
+      }
+      return {
+        url: url.href,
+        contentType: "application/json; charset=utf-8",
+        body: Buffer.from(
+          JSON.stringify({
+            parse: {
+              title: "White Album 2",
+              revid: 581526,
+              text: bakaTsukiNovelHtml,
+              sections: [
+                { level: "2", number: "1", line: "Part 1", anchor: "Part_1" },
+              ],
+              links: [
+                { ns: 0, title: "White Album 2/ScriptChart", exists: true },
+              ],
+            },
+          }),
+        ),
+      };
+    });
+
+    const strictHost = composeLocalToolHost(
+      [createWebToolPack({ directory: root }, { download })],
+      { validateReturns: true },
+    );
+
+    const webContent = await strictHost.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"] },
+      "strict-web-content",
+    );
+    expect(webContent.ok).toBe(true);
+
+    const webSearch = await strictHost.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], queries: ["Snow"] },
+      "strict-web-search",
+    );
+    expect(webSearch.ok).toBe(true);
+
+    const webLinks = await strictHost.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], view: "links" },
+      "strict-web-links",
+    );
+    expect(webLinks.ok).toBe(true);
+
+    const webHeadings = await strictHost.execute(
+      "read_web",
+      { urls: ["https://example.com/essay"], view: "headings" },
+      "strict-web-headings",
+    );
+    expect(webHeadings.ok).toBe(true);
+
+    const btSearch = await strictHost.execute(
+      "baka_tsuki",
+      { action: "search", query: "White Album 2" },
+      "strict-bt-search",
+    );
+    expect(btSearch).toEqual({
+      ok: true,
+      results: [
+        {
+          page: "White Album 2",
+          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2",
+          snippet: "Visual novel translation project.",
+        },
+        {
+          page: "White Album 2/ScriptChart",
+          url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%2FScriptChart",
+        },
+      ],
+    });
+
+    const btIndex = await strictHost.execute(
+      "baka_tsuki",
+      { action: "index", page: "White Album 2" },
+      "strict-bt-index",
+    );
+    expect(btIndex.ok).toBe(true);
+
+    const btRead = await strictHost.execute(
+      "baka_tsuki",
+      { action: "read", pages: ["White Album 2"] },
+      "strict-bt-read",
+    );
+    expect(btRead.ok).toBe(true);
+
+    // Also verify SDK operation dispatch under validateReturns: true:
+    const sdkSearch = await strictHost.executeSdkOperation(
+      "baka_tsuki_search",
+      { query: "White Album 2" },
+      "strict-sdk-bt-search",
+    );
+    expect(sdkSearch.ok).toBe(true);
+  });
 });

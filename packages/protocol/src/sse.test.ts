@@ -1,26 +1,39 @@
 import { describe, expect, it } from "vitest";
-import { parseSseStream, type ParsedSseFrame } from "./sse.js";
+import { isCodedDomainError } from "./domain-errors.js";
+import {
+  MAX_SSE_FRAME_BYTES,
+  parseSseStream,
+  SseStreamError,
+  type ParsedSseFrame,
+} from "./sse.js";
 
 describe("parseSseStream (`@mas-chat/protocol`)", () => {
   it("isolates per-stream UTF-8 decoders when concurrent streams split multi-byte characters across chunks", async () => {
     const encoder = new TextEncoder();
-    const rawA = encoder.encode("id: 1\nevent: turn_event\ndata: 并发流甲：严密校核🚀\n\n");
-    const rawB = encoder.encode("id: 2\nevent: turn_event\ndata: 并发流乙：零状态泄漏✨\n\n");
+    const rawA = encoder.encode(
+      "id: 1\nevent: turn_event\ndata: 并发流甲：严密校核🚀\n\n",
+    );
+    const rawB = encoder.encode(
+      "id: 2\nevent: turn_event\ndata: 并发流乙：零状态泄漏✨\n\n",
+    );
 
     let releaseNextStep!: () => void;
     let stepGate = new Promise<void>((resolve) => {
       releaseNextStep = resolve;
     });
 
-    async function* interleavedByteChunks(bytes: Uint8Array): AsyncGenerator<Uint8Array> {
-      // Split every 2 bytes so 3-byte CJK and 4-byte emoji code points tear mid-sequence
+    async function* interleavedByteChunks(
+      bytes: Uint8Array,
+    ): AsyncGenerator<Uint8Array> {
       for (let offset = 0; offset < bytes.length; offset += 2) {
         yield bytes.subarray(offset, Math.min(offset + 2, bytes.length));
         await stepGate;
       }
     }
 
-    const collect = async (stream: AsyncIterable<Uint8Array>): Promise<ParsedSseFrame[]> => {
+    const collect = async (
+      stream: AsyncIterable<Uint8Array>,
+    ): Promise<ParsedSseFrame[]> => {
       const out: ParsedSseFrame[] = [];
       for await (const frame of parseSseStream(stream)) {
         out.push(frame);
@@ -65,5 +78,60 @@ describe("parseSseStream (`@mas-chat/protocol`)", () => {
       { id: "42", event: "custom", data: "line-1\nline-2" },
       { id: "42", event: "message", data: "second-frame-inherits-id" },
     ]);
+  });
+
+  it("discards incomplete trailing frames at EOF lacking a terminating blank line (W3C SSE §9.2.6)", async () => {
+    async function* truncatedStream() {
+      yield "id: 1\ndata: complete-frame\n\n";
+      yield 'id: 2\nevent: turn_event\ndata: {"truncated":true';
+    }
+
+    const frames: ParsedSseFrame[] = [];
+    for await (const frame of parseSseStream(truncatedStream())) {
+      frames.push(frame);
+    }
+
+    expect(frames).toEqual([
+      { id: "1", event: "message", data: "complete-frame" },
+    ]);
+  });
+
+  it("enforces max buffered single-frame byte budget (4 MiB default) and throws CodedDomainError on overflow", async () => {
+    expect(MAX_SSE_FRAME_BYTES).toBe(4 * 1024 * 1024);
+
+    // Multiple small frames exceeding maxFrameBytes in cumulative stream volume succeed cleanly:
+    async function* manySmallFrames() {
+      for (let i = 0; i < 10; i++) {
+        yield `data: ${"x".repeat(40)}\n\n`;
+      }
+    }
+    const okFrames: ParsedSseFrame[] = [];
+    for await (const frame of parseSseStream(manySmallFrames(), {
+      maxFrameBytes: 128,
+    })) {
+      okFrames.push(frame);
+    }
+    expect(okFrames).toHaveLength(10);
+
+    // Single unterminated or multi-line frame exceeding maxFrameBytes throws SseStreamError:
+    async function* oversizedSingleLine() {
+      yield `data: ${"a".repeat(200)}`;
+    }
+    let caught: unknown;
+    try {
+      for await (const _frame of parseSseStream(oversizedSingleLine(), {
+        maxFrameBytes: 128,
+      })) {
+        // unreachable
+      }
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(SseStreamError);
+    expect(isCodedDomainError(caught)).toBe(true);
+    if (isCodedDomainError(caught)) {
+      expect(caught.code).toBe("sse_frame_too_large");
+      expect(caught.domainCategory).toBe("payload_too_large");
+    }
   });
 });

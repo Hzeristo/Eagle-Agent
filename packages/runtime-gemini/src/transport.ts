@@ -199,19 +199,61 @@ export class GoogleInteractionsTransport implements GeminiTransport {
       abort.abort();
       throw error;
     }
-    return (async function* () {
-      const iterator = events[Symbol.asyncIterator]();
-      try {
-        while (true) {
-          const event = await wait(() => iterator.next());
-          if (event.done) return;
-          yield event.value as JsonObject;
-        }
-      } finally {
-        abort.abort();
-        void Promise.resolve(iterator.return?.()).catch(() => {});
+
+    let iterator: AsyncIterator<unknown> | undefined;
+    let closed = false;
+    let inFlightNext = false;
+
+    const closeStream = async (): Promise<void> => {
+      if (closed) return;
+      closed = true;
+      abort.abort();
+      const target = iterator ?? events[Symbol.asyncIterator]();
+      iterator = target;
+      const returning = Promise.resolve()
+        .then(() => target.return?.())
+        .then(
+          () => undefined,
+          () => undefined,
+        );
+      if (!inFlightNext) {
+        await returning;
       }
-    })();
+    };
+
+    const streamIterator: AsyncIterableIterator<JsonObject> = {
+      [Symbol.asyncIterator]() {
+        return streamIterator;
+      },
+      async next(): Promise<IteratorResult<JsonObject>> {
+        if (closed) return { value: undefined, done: true };
+        iterator ??= events[Symbol.asyncIterator]();
+        inFlightNext = true;
+        try {
+          const event = await wait(() => iterator!.next());
+          inFlightNext = false;
+          if (event.done) {
+            await closeStream();
+            return { value: undefined, done: true };
+          }
+          return { value: event.value as JsonObject, done: false };
+        } catch (error) {
+          await closeStream();
+          throw error;
+        } finally {
+          inFlightNext = false;
+        }
+      },
+      async return(): Promise<IteratorResult<JsonObject>> {
+        await closeStream();
+        return { value: undefined, done: true };
+      },
+      async throw(error?: unknown): Promise<IteratorResult<JsonObject>> {
+        await closeStream();
+        throw error;
+      },
+    };
+    return streamIterator;
   }
 
   #wait<T>(

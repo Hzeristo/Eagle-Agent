@@ -17,6 +17,7 @@ import {
   mergeBoardThreeWay,
   validateNeutralMemoryIndex,
 } from "./index.js";
+import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
 
 const SEED_CRAFT_PATH = fileURLToPath(
   new URL("../../../prompts/topics/reading-craft.md", import.meta.url),
@@ -290,16 +291,19 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       ref: "turn:s-1/t-9",
     });
 
-    // Verify mechanical stub compatibility with PROTOCOL_TOOL_SPECS.memory
+    // Verify mechanical stub compatibility with MEMORY_TOOL_SPECS.memory
     expect(
-      formatToolMechanicalStub({
-        toolName: "memory",
-        origin: "local",
-        isError: false,
-        arguments: { action: "search", queries: ["冬马", "自我判决"] },
-        result: searchRes,
-        descriptor: {},
-      }),
+      formatToolMechanicalStub(
+        {
+          toolName: "memory",
+          origin: "local",
+          isError: false,
+          arguments: { action: "search", queries: ["冬马", "自我判决"] },
+          result: searchRes,
+          descriptor: {},
+        },
+        MEMORY_TOOL_SPECS,
+      ),
     ).toContain("hits");
 
     // Worker persona isolation:

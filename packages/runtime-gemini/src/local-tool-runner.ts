@@ -5,6 +5,7 @@ import {
   isJsonObject,
   isTurnOwnershipLostError,
   normalizeSteerNativeItems,
+  normalizeTokenUsage,
   TOOL_BUDGET_EXCEEDED_CODE,
   TOOL_CALLS_PER_ROUND,
   type JsonObject,
@@ -17,9 +18,11 @@ import {
 } from "@mas-chat/protocol";
 import { GeminiAssembler, GeminiProtocolError } from "./reducer.js";
 import { buildGeminiRequest, snapshotGeminiRequest } from "./request.js";
+import type { GeminiTransport } from "./transport.js";
 
 export interface ActiveGeminiRun {
   assembler: GeminiAssembler;
+  background: boolean;
   baseInput: NativeItem[];
   cursor: string | undefined;
   eventIndex: number;
@@ -29,6 +32,7 @@ export interface ActiveGeminiRun {
   prefix: NativeItem[];
   request: ReturnType<typeof buildGeminiRequest>;
   sessionId: string;
+  snapshotDirty: boolean;
   toolContext: RunScopedToolContext | undefined;
   toolHost: LocalToolHost | undefined;
   toolResults: Map<string, NativeItem>;
@@ -107,6 +111,7 @@ export async function advanceGeminiInteraction(
   run.eventIndex = metadata.lastEventIndex;
   run.request = request;
   run.cursor = undefined;
+  run.snapshotDirty = false;
   run.toolResults.clear();
   run.assembler = new GeminiAssembler(
     run.turnId,
@@ -121,6 +126,69 @@ export async function advanceGeminiInteraction(
   }
 
   return deps.openCreate(request);
+}
+
+export async function preemptGeminiStreamStep(
+  run: ActiveGeminiRun,
+  ctx: TurnExecutionController,
+  deps: {
+    idleTimeoutMs: number | undefined;
+    store: TurnRunStore;
+    transport: GeminiTransport;
+  },
+): Promise<"terminated" | (() => Promise<AsyncIterable<JsonObject>>)> {
+  run.snapshotDirty = false;
+  const responseId = run.assembler.responseId;
+  if (responseId) {
+    try {
+      const cancelled = await deps.transport.cancel(responseId);
+      const cancelUsage = normalizeTokenUsage(cancelled.usage, "gemini");
+      if (cancelUsage !== undefined) {
+        const meta = await deps.store.checkpointTurn(
+          run.sessionId,
+          run.turnId,
+          {
+            status: "in_progress",
+            interactionIndex: run.interactionIndex,
+            responseId,
+            usage: cancelUsage,
+          },
+        );
+        run.eventIndex = meta.lastEventIndex;
+      }
+    } catch {
+      // Best-effort remote step cancel; 0..k-1 signed prefix stays untouched.
+    }
+  }
+
+  return advanceGeminiInteraction(
+    run,
+    [],
+    ctx,
+    {
+      store: deps.store,
+      idleTimeoutMs: deps.idleTimeoutMs,
+      openCreate: (req) => () => deps.transport.create(req, ctx.stepSignal()),
+    },
+    { preempted: true },
+  );
+}
+
+export async function continueGeminiWithSteerOnly(
+  run: ActiveGeminiRun,
+  ctx: TurnExecutionController,
+  deps: {
+    idleTimeoutMs: number | undefined;
+    store: TurnRunStore;
+    transport: GeminiTransport;
+  },
+): Promise<"terminated" | (() => Promise<AsyncIterable<JsonObject>>)> {
+  run.snapshotDirty = false;
+  return advanceGeminiInteraction(run, run.assembler.output(), ctx, {
+    store: deps.store,
+    idleTimeoutMs: deps.idleTimeoutMs,
+    openCreate: (req) => () => deps.transport.create(req, ctx.stepSignal()),
+  });
 }
 
 export async function executeGeminiLocalToolStep(

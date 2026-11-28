@@ -574,7 +574,18 @@ describe("Context Folding core (protocol/folding)", () => {
       ],
     });
 
-    const oaFolded = foldColdTurn(oaToolTurn, "openai");
+    const customSpecs = {
+      baka_tsuki: {
+        name: "baka_tsuki",
+        kind: "local" as const,
+        foldHint:
+          "cached Baka-Tsuki snapshots remain available via baka_tsuki(pages, start_line, end_line)",
+        formatMechanicalStub: () =>
+          'baka_tsuki.read(page="White_Album_2:Script/3907", queries=["空港"]) -> hits in White_Album_2:Script/3907 lines 412,780',
+      },
+    };
+
+    const oaFolded = foldColdTurn(oaToolTurn, "openai", customSpecs);
     expect(oaFolded).toHaveLength(3);
     expect(oaFolded[0]).toEqual({ role: "user", content: "请核对 3907 结尾" });
     expect(oaFolded[1]).toMatchObject({
@@ -585,11 +596,20 @@ describe("Context Folding core (protocol/folding)", () => {
     expect(String(oaFolded[1]?.content)).toContain("<folded_tool_trace>");
     expect(String(oaFolded[1]?.content)).toContain("lines 412,780");
     expect(String(oaFolded[1]?.content)).toContain("航班时间");
+    expect(String(oaFolded[1]?.content)).toContain(
+      "cached Baka-Tsuki snapshots remain available",
+    );
     expect(oaFolded[2]).toMatchObject({
       type: "message",
       role: "assistant",
       phase: "final_answer",
     });
+
+    // Without customSpecs, generic fold trace contains zero hardcoded local tool names:
+    const genericFolded = foldColdTurn(oaToolTurn, "openai");
+    expect(String(genericFolded[1]?.content)).toContain(
+      "(Raw tool payloads folded; re-read the referenced source range if exact unquoted lines are needed.)",
+    );
 
     // Zero-tool OpenAI cold turn omits <folded_tool_trace> completely
     const oaChatTurn = makeOpenAITurn("oa-2", "oa-1", {

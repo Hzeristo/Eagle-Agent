@@ -1,4 +1,9 @@
 import { analyzeTurn } from "./anatomy.js";
+import {
+  assertNever,
+  type CodedDomainError,
+  type DomainErrorCategory,
+} from "./domain-errors.js";
 import type {
   BackendProvider,
   InflightTurnSnapshot,
@@ -6,13 +11,40 @@ import type {
   ResolvedTurn,
   SessionForkMetadata,
   SessionMetadata,
-} from "./index.js";
+} from "./types.js";
 import { summarizeTurnUsage, type TokenUsage } from "./usage.js";
 
-export class TurnHistoryError extends Error {
-  constructor(message: string) {
+export type TurnHistoryErrorCode =
+  | "active_turn_conflict"
+  | "missing_turn_lineage"
+  | "turn_lineage_cycle";
+
+function categoryForTurnHistoryCode(
+  code: TurnHistoryErrorCode,
+): DomainErrorCategory {
+  switch (code) {
+    case "active_turn_conflict":
+      return "conflict";
+    case "missing_turn_lineage":
+    case "turn_lineage_cycle":
+      return "bad_request";
+    default:
+      return assertNever(code);
+  }
+}
+
+export class TurnHistoryError extends Error implements CodedDomainError {
+  readonly code: TurnHistoryErrorCode;
+  readonly domainCategory: DomainErrorCategory;
+
+  constructor(
+    message: string,
+    code: TurnHistoryErrorCode = "active_turn_conflict",
+  ) {
     super(message);
     this.name = "TurnHistoryError";
+    this.code = code;
+    this.domainCategory = categoryForTurnHistoryCode(code);
   }
 }
 
@@ -173,11 +205,26 @@ export function turnPathFromTurns(
   headTurnId: string,
 ): ResolvedTurn[] {
   const byId = new Map(turns.map((turn) => [turn.turnId, turn]));
+  const visited = new Set<string>();
   const reversePath: ResolvedTurn[] = [];
   let turnId: string | null = headTurnId;
 
   while (turnId !== null) {
-    const turn: ResolvedTurn = byId.get(turnId)!;
+    if (visited.has(turnId)) {
+      throw new TurnHistoryError(
+        `Cycle detected in turn lineage at '${turnId}'`,
+        "turn_lineage_cycle",
+      );
+    }
+    const turn = byId.get(turnId);
+    if (!turn) {
+      const msg =
+        turnId === headTurnId
+          ? `Unknown head turn '${headTurnId}'`
+          : `Broken parentTurnId '${turnId}' while resolving '${headTurnId}'`;
+      throw new TurnHistoryError(msg, "missing_turn_lineage");
+    }
+    visited.add(turnId);
     reversePath.push(turn);
     turnId = turn.parentTurnId;
   }

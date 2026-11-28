@@ -10,4 +10,9 @@ export {
 export type { GeminiTitleGeneratorConfig } from "./title.js";
 export type { GeminiTransport } from "./transport.js";
 export type { buildGeminiRequest } from "./request.js";
-export { GeminiRunError, geminiFailure } from "./errors.js";
+export {
+  ForegroundInteractionNotResumableError,
+  GeminiProtocolError,
+  GeminiRunError,
+  geminiFailure,
+} from "./errors.js";

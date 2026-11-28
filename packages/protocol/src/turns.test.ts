@@ -374,32 +374,86 @@ describe("stateless history replay and turn classification", () => {
       developerPrompt: "Base behavior",
       sessionFollowingInstruction: "Continue this session",
     };
+    expect(buildSessionInstructions(policy)).toBe(
+      "Base behavior\n\nContinue this session",
+    );
     expect(buildSessionInstructions(false, policy)).toBe(
       "Base behavior\n\nContinue this session",
     );
     expect(buildSessionInstructions(true, policy)).toBe(
       "Base behavior\n\nContinue this session",
     );
-    expect(buildSessionInstructions(false)).toBeUndefined();
-    expect(buildSessionInstructions(true, {})).toBeUndefined();
+    expect(buildSessionInstructions()).toBeUndefined();
+    expect(buildSessionInstructions({})).toBeUndefined();
+    expect(buildSessionInstructions({ developerPrompt: null })).toBeUndefined();
     expect(
-      buildSessionInstructions(false, { developerPrompt: null }),
-    ).toBeUndefined();
-    expect(
-      buildSessionInstructions(true, { developerPrompt: null }),
-    ).toBeUndefined();
-    expect(
-      buildSessionInstructions(true, {
+      buildSessionInstructions({
         developerPrompt: "Base",
         sessionFollowingInstruction: null,
       }),
     ).toBe("Base");
-    expect(
-      buildSessionInstructions(false, {
-        developerPrompt: "Base",
-        sessionFollowingInstruction: null,
+  });
+
+  it("detects broken parent references and cycles in turnPathFromTurns with coded TurnHistoryError", () => {
+    const turns = resolveTurns([
+      {
+        ...base,
+        kind: "turn.committed",
+        turnId: "t1",
+        startedAt: base.at,
+        lineage: { parentTurnId: "missing-parent" },
+        inputItems: [{ role: "user", content: "Q" }],
+        configuration,
+        status: "completed",
+        outputItems: [],
+      },
+    ]);
+    expect(() => turnPathFromTurns(turns, "unknown-head")).toThrowError(
+      expect.objectContaining({
+        name: "TurnHistoryError",
+        code: "missing_turn_lineage",
+        domainCategory: "bad_request",
       }),
-    ).toBe("Base");
+    );
+    expect(() => turnPathFromTurns(turns, "t1")).toThrowError(
+      expect.objectContaining({
+        name: "TurnHistoryError",
+        code: "missing_turn_lineage",
+        domainCategory: "bad_request",
+      }),
+    );
+
+    const cyclic = resolveTurns([
+      {
+        ...base,
+        kind: "turn.committed",
+        turnId: "a",
+        startedAt: base.at,
+        lineage: { parentTurnId: "b" },
+        inputItems: [],
+        configuration,
+        status: "completed",
+        outputItems: [],
+      },
+      {
+        ...base,
+        kind: "turn.committed",
+        turnId: "b",
+        startedAt: base.at,
+        lineage: { parentTurnId: "a" },
+        inputItems: [],
+        configuration,
+        status: "completed",
+        outputItems: [],
+      },
+    ]);
+    expect(() => turnPathFromTurns(cyclic, "b")).toThrowError(
+      expect.objectContaining({
+        name: "TurnHistoryError",
+        code: "turn_lineage_cycle",
+        domainCategory: "bad_request",
+      }),
+    );
   });
 
   it("ignores session.titled records when resolving turns and native history, and extracts plain text", () => {

@@ -3,12 +3,13 @@ import type {
   ResponseInputItem,
 } from "openai/resources/responses/responses";
 import {
-  coerceTerminalStatus,
+  coerceCancelledIfNonTerminal,
   DEFAULT_PREEMPT_FALLBACK_NOTE,
   executeSandboxedToolBatches,
   isJsonObject,
   isTurnOwnershipLostError,
   normalizeSteerNativeItems,
+  resolveTurns,
   TOOL_BUDGET_EXCEEDED_CODE,
   TOOL_CALLS_PER_ROUND,
   type JsonObject,
@@ -16,17 +17,23 @@ import {
   type NativeItem,
   type RunConfigurationSnapshot,
   type RunScopedToolContext,
+  type RunSession,
   type TurnExecutionController,
   type TurnRunStore,
 } from "@mas-chat/protocol";
 import {
   createResponseProjection,
   parseToolArguments,
+  restoreOpenAIState,
   type ExtractedFunctionCall,
   type ResponseProjection,
   type TerminalResponse,
 } from "./reducer.js";
-import { snapshotRunConfiguration } from "./request.js";
+import {
+  renderOpenAIHistoryAtWatermark,
+  requestFromSnapshot,
+  snapshotRunConfiguration,
+} from "./request.js";
 
 export interface ActiveOpenAIRun {
   background: boolean;
@@ -51,12 +58,62 @@ export interface OpenAILocalToolStepDeps {
   openContinuation: (
     request: ResponseCreateParamsStreaming,
   ) => Promise<AsyncIterable<JsonObject>>;
-  requestFromSnapshot: (
-    configuration: RunConfigurationSnapshot,
-    input: ResponseInputItem[],
-    background: boolean,
-  ) => ResponseCreateParamsStreaming;
   store: TurnRunStore;
+}
+
+export function restoreActiveTurn(
+  session: RunSession,
+  toolHost: LocalToolHost | undefined,
+  maxToolRounds: number,
+  toolContext: RunScopedToolContext | undefined,
+): ActiveOpenAIRun {
+  const { metadata, records, inflight } = session;
+  if (!inflight) {
+    throw new Error(`Session ${metadata.sessionId} has no active turn`);
+  }
+  const turns = resolveTurns(records);
+  const baseInput = [
+    ...renderOpenAIHistoryAtWatermark(
+      turns,
+      inflight.lineage.parentTurnId,
+      inflight.configuration.foldedThroughTurnId,
+      toolHost?.specs,
+    ),
+    ...(inflight.inputItems as unknown as ResponseInputItem[]),
+  ];
+
+  const restored = restoreOpenAIState(inflight.providerState);
+  const projection: ResponseProjection = {
+    ...restored.projection,
+    lastSequenceNumber: Math.max(
+      restored.projection.lastSequenceNumber,
+      inflight.lastSequenceNumber,
+    ),
+    ...(inflight.responseId === undefined
+      ? {}
+      : { responseId: inflight.responseId }),
+    status: inflight.status,
+  };
+  const toolResults = new Map<string, NativeItem>(
+    inflight.toolResults.map((entry) => [entry.callId, entry.item]),
+  );
+
+  return {
+    sessionId: metadata.sessionId,
+    turnId: inflight.turnId,
+    background: inflight.configuration.background,
+    baseInput,
+    configuration: inflight.configuration,
+    eventIndex: inflight.eventIndex,
+    interactionIndex: inflight.interactionIndex,
+    maxToolRounds,
+    prefix: [...inflight.prefix],
+    projection,
+    terminal: restored.terminal,
+    toolContext,
+    toolHost,
+    toolResults,
+  };
 }
 
 function isToolBudgetExceededItem(item: NativeItem): boolean {
@@ -70,10 +127,7 @@ export async function advanceOpenAIInteraction(
   run: ActiveOpenAIRun,
   completedStepItems: readonly NativeItem[],
   ctx: TurnExecutionController,
-  deps: Pick<
-    OpenAILocalToolStepDeps,
-    "openContinuation" | "requestFromSnapshot" | "store"
-  >,
+  deps: Pick<OpenAILocalToolStepDeps, "openContinuation" | "store">,
   options: { preempted?: boolean } = {},
 ): Promise<"terminated" | AsyncIterable<JsonObject>> {
   const preempted = options.preempted === true;
@@ -97,7 +151,7 @@ export async function advanceOpenAIInteraction(
     ...run.baseInput,
     ...(run.prefix as unknown as ResponseInputItem[]),
   ];
-  const nextRequest = deps.requestFromSnapshot(
+  const nextRequest = requestFromSnapshot(
     run.configuration,
     nextInput,
     run.background,
@@ -118,7 +172,7 @@ export async function advanceOpenAIInteraction(
   } catch (error) {
     if (isTurnOwnershipLostError(error)) {
       const latest = await deps.store.getMetadata(run.sessionId);
-      ctx.machine.markTerminal(coerceTerminalStatus(latest.status));
+      ctx.machine.markTerminal(coerceCancelledIfNonTerminal(latest.status));
       return "terminated";
     }
     throw error;

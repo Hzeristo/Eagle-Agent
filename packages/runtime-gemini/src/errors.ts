@@ -1,4 +1,10 @@
-import { isJsonObject, type JsonObject } from "@mas-chat/protocol";
+import {
+  assertNever,
+  isJsonObject,
+  type CodedDomainError,
+  type DomainErrorCategory,
+  type JsonObject,
+} from "@mas-chat/protocol";
 
 export type GeminiFailureStage =
   | "request"
@@ -7,10 +13,44 @@ export type GeminiFailureStage =
   | "persist"
   | "tool";
 
-export class GeminiProtocolError extends Error {
-  constructor(message: string) {
+export type GeminiProtocolErrorCode =
+  | "gemini_protocol_error"
+  | "no_resumable_task"
+  | "foreground_not_resumable";
+
+function categoryForProtocolCode(
+  code: GeminiProtocolErrorCode,
+): DomainErrorCategory {
+  switch (code) {
+    case "no_resumable_task":
+    case "foreground_not_resumable":
+      return "conflict";
+    case "gemini_protocol_error":
+      return "upstream_failure";
+    default:
+      return assertNever(code);
+  }
+}
+
+export class GeminiProtocolError extends Error implements CodedDomainError {
+  readonly code: GeminiProtocolErrorCode;
+  readonly domainCategory: DomainErrorCategory;
+
+  constructor(
+    message: string,
+    code: GeminiProtocolErrorCode = "gemini_protocol_error",
+  ) {
     super(message);
     this.name = "GeminiProtocolError";
+    this.code = code;
+    this.domainCategory = categoryForProtocolCode(code);
+  }
+}
+
+export class ForegroundInteractionNotResumableError extends GeminiProtocolError {
+  constructor(message = "A legacy foreground Gemini turn cannot be resumed") {
+    super(message, "foreground_not_resumable");
+    this.name = "ForegroundInteractionNotResumableError";
   }
 }
 
@@ -101,7 +141,10 @@ function normalizeCode(value: unknown): string | undefined {
   return KNOWN_CODES.has(mapped) ? mapped : undefined;
 }
 
-function collectCauseChain(error: unknown, maxDepth = 6): Record<string, unknown>[] {
+function collectCauseChain(
+  error: unknown,
+  maxDepth = 6,
+): Record<string, unknown>[] {
   const chain: Record<string, unknown>[] = [];
   let cursor: unknown = error;
   for (let depth = 0; depth < maxDepth && cursor != null; depth++) {
@@ -240,10 +283,34 @@ export class GeminiProviderError extends Error {
   }
 }
 
-export class GeminiRunError extends Error {
+export type GeminiRunErrorCode = "gemini_rate_limited" | "gemini_run_failed";
+
+function categoryForRunErrorCode(
+  code: GeminiRunErrorCode,
+): DomainErrorCategory {
+  switch (code) {
+    case "gemini_rate_limited":
+      return "rate_limited";
+    case "gemini_run_failed":
+      return "upstream_failure";
+    default:
+      return assertNever(code);
+  }
+}
+
+export class GeminiRunError extends Error implements CodedDomainError {
+  readonly code: GeminiRunErrorCode;
+  readonly domainCategory: DomainErrorCategory;
+
   constructor(readonly diagnostic: JsonObject) {
     super(String(diagnostic.message));
     this.name = "GeminiRunError";
+    const code: GeminiRunErrorCode =
+      diagnostic.category === "rate_limit"
+        ? "gemini_rate_limited"
+        : "gemini_run_failed";
+    this.code = code;
+    this.domainCategory = categoryForRunErrorCode(code);
   }
 }
 

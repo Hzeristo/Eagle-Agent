@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import type { ResponseInputItem } from "openai/resources/responses/responses";
+import type { ResolvedTurn } from "@mas-chat/protocol";
 
 import {
+  buildOpenAIInput,
   buildStatelessResponseRequest,
   snapshotRunConfiguration,
 } from "./request.js";
@@ -166,5 +168,89 @@ describe("stateless Responses request", () => {
       max_output_tokens: 131_072,
       store: false,
     });
+  });
+
+  it("threads customSpecs into buildOpenAIInput cold-turn folding", () => {
+    const makeTurn = (
+      turnId: string,
+      parentTurnId: string | null,
+      outputItems: ResolvedTurn["outputItems"],
+    ): ResolvedTurn => ({
+      turnId,
+      parentTurnId,
+      lineage: { parentTurnId },
+      startedAt: "2026-01-01T00:00:00.000Z",
+      at: "2026-01-01T00:00:01.000Z",
+      status: "completed",
+      configuration: {
+        model: "gpt-6-astra",
+        background: true,
+        stream: true,
+        store: false,
+        tools: [],
+      },
+      inputItems: [{ role: "user", content: `Q ${turnId}` }],
+      outputItems,
+    });
+
+    const turns: ResolvedTurn[] = [
+      makeTurn("t1", null, [
+        {
+          id: "fc_1",
+          type: "function_call",
+          call_id: "c1",
+          name: "pack_tool",
+          arguments: JSON.stringify({ target: "alpha" }),
+          status: "completed",
+        },
+        {
+          type: "function_call_output",
+          call_id: "c1",
+          output: JSON.stringify({ ok: true, data: "z".repeat(400) }),
+        },
+        {
+          id: "m1",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "A1" }],
+        },
+      ]),
+      makeTurn("t2", "t1", [
+        {
+          id: "m2",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "A2" }],
+        },
+      ]),
+      makeTurn("t3", "t2", [
+        {
+          id: "m3",
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: "A3" }],
+        },
+      ]),
+    ];
+
+    const folded = buildOpenAIInput(turns, {
+      foldTriggerChars: 100,
+      customSpecs: {
+        pack_tool: {
+          name: "pack_tool",
+          kind: "local",
+          foldHint: "use pack_tool(alpha) to reload",
+          formatMechanicalStub: () => "pack_tool(alpha) -> custom-stub",
+        },
+      },
+    });
+
+    expect(folded.foldedThroughTurnId).toBe("t1");
+    const raw = JSON.stringify(folded.history);
+    expect(raw).toContain("pack_tool(alpha) -> custom-stub");
+    expect(raw).toContain("use pack_tool(alpha) to reload");
   });
 });

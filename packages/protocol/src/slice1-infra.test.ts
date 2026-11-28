@@ -278,6 +278,35 @@ describe("Slice 1 Protocol Infrastructure", () => {
         kind: "aborted_turn",
         status: "cancelled",
       });
+
+      // 3. Calling return() BEFORE next() latches #closed = true without starting the driver,
+      //    and subsequent interrupt() resolves immediately without spawning startDriver (P2-1)!
+      let driverStarted = false;
+      const fsm3 = new TurnStateMachine({ turnId: "t-unstarted" });
+      const { execution: execUnstarted } = createTurnExecutionController(
+        fsm3,
+        undefined,
+        async () => {
+          driverStarted = true;
+        },
+      );
+      await expect(execUnstarted.return(undefined)).resolves.toEqual({
+        value: undefined,
+        done: true,
+      });
+      expect(driverStarted).toBe(false);
+      expect(execUnstarted.inspectState()).toMatchObject({
+        phase: "TERMINAL",
+        terminalStatus: "cancelled",
+      });
+      await expect(
+        execUnstarted.interrupt({ kind: "abort_turn" }),
+      ).resolves.toEqual({
+        kind: "rejected",
+        phase: "TERMINAL",
+        reason: "already_terminal",
+      });
+      expect(driverStarted).toBe(false);
     });
   });
 
@@ -322,6 +351,12 @@ describe("Slice 1 Protocol Infrastructure", () => {
         "vault:C:\\Users\\hzer\\doc.pdf",
         "mem:topics/../../etc/passwd",
         "mem:file:///etc/hosts",
+        "doc:3907#../secret",
+        "doc:3907#/Users/hzer/key",
+        "doc:3907#/home/user/key",
+        "doc:3907#C:\\Windows\\win.ini",
+        "doc:3907#foo\\bar",
+        "doc:3907#foo\0bar",
         "turn:missing_slash",
         "ext:missing_second_colon",
         "unknown:123",

@@ -1,9 +1,10 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
+  isCodedDomainError,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
@@ -11,6 +12,7 @@ import {
 } from "@mas-chat/protocol";
 import { SessionStore } from "@mas-chat/storage";
 import { GeminiBackend } from "./backend.js";
+import { ForegroundInteractionNotResumableError } from "./errors.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 
@@ -536,4 +538,194 @@ describe("Gemini background task lifecycle", () => {
       );
     },
   );
+
+  it("seals turns.jsonl as cancelled and unlinks inflight.json when cancel rejects and retrieve returns requires_action (P0-2)", async () => {
+    const { store, backend, cancel, retrieve } = await setup();
+    const iterator = backend.start(backend.promptInput("Question"), {
+      session: await store.inspectSession("session"),
+    });
+    await iterator.next();
+    await iterator.return(undefined);
+
+    cancel.mockRejectedValue(
+      Object.assign(new Error("cannot cancel interaction in requires_action"), {
+        status: 400,
+      }),
+    );
+    retrieve.mockResolvedValue({
+      id: "interaction-1",
+      status: "requires_action",
+      steps: [
+        {
+          type: "function_call",
+          id: "call-1",
+          name: "read_web",
+          arguments: { urls: ["https://example.com"] },
+          signature: "sig-requires-action",
+        },
+      ],
+    });
+
+    const terminal = await backend.cancel(await store.inspectSession("session"));
+    expect(terminal).toMatchObject({
+      kind: "terminal",
+      status: "cancelled",
+      responseId: "interaction-1",
+    });
+
+    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const snapshot = await store.inspectSession("session");
+    expect(snapshot.inflight).toBeUndefined();
+    expect(snapshot.metadata.activeTurnId).toBeUndefined();
+    expect(snapshot.metadata.status).toBe("cancelled");
+    expect(snapshot.records.at(-1)).toMatchObject({
+      kind: "turn.committed",
+      status: "cancelled",
+      responseId: "interaction-1",
+      outputItems: [
+        {
+          type: "function_call",
+          id: "call-1",
+          name: "read_web",
+          signature: "sig-requires-action",
+        },
+      ],
+    });
+  });
+
+  it("seals live abort_turn as cancelled and unlinks inflight.json when cancel rejects and retrieve returns requires_action (P0-2)", async () => {
+    const { store, cancel, retrieve } = await setup();
+    let notifyCreated!: () => void;
+    const createdReady = new Promise<void>((resolve) => {
+      notifyCreated = resolve;
+    });
+
+    const liveTransport: GeminiTransport = {
+      async create(_req, signal) {
+        return (async function* () {
+          yield {
+            event_type: "interaction.created",
+            event_id: "c-live-0",
+            interaction: { id: "interaction-1", status: "in_progress" },
+          };
+          notifyCreated();
+          await new Promise<void>((_resolve, reject) => {
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("abort-turn")),
+              { once: true },
+            );
+          });
+        })();
+      },
+      resume: vi.fn(async () => events([])),
+      retrieve,
+      cancel,
+    };
+
+    cancel.mockRejectedValue(
+      Object.assign(new Error("cannot cancel interaction in requires_action"), {
+        status: 400,
+      }),
+    );
+    retrieve.mockResolvedValue({
+      id: "interaction-1",
+      status: "requires_action",
+      steps: [
+        {
+          type: "function_call",
+          id: "call-live",
+          name: "read_web",
+          arguments: { urls: ["https://example.com/live"] },
+          signature: "sig-live",
+        },
+      ],
+    });
+
+    const liveBackend = new GeminiBackend(
+      store,
+      liveTransport,
+      () => "live-cancel-turn",
+    );
+    const exec = liveBackend.start(liveBackend.promptInput("Live cancel"), {
+      session: await store.inspectSession("session"),
+    });
+    const streamDrain = collect(exec);
+    await createdReady;
+
+    const outcome = await exec.interrupt({ kind: "abort_turn" });
+    const emitted = await streamDrain;
+
+    expect(outcome).toMatchObject({
+      kind: "aborted_turn",
+      status: "cancelled",
+      event: {
+        kind: "terminal",
+        status: "cancelled",
+        responseId: "interaction-1",
+      },
+    });
+    expect(emitted.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "cancelled",
+      responseId: "interaction-1",
+    });
+    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    const snapshot = await store.inspectSession("session");
+    expect(snapshot.inflight).toBeUndefined();
+    expect(snapshot.metadata.status).toBe("cancelled");
+    expect(snapshot.records.at(-1)).toMatchObject({
+      kind: "turn.committed",
+      turnId: "live-cancel-turn",
+      status: "cancelled",
+    });
+  });
+
+  it("classifies legacy foreground attach as CodedDomainError conflict and seals cleanly on cancel", async () => {
+    const { store, backend } = await setup();
+    await store.beginTurn(
+      "session",
+      "fg-turn",
+      backend.promptInput("Foreground"),
+      {
+        model: "gemini-4-argon",
+        background: false,
+        stream: true,
+        store: false,
+        tools: [],
+      },
+    );
+    await store.checkpointTurn("session", "fg-turn", {
+      status: "in_progress",
+      responseId: "fg-task-1",
+      flush: true,
+    });
+
+    let attachErr: unknown;
+    try {
+      await collect(backend.attach(await store.inspectSession("session")));
+    } catch (error) {
+      attachErr = error;
+    }
+    expect(attachErr).toBeInstanceOf(ForegroundInteractionNotResumableError);
+    expect(isCodedDomainError(attachErr)).toBe(true);
+    if (isCodedDomainError(attachErr)) {
+      expect(attachErr.code).toBe("foreground_not_resumable");
+      expect(attachErr.domainCategory).toBe("conflict");
+    }
+
+    const cancelled = await backend.cancel(await store.inspectSession("session"));
+    expect(cancelled).toMatchObject({
+      kind: "terminal",
+      status: "cancelled",
+      sourceType: "local.abort",
+    });
+    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
 });

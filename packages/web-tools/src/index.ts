@@ -1,7 +1,5 @@
-import {
-  PROTOCOL_TOOL_SPECS,
-  type ToolPack,
-} from "@mas-chat/protocol";
+import type { ToolPack } from "@mas-chat/protocol";
+import { WEB_TOOL_SPECS } from "./web-tool-specs.js";
 import {
   indexBakaTsukiPage,
   loadBakaTsukiPages,
@@ -30,8 +28,14 @@ export {
   type WebToolDefinition,
   type WebToolSelection,
 } from "./commands.js";
-export { downloadPage, publicAddress } from "./network.js";
+export {
+  createPinnedLookup,
+  downloadPage,
+  isPrivateAddress,
+  publicAddress,
+} from "./network.js";
 export { SnapshotStore } from "./snapshot-store.js";
+export { WEB_TOOL_SPECS } from "./web-tool-specs.js";
 export type { CachedDocument } from "./model.js";
 
 export interface WebToolsSettings extends WebToolSelection {
@@ -52,8 +56,8 @@ export function createWebToolPack(
     definitions,
     operations,
     specs: {
-      read_web: PROTOCOL_TOOL_SPECS.read_web!,
-      baka_tsuki: PROTOCOL_TOOL_SPECS.baka_tsuki!,
+      read_web: WEB_TOOL_SPECS.read_web,
+      baka_tsuki: WEB_TOOL_SPECS.baka_tsuki,
     },
     async execute(name, arguments_, context, parentSignal) {
       const signal = parentSignal

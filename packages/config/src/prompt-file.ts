@@ -28,22 +28,46 @@ interface CachedPrompt {
   size: number;
 }
 
-function stripFrontmatter(source: string): { body: string; version: string } {
+function stripFrontmatter(
+  source: string,
+  filePath: string,
+  createError: (message: string) => Error,
+): { body: string; version: string } {
   const normalized = source.replace(/\r\n/g, "\n");
+  if (normalized === "---") {
+    throw createError(
+      `Prompt file ${filePath} has unclosed YAML frontmatter header`,
+    );
+  }
   if (!normalized.startsWith("---\n")) {
     return { body: normalized, version: "unversioned" };
   }
   const closingIndex = normalized.indexOf("\n---\n", 4);
-  if (closingIndex < 0) {
-    return { body: normalized, version: "unversioned" };
+  const eofClosing = normalized.endsWith("\n---")
+    ? normalized.length - 4
+    : -1;
+  const endHeader = closingIndex >= 0 ? closingIndex : eofClosing;
+  if (endHeader < 0) {
+    throw createError(
+      `Prompt file ${filePath} has unclosed YAML frontmatter header`,
+    );
   }
-  const header = normalized.slice(4, closingIndex);
-  const body = normalized.slice(closingIndex + 5);
+  const header = normalized.slice(4, endHeader);
+  const body =
+    closingIndex >= 0 ? normalized.slice(closingIndex + 5) : "";
   let version = "unversioned";
-  for (const line of header.split("\n")) {
-    const match = /^version\s*:\s*(.+?)\s*$/i.exec(line.trim());
-    if (match?.[1]) {
-      version = match[1].replace(/^["']|["']$/g, "").trim() || "unversioned";
+  for (const rawLine of header.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const kvMatch = /^([a-zA-Z0-9_-]+)\s*:\s*(.*?)\s*$/.exec(trimmed);
+    if (!kvMatch) {
+      throw createError(
+        `Prompt file ${filePath} has malformed frontmatter line: ${trimmed}`,
+      );
+    }
+    if (kvMatch[1]!.toLowerCase() === "version" && kvMatch[2]) {
+      version =
+        kvMatch[2].replace(/^["']|["']$/g, "").trim() || "unversioned";
     }
   }
   return { body, version };
@@ -54,7 +78,7 @@ export function parsePromptMarkdown(
   filePath: string,
   createError: (message: string) => Error,
 ): PromptProfile {
-  const { body, version } = stripFrontmatter(raw);
+  const { body, version } = stripFrontmatter(raw, filePath, createError);
   const lines = body.split("\n");
 
   let activeSection: "preamble" | "system" | "following" = "preamble";
@@ -75,6 +99,11 @@ export function parsePromptMarkdown(
       activeSection = "following";
       sawHeading = true;
       continue;
+    }
+    if (/^#(?!#)\s*\S/.test(line)) {
+      throw createError(
+        `Prompt file ${filePath} contains unsupported top-level heading '${line.trim()}'; expected '# System' or '# Following'`,
+      );
     }
     buckets[activeSection].push(line);
   }
@@ -99,6 +128,8 @@ export function parsePromptMarkdown(
   };
 }
 
+export const parsePromptFile = parsePromptMarkdown;
+
 export function createPromptSource(
   filePath: string = DEFAULT_PROMPT_FILE_PATH,
   createError: (message: string) => Error,
@@ -122,8 +153,10 @@ export function createPromptSource(
   };
 
   return () => {
+    let nextStat: ReturnType<typeof statSync>;
+    let nextRaw: string;
     try {
-      const nextStat = statSync(filePath);
+      nextStat = statSync(filePath);
       if (
         nextStat.ino === cached.ino &&
         nextStat.mtimeMs === cached.mtimeMs &&
@@ -132,19 +165,32 @@ export function createPromptSource(
       ) {
         return cached.profile;
       }
-      const nextRaw = readFileSync(filePath, "utf8");
-      const nextProfile = parsePromptMarkdown(nextRaw, filePath, createError);
-      cached = {
-        ino: nextStat.ino,
-        mtimeMs: nextStat.mtimeMs,
-        ctimeMs: nextStat.ctimeMs,
-        size: nextStat.size,
-        profile: nextProfile,
-      };
-      return cached.profile;
-    } catch {
-      // Retain the last verified prompt across transient atomic-save states.
+      if (nextStat.size === 0) {
+        return cached.profile;
+      }
+      nextRaw = readFileSync(filePath, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
+        // Retain the last verified prompt across transient atomic-save unlink/rename states.
+        return cached.profile;
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw createError(`Cannot read prompt file ${filePath}: ${detail}`);
+    }
+
+    if (nextRaw.length === 0) {
+      // Retain the last verified prompt across 0-byte O_TRUNC mid-write states.
       return cached.profile;
     }
+
+    const nextProfile = parsePromptMarkdown(nextRaw, filePath, createError);
+    cached = {
+      ino: nextStat.ino,
+      mtimeMs: nextStat.mtimeMs,
+      ctimeMs: nextStat.ctimeMs,
+      size: nextStat.size,
+      profile: nextProfile,
+    };
+    return cached.profile;
   };
 }

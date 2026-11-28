@@ -1,5 +1,5 @@
 import { lookup } from "node:dns/promises";
-import { BlockList, isIP } from "node:net";
+import { BlockList, isIP, type LookupFunction } from "node:net";
 import { EnvHttpProxyAgent, fetch } from "undici";
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -15,8 +15,9 @@ for (const [address, prefix] of [
   ["169.254.0.0", 16],
   ["172.16.0.0", 12],
   ["192.0.0.0", 24],
-  ["192.168.0.0", 16],
   ["192.0.2.0", 24],
+  ["192.88.99.0", 24],
+  ["192.168.0.0", 16],
   ["198.18.0.0", 15],
   ["198.51.100.0", 24],
   ["203.0.113.0", 24],
@@ -26,13 +27,22 @@ for (const [address, prefix] of [
   blocked4.addSubnet(address, prefix, "ipv4");
 }
 for (const [address, prefix] of [
-  ["::", 128],
-  ["::1", 128],
+  ["::", 96],
   ["::ffff:0:0", 96],
+  ["::ffff:0:0:0", 96],
+  ["64:ff9b::", 96],
+  ["64:ff9b:1::", 48],
+  ["100::", 64],
+  ["2001::", 32],
+  ["2001:2::", 48],
+  ["2001:10::", 28],
+  ["2001:20::", 28],
+  ["2001:db8::", 32],
+  ["2002::", 16],
   ["fc00::", 7],
   ["fe80::", 10],
+  ["fec0::", 10],
   ["ff00::", 8],
-  ["2001:db8::", 32],
 ] as const) {
   blocked6.addSubnet(address, prefix, "ipv6");
 }
@@ -59,11 +69,33 @@ export function assertPublicHttpUrl(url: URL, code: string): void {
   }
 }
 
-export function publicAddress(address: string): boolean {
+export function isPrivateAddress(address: string): boolean {
   const family = isIP(address);
-  return family === 4
-    ? !blocked4.check(address, "ipv4")
-    : family === 6 && !blocked6.check(address, "ipv6");
+  if (family === 4) return blocked4.check(address, "ipv4");
+  if (family === 6) return blocked6.check(address, "ipv6");
+  return true;
+}
+
+export function publicAddress(address: string): boolean {
+  return !isPrivateAddress(address);
+}
+
+export interface ResolvedAddress {
+  readonly address: string;
+  readonly family: 4 | 6;
+}
+
+export function createPinnedLookup(
+  pinnedAddresses: readonly ResolvedAddress[],
+): LookupFunction {
+  return (_host, options, callback) => {
+    if (options.all) {
+      callback(null, [...pinnedAddresses]);
+      return;
+    }
+    const primary = pinnedAddresses[0]!;
+    callback(null, primary.address, primary.family);
+  };
 }
 
 export interface Download {
@@ -93,12 +125,18 @@ export const downloadPage: Downloader = async (initial, signal) => {
   let url = initial;
   for (let redirect = 0; redirect <= 5; redirect++) {
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
-    const addresses = isIP(hostname)
-      ? [{ address: hostname, family: isIP(hostname) }]
-      : await resolve(hostname, signal);
+    const ipFamily = isIP(hostname);
+    const rawAddresses =
+      ipFamily === 4 || ipFamily === 6
+        ? [{ address: hostname, family: ipFamily }]
+        : await resolve(hostname, signal);
+    const addresses: ResolvedAddress[] = rawAddresses.filter(
+      (entry): entry is ResolvedAddress =>
+        entry.family === 4 || entry.family === 6,
+    );
     if (
       !addresses.length ||
-      addresses.some(({ address }) => !publicAddress(address))
+      addresses.some(({ address }) => isPrivateAddress(address))
     ) {
       throw new WebToolError(
         "private_address",
@@ -106,24 +144,13 @@ export const downloadPage: Downloader = async (initial, signal) => {
       );
     }
     signal.throwIfAborted();
-    // Undici honors HTTP(S)_PROXY/NO_PROXY and avoids node:https CONNECT-agent hangs.
-    // A configured proxy is trusted to enforce routing for its CONNECT destination.
+    // Undici honors HTTP(S)_PROXY/NO_PROXY while `ProxyAgent` builds its own proxy connector;
+    // direct connections always use the pre-validated `addresses` and pinned TLS SNI (`servername`),
+    // never falling back to unvalidated OS DNS resolution even if `_host !== hostname`.
     const dispatcher = new EnvHttpProxyAgent({
       connect: {
-        lookup: (_host, options, callback) => {
-          if (_host === hostname) {
-            if (options.all) callback(null, addresses);
-            else callback(null, addresses[0]!.address, addresses[0]!.family);
-          } else {
-            void resolve(_host, signal).then(
-              (found) => {
-                if (options.all) callback(null, found);
-                else callback(null, found[0]!.address, found[0]!.family);
-              },
-              (error: Error) => callback(error, "", 4),
-            );
-          }
-        },
+        ...(ipFamily === 0 ? { servername: hostname } : {}),
+        lookup: createPinnedLookup(addresses),
       },
     });
     try {

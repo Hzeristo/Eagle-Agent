@@ -3,9 +3,9 @@ import {
   compileTypeScriptToolStubs,
   composeLocalToolHost,
   type BackendProvider,
-  type ComposeToolHostOptions,
+  type ComposeLocalToolHostOptions,
   type JsonObject,
-  type LocalToolHost,
+  type ProtocolToolSpec,
   type RunBackend,
   type SessionBinding,
   type SessionSearchHit,
@@ -14,6 +14,7 @@ import {
   type ToolCapabilityScope,
   type ToolHubCatalogSnapshot,
   type ToolHubHost,
+  type ToolInvocationHook,
   type ToolPack,
   type TurnDigestPromptSlice,
   type TurnRunStore,
@@ -49,7 +50,7 @@ import {
   type GeminiBackendConfig,
   type GeminiBackendDependencies,
 } from "@mas-chat/runtime-gemini";
-import { createWebToolPack } from "@mas-chat/web-tools";
+import { createWebToolPack, WEB_TOOL_SPECS } from "@mas-chat/web-tools";
 
 export type BackendRunStore = TurnRunStore & {
   searchTurns?: (
@@ -61,6 +62,7 @@ export type BackendRunStore = TurnRunStore & {
 export interface BackendRequestObservers {
   onGeminiRequest?: (request: JsonObject) => void;
   onOpenAIRequest?: (request: JsonObject) => void;
+  onToolInvocationAttempt?: ToolInvocationHook;
 }
 
 export type SidecarGeneratorReturn = string | SidecarGeneratedText | undefined;
@@ -106,7 +108,7 @@ export interface BackendFactories {
   }): TitleGeneratorFn;
 }
 
-export interface RoleToolHostOptions extends ComposeToolHostOptions {
+export interface RoleToolHostOptions extends ComposeLocalToolHostOptions {
   readonly extraPacks?: readonly ToolPack[];
   readonly provider: BackendProvider;
 }
@@ -114,7 +116,12 @@ export interface RoleToolHostOptions extends ComposeToolHostOptions {
 export interface BackendRegistryStores {
   readonly boardStore?: BoardStore;
   readonly memoryStore?: MemoryStore;
+  readonly onToolInvocationAttempt?: ToolInvocationHook;
 }
+
+export type RoleToolHubHost = ToolHubHost & {
+  readonly specs: Readonly<Record<string, ProtocolToolSpec>>;
+};
 
 const DEFAULT_WORKER_CAPABILITIES: readonly ToolCapabilityScope[] = [
   "public_web",
@@ -205,7 +212,7 @@ export function createBackendRegistry(
 
   function composeForRole(
     options: RoleToolHostOptions,
-  ): ToolHubHost | undefined {
+  ): RoleToolHubHost | undefined {
     const webPack = resolveWebPack(options.provider);
     const customPacks: ToolPack[] = [
       ...extraToolPacks,
@@ -225,15 +232,30 @@ export function createBackendRegistry(
     const packs: ToolPack[] = [...builtinPacks, ...customPacks];
     if (packs.length === 0) return undefined;
 
-    const effectiveOptions: ComposeToolHostOptions =
-      options.actor === "worker" && options.allowedCapabilities === undefined
-        ? { ...options, allowedCapabilities: DEFAULT_WORKER_CAPABILITIES }
-        : options;
+    const invocationHook =
+      options.onToolInvocationAttempt ??
+      stores?.onToolInvocationAttempt ??
+      observers.onToolInvocationAttempt;
+    const effectiveOptions: ComposeLocalToolHostOptions = {
+      ...options,
+      ...(options.actor === "worker" &&
+      options.allowedCapabilities === undefined
+        ? { allowedCapabilities: DEFAULT_WORKER_CAPABILITIES }
+        : {}),
+      ...(invocationHook ? { onToolInvocationAttempt: invocationHook } : {}),
+    };
 
     const host = composeLocalToolHost(packs, effectiveOptions);
-    return host.definitions.length > 0 || host.sdkOperations.length > 0
-      ? host
-      : undefined;
+    if (host.definitions.length === 0 && host.sdkOperations.length === 0) {
+      return undefined;
+    }
+    return {
+      ...host,
+      specs: {
+        ...WEB_TOOL_SPECS,
+        ...(host.specs ?? {}),
+      },
+    };
   }
 
   return {
@@ -259,7 +281,7 @@ export function createBackendRegistry(
 
     createToolHostForRole(
       options: RoleToolHostOptions,
-    ): ToolHubHost | undefined {
+    ): RoleToolHubHost | undefined {
       return composeForRole(options);
     },
 

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
   buildFoldedHistoryFromTurns,
+  composeLocalToolHost,
   resolveTurns,
   RunInterruptedError,
   type JsonObject,
@@ -1074,5 +1075,221 @@ describe("Gemini native background backend", () => {
     const committed4 = allTurns.find((t) => t.turnId === "gturn-4")!;
     expect(committed4.configuration.foldedThroughTurnId).toBe("gturn-1");
     expect(committed4.outputItems).toHaveLength(2);
+  });
+
+  it("skips GeminiAssembler.toCheckpoint and output on non-flushing streaming deltas (P1-2 O(1) memory)", async () => {
+    const deltaCount = 20;
+    const manyDeltasStream: JsonObject[] = [
+      {
+        event_type: "interaction.created",
+        event_id: "ev-created",
+        interaction: { id: "interaction-o1", status: "in_progress" },
+      },
+      {
+        event_type: "step.start",
+        event_id: "ev-start",
+        index: 0,
+        step: { type: "model_output" },
+      },
+      ...Array.from({ length: deltaCount }, (_, idx) => ({
+        event_type: "step.delta",
+        event_id: `ev-delta-${idx}`,
+        index: 0,
+        delta: { type: "text", text: `chunk-${idx} ` },
+      })),
+      { event_type: "step.stop", event_id: "ev-stop", index: 0 },
+      {
+        event_type: "interaction.completed",
+        event_id: "ev-done",
+        interaction: {
+          id: "interaction-o1",
+          status: "completed",
+          steps: [
+            {
+              type: "model_output",
+              content: [
+                {
+                  type: "text",
+                  text: Array.from(
+                    { length: deltaCount },
+                    (_, idx) => `chunk-${idx} `,
+                  ).join(""),
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    const { backend, store } = await setup(manyDeltasStream);
+    const toCheckpointSpy = vi.spyOn(GeminiAssembler.prototype, "toCheckpoint");
+    const outputSpy = vi.spyOn(GeminiAssembler.prototype, "output");
+
+    const emitted = await collect(
+      backend.start(backend.promptInput("Stream 20 chunks"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+
+    expect(emitted.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    // Only materialized at initial responseId acquisition + terminal milestone (2 times, never per delta!).
+    expect(toCheckpointSpy.mock.calls.length).toBeLessThanOrEqual(2);
+    expect(outputSpy.mock.calls.length).toBeLessThanOrEqual(3);
+  });
+
+  it("threads custom toolHost.specs into cold-turn folding across start() and attach() (P1-1)", async () => {
+    const customToolHost = composeLocalToolHost([
+      {
+        name: "custom-archive-pack",
+        definitions: [
+          {
+            name: "archive_lookup",
+            capability: "public_web",
+            mutability: "read_only",
+            description: "Lookup archive item",
+            parameters: {
+              type: "object",
+              properties: { entry_key: { type: "string" } },
+              required: ["entry_key"],
+            },
+          },
+        ],
+        specs: {
+          archive_lookup: {
+            kind: "local",
+            name: "archive_lookup",
+            formatMechanicalStub: (part) =>
+              `custom_archive(${String(part.arguments?.entry_key ?? "?")})`,
+            foldHint: "自定义档案工具提示：可通过 archive_lookup 重查。",
+          },
+        },
+        execute: async () => ({
+          ok: true,
+          body: "x".repeat(400),
+        }),
+      },
+    ]);
+
+    const toolTurnEvents: JsonObject[] = [
+      {
+        event_type: "interaction.created",
+        event_id: "tc-0",
+        interaction: { id: "spec-task-0", status: "in_progress" },
+      },
+      {
+        event_type: "step.start",
+        event_id: "ts-0",
+        index: 0,
+        step: {
+          type: "function_call",
+          id: "acall-1",
+          name: "archive_lookup",
+          arguments: { entry_key: "MS-42" },
+          signature: "sig-archive",
+        },
+      },
+      { event_type: "step.stop", event_id: "tst-0", index: 0 },
+      {
+        event_type: "interaction.completed",
+        event_id: "td-0",
+        interaction: { id: "spec-task-0", status: "requires_action" },
+      },
+    ];
+
+    const { store, requests, transport } = await setup(fixture);
+    let createCall = 0;
+    const specTransport: GeminiTransport = {
+      ...transport,
+      async create(req) {
+        requests.push(structuredClone(req));
+        createCall += 1;
+        if (createCall === 1) {
+          return (async function* () {
+            yield* structuredClone(toolTurnEvents);
+          })();
+        }
+        if (createCall === 5) {
+          return (async function* () {
+            yield fixture[0]!;
+            yield {
+              event_type: "error",
+              error: { code: 503, status: "UNAVAILABLE", message: "drop" },
+            };
+          })();
+        }
+        return (async function* () {
+          yield* structuredClone(fixture);
+        })();
+      },
+    };
+
+    let seq = 0;
+    const backend = new GeminiBackend(
+      store,
+      specTransport,
+      () => `sturn-${++seq}`,
+      {},
+      customToolHost,
+    );
+
+    // Turn 1 (calls archive_lookup -> continuation -> completes)
+    await collect(
+      backend.start(backend.promptInput("Turn 1 archive"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+    // Turn 2 & Turn 3 fill HOT_TURNS = 2
+    await collect(
+      backend.start(backend.promptInput("Turn 2"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+    await collect(
+      backend.start(backend.promptInput("Turn 3"), {
+        ...options,
+        session: await store.inspectSession("session"),
+      }),
+    );
+
+    // Turn 4 folds sturn-1 using customToolHost.specs, then drops after task ID so attach() must match!
+    await expect(
+      collect(
+        backend.start(backend.promptInput("Turn 4 folded"), {
+          ...options,
+          foldTriggerChars: 10,
+          session: await store.inspectSession("session"),
+        }),
+      ),
+    ).rejects.toThrow(RunInterruptedError);
+
+    const turn4Req = requests.at(-1)!;
+    const foldedText = JSON.stringify(turn4Req.input[0]);
+    expect(foldedText).toContain("custom_archive(MS-42)");
+    expect(foldedText).toContain("自定义档案工具提示");
+
+    vi.mocked(specTransport.retrieve).mockResolvedValueOnce({
+      id: "interaction-1",
+      status: "completed",
+      steps: [
+        ...(turn4Req.input as unknown as JsonObject[]),
+        {
+          type: "model_output",
+          content: [{ type: "text", text: "Attached with custom specs" }],
+        },
+      ],
+    });
+    const attached = await collect(
+      backend.attach(await store.inspectSession("session")),
+    );
+    expect(attached.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
   });
 });

@@ -6,7 +6,6 @@ import {
   extractPlainTurnText,
   formatInlineAndSpill,
   isValidEntityRef,
-  PROTOCOL_TOOL_SPECS,
   resolveTurns,
   type EntityRef,
   type LocalToolDefinition,
@@ -19,6 +18,7 @@ import {
   type ToolPack,
   type TurnExecution,
 } from "@mas-chat/protocol";
+import { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
 import type { AppConfig } from "@mas-chat/config";
 import {
   extractRelatedEntityRefs,
@@ -1043,7 +1043,7 @@ export function createWorkerToolPack(
     name: "worker",
     definitions: [workerToolDefinition],
     operations: workerToolOperations,
-    specs: { worker: PROTOCOL_TOOL_SPECS.worker! },
+    specs: { worker: DAEMON_TOOL_SPECS.worker },
     async execute(_name, args, context: ToolInvocationContext) {
       if (context.actor === "worker") {
         return {

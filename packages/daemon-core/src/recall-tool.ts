@@ -6,7 +6,6 @@ import {
   formatInlineAndSpill,
   isErrnoCode,
   parseEntityRef,
-  PROTOCOL_TOOL_SPECS,
   resolveTurns,
   type BackendProvider,
   type EntityRef,
@@ -17,6 +16,7 @@ import {
   type ToolInvocationContext,
   type ToolPack,
 } from "@mas-chat/protocol";
+import { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
 import {
   resolveContainedSandboxPath,
   type BoardStore,
@@ -193,7 +193,7 @@ export function createRecallToolPack(
   return {
     name: "recall",
     definitions: [recallToolDefinition],
-    specs: { recall: PROTOCOL_TOOL_SPECS.recall! },
+    specs: { recall: DAEMON_TOOL_SPECS.recall },
     async execute(_name, args, context: ToolInvocationContext) {
       const rawRef = typeof args.ref === "string" ? args.ref : "";
       let parsed: ParsedEntityRef;

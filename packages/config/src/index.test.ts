@@ -1,8 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { isCodedDomainError } from "@mas-chat/protocol";
 import {
   ConfigError,
   DEFAULT_BOT_MAX_TOOL_ROUNDS,
@@ -330,9 +331,54 @@ describe("peer backend configuration", () => {
       }),
     ).toThrow(ConfigError);
 
-    // Transient empty file during an editor save retains the last valid cached prompt.
+    // Transient empty file or ENOENT during an editor atomic save retains the last valid cached prompt.
     await writeFile(promptPath, "", "utf8");
     expect(config.readPrompt().version).toBe("v2");
+    await unlink(promptPath);
+    expect(config.readPrompt().version).toBe("v2");
+
+    // Non-transient parse errors (missing # System or broken header format) rethrow ConfigError on hot-reload!
+    await writeFile(
+      promptPath,
+      ["---", "version: v3", "---", "# System", "   ", "# Following", "Only following"].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    expect(() => config.readPrompt()).toThrow(ConfigError);
+
+    await writeFile(
+      promptPath,
+      ["---", "version: v3", "# System", "Unclosed frontmatter header."].join("\n"),
+      "utf8",
+    );
+    expect(() => config.readPrompt()).toThrow(ConfigError);
+
+    await writeFile(
+      promptPath,
+      ["---", "version: v3", "---", "# BrokenHeading", "Typo in # System heading."].join(
+        "\n",
+      ),
+      "utf8",
+    );
+    expect(() => config.readPrompt()).toThrow(ConfigError);
+
+    // Fixing the file on disk recovers cleanly on the next readPrompt() call.
+    await writeFile(
+      promptPath,
+      ["---", "version: v4", "---", "# System", "Recovered system prompt."].join("\n"),
+      "utf8",
+    );
+    expect(config.readPrompt()).toMatchObject({
+      version: "v4",
+      developerPrompt: "Recovered system prompt.",
+    });
+
+    // ConfigError carries CodedDomainError taxonomy (invalid_config -> bad_request).
+    const cfgErr = new ConfigError("bad config");
+    expect(isCodedDomainError(cfgErr)).toBe(true);
+    expect(cfgErr.code).toBe("invalid_config");
+    expect(cfgErr.domainCategory).toBe("bad_request");
 
     // Startup validation rejects a missing or empty prompt file.
     await expect(async () =>

@@ -9,6 +9,8 @@ import type { ResponseCreateParamsStreaming } from "openai/resources/responses/r
 import {
   analyzeTurn,
   buildFoldedHistoryFromTurns,
+  composeLocalToolHost,
+  isCodedDomainError,
   resolveTurns,
   type JsonObject,
   type NativeItem,
@@ -19,8 +21,12 @@ import { SessionStore } from "@mas-chat/storage";
 
 import { OpenAIBackend } from "./backend.js";
 import {
+  ForegroundResponseNotAttachableError,
   ForegroundResponseNotCancellableError,
   ForegroundResponseNotResumableError,
+  ResponseIdentityError,
+  ResponseSequenceError,
+  ResponseStreamError,
   StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import * as streamBoundary from "./reducer.js";
@@ -967,5 +973,287 @@ describe("OpenAIBackend", () => {
       status: "cancelled",
       response: { status: "cancelled" },
     });
+  });
+
+  it("carries CodedDomainError metadata across all OpenAI runtime domain errors", () => {
+    const cases = [
+      [
+        new ForegroundResponseNotResumableError("s1"),
+        "foreground_response_not_resumable",
+        "conflict",
+      ],
+      [
+        new ForegroundResponseNotAttachableError("s1"),
+        "foreground_response_not_resumable",
+        "conflict",
+      ],
+      [
+        new ForegroundResponseNotCancellableError("s1"),
+        "foreground_response_not_cancellable",
+        "conflict",
+      ],
+      [
+        new ResponseSequenceError(1, -1),
+        "response_sequence_error",
+        "upstream_failure",
+      ],
+      [
+        new ResponseIdentityError("r1", "r2"),
+        "response_identity_mismatch",
+        "upstream_failure",
+      ],
+      [
+        new ResponseStreamError("boom"),
+        "response_stream_error",
+        "upstream_failure",
+      ],
+      [
+        new StreamEndedWithoutTerminalError(2, "r1"),
+        "stream_ended_without_terminal",
+        "upstream_failure",
+      ],
+    ] as const;
+
+    for (const [err, code, category] of cases) {
+      expect(isCodedDomainError(err)).toBe(true);
+      expect(err.code).toBe(code);
+      expect(err.domainCategory).toBe(category);
+    }
+  });
+
+  it("seals foreground fallback inflight.json cleanly when consumer detaches mid-stream or mid-read", async () => {
+    const store = await temporaryStore();
+    const fixture = await loadFixture();
+    const transport = new FakeTransport({
+      createEvents: fixture,
+      rejectBackground: true,
+    });
+    const turnIds = [
+      "turn-bg-1",
+      "turn-fg-1",
+      "turn-bg-2",
+      "turn-fg-2",
+    ];
+    const backend = new OpenAIBackend(
+      store,
+      transport,
+      { backgroundFallback: "on_unsupported" },
+      () => turnIds.shift()!,
+    );
+
+    // 1. Consumer breaks out mid-stream during foreground fallback (`!run.background`).
+    const seen: NormalizedEvent[] = [];
+    for await (const event of backend.start(
+      [{ role: "user", content: "Detach mid-stream" }],
+      { session: await store.inspectSession("session-1") },
+    )) {
+      seen.push(event);
+      if (event.kind === "assistant_text" && event.delta) {
+        break;
+      }
+    }
+    expect(seen.length).toBeGreaterThan(0);
+
+    const afterDetach = await store.getMetadata("session-1");
+    expect(afterDetach.activeTurnId).toBeUndefined();
+    expect(afterDetach.status).toBe("cancelled");
+    await expect(stat(store.inflightPath("session-1"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    expect((await store.readJournal("session-1")).at(-1)).toMatchObject({
+      kind: "turn.committed",
+      turnId: "turn-fg-1",
+      status: "cancelled",
+      responseId: "resp_fixture",
+      response: { localStop: true },
+    });
+
+    // 2. Subsequent turn on the same session starts and completes cleanly (not bricked!).
+    const followUp = await collect(
+      backend.start([{ role: "user", content: "Follow-up after detach" }], {
+        session: await store.inspectSession("session-1"),
+      }),
+    );
+    expect(followUp.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+
+    // 3. Consumer detaches while foreground stream is actively blocked inside network read.
+    let notifyEnteredBlockedRead!: () => void;
+    const enteredBlockedRead = new Promise<void>((resolve) => {
+      notifyEnteredBlockedRead = resolve;
+    });
+    const blockedTransport: ResponsesTransport = {
+      async create(req, signal) {
+        if (req.background === true) {
+          throw Object.assign(
+            new Error("400 Unsupported parameter: background"),
+            { status: 400 },
+          );
+        }
+        return (async function* () {
+          yield {
+            type: "response.created",
+            sequence_number: 0,
+            response: { id: "resp_fg_blocked", status: "in_progress", output: [] },
+          };
+          notifyEnteredBlockedRead();
+          await new Promise<void>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error("foreground-aborted"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("foreground-aborted")),
+              { once: true },
+            );
+          });
+        })();
+      },
+      cancel: async (id) => ({ id, status: "cancelled", output: [] }),
+      resume: async () => events([]),
+    };
+    const blockedTurnIds = ["turn-bg-blocked", "turn-fg-blocked"];
+    const blockedBackend = new OpenAIBackend(
+      store,
+      blockedTransport,
+      { backgroundFallback: "on_unsupported" },
+      () => blockedTurnIds.shift()!,
+    );
+    const exec = blockedBackend.start(
+      [{ role: "user", content: "Blocked foreground" }],
+      { session: await store.inspectSession("session-1") },
+    );
+    const first = await exec.next();
+    expect(first.value).toMatchObject({
+      kind: "lifecycle",
+      responseId: "resp_fg_blocked",
+    });
+    const pendingNext = exec.next();
+    await enteredBlockedRead;
+    await exec.return(undefined);
+    await expect(pendingNext).resolves.toMatchObject({ done: true });
+
+    const finalMeta = await store.getMetadata("session-1");
+    expect(finalMeta.activeTurnId).toBeUndefined();
+    expect(finalMeta.status).toBe("cancelled");
+    await expect(stat(store.inflightPath("session-1"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("threads toolHost.specs custom mechanical stubs and foldHints into cold-turn folding", async () => {
+    const store = await temporaryStore();
+    const customHost = composeLocalToolHost([
+      {
+        name: "custom-pack",
+        definitions: [
+          {
+            name: "custom_lookup",
+            capability: "public_web",
+            mutability: "read_only",
+            description: "Custom lookup",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        specs: {
+          custom_lookup: {
+            name: "custom_lookup",
+            kind: "local",
+            foldHint: "re-invoke custom_lookup(ref) to recover raw lines",
+            formatMechanicalStub: () => "custom_lookup(custom-stub-marker) -> ok",
+          },
+        },
+        execute: async () => ({ ok: true }),
+      },
+    ]);
+
+    const config: RunConfigurationSnapshot = {
+      model: "gpt-6-astra",
+      background: true,
+      stream: true,
+      store: false,
+      tools: [],
+    };
+    const recordCompletedTurn = async (
+      turnId: string,
+      parentTurnId: string | null,
+      withCustomTool: boolean,
+    ) => {
+      await store.beginTurn(
+        "session-1",
+        turnId,
+        [{ role: "user", content: `Prompt ${turnId}` }],
+        config,
+        { parentTurnId },
+      );
+      const outputItems: NativeItem[] = withCustomTool
+        ? [
+            {
+              id: `fc_${turnId}`,
+              type: "function_call",
+              call_id: `call_${turnId}`,
+              name: "custom_lookup",
+              arguments: JSON.stringify({ q: "x" }),
+              status: "completed",
+            },
+            {
+              type: "function_call_output",
+              call_id: `call_${turnId}`,
+              output: JSON.stringify({ ok: true, blob: "x".repeat(500) }),
+            },
+            {
+              id: `msg_${turnId}`,
+              type: "message",
+              role: "assistant",
+              phase: "final_answer",
+              status: "completed",
+              content: [{ type: "output_text", text: `Answer ${turnId}` }],
+            },
+          ]
+        : [
+            {
+              id: `msg_${turnId}`,
+              type: "message",
+              role: "assistant",
+              phase: "final_answer",
+              status: "completed",
+              content: [{ type: "output_text", text: `Answer ${turnId}` }],
+            },
+          ];
+      await store.recordTurnOutput("session-1", turnId, {
+        responseId: `resp_${turnId}`,
+        status: "completed",
+        items: outputItems,
+      });
+    };
+
+    await recordCompletedTurn("t1", null, true);
+    await recordCompletedTurn("t2", "t1", false);
+    await recordCompletedTurn("t3", "t2", false);
+
+    const transport = new FakeTransport({ createEvents: await loadFixture() });
+    const backend = new OpenAIBackend(
+      store,
+      transport,
+      {},
+      () => "t4",
+      customHost,
+    );
+
+    await collect(
+      backend.start([{ role: "user", content: "Turn 4" }], {
+        session: await store.inspectSession("session-1"),
+        foldTriggerChars: 100,
+      }),
+    );
+
+    const serializedInput = JSON.stringify(transport.requests[0]?.input ?? []);
+    expect(serializedInput).toContain("custom_lookup(custom-stub-marker) -> ok");
+    expect(serializedInput).toContain(
+      "re-invoke custom_lookup(ref) to recover raw lines",
+    );
   });
 });

@@ -1,14 +1,16 @@
-import {
-  PROTOCOL_TOOL_SPECS,
-  type JsonObject,
-  type LocalToolDefinition,
-  type ToolOperationSpec,
-  type ToolPack,
+import type {
+  JsonObject,
+  LocalToolDefinition,
+  ToolOperationSpec,
+  ToolPack,
 } from "@mas-chat/protocol";
 import type { BoardStore } from "./board-store.js";
 import { MemorySandboxError } from "./errors.js";
 import { INBOX_CATEGORIES, type InboxCategory } from "./frontmatter.js";
 import type { MemoryStore } from "./memory-store.js";
+import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
+
+export { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
 
 export const memoryToolDefinition: LocalToolDefinition = {
   name: "memory",
@@ -376,7 +378,7 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
     definitions: [memoryToolDefinition],
     operations: memoryToolOperations,
     specs: {
-      memory: PROTOCOL_TOOL_SPECS.memory!,
+      memory: MEMORY_TOOL_SPECS.memory,
     },
     async execute(name, args, context) {
       if (name !== "memory") {
@@ -487,7 +489,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
     definitions: [boardToolDefinition],
     operations: boardToolOperations,
     specs: {
-      board: PROTOCOL_TOOL_SPECS.board!,
+      board: MEMORY_TOOL_SPECS.board,
     },
     async execute(name, args, context) {
       if (name !== "board") {

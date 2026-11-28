@@ -185,4 +185,55 @@ describe("Gemini SDK transport", () => {
     abort.abort(new Error("user-stop"));
     await expect(pending).rejects.toThrow("user-stop");
   });
+
+  it("deterministically aborts the SDK signal and closes the iterator on pre-start or early consumer return() (P2-1)", async () => {
+    const signals: AbortSignal[] = [];
+    let closedPreStart = false;
+    let closedMidStream = false;
+
+    const client = {
+      interactions: {
+        async create(_req: unknown, options: { signal: AbortSignal }) {
+          signals.push(options.signal);
+          const callNumber = signals.length;
+          return {
+            [Symbol.asyncIterator]() {
+              return {
+                async next() {
+                  return {
+                    done: false,
+                    value: {
+                      event_type: "interaction.created",
+                      interaction: { id: `id-${callNumber}`, status: "in_progress" },
+                    },
+                  };
+                },
+                async return() {
+                  if (callNumber === 1) closedPreStart = true;
+                  else closedMidStream = true;
+                  return { done: true, value: undefined };
+                },
+              };
+            },
+          };
+        },
+      },
+    } as unknown as GoogleGenAI;
+
+    const transport = new GoogleInteractionsTransport(client);
+
+    // Case 1: return() called BEFORE first next()
+    const stream1 = await transport.create(request);
+    await stream1[Symbol.asyncIterator]().return?.();
+    expect(signals[0]!.aborted).toBe(true);
+    expect(closedPreStart).toBe(true);
+
+    // Case 2: early break inside for-await loop
+    const stream2 = await transport.create(request);
+    for await (const _event of stream2) {
+      break;
+    }
+    expect(signals[1]!.aborted).toBe(true);
+    expect(closedMidStream).toBe(true);
+  });
 });

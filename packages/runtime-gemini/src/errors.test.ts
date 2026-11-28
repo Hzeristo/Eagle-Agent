@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { isCodedDomainError } from "@mas-chat/protocol";
 import {
+  ForegroundInteractionNotResumableError,
   geminiFailure,
   GeminiIdleTimeoutError,
   GeminiProtocolError,
   GeminiProviderError,
+  GeminiRunError,
   geminiTaskFailure,
 } from "./errors.js";
 
@@ -187,5 +190,39 @@ describe("safe Gemini diagnostics", () => {
     );
     expect(lowerDiagnostic.code).toBeUndefined();
     expect(JSON.stringify(lowerDiagnostic)).not.toContain("secret_custom_code");
+  });
+
+  it("implements CodedDomainError across non-retryable Gemini domain error classes", () => {
+    const protocolErr = new GeminiProtocolError("Invalid step");
+    expect(isCodedDomainError(protocolErr)).toBe(true);
+    expect(protocolErr.code).toBe("gemini_protocol_error");
+    expect(protocolErr.domainCategory).toBe("upstream_failure");
+
+    const noTaskErr = new GeminiProtocolError(
+      "Session has no resumable Gemini task",
+      "no_resumable_task",
+    );
+    expect(isCodedDomainError(noTaskErr)).toBe(true);
+    expect(noTaskErr.domainCategory).toBe("conflict");
+
+    const fgErr = new ForegroundInteractionNotResumableError();
+    expect(fgErr).toBeInstanceOf(GeminiProtocolError);
+    expect(isCodedDomainError(fgErr)).toBe(true);
+    expect(fgErr.code).toBe("foreground_not_resumable");
+    expect(fgErr.domainCategory).toBe("conflict");
+
+    const rateErr = new GeminiRunError(
+      geminiFailure(Object.assign(new Error("429"), { status: 429 }), "request"),
+    );
+    expect(isCodedDomainError(rateErr)).toBe(true);
+    expect(rateErr.code).toBe("gemini_rate_limited");
+    expect(rateErr.domainCategory).toBe("rate_limited");
+
+    const runErr = new GeminiRunError(
+      geminiFailure(Object.assign(new Error("500"), { status: 500 }), "request"),
+    );
+    expect(isCodedDomainError(runErr)).toBe(true);
+    expect(runErr.code).toBe("gemini_run_failed");
+    expect(runErr.domainCategory).toBe("upstream_failure");
   });
 });

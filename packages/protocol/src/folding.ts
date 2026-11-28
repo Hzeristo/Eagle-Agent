@@ -2,41 +2,35 @@ import {
   analyzeTurn,
   analyzeTurnScaffoldingOnly,
   type SteerTurnPart,
-  type ToolExchangeTurnPart,
   type TurnPart,
 } from "./anatomy.js";
-import type {
-  BackendProvider,
-  NativeItem,
-  ResolvedTurn,
-} from "./index.js";
 import {
-  formatToolMechanicalStub,
-  type ProtocolToolSpec,
-} from "./tool-specs.js";
+  buildMechanicalToolStubs,
+  buildMechanicalToolStubsFromParts,
+  collectFoldHintsFromParts,
+  foldColdTurn,
+  formatFoldedToolTrace,
+} from "./folding-providers.js";
+import type { ProtocolToolSpec } from "./tool-specs.js";
 import { extractPlainTurnText, TurnHistoryError, turnPathFromTurns } from "./turns.js";
+import type { BackendProvider, NativeItem, ResolvedTurn } from "./types.js";
 
-/**
- * Default candidate cold-zone scaffolding watermark (~95k–125k CJK tokens; keeps
- * cold candidates + hot working set safely below Gemini's 200k 2x pricing cliff).
- */
+export {
+  buildMechanicalToolStubs,
+  buildMechanicalToolStubsFromParts,
+  collectFoldHintsFromParts,
+  foldColdTurn,
+  formatFoldedToolTrace,
+};
+
 export const DEFAULT_FOLD_TRIGGER_CHARS = 180_000;
-
-/** Unconditionally keep the latest N completed turns in full native form. */
 export const HOT_TURNS = 2;
-
-/** Minimum plaintext tool payload chars to qualify a turn as a heavy working-set anchor. */
 export const HEAVY_WORKING_SET_CHARS = 20_000;
-
-/** Maximum completed-turn age for a heavy working-set anchor to stay pinned in the hot zone. */
 export const MAX_ANCHOR_AGE_TURNS = 6;
-
-/** Post-turn async Layer-2 digest prewarm thresholds. */
 export const DIGEST_PREWARM_MIN_CHARS = 12_000;
 export const DIGEST_PREWARM_MIN_CALLS = 3;
 export const MAX_TURN_DIGEST_CHARS = 600;
 
-const MAX_STUB_CALL_LINES = 24;
 const MAX_DIGEST_INPUT_EXCERPT_CHARS = 16_000;
 
 export const TURN_DIGEST_INSTRUCTIONS = [
@@ -67,26 +61,15 @@ export interface TurnDigestPromptSlice {
   userText: string;
 }
 
-const GEMINI_TOOL_CALL_TYPES = new Set([
-  "function_call",
-  "google_search_call",
-  "url_context_call",
-  "code_execution_call",
-]);
-
-const GEMINI_TOOL_RESULT_TYPES = new Set([
-  "function_result",
-  "google_search_result",
-  "url_context_result",
-  "code_execution_result",
-]);
-
-function isGeminiToolStep(step: NativeItem): boolean {
-  return (
-    typeof step.type === "string" &&
-    (GEMINI_TOOL_CALL_TYPES.has(step.type) ||
-      GEMINI_TOOL_RESULT_TYPES.has(step.type))
-  );
+export interface FoldWatermarkEvaluation {
+  readonly candidateColdScaffoldingChars: number;
+  readonly effectiveWatermarkIdx: number;
+  readonly heavyAnchorIdx: number;
+  readonly hotTailStartIdx: number;
+  readonly nextFoldedThroughTurnId: string | null;
+  readonly persistedFoldedThroughTurnId: string | null;
+  readonly persistedWatermarkIdx: number;
+  readonly protectedStartIdx: number;
 }
 
 export function measureTurnScaffolding(
@@ -100,176 +83,6 @@ export function measureTurnScaffolding(
     toolPayloadChars: metrics.toolPayloadChars,
     scaffoldingChars: metrics.scaffoldingChars,
   };
-}
-
-export function buildMechanicalToolStubsFromParts(
-  parts: readonly TurnPart[],
-  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
-): string[] {
-  return parts
-    .filter((part): part is ToolExchangeTurnPart => part.kind === "tool_exchange")
-    .map((part) => formatToolMechanicalStub(part, customSpecs));
-}
-
-/**
- * Layer 1 deterministic mechanical provenance extractor backed by canonical `analyzeTurn`.
- */
-export function buildMechanicalToolStubs(
-  turn: Pick<ResolvedTurn, "outputItems">,
-  provider: BackendProvider,
-): string[] {
-  return buildMechanicalToolStubsFromParts(
-    analyzeTurn({ inputItems: [], outputItems: turn.outputItems }, provider)
-      .parts,
-  );
-}
-
-export function formatFoldedToolTrace(
-  stubs: readonly string[],
-  digest?: string,
-  options: { geminiUserArchival?: boolean } = {},
-): string | undefined {
-  if (stubs.length === 0 && !digest?.trim()) {
-    return undefined;
-  }
-
-  const lines: string[] = ["<folded_tool_trace>"];
-  if (options.geminiUserArchival) {
-    lines.push("[Archived tool trace from this historical turn]");
-  }
-  if (stubs.length > 0) {
-    lines.push("Calls:");
-    const shown = stubs.slice(0, MAX_STUB_CALL_LINES);
-    for (let index = 0; index < shown.length; index += 1) {
-      lines.push(`- [${index + 1}] ${shown[index]}`);
-    }
-    if (stubs.length > MAX_STUB_CALL_LINES) {
-      lines.push(
-        `- ... (+${stubs.length - MAX_STUB_CALL_LINES} additional calls omitted)`,
-      );
-    }
-  }
-  if (digest?.trim()) {
-    lines.push(`Notes:\n${digest.trim()}`);
-  }
-  lines.push(
-    "(Raw tool payloads folded; local snapshots remain cached—call baka_tsuki or read_web with page/url and start_line/end_line if exact unquoted lines are needed.)",
-  );
-  lines.push("</folded_tool_trace>");
-  return lines.join("\n");
-}
-
-/**
- * Projects a single completed turn into its cold, protocol-valid, voice-safe representation.
- * Never mutates the input `ResolvedTurn`.
- */
-export function foldColdTurn(
-  turn: ResolvedTurn,
-  provider: BackendProvider,
-): NativeItem[] {
-  if (turn.status !== "completed") {
-    return [...turn.inputItems];
-  }
-
-  const stubs = buildMechanicalToolStubs(turn, provider);
-
-  if (provider === "openai") {
-    const trace = formatFoldedToolTrace(stubs, turn.digest);
-    const lastSteerIdx = turn.outputItems.findLastIndex(
-      (item) => item.role === "user",
-    );
-    const steerItems = turn.outputItems.filter((item) => item.role === "user");
-    const postSteerMessages = turn.outputItems.filter(
-      (item, index) => item.type === "message" && index > lastSteerIdx,
-    );
-    const messages =
-      postSteerMessages.length > 0
-        ? postSteerMessages
-        : turn.outputItems.filter((item) => item.type === "message");
-    const explicitFinals = messages.filter(
-      (item) => item.phase === "final_answer",
-    );
-    const nonCommentary = messages.filter(
-      (item) => item.phase !== "commentary",
-    );
-    const finalMessages =
-      explicitFinals.length > 0
-        ? explicitFinals
-        : nonCommentary.length > 0
-          ? nonCommentary
-          : messages.slice(-1);
-
-    const commentaryItems: NativeItem[] = trace
-      ? [
-          {
-            type: "message",
-            role: "assistant",
-            phase: "commentary",
-            content: trace,
-          },
-        ]
-      : [];
-
-    return [
-      ...turn.inputItems,
-      ...steerItems,
-      ...commentaryItems,
-      ...finalMessages,
-    ];
-  }
-
-  // Gemini Interactions:
-  // 1. Strip all ThoughtStep, FunctionCallStep, FunctionResultStep, and hosted tool steps.
-  // 2. Preserve all mid-turn `<steer_update>` `user_input` steps verbatim so course corrections never drop.
-  // 3. Keep final ModelOutputStep 100% pure (no <folded_tool_trace> inside model_output).
-  // 4. Attach <folded_tool_trace> as an archival block on the last user_input before finalModelOutputs.
-  const trace = formatFoldedToolTrace(stubs, turn.digest, {
-    geminiUserArchival: true,
-  });
-
-  const steerSteps = turn.outputItems.filter(
-    (step) => step.type === "user_input",
-  );
-  let coldInputs = [...turn.inputItems, ...steerSteps];
-  if (trace !== undefined && coldInputs.length > 0) {
-    const lastUserIdx = coldInputs.findLastIndex(
-      (step) => step.type === "user_input",
-    );
-    if (lastUserIdx >= 0) {
-      const target = coldInputs[lastUserIdx]!;
-      const updatedUserStep: NativeItem = Array.isArray(target.content)
-        ? {
-            ...target,
-            content: [
-              ...target.content,
-              { type: "text", text: `\n\n${trace}` },
-            ],
-          }
-        : typeof target.content === "string"
-          ? { ...target, content: `${target.content}\n\n${trace}` }
-          : {
-              ...target,
-              content: [{ type: "text", text: trace }],
-            };
-      coldInputs = coldInputs.map((step, index) =>
-        index === lastUserIdx ? updatedUserStep : step,
-      );
-    }
-  }
-
-  const lastBoundaryIdx = turn.outputItems.findLastIndex(
-    (step) => step.type === "user_input" || isGeminiToolStep(step),
-  );
-  const afterBoundary = turn.outputItems
-    .slice(lastBoundaryIdx + 1)
-    .filter((step) => step.type === "model_output");
-  const allModelOutputs = turn.outputItems.filter(
-    (step) => step.type === "model_output",
-  );
-  const finalModelOutputs =
-    afterBoundary.length > 0 ? afterBoundary : allModelOutputs.slice(-1);
-
-  return [...coldInputs, ...finalModelOutputs];
 }
 
 function resolveReplayTurnPath(
@@ -292,6 +105,7 @@ function resolveReplayTurnPath(
     if (turn.status === "queued" || turn.status === "in_progress") {
       throw new TurnHistoryError(
         `Turn ${turn.turnId} is still active and cannot be replayed`,
+        "active_turn_conflict",
       );
     }
   }
@@ -299,101 +113,113 @@ function resolveReplayTurnPath(
 }
 
 /**
- * Evaluates the monotonic Epoch folding watermark (`foldedThroughTurnId`) at turn start.
+ * Single authoritative cold-watermark & hot-working-set evaluator shared between
+ * `computeNextFoldWatermark` and `inspectSessionContext` (zero duplicate math).
  */
-export function computeNextFoldWatermark(
+export function evaluateFoldWatermarkWindow(
   pathTurns: readonly ResolvedTurn[],
   provider: BackendProvider,
   foldTriggerChars: number | null = DEFAULT_FOLD_TRIGGER_CHARS,
-): string | null {
-  if (foldTriggerChars === null || pathTurns.length === 0) {
-    return null;
-  }
-
-  const indexById = new Map(
-    pathTurns.map((turn, index) => [turn.turnId, index] as const),
-  );
-  let prevWatermarkIdx = -1;
+  precomputedMetrics?: readonly TurnScaffoldingMetrics[],
+): FoldWatermarkEvaluation {
+  const indexById = new Map(pathTurns.map((turn, index) => [turn.turnId, index] as const));
+  let persistedWatermarkIdx = -1;
   for (const turn of pathTurns) {
     const recorded = turn.configuration.foldedThroughTurnId;
     if (typeof recorded === "string") {
       const idx = indexById.get(recorded);
-      if (idx !== undefined && idx > prevWatermarkIdx) {
-        prevWatermarkIdx = idx;
-      }
+      if (idx !== undefined && idx > persistedWatermarkIdx) persistedWatermarkIdx = idx;
     }
   }
+  const persistedFoldedThroughTurnId =
+    persistedWatermarkIdx >= 0 ? pathTurns[persistedWatermarkIdx]!.turnId : null;
 
   const completedPositions: number[] = [];
   for (let index = 0; index < pathTurns.length; index += 1) {
-    if (pathTurns[index]!.status === "completed") {
-      completedPositions.push(index);
-    }
-  }
-
-  if (completedPositions.length <= HOT_TURNS) {
-    return prevWatermarkIdx >= 0 ? pathTurns[prevWatermarkIdx]!.turnId : null;
-  }
-
-  const metricsByIndex = new Map<number, TurnScaffoldingMetrics>();
-  for (const pos of completedPositions) {
-    metricsByIndex.set(pos, measureTurnScaffolding(pathTurns[pos]!, provider));
+    if (pathTurns[index]!.status === "completed") completedPositions.push(index);
   }
 
   const hotTailStartIdx =
-    completedPositions[completedPositions.length - HOT_TURNS]!;
+    completedPositions.length <= HOT_TURNS
+      ? 0
+      : completedPositions[completedPositions.length - HOT_TURNS]!;
 
-  // Working-set anchor protection: keep the latest heavy-payload turn within the
-  // last MAX_ANCHOR_AGE_TURNS completed turns (and everything after it) hot.
+  const metricsAt = (pos: number): TurnScaffoldingMetrics =>
+    precomputedMetrics?.[pos] ?? measureTurnScaffolding(pathTurns[pos]!, provider);
+
   let heavyAnchorIdx = Number.POSITIVE_INFINITY;
   const recentWindow = completedPositions.slice(-MAX_ANCHOR_AGE_TURNS);
   for (let i = recentWindow.length - 1; i >= 0; i -= 1) {
     const pos = recentWindow[i]!;
-    const metrics = metricsByIndex.get(pos)!;
-    if (metrics.toolPayloadChars >= HEAVY_WORKING_SET_CHARS) {
+    if (metricsAt(pos).toolPayloadChars >= HEAVY_WORKING_SET_CHARS) {
       heavyAnchorIdx = pos;
       break;
     }
   }
 
   const protectedStartIdx = Math.max(
-    prevWatermarkIdx + 1,
+    persistedWatermarkIdx + 1,
     Math.min(hotTailStartIdx, heavyAnchorIdx),
   );
 
-  if (protectedStartIdx - 1 <= prevWatermarkIdx) {
-    return prevWatermarkIdx >= 0 ? pathTurns[prevWatermarkIdx]!.turnId : null;
-  }
-
-  let candidateColdChars = 0;
-  for (
-    let index = prevWatermarkIdx + 1;
-    index < protectedStartIdx;
-    index += 1
-  ) {
-    const metrics = metricsByIndex.get(index);
-    if (metrics) {
-      candidateColdChars += metrics.scaffoldingChars;
+  let candidateColdScaffoldingChars = 0;
+  for (let index = persistedWatermarkIdx + 1; index < protectedStartIdx; index += 1) {
+    if (pathTurns[index]!.status === "completed") {
+      candidateColdScaffoldingChars += metricsAt(index).scaffoldingChars;
     }
   }
 
-  const nextWatermarkIdx =
-    candidateColdChars >= foldTriggerChars
-      ? protectedStartIdx - 1
-      : prevWatermarkIdx;
+  if (foldTriggerChars === null || pathTurns.length === 0) {
+    return {
+      persistedWatermarkIdx,
+      persistedFoldedThroughTurnId,
+      nextFoldedThroughTurnId: null,
+      effectiveWatermarkIdx: -1,
+      hotTailStartIdx,
+      heavyAnchorIdx,
+      protectedStartIdx,
+      candidateColdScaffoldingChars,
+    };
+  }
 
-  return nextWatermarkIdx >= 0 ? pathTurns[nextWatermarkIdx]!.turnId : null;
+  const lastCandidateCompletedIdx =
+    completedPositions.findLast((pos) => pos < protectedStartIdx) ?? -1;
+
+  const effectiveWatermarkIdx =
+    completedPositions.length > HOT_TURNS &&
+    lastCandidateCompletedIdx > persistedWatermarkIdx &&
+    candidateColdScaffoldingChars >= foldTriggerChars
+      ? lastCandidateCompletedIdx
+      : persistedWatermarkIdx;
+
+  return {
+    persistedWatermarkIdx,
+    persistedFoldedThroughTurnId,
+    nextFoldedThroughTurnId:
+      effectiveWatermarkIdx >= 0 ? pathTurns[effectiveWatermarkIdx]!.turnId : null,
+    effectiveWatermarkIdx,
+    hotTailStartIdx,
+    heavyAnchorIdx,
+    protectedStartIdx,
+    candidateColdScaffoldingChars,
+  };
 }
 
-/**
- * Deterministically renders replay history at a locked `foldedThroughTurnId` watermark
- * (used both at `start()` and during `attach` / `cancel` recovery).
- */
+export function computeNextFoldWatermark(
+  pathTurns: readonly ResolvedTurn[],
+  provider: BackendProvider,
+  foldTriggerChars: number | null = DEFAULT_FOLD_TRIGGER_CHARS,
+): string | null {
+  return evaluateFoldWatermarkWindow(pathTurns, provider, foldTriggerChars)
+    .nextFoldedThroughTurnId;
+}
+
 export function renderHistoryAtWatermark(
   turns: readonly ResolvedTurn[],
   provider: BackendProvider,
   headTurnId?: string | null,
   foldedThroughTurnId?: string | null,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): NativeItem[] {
   const pathTurns = resolveReplayTurnPath(turns, headTurnId);
   if (pathTurns.length === 0) return [];
@@ -403,61 +229,38 @@ export function renderHistoryAtWatermark(
       ? pathTurns.findIndex((turn) => turn.turnId === foldedThroughTurnId)
       : -1;
 
-  return pathTurns.flatMap((turn, index) => {
-    if (index <= watermarkIdx && turn.status === "completed") {
-      return foldColdTurn(turn, provider);
-    }
-    return [
-      ...turn.inputItems,
-      ...(turn.status === "completed" ? turn.outputItems : []),
-    ];
-  });
+  return pathTurns.flatMap((turn, index) =>
+    index <= watermarkIdx && turn.status === "completed"
+      ? foldColdTurn(turn, provider, customSpecs)
+      : [...turn.inputItems, ...(turn.status === "completed" ? turn.outputItems : [])],
+  );
 }
 
-/**
- * Evaluates the Epoch watermark and renders the corresponding outbound history in one pass.
- */
 export function buildFoldedHistoryFromTurns(
   turns: readonly ResolvedTurn[],
   provider: BackendProvider,
   headTurnId?: string | null,
   foldTriggerChars: number | null = DEFAULT_FOLD_TRIGGER_CHARS,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): FoldedHistoryPlan {
   const pathTurns = resolveReplayTurnPath(turns, headTurnId);
-  if (pathTurns.length === 0) {
-    return { foldedThroughTurnId: null, history: [] };
-  }
+  if (pathTurns.length === 0) return { foldedThroughTurnId: null, history: [] };
 
-  const foldedThroughTurnId = computeNextFoldWatermark(
-    pathTurns,
-    provider,
-    foldTriggerChars,
+  const evalResult = evaluateFoldWatermarkWindow(pathTurns, provider, foldTriggerChars);
+  const watermarkIdx = evalResult.effectiveWatermarkIdx;
+  const history = pathTurns.flatMap((turn, index) =>
+    index <= watermarkIdx && turn.status === "completed"
+      ? foldColdTurn(turn, provider, customSpecs)
+      : [...turn.inputItems, ...(turn.status === "completed" ? turn.outputItems : [])],
   );
-  const watermarkIdx =
-    foldedThroughTurnId === null
-      ? -1
-      : pathTurns.findIndex((turn) => turn.turnId === foldedThroughTurnId);
-
-  const history = pathTurns.flatMap((turn, index) => {
-    if (index <= watermarkIdx && turn.status === "completed") {
-      return foldColdTurn(turn, provider);
-    }
-    return [
-      ...turn.inputItems,
-      ...(turn.status === "completed" ? turn.outputItems : []),
-    ];
-  });
-
-  return { foldedThroughTurnId, history };
+  return { foldedThroughTurnId: evalResult.nextFoldedThroughTurnId, history };
 }
 
 export function shouldPrewarmTurnDigest(
   turn: ResolvedTurn,
   provider: BackendProvider,
 ): boolean {
-  if (turn.status !== "completed" || turn.digest !== undefined) {
-    return false;
-  }
+  if (turn.status !== "completed" || turn.digest !== undefined) return false;
   const metrics = measureTurnScaffolding(turn, provider);
   return (
     metrics.toolPayloadChars >= DIGEST_PREWARM_MIN_CHARS ||
@@ -465,9 +268,7 @@ export function shouldPrewarmTurnDigest(
   );
 }
 
-function collectScaffoldingExcerpts(
-  parts: readonly TurnPart[],
-): string {
+function collectScaffoldingExcerpts(parts: readonly TurnPart[]): string {
   const chunks: string[] = [];
   let remaining = MAX_DIGEST_INPUT_EXCERPT_CHARS;
 
@@ -475,8 +276,7 @@ function collectScaffoldingExcerpts(
     const clean = body.trim();
     if (!clean || remaining <= 0) return;
     const budget = Math.min(remaining, 2_400);
-    const slice =
-      clean.length <= budget ? clean : `${clean.slice(0, budget)}…[truncated]`;
+    const slice = clean.length <= budget ? clean : `${clean.slice(0, budget)}…[truncated]`;
     const formatted = `[${label}]\n${slice}`;
     chunks.push(formatted);
     remaining -= formatted.length;
@@ -484,30 +284,26 @@ function collectScaffoldingExcerpts(
 
   for (const part of parts) {
     if (remaining <= 0) break;
-    if (part.kind === "reasoning") {
-      pushChunk("reasoning_summary", part.summaryText);
-    } else if (part.kind === "commentary") {
-      pushChunk("commentary", part.text);
-    } else if (part.kind === "tool_exchange" && part.result !== undefined) {
+    if (part.kind === "reasoning") pushChunk("reasoning_summary", part.summaryText);
+    else if (part.kind === "commentary") pushChunk("commentary", part.text);
+    else if (part.kind === "tool_exchange" && part.result !== undefined) {
       pushChunk(
         `tool_result:${part.toolName}`,
-        typeof part.result === "string"
-          ? part.result
-          : JSON.stringify(part.result),
+        typeof part.result === "string" ? part.result : JSON.stringify(part.result),
       );
     }
   }
-
   return chunks.join("\n\n");
 }
 
 export function buildTurnDigestPromptSlice(
   turn: ResolvedTurn,
   provider: BackendProvider,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): TurnDigestPromptSlice {
   const anatomy = analyzeTurn(turn, provider);
   const { assistantText } = extractPlainTurnText(turn, provider);
-  const mechanicalCalls = buildMechanicalToolStubsFromParts(anatomy.parts);
+  const mechanicalCalls = buildMechanicalToolStubsFromParts(anatomy.parts, customSpecs);
   const scaffoldingExcerpts = collectScaffoldingExcerpts(anatomy.parts);
   const steerUpdates = anatomy.parts
     .filter((part): part is SteerTurnPart => part.kind === "steer")
@@ -526,11 +322,8 @@ export function buildTurnDigestPromptSlice(
 export function formatTurnDigestPrompt(slice: TurnDigestPromptSlice): string {
   const callsBlock =
     slice.mechanicalCalls.length > 0
-      ? slice.mechanicalCalls
-          .map((call, index) => `${index + 1}. ${call}`)
-          .join("\n")
+      ? slice.mechanicalCalls.map((call, index) => `${index + 1}. ${call}`).join("\n")
       : "(none)";
-
   const steerBlock =
     slice.steerUpdates && slice.steerUpdates.length > 0
       ? `## 轮内转向指令\n${slice.steerUpdates.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}`
@@ -560,9 +353,7 @@ export function sanitizeGeneratedDigest(raw: string): string | undefined {
   if (lines.length === 0) return undefined;
 
   const joined = lines.join("\n");
-  if (joined.length <= MAX_TURN_DIGEST_CHARS) {
-    return joined;
-  }
+  if (joined.length <= MAX_TURN_DIGEST_CHARS) return joined;
 
   const kept: string[] = [];
   let total = 0;
@@ -573,9 +364,7 @@ export function sanitizeGeneratedDigest(raw: string): string | undefined {
       total = nextLen;
     } else {
       const remaining = MAX_TURN_DIGEST_CHARS - total - (kept.length > 0 ? 1 : 0);
-      if (remaining >= 24) {
-        kept.push(`${line.slice(0, remaining - 1).trimEnd()}…`);
-      }
+      if (remaining >= 24) kept.push(`${line.slice(0, remaining - 1).trimEnd()}…`);
       break;
     }
   }

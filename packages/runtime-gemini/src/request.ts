@@ -1,8 +1,13 @@
 import type { Interactions } from "@google/genai";
 import {
+  buildFoldedHistoryFromTurns,
   buildSessionInstructions,
+  renderHistoryAtWatermark,
   type BackendRunPolicy,
+  type FoldedHistoryPlan,
+  type LocalToolHost,
   type NativeItem,
+  type ResolvedTurn,
   type RunConfigurationSnapshot,
   type ToolSchemaDefinition,
 } from "@mas-chat/protocol";
@@ -26,12 +31,46 @@ export interface GeminiRequestOptions
   extends GeminiRequestSettings,
     BackendRunPolicy {}
 
+export function buildGeminiContents(
+  turns: readonly ResolvedTurn[],
+  headTurnId: string | null | undefined,
+  foldTriggerChars: number | null | undefined,
+  toolHost?: LocalToolHost,
+): FoldedHistoryPlan {
+  return buildFoldedHistoryFromTurns(
+    turns,
+    "gemini",
+    headTurnId,
+    foldTriggerChars,
+    toolHost?.specs,
+  );
+}
+
+export function restoreGeminiBaseInput(
+  turns: readonly ResolvedTurn[],
+  parentTurnId: string | null,
+  foldedThroughTurnId: string | null | undefined,
+  inputItems: readonly NativeItem[],
+  toolHost?: LocalToolHost,
+): NativeItem[] {
+  return [
+    ...renderHistoryAtWatermark(
+      turns,
+      "gemini",
+      parentTurnId,
+      foldedThroughTurnId,
+      toolHost?.specs,
+    ),
+    ...inputItems,
+  ];
+}
+
 export function buildGeminiRequest(
   history: NativeItem[],
   input: NativeItem[],
   options: GeminiRequestOptions = {},
 ) {
-  const instructions = buildSessionInstructions(history.length > 0, options);
+  const instructions = buildSessionInstructions(options);
   const localDefs = options.localToolDefinitions ?? [];
   return {
     model: options.model ?? "gemini-4-argon",
@@ -61,6 +100,26 @@ export function buildGeminiRequest(
       ...(options.urlContext ? [{ type: "url_context" as const }] : []),
     ],
   } satisfies Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
+}
+
+export function requestFromSnapshot(
+  configuration: RunConfigurationSnapshot,
+  items: NativeItem[],
+): ReturnType<typeof buildGeminiRequest> {
+  return {
+    model: configuration.model,
+    input: items as ReturnType<typeof buildGeminiRequest>["input"],
+    stream: true,
+    store: true,
+    background: true,
+    generation_config: configuration.generation_config as ReturnType<
+      typeof buildGeminiRequest
+    >["generation_config"],
+    tools: configuration.tools as ReturnType<typeof buildGeminiRequest>["tools"],
+    ...(configuration.instructions
+      ? { system_instruction: configuration.instructions }
+      : {}),
+  };
 }
 
 export function snapshotGeminiRequest(

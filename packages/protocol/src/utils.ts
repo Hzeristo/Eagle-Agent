@@ -1,4 +1,4 @@
-import type { BackendRunPolicy, JsonObject } from "./index.js";
+import type { BackendRunPolicy, JsonObject } from "./types.js";
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -21,29 +21,83 @@ export function escapeLikeSubstring(query: string): string {
   return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
 }
 
-export function toErrorRecord(
+function serializeErrorRecordInner(
   error: unknown,
-  maxCauseDepth = 0,
+  remainingDepth: number,
+  seen: Set<unknown>,
 ): JsonObject {
-  if (!(error instanceof Error)) {
+  if (typeof error !== "object" || error === null) {
     return { name: "UnknownError", message: String(error) };
   }
-  const details = error as Error & {
-    cause?: unknown;
-    code?: unknown;
-    status?: unknown;
-    type?: unknown;
-  };
-  return {
-    name: error.name,
-    message: error.message,
-    ...(typeof details.status === "number" ? { status: details.status } : {}),
-    ...(typeof details.code === "string" ? { code: details.code } : {}),
-    ...(typeof details.type === "string" ? { errorType: details.type } : {}),
-    ...(details.cause !== undefined && maxCauseDepth > 0
-      ? { cause: toErrorRecord(details.cause, maxCauseDepth - 1) }
-      : {}),
-  };
+  if (seen.has(error)) {
+    return { name: "CircularError", message: "[Circular error.cause]" };
+  }
+  seen.add(error);
+  try {
+    const details = error as {
+      cause?: unknown;
+      code?: unknown;
+      errno?: unknown;
+      message?: unknown;
+      name?: unknown;
+      status?: unknown;
+      syscall?: unknown;
+      type?: unknown;
+    };
+    const name =
+      error instanceof Error
+        ? error.name
+        : typeof details.name === "string" && details.name
+          ? details.name
+          : "UnknownError";
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof details.message === "string"
+          ? details.message
+          : String(error);
+
+    return {
+      name,
+      message,
+      ...(typeof details.status === "number" ? { status: details.status } : {}),
+      ...(typeof details.code === "string" || typeof details.code === "number"
+        ? { code: details.code }
+        : {}),
+      ...(typeof details.errno === "number" || typeof details.errno === "string"
+        ? { errno: details.errno }
+        : {}),
+      ...(typeof details.syscall === "string"
+        ? { syscall: details.syscall }
+        : {}),
+      ...(typeof details.type === "string" ? { errorType: details.type } : {}),
+      ...(details.cause !== undefined &&
+      details.cause !== null &&
+      remainingDepth > 0
+        ? {
+            cause: serializeErrorRecordInner(
+              details.cause,
+              remainingDepth - 1,
+              seen,
+            ),
+          }
+        : {}),
+    };
+  } finally {
+    seen.delete(error);
+  }
+}
+
+/**
+ * Converts an Error or nested `error.cause` chain (`maxCauseDepth = 4` by default)
+ * into a structured diagnostic `JsonObject` preserving transport `code`, `errno`,
+ * `syscall`, and HTTP `status` without exposing credentials.
+ */
+export function toErrorRecord(
+  error: unknown,
+  maxCauseDepth = 4,
+): JsonObject {
+  return serializeErrorRecordInner(error, maxCauseDepth, new Set<unknown>());
 }
 
 /**
@@ -53,9 +107,18 @@ export function toErrorRecord(
  * keeps Token-0 prefix bytes identical across Turn 1 and Turn 2+ for KV cache hits.
  */
 export function buildSessionInstructions(
+  policy?: BackendRunPolicy,
+): string | undefined;
+/** @deprecated Pass `(policy)` directly; `_hasHistory` is unused. */
+export function buildSessionInstructions(
   _hasHistory: boolean,
-  policy: BackendRunPolicy = {},
+  policy?: BackendRunPolicy,
+): string | undefined;
+export function buildSessionInstructions(
+  first?: BackendRunPolicy | boolean,
+  second?: BackendRunPolicy,
 ): string | undefined {
+  const policy = (typeof first === "boolean" ? second : first) ?? {};
   if (!policy.developerPrompt) {
     return undefined;
   }
