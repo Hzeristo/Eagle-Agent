@@ -3,7 +3,17 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（Slice 3 前全仓精简收口：统一 `TurnRunStore` 端口、抽离通用批次工具执行器 `executeSandboxedToolBatches`、清除历史快照兼容壳与硬编码分支）
+最近更新：2026-11-27（完成 Slice 3 Schema v4 `state.sqlite` 与 `@mas-chat/daemon-core` 封板；立项锁定 Slice 6 近存计算小沙盒与只读受限 `Programmatic Tool Calling` 架构边界）
+
+### 2026-11-27：近存计算小沙盒与只读受限程序化工具调用（Near-Memory Sandbox & Read-Only PTC，Slice 6 立项定型）
+
+在坚持「非软件工程编码代理（Not a Repo/SWE Coding Agent）」的核心产品边界下，明确区分**「篡改宿主机仓库与跑任意 Shell 的 SWE 代理」**与**「把受限单文件代码作为近存计算协处理器（Code-as-Compute & Compute-to-Data）」**，正式将已预留的 `ToolCapabilityScope = "sandbox_artifact"` 与 `artifact:<ownerId>/<filename>` 引用槽位定型为 **Slice 6（`@mas-chat/sandbox-compute`）**，完整架构规范见 [daemon-architecture-design.md](./daemon-architecture-design.md) §4.4：
+
+- **从 Data-to-Compute 到 Compute-to-Data（补齐时间尺度分离与 `Inline & Spill` 终局拼图）**：传统声明式 JSON 工具调用将 `for` 循环翻页、正则筛查、集合求交与统计核验退回 `5~30s` 级的云端大模型逐轮往返，既浪费 `maxToolRounds` 又把数万字中间未命中文本塞入当轮热前缀（Hot-Turn Haystack Bloat）；同时云端原生 `code_interpreter` / `code_execution` 无法零 Token 访问本地 `<MAS_CHAT_DATA_DIR>/web-documents/` 快照。引入本地受限近存计算与程序化工具调用（PTC），让过滤、分页遍历、跨章对勘、定量验算与制表在本地进程以微秒至毫秒级跑完，仅将高纯度证据片段、行号坐标（`doc:<id>#L...`）与结构化产物引用（`artifact:<owner>/<file>`）送回模型上下文窗口。
+- **CQS 在工具编排层的硬约束：PTC 桥严格只暴露 `mutability === "read_only"` 工具**：宿主侧 `PtcHostBridge` 复用既有 `LocalToolHost.execute(name, args, context, stepSignal)`，但**强制过滤仅向沙盒脚本暴露当前角色受权的 `read_only` 工具**（常驻 Bot：`recall`、`read_web`、`baka_tsuki` 及 `memory` 的只读 `index/read/search`；后台 Worker：`recall`、`read_web`、`baka_tsuki`），物理屏蔽一切 `state_mutating` 工具（`board.patch/archive`、`memory.note`、`worker.spawn/steer/cancel`）。状态变更动作必须回到顶层模型声明式工具层显式发起，从根源上杜绝脚本循环刷写白板或递归派单炸弹。
+- **双重隔离囚笼斩断「Agent 致命三角（Lethal Trifecta）」**：鉴于系统通过 `read_web` 摄取不可信公网网页文本，沙盒执行器严守四道硬防线：① **沙盒自身 100% 禁网与禁宿主机路径**——单文件执行（严禁 `bash`/`zsh`/`pwsh` Shell 解析），Python 执行器采用 `python3 -I -B` + PEP 578 `sys.addaudithook` 内核审计钩子拦截一切 `socket.*`、`subprocess.*` 与沙盒目录外文件打开（macOS 叠加 `sandbox-exec` 禁 `network*` 规则、Linux 叠加 `bwrap --unshare-net`），并提供基于 Node.js 24 `worker_threads` + `SharedArrayBuffer`/`Atomics.wait` 同步帧协议的零外部依赖隔离执行器保障 macOS / Linux / Windows 三平台开箱即用；一切公网请求必须经宿主 SSRF 守卫的 `LocalToolHost` 代办；② **净空环境变量与零包管理状态债**——子进程 `env` 彻底剥离 `OPENAI_API_KEY`、`GEMINI_API_KEY`、`$HOME` 等宿主机凭据，严禁 `pip`/`npm` 安装依赖；③ **即用即焚工作目录与受管产物出口**——临时运行态锁死在 `<MAS_CHAT_DATA_DIR>/sandbox/<runId>/` 轮毕即焚，仅保留显式写出的结构化交付件至 `<MAS_CHAT_DATA_DIR>/artifacts/<ownerId>/<filename>`（自动登记 `entity_edges` 并支持 `recall` 按 `Inline & Spill` 续读）；④ **同步函数调用表面**——将跨进程/跨线程 IPC 封装为同步调用签名，彻底消除模型在异步脚本中漏写 `await` 产生 `[object Promise]` 的重试税。
+- **双层配额闸门、Run-Minted 动态引用闭包与全透明遥测**：① 外层 `maxToolRounds`（Bot `6` / Worker `24`）约束云端推理轮数，内层 `PtcHostBridge` 独立强制单脚本跨桥调用上限 `maxBridgeCallsPerExec`（如前台 `12` 次 / Worker `64` 次）、外网抓取上限、单次挂钟硬超时与输出字节上限（超长 stdout 自动走 `Inline & Spill`），并与 `stepController.signal`（Gear 3 保前缀抢占 / Gear 4 硬急停）毫秒级联动秒杀；② **Run-Minted `EntityRef` 自动授权**——Worker 在同一次任务运行期内亲手通过 `read_web`/`baka_tsuki` 抓取的 `doc:<id>` 或沙盒产出的 `artifact:<jobId>/*` 自动动态并入该运行实例的 `allowedRefs` 集合，打通「抓取 → 脚本流式全文切片」闭环而绝不松动预存私人 `mem:*` 隔离；③ 每次跨桥子调用实时向 `KernelEventBus` 广播带 `parentCallId` 的工具进度事件，并同步计入 `recall_hit` 与 `KernelWatchdog` 重复调用熔断，保持 100% 白盒可观测。
+- **认识论防退化护栏**：在架构与 `reading-craft.md` 方法论标尺中双重明确——PTC 专司结构测绘、穷举定位、跨章对勘、溢出长文过滤与定量统计验算，严禁在叙事潜台词与省略主语语境分析中偷懒拿关键词 `grep` 替代连续行段顺读。
 
 ### 2026-11-27：Slice 3 前全仓架构冗余清理与单一 `TurnRunStore` 端口合流
 

@@ -1,4 +1,4 @@
-# Schema v4.1 五阶段垂直切片实施计划与进度台账
+# Schema v4.1 六阶段垂直切片实施计划与进度台账
 
 > **关联架构基线**：`docs/architecture-diagrams.md`（包分层 DAG / 状态机 / 并发落盘时序与数据流图）、`docs/daemon-architecture-design.md`（内核与双引擎 Runtime 规格）、`docs/agent-memory-design.md`（单层扁平记忆与 `BOARD.md` 规格）、`docs/agent-memory-reference.md`（2026 实证消融约束）、`docs/technical-route.md`（架构演进路由）。  
 > **维护约定**：每个垂直切片（Slice）在正式提交封板前，必须同时满足：① `pnpm build && pnpm typecheck && pnpm test` 全绿；② 本切片名下的**实现期技术债（Implementation Tech Debt）清零**；③ 属于后续切片的过渡接缝显式登记至跨切片回收表，严禁混淆“写脏了的本轮实现”与“按阶段演进的架构接缝”。
@@ -14,6 +14,7 @@
 | **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）与 `@mas-chat/daemon-core`（`BotSupervisor` / `WorkerPoolScheduler` / `recall` / `DreamRunner`） | 🟢 **已清债验收封板** | 33 test files / 296 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 单实例守护进程 + 多路复用 SSE）与无锁薄客户端 `apps/cli` | ⚪ 待启动 | — | 依赖 Slice 3 封板 |
 | **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台 | ⚪ 待启动 | — | 依赖 Slice 4 封板 |
+| **Slice 6** | `@mas-chat/sandbox-compute`（零外网近存计算小沙盒、只读受限 `PtcHostBridge` 与 `artifact:` 产物闭环） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `artifact:` 槽位 |
 
 ---
 
@@ -156,12 +157,13 @@
 | `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` | `protocol/src/tool-host.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（受限链式召回） | 🟢 **Live（Slice 3 合龙）** |
 | `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events?afterSeq=` SSE 流 | 🟡 **Reserved → Slice 4 合龙** |
 | `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/cli` 与 `apps/web`（静默卡片提升、采纳/驳回摩擦打点、跨模型一键无偏盲审） | 🟡 **Reserved → Slice 4 / Slice 5 合龙** |
-| `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 5 按需挂载）** |
-| 远期非代码工具槽：`local_vault_ro` / `academic_api` / `sandbox_artifact` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `artifact:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 5 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 5 按需启用）** |
+| `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 6 按需挂载）** |
+| `ToolCapabilityScope`: `"sandbox_artifact"` & `EntityRef` 命名空间 `artifact:` | `protocol/src/{tool-host,entities}.ts` | `@mas-chat/sandbox-compute`（零外网近存计算执行器 + 只读 `PtcHostBridge`） | 常驻 Bot / Worker（Compute-to-Data）与 `createRecallToolPack` `artifact:` 分支 | 🟡 **Reserved → Slice 6 合龙** |
+| 远期非代码工具槽：`local_vault_ro` / `academic_api` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 6 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 6 按需启用）** |
 
 ---
 
-## 3. 后续切片实施大纲与准出质量门禁（Slice 2–5）
+## 3. 后续切片实施大纲与准出质量门禁（Slice 2–6）
 
 ### Slice 2 — `@mas-chat/memory`（受管四层记忆沙箱与 `BOARD.md` 三路合并引擎）
 - [x] 创建零厂商 SDK 依赖包 `packages/memory`（`@mas-chat/memory`）。
@@ -191,3 +193,10 @@
 - [ ] 中栏跨 Epoch 连续对话流、内嵌 `Inline & Spill` 交付卡片、全双工输入框（`Enter` 步间 Steer / `Ctrl+Enter` 保前缀抢占 / `Esc` 急停 / 一键中性打包交另一 Bot 独立审阅）。
 - [ ] 右栏 `BOARD.md` 实时编辑器 + `<live_state>` 看板、Worker 任务台（直投 / 实时流偷看 / 空中纠偏）、Memory & Dream 审阅面板、按 Bot/Worker/Sidecar 分账的立体计费面板。
 - **准出门禁**：前后端全链路交互测试与构建产物零警告验收。
+
+### Slice 6 — `@mas-chat/sandbox-compute` 近存计算小沙盒与只读受限 `Programmatic Tool Calling`
+- [ ] 新建零厂商 SDK 依赖包 `packages/sandbox-compute`（Layer 1），挂载至 `ToolCapabilityScope = "sandbox_artifact"`。
+- [ ] 落地双底座零外网单文件隔离执行器：Python 3（`-I -B` + PEP 578 `sys.addaudithook` 拦截一切 `socket.*` / `subprocess.*` / 越界 `open`，macOS/Linux 叠加 `sandbox-exec` / `bwrap` 禁网囚笼，净空 `env`）与 Node.js 24 `worker_threads` + `SharedArrayBuffer`/`Atomics.wait` 跨平台零外部安装依赖同步执行器。
+- [ ] 落地宿主侧 `PtcHostBridge`：严格遵循 CQS，**仅向脚本暴露当前角色受权的 `mutability === "read_only"` 工具**（物理屏蔽 `board.patch`、`memory.note`、`worker.spawn` 等一切状态变更工具）；内置单脚本跨桥调用配额、外网请求配额、挂钟超时与 `stepController.signal` 毫秒级抢占联动，实时广播带 `parentCallId` 的 `KernelEventBus` 子进度事件。
+- [ ] 补齐 Worker **Run-Minted `EntityRef` 动态授权闭包**（当轮新抓取的 `doc:*` 与产出的 `artifact:*` 自动并入本轮 `allowedRefs`，预存私人 `mem:*` 零泄露）、`<MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>` 落盘与 `recall` `artifact:` 分支解析，并更新 `prompts/topics/reading-craft.md` 固化「代码定位验算 vs 连续顺读语境」认识论护栏。
+- **准出门禁**：沙盒越界打开宿主机文件/联网连接拦截单测、脚本尝试调用 `state_mutating` 工具拒绝单测、跨桥调用配额熔断与 Gear 3 `preempt_step` 瞬间杀进程单测全绿；§2.4 `sandbox_artifact` 与 `artifact:` 翻转为 `🟢 Live`。

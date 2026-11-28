@@ -195,7 +195,7 @@ export type ToolCapabilityScope =
   | "graph_recall"      // 当前启用（Bot 全图 / Worker 受限闭包）：recall
   | "local_vault_ro"    // 预留槽位：用户显式挂载的只读本地文献库（PDF / MD / Zotero / CSV，realpath 白名单锁死）
   | "academic_api"      // 预留槽位：结构化学术与开放知识只读连接器（arXiv / Semantic Scholar / OpenAlex / Crossref）
-  | "sandbox_artifact"  // 预留槽位：向 <MAS_CHAT_DATA_DIR>/artifacts/ 导出结构化 .md/.bib/.csv/.html 交付件
+  | "sandbox_artifact"  // Slice 6 启用：零外网近存计算小沙盒、只读受限 PTC 桥与 <MAS_CHAT_DATA_DIR>/artifacts/ 产物出口
   | "state_kg"          // 预留槽位：非单调时序状态知识图谱查询与断言
   | "skill_bank";       // 预留槽位：经验证程序化工作流模板调用
 
@@ -216,7 +216,39 @@ export interface LocalToolDefinition {
 2. **基于 `mutability` 的同批只读并行加速与抢占安全**：
    - 当模型单步并发发出多个工具调用（如同时读取 4 篇文献或召回 3 个节点）时，双 `runtime-*` 对连续 `mutability === "read_only"` 的调用自动并发执行（`Promise.all`），并按原始调用顺序确定性落盘至 `run.prefix`，将多目标检索的单步挂钟延迟压缩 3～4 倍；`state_mutating` 调用则严格保序串行。
 3. **自描述工具遥测与通用折叠兜底（零侵入扩展新工具）**：
-   - 每个 `ToolPack` 自带声明式 `ProtocolToolSpec`（实时流脱敏 `ToolActivityDescriptor` 提取器 + `<folded_tool_trace>` 机械存根格式化器），且 `tool-specs.ts` 内置通用标准字段（`action` / `ref` / `path` / `query` / `artifactId` / `skillId` / `spilledChars`）兜底协议——**未来新增任何工具包（如 `@mas-chat/vault-tools`、`@mas-chat/scholar-tools`、`@mas-chat/artifact-tools`）均无需修改 `runtime-openai`、`runtime-gemini`、`anatomy.ts` 或 `folding.ts` 一行代码**。
+   - 每个 `ToolPack` 自带声明式 `ProtocolToolSpec`（实时流脱敏 `ToolActivityDescriptor` 提取器 + `<folded_tool_trace>` 机械存根格式化器），且 `tool-specs.ts` 内置通用标准字段（`action` / `ref` / `path` / `query` / `artifactId` / `skillId` / `spilledChars`）兜底协议——**未来新增任何工具包（如 `@mas-chat/sandbox-compute`、`@mas-chat/vault-tools`、`@mas-chat/scholar-tools`）均无需修改 `runtime-openai`、`runtime-gemini`、`anatomy.ts` 或 `folding.ts` 一行代码**。
+
+### 4.4 近存计算小沙盒与只读受限程序化工具调用（Near-Memory Compute & Read-Only PTC，Slice 6）
+
+为消除传统声明式工具调用在长文档穷举扫描、多步翻页拼接与数值/统计核验上的 **Data-to-Compute 往返税与热轮干草堆膨胀**，同时弥补云端原生 `code_interpreter` / `code_execution` 无法零 Token 访问本地 `SnapshotStore`（`doc:*`）的物理隔阂，系统在严格维持「非宿主机 SWE 编码代理」红线的前提下，于 `ToolCapabilityScope = "sandbox_artifact"` 下挂载独立 Layer 1 基础设施包 **`@mas-chat/sandbox-compute`**（把逻辑派向数据，**Compute-to-Data**）：
+
+```text
+  LLM (Bot / Worker)
+    │  单步提交单文件脚本 (eval_compute: python3 | worker_js)
+    ▼
+  [@mas-chat/sandbox-compute : Ephemeral Sandbox (<MAS_CHAT_DATA_DIR>/sandbox/<runId>/)]
+    │  • 0 宿主机环境变量 / 0 网络套接字 / 0 子进程逃逸 / 严禁 bash·pwsh·pip·npm
+    │  • 同步风格 RPC 帧协议 (stdio JSON-RPC / SharedArrayBuffer + Atomics.wait)
+    ▼
+  [PtcHostBridge (Daemon Host Side)]
+    ├─▶ 1. CQS 硬门禁：仅放行当前角色受权的 mutability === "read_only" 工具
+    │      (recall / read_web / baka_tsuki / [仅 Bot] memory.index|read|search)
+    │      物理屏蔽一切 state_mutating 工具 (board.patch / memory.note / worker.spawn)
+    ├─▶ 2. 双层预算闸门：maxBridgeCallsPerExec (Bot=12 / Worker=64) + 外网抓取上限 + 挂钟硬超时
+    ├─▶ 3. 权限闭包与动态血缘：复用 LocalToolHost 校验 refs ∪ rubricRefs，并将当轮新抓取的
+    │      doc:<id> 与产出的 artifact:<owner>/<file> 自动并入本轮 Run-Minted allowedRefs
+    ├─▶ 4. 实时白盒遥测：逐次跨桥调用向 KernelEventBus 广播带 parentCallId 的子进度事件，
+    │      同步驱动 recall_hit 计数与 KernelWatchdog 死循环检测，响应 stepController 毫秒级抢占
+    └─▶ 5. 受管收口：持久化 outputs/* 至 <MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>
+           (注册 entity_edges)，stdout/结果统一经 Inline & Spill (≤ 2,400 chars) 返回模型窗口
+```
+
+**五项刚性安全与认识论不变量**：
+1. **斩断「Agent 致命三角（Lethal Trifecta）」外发通道**：因为系统可通过 `read_web` 摄取不可信外部网页内容，沙盒自身**绝对禁止任何直连网络与宿主机路径访问**——Python 3 执行器以 `python3 -I -B` 启动并注入 PEP 578 `sys.addaudithook` 解释器内核审计钩子，硬拦截一切 `socket.*`、`subprocess.*`、`os.system` 及 `<MAS_CHAT_DATA_DIR>/sandbox/<runId>/` 以外的文件打开（macOS 叠加 `sandbox-exec` 禁 `network*` 沙盒配置，Linux 叠加 `bwrap --unshare-net`）；同时内置基于 Node.js 24 `worker_threads` 隔离线程 + `Atomics.wait` 同步桥的纯内置执行器，确保 macOS / Linux / Windows 三平台零外部安装依赖均可一致运行。
+2. **严格遵守 CQS（只读编排 vs 顶层状态提交分离）**：脚本在沙盒内只能做「只读拉取 + 内存过滤/关联/验算 + 产出局部 `artifact:`」，绝不允许在命令式循环内修改 `BOARD.md`、追加 `memory/inbox/` 或派发子 `Worker`；一切状态承诺必须回到模型顶层声明式调用显式作出。
+3. **同步调用表面消除异步语法噪音**：沙盒内的 `tools.recall(...)` / `tools.baka_tsuki(...)` 统一封装为同步阻塞函数签名，根除大模型在列表推导或 `.map()` 中漏写 `await` 返回 `[object Promise]` 的低级重试损耗。
+4. **双层配额防扇出失控**：外层 `maxToolRounds`（`6` / `24`）控制云端模型轮数，内层 `PtcHostBridge` 独立限制单次脚本跨桥调用总数、公网请求次数、CPU/挂钟超时（默认前台 `10s`、Worker `30s`）与内存缓冲上限；一旦触发 Gear 3 `preempt_step` 或 Gear 4 `abort_turn`，`stepController.signal` 立即终止子进程/工作线程并干净闭合当前工具步。
+5. **认识论防退化（代码定位验算，顺读理解文本）**：PTC 专司跨章穷举定位、溢出长文档（Spill）本地扫描、字频/时间线/数学硬核验算与 `.csv`/`.md`/`.svg` 结构化产物生成；涉及文学潜台词、省略主语心理描写与语境张力时，严禁模型偷懒以关键词 `grep` 替代连续行段顺读（同步固化入 `memory/topics/reading-craft.md` 标尺）。
 
 ---
 
@@ -249,7 +281,8 @@ export interface LocalToolDefinition {
 │                                      #   bots, epochs, jobs, board_state, board_revisions, signals,
 │                                      #   subscriptions, entity_edges, friction_events, turns_fts, usage_ledger
 ├── web-documents/                     # 共享不可变网页与台本快照缓存 (SnapshotStore, doc:<id>)
-├── artifacts/                         # [预留] 沙箱结构化产物出口 (artifact:<owner>/<file>)
+├── artifacts/<owner-id>/              # [Slice 6] 沙箱结构化产物出口 (artifact:<owner>/<file>)
+├── sandbox/<run-id>/                  # [Slice 6] 即用即焚单次运行隔离草稿区（轮毕自动清理）
 ├── vaults.json                        # [预留] 用户显式授权挂载的只读本地文献库白名单配置 (vault:<mount>/...)
 ├── board/
 │   ├── BOARD.md                       # 全局活跃工作白板（自由 Markdown，≤ 120 行 / ≤ 8 KB）
@@ -277,10 +310,11 @@ Layer 0 (纯契约、显式状态机与纯算法，零 I/O，零厂商 SDK):
                                # Inline&Spill / TurnAnatomy(含 SteerTurnPart) / ContextFolding(180k) / TokenUsage
 
 Layer 1 (独立基础设施包，零模型 SDK 依赖):
-  ├── @mas-chat/config         # .env + Daemon/Worker 预算配置 + 双提示词热读 (personal-agent.md / worker-executor.md)
-  ├── @mas-chat/web-tools      # read_web + baka_tsuki + 零常驻内存 SnapshotStore
-  ├── @mas-chat/memory         # memory/ 四层沙箱 + board/BOARD.md 小节级三路合并引擎 & <board_delta> 生成器
-  └── @mas-chat/storage        # RunJournalStore + 微秒级 StateStore (state.sqlite 内核表) + v3->v4 无损迁移器
+  ├── @mas-chat/config          # .env + Daemon/Worker 预算配置 + 双提示词热读 (personal-agent.md / worker-executor.md)
+  ├── @mas-chat/web-tools       # read_web + baka_tsuki + 零常驻内存 SnapshotStore
+  ├── @mas-chat/memory          # memory/ 四层沙箱 + board/BOARD.md 小节级三路合并引擎 & <board_delta> 生成器
+  ├── @mas-chat/storage         # RunJournalStore + 微秒级 StateStore (state.sqlite 内核表) + v3->v4 无损迁移器
+  └── @mas-chat/sandbox-compute # [Slice 6] 零外网近存计算小沙盒 (Python PEP 578 / Worker Thread) + 只读 PtcHostBridge
 
 Layer 2 (原生模型流式引擎，互不依赖，各自封装官方 SDK + 双层 AbortController 驱动 TurnExecution):
   ├── @mas-chat/runtime-openai # Responses API (store:false, background, prompt_cache_key, Gear 1-4 实现)
@@ -302,7 +336,7 @@ Layer 5 (端应用入口):
 
 ---
 
-## 6. 五阶段垂直切片实施路线图（Runtime Infra 先行）
+## 6. 六阶段垂直切片实施路线图（Runtime Infra 先行 + 近存计算闭环）
 
 每个切片均须独立通过 `pnpm build && pnpm typecheck && pnpm test` 验收（包依赖边界与状态时序图见 `docs/architecture-diagrams.md`，各切片实时进度、技术债门禁与字段活性矩阵见 `docs/implementation-plan.md`）：
 
@@ -320,3 +354,5 @@ Layer 5 (端应用入口):
    - 落地 `127.0.0.1` 单实例守护进程（HTTP `POST` 控制面 + 单连接多路复用 SSE `Last-Event-ID` 流 + 休眠唤醒自愈）；重写 `apps/cli` 全套子命令与在线烟测脚本。
 5. **Slice 5 — `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台**
    - 重建左栏常驻 Bot 席位与未读徽章、中栏跨 Epoch 连续流 + 内嵌 `Inline & Spill` 交付卡 + 全双工输入框（`Enter` 步间 Steer / `Ctrl+Enter` 保前缀抢占 / `Esc` 急停 / 一键交另一 Bot 独立审视）、右栏 `BOARD.md` 实时编辑器 + Worker 任务台（直投/偷看实时流/空中纠偏）+ Memory/Dream 面板 + 立体计费看板。
+6. **Slice 6 — `@mas-chat/sandbox-compute` 近存计算小沙盒与只读受限 `Programmatic Tool Calling`**
+   - 激活 `sandbox_artifact` 能力域与 `artifact:<owner>/<file>` 引用解析（接入 `recall` 与 `entity_edges`）；落地双底座隔离执行器（Python 3 `-I -B` + PEP 578 `sys.addaudithook` 禁网路径囚笼 / Node 24 `worker_threads` + `Atomics.wait` 跨平台零依赖同步沙盒）与宿主侧 `PtcHostBridge`（严格仅暴露 `read_only` 工具、双层调用/超时配额、Run-Minted `doc:*`/`artifact:*` 动态授权闭包、`KernelEventBus` 子进度事件与 `stepController` 毫秒级抢占联动），同步更新 `prompts/topics/reading-craft.md` 固化「代码穷举定位验算、注意力连续顺读语境」的认识论分工。

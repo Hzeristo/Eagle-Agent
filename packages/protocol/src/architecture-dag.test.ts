@@ -25,6 +25,7 @@ const PACKAGE_LAYER_RANK: Readonly<Record<string, number>> = {
   "@mas-chat/web-tools": 1,
   "@mas-chat/memory": 1,
   "@mas-chat/storage": 1,
+  "@mas-chat/sandbox-compute": 1,
   "@mas-chat/runtime-openai": 2,
   "@mas-chat/runtime-gemini": 2,
   "@mas-chat/backends": 3,

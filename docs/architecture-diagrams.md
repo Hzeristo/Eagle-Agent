@@ -9,7 +9,7 @@
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–3），虚线节点为 Slice 4 计划新增包。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+实线节点为当前已落地包（Slice 1–3），虚线节点为计划新增包（Slice 4 `apps/daemon`、Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
 
 ```mermaid
 flowchart TB
@@ -23,6 +23,7 @@ flowchart TB
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
     STORE["@mas-chat/storage (Schema v4 state.sqlite + RunJournalStore + v3->v4 Migrator)"]
+    SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Zero-Net Compute & Read-Only PTC Bridge)"]
   end
 
   subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
@@ -48,6 +49,7 @@ flowchart TB
   WEBTOOLS --> PROTO
   MEM --> PROTO
   STORE --> PROTO
+  SANDBOX -.-> PROTO
 
   RTOA --> PROTO
   RTGM --> PROTO
@@ -56,6 +58,7 @@ flowchart TB
   BACKENDS --> PROTO
   BACKENDS --> WEBTOOLS
   BACKENDS --> MEM
+  BACKENDS -.-> SANDBOX
   BACKENDS --> RTOA
   BACKENDS --> RTGM
 
@@ -65,6 +68,7 @@ flowchart TB
   CORE --> WEBTOOLS
   CORE --> MEM
   CORE --> STORE
+  CORE -.-> SANDBOX
   CORE --> BACKENDS
 
   CLI --> APP
@@ -81,6 +85,7 @@ flowchart TB
   CLI -.->|"Slice 4 HTTP/SSE"| DAEMON
 
   style DAEMON stroke-dasharray: 5 5
+  style SANDBOX stroke-dasharray: 5 5
 ```
 
 **硬性架构红线**：
@@ -199,9 +204,9 @@ sequenceDiagram
 
 ---
 
-## 4. Schema v4.1 常驻多 Bot 内核、无面具 Worker 与扁平记忆数据流（Slice 1–5 终态）
+## 4. Schema v4.1 常驻多 Bot 内核、无面具 Worker、近存计算 PTC 与扁平记忆数据流（Slice 1–6 终态）
 
-展示为什么本系统严禁 Bot-to-Bot 私聊工具（防阿谀奉承回音壁）、如何冻结 Epoch 顶层指令保住 Token 0 前缀缓存命中率、以及 `Inline & Spill` 如何隔离 `24` 轮重度工具噪声：
+展示为什么本系统严禁 Bot-to-Bot 私聊工具（防阿谀奉承回音壁）、如何冻结 Epoch 顶层指令保住 Token 0 前缀缓存命中率、以及 `Inline & Spill` 与只读 `Programmatic Tool Calling` 如何将循环过滤留在本地进程侧并隔离重度工具噪声：
 
 ```mermaid
 flowchart LR
@@ -215,16 +220,18 @@ flowchart LR
     BOT_A["Resident Bot A (e.g. gpt-6-astra, maxToolRounds=6)"]
     BOT_B["Resident Bot B (e.g. gemini-4-argon, maxToolRounds=6)"]
     WPOOL["WorkerPoolScheduler (Zero-Persona, depth=1, maxToolRounds=24)"]
+    PTC["Near-Memory Sandbox & Read-Only PtcHostBridge [Slice 6]"]
     DREAM["Manual DreamRunner (Cascade Invalidation & Consolidation)"]
   end
 
-  subgraph Sandbox["<MAS_CHAT_DATA_DIR> 受管沙箱状态层"]
+  subgraph Sandbox["MAS_CHAT_DATA_DIR 受管沙箱状态层"]
     BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge) [Live]"]
     MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Live]"]
     TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Live]"]
     MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama) [Live]"]
     SQLITE["state.sqlite (bots / epochs / jobs / signals / entity_edges / friction_events / turns_fts / usage_ledger) [Live]"]
     JOURNALS["bots/*/epochs/*/turns.jsonl & jobs/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
+    ARTIFACTS["artifacts/* & web-documents/* (doc: + artifact: EntityRefs) [Slice 6]"]
   end
 
   USER -->|"Say / Gear 1-4 Steer & Preempt"| BOT_A
@@ -232,14 +239,17 @@ flowchart LR
   USER -->|"Direct Job / Steer"| WPOOL
   ADAPTER --> ROUTER
   ROUTER -->|"Fast-Path M:N Scope Subscription"| WPOOL
-  ROUTER -->|"<trigger_batch> Envelope"| BOT_A
+  ROUTER -->|"trigger_batch Envelope"| BOT_A
 
   BOT_A -->|"worker.spawn(JobBrief: refs + rubricRefs)"| WPOOL
   WPOOL -->|"Capability-Locked recall(refs U rubricRefs) + web-tools"| TOPICS
+  BOT_A -.->|"eval_compute (Read-Only PTC)"| PTC
+  WPOOL -.->|"eval_compute (Zero-Net Compute-to-Data)"| PTC
+  PTC -.->|"Read-Only LocalToolHost IPC & Emit artifact:"| ARTIFACTS
   WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
   WPOOL -->|"Persist Full Trace & Deliverable"| SQLITE
 
-  BOT_A <-->|"board patch/archive + tail <board_delta> (Frozen Top Instructions)"| BOARD
+  BOT_A <-->|"board patch/archive + tail board_delta (Frozen Top Instructions)"| BOARD
   BOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
 
   BOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
@@ -249,6 +259,8 @@ flowchart LR
   BOT_A -->|"coalesce / preempt / override / recall_hit"| SQLITE
   SQLITE -->|"friction_events + entity_edges"| DREAM
   DREAM -->|"Snapshot Backup + Neutral Router Gate"| TOPICS
+
+  style PTC stroke-dasharray: 5 5
 ```
 
 ---
