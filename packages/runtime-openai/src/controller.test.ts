@@ -812,7 +812,7 @@ describe("OpenAIBackend", () => {
       collect(backend.attach(await store.inspectSession("session-1"))),
     ).rejects.toBeInstanceOf(ForegroundResponseNotResumableError);
     await expect(
-      backend.cancel(await store.inspectSession("session-1")),
+      backend.cancelOrphaned(await store.inspectSession("session-1")),
     ).rejects.toBeInstanceOf(ForegroundResponseNotCancellableError);
   });
 
@@ -952,7 +952,7 @@ describe("OpenAIBackend", () => {
     const before = await store.getMetadata("session-1");
     expect(before.lastSequenceNumber).toBe(0);
 
-    const terminal = await backend.cancel(
+    const terminal = await backend.cancelOrphaned(
       await store.inspectSession("session-1"),
     );
     expect(accept).toHaveBeenCalledTimes(1);

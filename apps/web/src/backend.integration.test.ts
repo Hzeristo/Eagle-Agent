@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
   createServer,
+  request as httpRequest,
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
@@ -15,8 +16,9 @@ import {
   SessionStore,
   StateStore,
 } from "@mas-chat/storage";
-import type { JsonObject } from "@mas-chat/protocol";
+import { JOURNAL_SCHEMA_VERSION, type JsonObject } from "@mas-chat/protocol";
 import { GeminiAssembler } from "../../../packages/runtime-gemini/src/reducer.js";
+import { WORKBENCH_TOKEN_HEADER } from "./workbench-client.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(
@@ -33,6 +35,7 @@ const fixture = await readFile(
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   SessionStore.closeAll();
+  StateStore.closeAll();
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
 
@@ -68,14 +71,27 @@ async function nativeEndpoint() {
       if (route.pathname.endsWith("/cancel")) cancelled = true;
       if (behavior === "hang" && !cancelled) {
         response.writeHead(404, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }));
+        response.end(
+          JSON.stringify({ error: { code: 404, status: "NOT_FOUND" } }),
+        );
         return;
       }
       const assembler = new GeminiAssembler();
-      for (const event of customEvents ?? fixture.trim().split("\n").map((line) => JSON.parse(line) as JsonObject))
+      for (const event of customEvents ??
+        fixture
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as JsonObject)) {
         assembler.accept(event, 0);
+      }
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ id: "interaction-1", status: cancelled ? "cancelled" : assembler.status, steps: assembler.output() }));
+      response.end(
+        JSON.stringify({
+          id: "interaction-1",
+          status: cancelled ? "cancelled" : assembler.status,
+          steps: assembler.output(),
+        }),
+      );
       return;
     }
     cancelled = false;
@@ -132,14 +148,26 @@ async function nativeEndpoint() {
         {
           type: "response.completed",
           sequence_number: 3,
-          response: { id: "openai-response", status: "completed", output },
+          response: {
+            id: "openai-response",
+            status: "completed",
+            output,
+            usage: {
+              input_tokens: 120,
+              input_tokens_details: { cached_tokens: 60 },
+              output_tokens: 24,
+              output_tokens_details: { reasoning_tokens: 0 },
+              total_tokens: 144,
+            },
+          },
         },
       ];
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      for (const event of events)
+      for (const event of events) {
         response.write(
           `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`,
         );
+      }
       response.end();
       return;
     }
@@ -216,18 +244,49 @@ async function startWeb(env: NodeJS.ProcessEnv, cwd: string) {
     stdio: ["ignore", "pipe", "pipe"],
   });
   cleanup.push(() => stop(child));
-  return new Promise<string>((resolve, reject) => {
+  const baseUrl = await new Promise<string>((resolve, reject) => {
     let output = "";
+    let errOut = "";
     child.stdout.on("data", (chunk) => {
       output += String(chunk);
       const match = /listening at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);
       if (match) resolve(match[1]!);
     });
+    child.stderr.on("data", (chunk) => {
+      errOut += String(chunk);
+    });
     child.once("error", reject);
     child.once("exit", (code) =>
-      reject(new Error(`Web exited before readiness: ${code}`)),
+      reject(new Error(`Web exited before readiness: ${code} (${errOut})`)),
     );
   });
+
+  const indexRes = await fetch(`${baseUrl}/`);
+  const html = await indexRes.text();
+  const tokenMatch = /<meta\s+name="mas-wb-token"\s+content="([^"]+)"/.exec(
+    html,
+  );
+  if (!tokenMatch?.[1]) {
+    throw new Error("Index HTML did not include mas-wb-token meta tag");
+  }
+  const wbToken = tokenMatch[1];
+
+  const call = (
+    route: string,
+    body?: object,
+    extraHeaders?: Record<string, string>,
+  ) =>
+    fetch(baseUrl + route, {
+      method: body ? "POST" : "GET",
+      headers: {
+        [WORKBENCH_TOKEN_HEADER]: wbToken,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+        ...extraHeaders,
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+
+  return { url: baseUrl, wbToken, call };
 }
 
 async function stop(child: ChildProcess) {
@@ -238,11 +297,92 @@ async function stop(child: ChildProcess) {
   });
 }
 
-describe("native SDK through application entry points", () => {
-  it("switches peer backends in one service while preserving each session's native history and credentials", async () => {
+function sendRawHttpRequest(options: {
+  headers?: Record<string, string>;
+  method: string;
+  path: string;
+  port: number;
+}): Promise<{ body: string; statusCode: number }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () =>
+          resolve({
+            statusCode: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          }),
+        );
+      },
+    );
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+describe("native SDK through v4 daemon, web workbench, and CLI entry points", () => {
+  it("enforces loopback Host, Origin, Sec-Fetch-Site, and constant-time workbench token on /api/*", async () => {
     const endpoint = await nativeEndpoint();
     const context = await environment(endpoint.url);
-    const url = await startWeb(
+    const web = await startWeb(context.env, context.cwd);
+    const port = Number(new URL(web.url).port);
+
+    // 1. Missing token on /api/* -> 401
+    const unauth = await fetch(`${web.url}/api/bots`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ botId: "argon", backend: "gemini" }),
+    });
+    expect(unauth.status).toBe(401);
+
+    // 2. DNS rebinding Host header -> 403 even on GET /
+    const rebound = await sendRawHttpRequest({
+      port,
+      method: "GET",
+      path: "/",
+      headers: { Host: `evil.rebind.example:${port}` },
+    });
+    expect(rebound.statusCode).toBe(403);
+
+    // 3. Cross-origin Origin header -> 403
+    const crossOrigin = await sendRawHttpRequest({
+      port,
+      method: "POST",
+      path: "/api/bots",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: "https://evil.example",
+        [WORKBENCH_TOKEN_HEADER]: web.wbToken,
+      },
+    });
+    expect(crossOrigin.statusCode).toBe(403);
+
+    // 4. Browser Sec-Fetch-Site: cross-site -> 403
+    const crossSite = await sendRawHttpRequest({
+      port,
+      method: "GET",
+      path: "/api/status",
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        "Sec-Fetch-Site": "cross-site",
+        [WORKBENCH_TOKEN_HEADER]: web.wbToken,
+      },
+    });
+    expect(crossSite.statusCode).toBe(403);
+  }, 20_000);
+
+  it("switches peer Resident Bots in one daemon while preserving each bot's native history and credentials", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const web = await startWeb(
       {
         ...context.env,
         MAS_CHAT_BACKEND: "",
@@ -252,13 +392,8 @@ describe("native SDK through application entry points", () => {
       },
       context.cwd,
     );
-    const post = (route: string, body: object) =>
-      fetch(url + route, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-    const health = (await (await fetch(url + "/api/health")).json()) as {
+
+    const health = (await (await web.call("/api/health")).json()) as {
       selectedBackend: null;
       providers: { openai: object; gemini: object };
     };
@@ -274,21 +409,25 @@ describe("native SDK through application entry points", () => {
       apiKeyConfigured: true,
     });
     expect(JSON.stringify(health)).not.toMatch(/fixture-openai"|fixture-key/);
-    expect((await post("/api/sessions", {})).status).toBe(400);
-    const a = (await (
-      await post("/api/sessions", { backend: "openai" })
-    ).json()) as { sessionId: string };
-    const b = (await (
-      await post("/api/sessions", { backend: "gemini" })
-    ).json()) as { sessionId: string };
-    for (const session of [a, b, a, b]) {
-      const result = await (
-        await post(`/api/sessions/${session.sessionId}/turn`, {
-          prompt: "Question",
-        })
-      ).text();
-      expect(result).toContain('"status":"completed"');
+
+    // Omitting backend when MAS_CHAT_BACKEND is unset fails closed with 400
+    expect((await web.call("/api/bots", { botId: "ambiguous" })).status).toBe(
+      400,
+    );
+
+    await web.call("/api/bots", { botId: "astra", backend: "openai" });
+    await web.call("/api/bots", { botId: "argon", backend: "gemini" });
+
+    for (const botId of ["astra", "argon", "astra", "argon"]) {
+      const res = await web.call(
+        `/api/bots/${botId}/say`,
+        { prompt: "Question" },
+        { Accept: "text/event-stream" },
+      );
+      const streamText = await res.text();
+      expect(streamText).toContain('"status":"completed"');
     }
+
     expect(endpoint.requests.map((request) => request.url)).toEqual([
       "/v1/responses",
       "/v1beta/interactions",
@@ -316,13 +455,178 @@ describe("native SDK through application entry points", () => {
       expect(request.body.model).toBe("gemini-4-argon");
       expect(request.body).not.toHaveProperty("reasoning");
     }
-    const store = new SessionStore(context.data);
-    expect((await store.getMetadata(a.sessionId)).binding.provider).toBe(
-      "openai",
+
+    await exec(process.execPath, [cliPath, "daemon", "stop"], {
+      cwd: context.cwd,
+      env: context.env,
+    });
+    const stateStore = new StateStore(context.data);
+    await stateStore.initialize();
+    expect(stateStore.getBot("astra")?.binding.provider).toBe("openai");
+    expect(stateStore.getBot("argon")?.binding.provider).toBe("gemini");
+    stateStore.close();
+  }, 20_000);
+
+  it("gates legacy Schema v3 workspaces behind explicit one-click migration in the web workbench", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+
+    // Seed a legacy Schema v3 session before starting web
+    const v3Store = new SessionStore(context.data);
+    await v3Store.ensureFormat();
+    const sid = "legacy-v3-session";
+    await v3Store.createSession(sid, {
+      provider: "gemini",
+      api: "interactions",
+      model: "gemini-4-argon",
+    });
+    await v3Store.beginTurn(
+      sid,
+      "v3-turn-1",
+      [{ type: "user_input", content: [{ type: "text", text: "Legacy v3 question" }] }],
+      {
+        model: "gemini-4-argon",
+        background: true,
+        stream: true,
+        store: true,
+        tools: [],
+      },
     );
-    expect((await store.getMetadata(b.sessionId)).binding.provider).toBe(
-      "gemini",
+    await v3Store.recordTurnOutput(sid, "v3-turn-1", {
+      status: "completed",
+      items: [
+        {
+          type: "model_output",
+          content: [{ type: "text", text: "Legacy v3 answer" }],
+        },
+      ],
+    });
+    v3Store.close();
+
+    const web = await startWeb(context.env, context.cwd);
+    const boot = (await (
+      await web.call("/api/workbench/bootstrap")
+    ).json()) as JsonObject;
+    expect(boot.migrationRequired).toBe(true);
+
+    // Mutating daemon routes fail closed with 409 before explicit migration
+    expect(
+      (await web.call("/api/bots", { botId: "argon", backend: "gemini" }))
+        .status,
+    ).toBe(409);
+
+    // Explicit migration upgrades to Schema v4 and wakes the daemon seamlessly
+    const migrated = (await (
+      await web.call("/api/workbench/migrate", {})
+    ).json()) as {
+      migration: { createdBotIds: string[]; migratedTurns: number };
+    };
+    expect(migrated.migration.migratedTurns).toBe(1);
+    const botId = migrated.migration.createdBotIds[0]!;
+    const timeline = await (
+      await web.call(`/api/bots/${encodeURIComponent(botId)}/timeline`)
+    ).text();
+    expect(timeline).toContain("Legacy v3 question");
+    expect(timeline).toContain("Legacy v3 answer");
+  }, 20_000);
+
+  it("drives the 3-pane workbench endpoints: BOARD.md 3-way merge + conflict, Worker dispatch/disposition, recall, and 180k context inspect", async () => {
+    const endpoint = await nativeEndpoint();
+    const context = await environment(endpoint.url);
+    const web = await startWeb(
+      {
+        ...context.env,
+        MAS_CHAT_BACKEND: "openai",
+        OPENAI_API_KEY: "fixture-openai",
+        OPENAI_BASE_URL: endpoint.url + "/v1",
+        OPENAI_MODEL: "gpt-6-astra",
+      },
+      context.cwd,
     );
+
+    await web.call("/api/bots", { botId: "astra", backend: "openai" });
+
+    // 1. BOARD.md patch + <live_state> read + 409 conflict detection
+    const initialBoard = (await (await web.call("/api/board")).json()) as {
+      board: { revision: number };
+      liveStateXml: string;
+    };
+    expect(initialBoard.liveStateXml).toContain('<bot id="astra"');
+
+    const patched = (await (
+      await web.call("/api/board/patch", {
+        baseRevision: initialBoard.board.revision,
+        content: "# 工作白板\n\n## 当前焦点\n- 细读终章台本\n",
+      })
+    ).json()) as { revision: number };
+    expect(patched.revision).toBe(initialBoard.board.revision + 1);
+
+    const patchedRev2 = (await (
+      await web.call("/api/board/patch", {
+        baseRevision: patched.revision,
+        content: "# 工作白板\n\n## 当前焦点\n- 细读终章台本（已确认第 108 行）\n",
+      })
+    ).json()) as { revision: number };
+    expect(patchedRev2.revision).toBe(patched.revision + 1);
+
+    // Concurrent edit against stale baseRevision=patched.revision rewriting the same line -> 409 conflict
+    const conflictRes = await web.call("/api/board/patch", {
+      baseRevision: patched.revision,
+      content: "# 工作白板\n\n## 当前焦点\n- 改为优先核对雪菜线分支\n",
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // 2. Direct Worker dispatch + includeTurns projection + disposition + recall
+    const dispatched = (await (
+      await web.call("/api/jobs", {
+        objective: "核查终章线索",
+        ownerBotId: "astra",
+        deliveryPolicy: "stage_silent",
+        wait: true,
+      })
+    ).json()) as { job: { jobId: string; status: string } };
+    expect(dispatched.job.status).toBe("completed");
+
+    const jobDetail = (await (
+      await web.call(`/api/jobs/${dispatched.job.jobId}?includeTurns=1`)
+    ).json()) as { turns: unknown[]; deliverable: JsonObject };
+    expect(jobDetail.turns.length).toBeGreaterThanOrEqual(1);
+    expect(jobDetail.deliverable).toBeDefined();
+
+    const disposed = (await (
+      await web.call(`/api/jobs/${dispatched.job.jobId}/disposition`, {
+        disposition: "adopted",
+      })
+    ).json()) as { job: { disposition: string } };
+    expect(disposed.job.disposition).toBe("adopted");
+
+    const recalled = (await (
+      await web.call("/api/recall", { ref: `job:${dispatched.job.jobId}` })
+    ).json()) as JsonObject;
+    expect(recalled.ok).toBe(true);
+
+    // 3. Staged signal promotion + 3D billing status + 180k context inspection
+    const signalsRes = (await (
+      await web.call("/api/bots/astra/signals?status=staged")
+    ).json()) as { signals: Array<{ signalId: number }> };
+    expect(signalsRes.signals.length).toBeGreaterThanOrEqual(1);
+    const promoted = await web.call(
+      `/api/signals/${signalsRes.signals[0]!.signalId}/promote`,
+      {},
+    );
+    expect(promoted.status).toBe(200);
+
+    const inspectRes = (await (
+      await web.call(`/api/inspect/${dispatched.job.jobId}`)
+    ).json()) as { report: { totals: { turnCount: number } } };
+    expect(inspectRes.report.totals.turnCount).toBe(1);
+
+    const statusRes = (await (await web.call("/api/status")).json()) as {
+      usageByRole: Array<{ role: string }>;
+      botSignalCounts: Record<string, { pending: number; staged: number }>;
+    };
+    expect(statusRes.usageByRole.some((r) => r.role === "worker")).toBe(true);
+    expect(statusRes.botSignalCounts.astra?.pending).toBeGreaterThanOrEqual(1);
   }, 20_000);
 
   it("allows explicit CLI selection with no configured default and prints peer configuration without keys", async () => {
@@ -412,18 +716,14 @@ describe("native SDK through application entry points", () => {
       context,
     );
     expect(first.stdout.trim()).toBe("The answer.");
-    await exec(
-      process.execPath,
-      [cliPath, "say", "argon", "Follow-up"],
-      {
-        ...context,
-        env: {
-          ...context.env,
-          MAS_CHAT_BACKEND: "openai",
-          GEMINI_MODEL: "different-default",
-        },
+    await exec(process.execPath, [cliPath, "say", "argon", "Follow-up"], {
+      ...context,
+      env: {
+        ...context.env,
+        MAS_CHAT_BACKEND: "openai",
+        GEMINI_MODEL: "different-default",
       },
-    );
+    });
     expect(endpoint.requests[1]!.body.model).toBe("gemini-4-argon");
     const stepTypes = (endpoint.requests[1]!.body.input as JsonObject[]).map(
       (step) => step.type,
@@ -463,98 +763,145 @@ describe("native SDK through application entry points", () => {
     stateStore.close();
   }, 20_000);
 
-  it("serves Gemini HTTP/SSE, projects history without signatures, and stops the current connection", async () => {
+  it("serves Gemini HTTP/SSE through web gateway, projects timeline without signatures, and aborts active turn via Gear 4", async () => {
     const endpoint = await nativeEndpoint();
     const context = await environment(endpoint.url);
-    const url = await startWeb(context.env, context.cwd);
-    const call = (route: string, body?: object) =>
-      fetch(url + route, {
-        method: body ? "POST" : "GET",
-        ...(body
-          ? {
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
-      });
-    const health = (await (await call("/api/health")).json()) as JsonObject;
+    const web = await startWeb(context.env, context.cwd);
+
+    const health = (await (await web.call("/api/health")).json()) as JsonObject;
     expect(health.selectedBackend).toBe("gemini");
-    const created = (await (await call("/api/sessions", {})).json()) as {
-      sessionId: string;
-    };
-    const session = `/api/sessions/${created.sessionId}`;
-    const result = await (
-      await call(session + "/turn", { prompt: "Question" })
-    ).text();
+
+    await web.call("/api/bots", { botId: "argon", backend: "gemini" });
+    const sayRes = await web.call(
+      "/api/bots/argon/say",
+      { prompt: "Question" },
+      { Accept: "text/event-stream" },
+    );
+    const result = await sayRes.text();
     expect(result).toContain('"kind":"terminal"');
     expect(result).not.toContain("synthetic-thought-signature");
-    const projected = await (await call(session)).text();
+
+    const projected = await (
+      await web.call("/api/bots/argon/timeline")
+    ).text();
     expect(projected).toContain("The answer.");
     expect(projected).not.toContain("synthetic-");
-    const view = JSON.parse(projected) as {
-      messages: Array<{ role: string; citations?: object[] }>;
+    const timelineJson = JSON.parse(projected) as {
+      epochs: Array<{
+        turns: Array<{
+          parts: Array<{ kind: string; citations?: object[] }>;
+        }>;
+      }>;
     };
-    expect(
-      view.messages.find((message) => message.role === "assistant")?.citations,
-    ).toEqual([{ url: "https://example.com/source", title: "Source" }]);
+    const finalPart = timelineJson.epochs[0]?.turns[0]?.parts.find(
+      (p) => p.kind === "final_answer",
+    );
+    expect(finalPart?.citations).toEqual([
+      { url: "https://example.com/source", title: "Source" },
+    ]);
+
     endpoint.setBehavior("hang");
-    const stream = await call(session + "/turn", { prompt: "Wait" });
+    const stream = await web.call(
+      "/api/bots/argon/say",
+      { prompt: "Wait" },
+      { Accept: "text/event-stream" },
+    );
     const reader = stream.body!.getReader();
     const firstChunk = await reader.read();
     expect(firstChunk.done).toBe(false);
-    const cancelled = (await (
-      await call(session + "/cancel", {})
-    ).json()) as JsonObject;
-    expect(cancelled).toMatchObject({ status: "cancelled" });
+
+    const aborted = (await (
+      await web.call("/api/bots/argon/interrupt", { kind: "abort_turn" })
+    ).json()) as { outcome: { status: string } };
+    expect(aborted.outcome.status).toBe("cancelled");
     await reader.cancel();
-    const stopped = (await (await call(session)).json()) as JsonObject;
-    expect(stopped.status).toBe("cancelled");
-    expect(stopped.recovery).toBeUndefined();
-    expect(stopped.canContinue).toBe(true);
+
+    const afterStop = (await (
+      await web.call("/api/bots/argon/timeline")
+    ).json()) as {
+      isRunning: boolean;
+      epochs: Array<{ turns: Array<{ status: string }> }>;
+    };
+    expect(afterStop.isRunning).toBe(false);
+    expect(afterStop.epochs[0]?.turns.at(-1)?.status).toBe("cancelled");
   }, 20_000);
 
-  it("runs code through the real SDK with search enabled and exposes only tool progress", async () => {
+  it("runs Gemini code_execution through web gateway and exposes only sanitized tool descriptors (zero raw code/tracebacks)", async () => {
     const endpoint = await nativeEndpoint();
-    const code = await readFile(new URL(
-      "../../../packages/runtime-gemini/test/fixtures/code-execution.jsonl", import.meta.url,
-    ), "utf8");
-    endpoint.setEvents(code.trim().split("\n").map((line) => JSON.parse(line) as JsonObject));
+    const code = await readFile(
+      new URL(
+        "../../../packages/runtime-gemini/test/fixtures/code-execution.jsonl",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    endpoint.setEvents(
+      code
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as JsonObject),
+    );
     const context = await environment(endpoint.url);
     context.env.GEMINI_CODE_EXECUTION = "true";
-    const url = await startWeb(context.env, context.cwd);
-    const call = (route: string, body?: object) => fetch(url + route, {
-      method: body ? "POST" : "GET",
-      ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {}),
-    });
-    const created = await (await call("/api/sessions", {})).json() as { sessionId: string };
-    const route = `/api/sessions/${created.sessionId}`;
-    const stream = await (await call(route + "/turn", { prompt: "Calculate" })).text();
+    const web = await startWeb(context.env, context.cwd);
+
+    await web.call("/api/bots", { botId: "argon", backend: "gemini" });
+    const stream = await (
+      await web.call(
+        "/api/bots/argon/say",
+        { prompt: "Calculate" },
+        { Accept: "text/event-stream" },
+      )
+    ).text();
+
     expect(
-      (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
-        (tool) => tool.name ?? tool.type,
-      ),
+      (
+        endpoint.requests[0]!.body.tools as Array<{
+          name?: string;
+          type: string;
+        }>
+      ).map((tool) => tool.name ?? tool.type),
     ).toEqual([
       "read_web",
       "baka_tsuki",
       "memory",
       "board",
+      "recall",
+      "worker",
       "google_search",
       "code_execution",
     ]);
     expect(stream).toContain('"toolType":"code_execution_call"');
-    expect(stream).toContain('"toolType":"code_execution_result","status":"failed"');
+    expect(stream).toContain(
+      '"toolType":"code_execution_result","status":"failed"',
+    );
     expect(stream).toContain('"status":"completed"');
     expect(stream).not.toMatch(/synthetic-code|print\(|NameError/);
-    const view = await (await call(route)).text();
-    expect(view).toContain('"text":"55"');
-    expect(view).not.toMatch(/synthetic-code|print\(|NameError/);
-    await (await call(route + "/turn", { prompt: "Recall" })).text();
+
+    const timeline = await (await web.call("/api/bots/argon/timeline")).text();
+    expect(timeline).toContain('"text":"55"');
+    expect(timeline).not.toMatch(/synthetic-code|print\(|NameError/);
+
+    await (
+      await web.call(
+        "/api/bots/argon/say",
+        { prompt: "Recall" },
+        { Accept: "text/event-stream" },
+      )
+    ).text();
     const history = endpoint.requests[1]!.body.input as JsonObject[];
-    expect(history.find((step) => step.type === "code_execution_call")).toMatchObject({
-      id: "code-1", arguments: { code: "print(total)", language: "python" },
+    expect(
+      history.find((step) => step.type === "code_execution_call"),
+    ).toMatchObject({
+      id: "code-1",
+      arguments: { code: "print(total)", language: "python" },
     });
-    expect(history.find((step) => step.type === "code_execution_result")).toMatchObject({
-      call_id: "code-1", is_error: true, result: "NameError: name 'total' is not defined\n",
+    expect(
+      history.find((step) => step.type === "code_execution_result"),
+    ).toMatchObject({
+      call_id: "code-1",
+      is_error: true,
+      result: "NameError: name 'total' is not defined\n",
     });
   }, 20_000);
 
@@ -577,23 +924,45 @@ describe("native SDK through application entry points", () => {
 
   it("sends URL Context through the official SDK and replays URL results across CLI processes", async () => {
     const endpoint = await nativeEndpoint();
-    const text = await readFile(new URL(
-      "../../../packages/runtime-gemini/test/fixtures/url-context.jsonl", import.meta.url,
-    ), "utf8");
-    endpoint.setEvents(text.trim().split("\n").map((line) => JSON.parse(line) as JsonObject));
+    const text = await readFile(
+      new URL(
+        "../../../packages/runtime-gemini/test/fixtures/url-context.jsonl",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    endpoint.setEvents(
+      text
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as JsonObject),
+    );
     const context = await environment(endpoint.url);
     context.env.GEMINI_URL_CONTEXT = "true";
     context.env.GEMINI_CODE_EXECUTION = "true";
-    const first = await exec(process.execPath, [cliPath, "say", "argon", "Read this URL"], context);
+    const first = await exec(
+      process.execPath,
+      [cliPath, "say", "argon", "Read this URL"],
+      context,
+    );
     expect(first.stdout.trim()).toBe("Read source.");
     expect(first.stderr).toContain("url_context_call");
     expect(first.stderr).toContain("[url_context_result: failed]");
-    expect(first.stdout + first.stderr).not.toMatch(/synthetic-url|future_metadata|paywall/);
-    await exec(process.execPath, [cliPath, "say", "argon", "Recall the source"], context);
+    expect(first.stdout + first.stderr).not.toMatch(
+      /synthetic-url|future_metadata|paywall/,
+    );
+    await exec(
+      process.execPath,
+      [cliPath, "say", "argon", "Recall the source"],
+      context,
+    );
     expect(
-      (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
-        (tool) => tool.name ?? tool.type,
-      ),
+      (
+        endpoint.requests[0]!.body.tools as Array<{
+          name?: string;
+          type: string;
+        }>
+      ).map((tool) => tool.name ?? tool.type),
     ).toEqual([
       "read_web",
       "baka_tsuki",
@@ -606,12 +975,19 @@ describe("native SDK through application entry points", () => {
       "url_context",
     ]);
     const history = endpoint.requests[1]!.body.input as JsonObject[];
-    expect(history.find((step) => step.type === "url_context_call")).toMatchObject({
-      id: "url-1", arguments: { urls: ["https://example.com/blocked"] },
+    expect(
+      history.find((step) => step.type === "url_context_call"),
+    ).toMatchObject({
+      id: "url-1",
+      arguments: { urls: ["https://example.com/blocked"] },
       signature: "synthetic-url-call-1-signature",
     });
-    expect(history.find((step) => step.type === "url_context_result")).toMatchObject({
-      call_id: "url-1", is_error: true, result: [{ url: "https://example.com/blocked", status: "paywall" }],
+    expect(
+      history.find((step) => step.type === "url_context_result"),
+    ).toMatchObject({
+      call_id: "url-1",
+      is_error: true,
+      result: [{ url: "https://example.com/blocked", status: "paywall" }],
     });
   }, 20_000);
 
@@ -700,7 +1076,11 @@ describe("native SDK through application entry points", () => {
     }
     expect(stderr).toContain("task remains available");
     expect(stderr).toContain("[stream");
-    expect(endpoint.requests.filter((request) => request.url === "/v1beta/interactions")).toHaveLength(1);
+    expect(
+      endpoint.requests.filter(
+        (request) => request.url === "/v1beta/interactions",
+      ),
+    ).toHaveLength(1);
     const statusJson = JSON.parse(
       (
         await exec(process.execPath, [cliPath, "bot", "show", "argon"], {
@@ -712,7 +1092,14 @@ describe("native SDK through application entry points", () => {
     const epochId = statusJson.bot.activeEpochId;
     const inflightRaw = JSON.parse(
       await readFile(
-        path.join(context.data, "bots", "argon", "epochs", epochId, "inflight.json"),
+        path.join(
+          context.data,
+          "bots",
+          "argon",
+          "epochs",
+          epochId,
+          "inflight.json",
+        ),
         "utf8",
       ),
     ) as { responseId: string; status: string; turnId: string };
@@ -800,66 +1187,4 @@ describe("native SDK through application entry points", () => {
     expect(result.stdout).toContain("skipped");
     expect(endpoint.requests).toHaveLength(0);
   });
-
-  it("auto-titles untitled sessions asynchronously with GEMINI_TITLE_MODEL and supports manual rename", async () => {
-    const endpoint = await nativeEndpoint();
-    const context = await environment(endpoint.url);
-    const url = await startWeb(
-      { ...context.env, GEMINI_TITLE_MODEL: "gemini-4-hydrogen" },
-      context.cwd,
-    );
-    const call = (route: string, body?: object) =>
-      fetch(url + route, {
-        method: body ? "POST" : "GET",
-        ...(body
-          ? {
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(body),
-            }
-          : {}),
-      });
-    const created = (await (await call("/api/sessions", {})).json()) as {
-      sessionId: string;
-    };
-    const route = `/api/sessions/${created.sessionId}`;
-    await (await call(route + "/turn", { prompt: "分析冬马曜子" })).text();
-
-    let titled: { title?: string; titleSource?: string } | undefined;
-    for (let attempt = 0; attempt < 25; attempt += 1) {
-      const list = (await (await call("/api/sessions")).json()) as {
-        sessions: Array<{
-          sessionId: string;
-          title?: string;
-          titleSource?: string;
-        }>;
-      };
-      titled = list.sessions.find((s) => s.sessionId === created.sessionId);
-      if (titled?.title) break;
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
-
-    expect(titled).toMatchObject({
-      title: "The answer",
-      titleSource: "auto",
-    });
-    const titleRequest = endpoint.requests.find(
-      (req) => req.body.model === "gemini-4-hydrogen",
-    );
-    expect(titleRequest).toBeDefined();
-    expect(titleRequest?.body).toMatchObject({
-      model: "gemini-4-hydrogen",
-      store: false,
-      background: false,
-      tools: [],
-    });
-
-    const renamed = (await (
-      await call(route + "/title", { title: "冬马曜子与三年流放" })
-    ).json()) as { title: string; titleSource: string };
-    expect(renamed).toEqual({
-      sessionId: created.sessionId,
-      title: "冬马曜子与三年流放",
-      titleSource: "user",
-    });
-  }, 20_000);
 });

@@ -31,6 +31,25 @@ export const handleSystemRoutes: SubRouteHandler = async (
   if (method === "GET" && pathname === "/api/status") {
     const prompt = config.readPrompt();
     const workerPrompt = config.readWorkerPrompt();
+    const status = kernel.inspectStatus();
+    const botSignalCounts: Record<string, { pending: number; staged: number }> =
+      {};
+    for (const bot of status.bots) {
+      const sigs = kernel.stateStore.listSignals({
+        targetKind: "bot",
+        targetId: bot.botId,
+      });
+      let pending = 0;
+      let staged = 0;
+      for (const sig of sigs) {
+        if (sig.status === "pending") pending += 1;
+        else if (sig.status === "staged") staged += 1;
+      }
+      botSignalCounts[bot.botId] = { pending, staged };
+    }
+    const unconsumedFrictionCount =
+      kernel.stateStore.listUnconsumedFrictionEvents(500).length;
+
     sendJson(res, 200, {
       ok: true,
       pid: process.pid,
@@ -39,7 +58,12 @@ export const handleSystemRoutes: SubRouteHandler = async (
       promptVersion: prompt.version,
       workerPromptVersion: workerPrompt.version,
       config: publicConfig(config),
-      ...kernel.inspectStatus(),
+      dailyWorkerBudgetUsd: config.daemon.dailyWorkerBudgetUsd,
+      foldTriggerChars: config.foldTriggerChars,
+      epochCeilingChars: config.daemon.epochCeilingChars,
+      unconsumedFrictionCount,
+      botSignalCounts,
+      ...status,
     });
     return true;
   }

@@ -16,9 +16,6 @@
       "path": "./packages/config"
     },
     {
-      "path": "./packages/application"
-    },
-    {
       "path": "./apps/cli"
     },
     {

@@ -14,6 +14,7 @@ import {
   type EntityRef,
   type InterruptOutcome,
   type InterruptRequest,
+  type LiveTurnState,
   type LocalToolHost,
   type NormalizedEvent,
   type RunBackend,
@@ -195,6 +196,10 @@ export class BotSupervisor {
 
   isBotRunning(botId: string): boolean {
     return this.#activeRuns.has(botId);
+  }
+
+  inspectLiveBotState(botId: string): LiveTurnState | undefined {
+    return this.#activeRuns.get(botId)?.execution.inspectState();
   }
 
   async ensureBot(input: RegisterBotInput): Promise<BotRecord> {

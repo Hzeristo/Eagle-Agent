@@ -1,367 +1,215 @@
+import { randomBytes } from "node:crypto";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-
+import { loadConfig, publicConfig, type AppConfig } from "@mas-chat/config";
+import { DaemonBridge } from "./daemon-bridge.js";
 import {
-  acquireDataDirectoryLease,
-  SessionService,
-} from "@mas-chat/application";
-import { createBackendRegistry } from "@mas-chat/backends";
-import {
-  conversationPolicy,
-  loadConfig,
-  parseBackend,
-  publicConfig,
-  sessionBinding,
-} from "@mas-chat/config";
-import { isJsonObject, normalizeSessionTitle } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
-
-import {
-  BadRequestError,
+  assertLoopbackBindHost,
+  enforceWorkbenchPerimeter,
   NotFoundError,
-  readBody,
   sendError,
   sendJson,
   serveStatic,
   statusForError,
-  streamEvents,
+  verifyWorkbenchApiAuth,
 } from "./http.js";
-import {
-  createSessionView,
-  summarizeSession,
-  type SessionView,
-} from "./session-view.js";
-import { projectTurnForWeb } from "./process-format.js";
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 
-type TurnRequest = {
-  parentTurnId?: string | null;
-  prompt: string;
-};
-
-function parseTurnRequest(body: unknown): TurnRequest {
-  if (!isJsonObject(body) || typeof body.prompt !== "string") {
-    throw new BadRequestError("Request body must contain a prompt string");
-  }
-  const prompt = body.prompt.trim();
-  if (prompt === "") {
-    throw new BadRequestError("Prompt must not be empty");
-  }
-  const rawParent = body.parentTurnId;
-  if (
-    rawParent !== undefined &&
-    rawParent !== null &&
-    typeof rawParent !== "string"
-  ) {
-    throw new BadRequestError("parentTurnId must be a string or null");
-  }
-  return {
-    prompt,
-    ...(rawParent === undefined ? {} : { parentTurnId: rawParent }),
-  };
+export interface WorkbenchServerHandle {
+  readonly baseUrl: string;
+  close(): Promise<void>;
+  readonly host: string;
+  readonly port: number;
+  readonly server: http.Server;
+  readonly workbenchToken: string;
 }
 
-function configView(config: ReturnType<typeof loadConfig>) {
+export interface StartWorkbenchServerOptions {
+  readonly config?: AppConfig;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly host?: string;
+  readonly port?: number;
+  readonly publicDirectory?: string;
+  readonly workbenchToken?: string;
+}
+
+function buildPublicConfigSummary(config: AppConfig) {
   const prompt = config.readPrompt();
+  const workerPrompt = config.readWorkerPrompt();
   return {
     ...publicConfig(config),
     promptVersion: prompt.version,
-    developerPrompt: prompt.developerPrompt,
-    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
+    workerPromptVersion: workerPrompt.version,
+    dailyWorkerBudgetUsd: config.daemon.dailyWorkerBudgetUsd,
+    epochCeilingChars: config.daemon.epochCeilingChars,
+  };
+}
+
+export async function startWorkbenchServer(
+  options: StartWorkbenchServerOptions = {},
+): Promise<WorkbenchServerHandle> {
+  const env = options.env ?? process.env;
+  const config = options.config ?? loadConfig({ env });
+  const rawHost = options.host ?? env.MAS_CHAT_WEB_HOST?.trim() ?? DEFAULT_HOST;
+  const bindHost = assertLoopbackBindHost(rawHost);
+
+  const rawPort =
+    options.port ??
+    (env.MAS_CHAT_WEB_PORT !== undefined
+      ? Number(env.MAS_CHAT_WEB_PORT)
+      : DEFAULT_PORT);
+  const port =
+    Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535
+      ? rawPort
+      : DEFAULT_PORT;
+
+  const publicDirectory =
+    options.publicDirectory ??
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "public");
+  const workbenchToken =
+    options.workbenchToken?.trim() || randomBytes(32).toString("hex");
+  const bridge = new DaemonBridge(config, env);
+
+  // Warm up the resident daemon eagerly if the workspace is already v4 or empty.
+  if (!(await bridge.isLegacyV3Workspace())) {
+    await bridge.ensureDaemon();
+  }
+
+  const server = http.createServer((request, response) => {
+    void (async () => {
+      try {
+        const url = enforceWorkbenchPerimeter(request);
+        const { pathname, search } = url;
+        const method = request.method ?? "GET";
+
+        if (pathname.startsWith("/api/")) {
+          verifyWorkbenchApiAuth(request, workbenchToken, bridge.cachedToken);
+
+          if (method === "GET" && pathname === "/api/health") {
+            const migrationRequired = await bridge.isLegacyV3Workspace();
+            sendJson(response, 200, {
+              ok: true,
+              migrationRequired,
+              ...buildPublicConfigSummary(config),
+            });
+            return;
+          }
+
+          if (method === "GET" && pathname === "/api/workbench/bootstrap") {
+            const migrationRequired = await bridge.isLegacyV3Workspace();
+            if (migrationRequired) {
+              sendJson(response, 200, {
+                ok: true,
+                migrationRequired: true,
+                ...buildPublicConfigSummary(config),
+              });
+              return;
+            }
+            const daemonStatus = await bridge.fetchDaemonJson("/api/status");
+            sendJson(response, 200, {
+              ok: true,
+              migrationRequired: false,
+              ...buildPublicConfigSummary(config),
+              daemon: daemonStatus,
+            });
+            return;
+          }
+
+          if (method === "POST" && pathname === "/api/workbench/migrate") {
+            const migration = await bridge.migrateLegacyWorkspace();
+            const daemonStatus = await bridge.fetchDaemonJson("/api/status");
+            sendJson(response, 200, {
+              ok: true,
+              migration,
+              daemon: daemonStatus,
+            });
+            return;
+          }
+
+          await bridge.proxyRequest(request, response, `${pathname}${search}`);
+          return;
+        }
+
+        if (method === "GET" || method === "HEAD") {
+          await serveStatic(response, publicDirectory, pathname, workbenchToken);
+          return;
+        }
+
+        sendError(response, 404, new NotFoundError("Route not found"));
+      } catch (error) {
+        if (!response.headersSent) {
+          sendError(response, statusForError(error), error);
+        } else if (!response.destroyed) {
+          response.end();
+        }
+      }
+    })();
+  });
+
+  server.requestTimeout = 0;
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, bindHost, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  const actualPort =
+    typeof address === "object" && address ? address.port : port;
+  const hostForUrl = bindHost.includes(":") ? `[${bindHost}]` : bindHost;
+  const baseUrl = `http://${hostForUrl}:${actualPort}`;
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    server.closeIdleConnections();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  };
+
+  return {
+    server,
+    host: bindHost,
+    port: actualPort,
+    baseUrl,
+    workbenchToken,
+    close,
   };
 }
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const store = new SessionStore(config.dataDirectory);
-  const releaseLease = await acquireDataDirectoryLease(
-    config.dataDirectory,
-    () => store.ensureFormat(),
+  const handle = await startWorkbenchServer({ config });
+  process.stdout.write(`MAS Chat web listening at ${handle.baseUrl}\n`);
+  process.stdout.write(
+    `Selected backend: ${config.selectedBackend ?? "none"}\n`,
   );
-  const backends = createBackendRegistry(store, config);
-  const service = new SessionService(
-    store,
-    (binding) => backends.get(binding),
-    () => conversationPolicy(config),
-    undefined,
-    undefined,
-    {
-      generateTitle({ provider, userText, assistantText }, signal) {
-        return backends.generateTitle(
-          provider,
-          { userText, assistantText },
-          signal,
-        );
-      },
-      generateTurnDigest({ provider, ...slice }, signal) {
-        return backends.generateTurnDigest(provider, slice, signal);
-      },
-    },
-  );
-  try {
-    await service.reconcileInterruptedSessions();
-  } catch (error) {
-    store.close();
-    await releaseLease();
-    throw error;
-  }
 
-  async function loadSessionView(
-    sessionId: string,
-    selectedHeadTurnId?: string,
-  ): Promise<SessionView> {
-    const { metadata, records, inflight, locallyActive } =
-      await service.inspectSession(sessionId);
-    return createSessionView(
-      sessionId,
-      metadata,
-      records,
-      selectedHeadTurnId,
-      locallyActive,
-      projectTurnForWeb,
-      inflight,
-    );
-  }
-
-  const publicDirectory = path.resolve(
-    path.dirname(fileURLToPath(import.meta.url)),
-    "public",
-  );
-  const host = process.env.MAS_CHAT_WEB_HOST?.trim() || DEFAULT_HOST;
-  const configuredPort = Number(process.env.MAS_CHAT_WEB_PORT ?? DEFAULT_PORT);
-  const port =
-    Number.isInteger(configuredPort) &&
-    configuredPort >= 0 &&
-    configuredPort <= 65535
-      ? configuredPort
-      : DEFAULT_PORT;
-
-  const server = http.createServer(async (request, response) => {
-    const url = new URL(
-      request.url ?? "/",
-      `http://${request.headers.host ?? host}`,
-    );
-    const pathname = url.pathname;
-
-    try {
-      if (request.method === "GET" && pathname === "/api/health") {
-        sendJson(response, 200, { ok: true, ...configView(config) });
-        return;
-      }
-
-      if (request.method === "POST" && pathname === "/api/sessions") {
-        const body = await readBody(request);
-        const rawBackend = isJsonObject(body) ? body.backend : undefined;
-        const sessionId = await service.createSession(
-          sessionBinding(
-            config,
-            rawBackend === undefined ? undefined : parseBackend(rawBackend),
-          ),
-        );
-        sendJson(response, 201, { sessionId });
-        return;
-      }
-
-      if (request.method === "GET" && pathname === "/api/sessions") {
-        const q = url.searchParams.get("q")?.trim();
-        if (q) {
-          const hits = await service.searchSessions(q, {
-            includeArchived: url.searchParams.get("archived") === "true",
-          });
-          sendJson(response, 200, { hits });
-          return;
-        }
-        const summaries = await service.listSessions();
-        const sessions = summaries.map(summarizeSession);
-        sendJson(response, 200, {
-          sessions: sessions.filter((session) => !session.archived),
-          archivedSessions: sessions.filter((session) => session.archived),
-        });
-        return;
-      }
-
-      const archiveMatch = pathname.match(
-        /^\/api\/sessions\/([^/]+)\/archive$/,
-      );
-      if (request.method === "POST" && archiveMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(archiveMatch[1]);
-        await service.archiveSession(sessionId);
-        sendJson(response, 200, { sessionId, archived: true });
-        return;
-      }
-
-      const titleMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/title$/);
-      if (request.method === "POST" && titleMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(titleMatch[1]);
-        const body = await readBody(request);
-        if (!isJsonObject(body) || typeof body.title !== "string") {
-          throw new BadRequestError("Request body must contain a title string");
-        }
-        const normalizedTitle = normalizeSessionTitle(body.title);
-        if (!normalizedTitle) {
-          throw new BadRequestError(
-            "Session title must be 1 to 120 characters",
-          );
-        }
-        const metadata = await service.renameSession(sessionId, normalizedTitle);
-        sendJson(response, 200, {
-          sessionId,
-          title: metadata.title,
-          titleSource: metadata.titleSource,
-        });
-        return;
-      }
-
-      const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
-      if (request.method === "GET" && sessionMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(sessionMatch[1]);
-        const selectedHead = url.searchParams.get("head") ?? undefined;
-        sendJson(response, 200, await loadSessionView(sessionId, selectedHead));
-        return;
-      }
-
-      const retryMatch = pathname.match(
-        /^\/api\/sessions\/([^/]+)\/turns\/([^/]+)\/retry$/,
-      );
-      if (request.method === "POST" && retryMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(retryMatch[1]);
-        const sourceTurnId = decodeURIComponent(retryMatch[2] ?? "");
-        await streamEvents(
-          response,
-          await service.retryTurn(sessionId, sourceTurnId),
-        );
-        return;
-      }
-
-      const editMatch = pathname.match(
-        /^\/api\/sessions\/([^/]+)\/turns\/([^/]+)\/edit$/,
-      );
-      if (request.method === "POST" && editMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(editMatch[1]);
-        const sourceTurnId = decodeURIComponent(editMatch[2] ?? "");
-        const edited = parseTurnRequest(await readBody(request));
-        await streamEvents(
-          response,
-          await service.editTurn(sessionId, sourceTurnId, edited.prompt),
-        );
-        return;
-      }
-
-      const forkMatch = pathname.match(
-        /^\/api\/sessions\/([^/]+)\/turns\/([^/]+)\/fork$/,
-      );
-      if (request.method === "POST" && forkMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(forkMatch[1]);
-        const sourceTurnId = decodeURIComponent(forkMatch[2] ?? "");
-        const forked = parseTurnRequest(await readBody(request));
-        const result = await service.forkTurn(
-          sessionId,
-          sourceTurnId,
-          forked.prompt,
-        );
-        await streamEvents(response, result.events, {
-          "X-MAS-Chat-Session-Id": result.sessionId,
-        });
-        return;
-      }
-
-      const turnMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/turn$/);
-      if (request.method === "POST" && turnMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(turnMatch[1]);
-        const turn = parseTurnRequest(await readBody(request));
-        await streamEvents(
-          response,
-          await service.continueSession(sessionId, turn.prompt, {
-            ...(turn.parentTurnId === undefined
-              ? {}
-              : { parentTurnId: turn.parentTurnId }),
-          }),
-        );
-        return;
-      }
-
-      const attachMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/attach$/);
-      if (request.method === "GET" && attachMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(attachMatch[1]);
-        await streamEvents(response, await service.attach(sessionId));
-        return;
-      }
-
-      const cancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
-      if (request.method === "POST" && cancelMatch?.[1] !== undefined) {
-        const sessionId = decodeURIComponent(cancelMatch[1]);
-        sendJson(response, 200, await service.cancel(sessionId));
-        return;
-      }
-
-      if (request.method === "GET") {
-        await serveStatic(response, publicDirectory, pathname);
-        return;
-      }
-
-      sendError(response, 404, new NotFoundError("Route not found"));
-    } catch (error) {
-      if (!response.headersSent) {
-        sendError(response, statusForError(error), error);
-      } else if (!response.destroyed) {
-        response.end();
-      }
-    }
-  });
-
-  server.requestTimeout = 0;
-  let leaseReleased = false;
-  async function releaseLeaseOnce(): Promise<void> {
-    if (leaseReleased) return;
-    leaseReleased = true;
-    backends.close();
-    store.close();
-    await releaseLease();
-  }
-  server.once("close", () => {
-    void releaseLeaseOnce();
-  });
   const shutdown = () => {
-    server.close(() => {
-      void releaseLeaseOnce().finally(() => {
-        process.exit(0);
-      });
+    void handle.close().finally(() => {
+      process.exit(0);
     });
-    server.closeIdleConnections();
-    server.closeAllConnections();
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
-
-  try {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(port, host, () => {
-        server.off("error", reject);
-        const address = server.address();
-        const actualPort =
-          typeof address === "object" && address ? address.port : port;
-        process.stdout.write(
-          `MAS Chat web listening at http://${host}:${actualPort}\n`,
-        );
-        process.stdout.write(
-          `Selected backend: ${config.selectedBackend ?? "none"}\n`,
-        );
-        resolve();
-      });
-    });
-  } catch (error) {
-    await releaseLeaseOnce();
-    throw error;
-  }
 }
 
-main().catch((error: unknown) => {
-  process.stderr.write(
-    `Error: ${error instanceof Error ? error.message : String(error)}\n`,
-  );
-  process.exitCode = 1;
-});
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
+const currentPath = path.resolve(fileURLToPath(import.meta.url));
+if (invokedPath === currentPath) {
+  main().catch((error: unknown) => {
+    process.stderr.write(
+      `Error: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    process.exitCode = 1;
+  });
+}

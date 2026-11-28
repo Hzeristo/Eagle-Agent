@@ -25,6 +25,7 @@ import {
   WORKER_VISIBILITIES,
   type SubRouteHandler,
 } from "../route-decoders.js";
+import { loadProjectedTurnsForRun } from "../turn-projection.js";
 
 export const handleJobRoutes: SubRouteHandler = async (
   deps,
@@ -162,6 +163,7 @@ export const handleJobRoutes: SubRouteHandler = async (
     if (method === "GET" && !subAction) {
       assertSafeId(jobId);
       const wait = queryOptBoolean(url, "wait") === true;
+      const includeTurns = queryOptBoolean(url, "includeTurns") === true;
       const job = wait
         ? await kernel.workerPool.waitForJob(jobId)
         : kernel.stateStore.getJob(jobId);
@@ -177,11 +179,20 @@ export const handleJobRoutes: SubRouteHandler = async (
       } catch (error) {
         if (!isErrnoCode(error, "ENOENT")) throw error;
       }
+      const turns = includeTurns
+        ? await loadProjectedTurnsForRun(
+            kernel.journalStore,
+            jobId,
+            job.binding.provider,
+          )
+        : undefined;
       const relatedRefs = kernel.stateStore.getOneHopRelatedRefs(`job:${jobId}`);
       sendJson(res, 200, {
         ok: true,
         job,
+        isRunning: kernel.workerPool.isJobRunning(jobId),
         ...(deliverable === undefined ? {} : { deliverable }),
+        ...(turns === undefined ? {} : { turns }),
         relatedRefs,
       });
       return true;

@@ -1,3 +1,4 @@
+import { buildLiveStateXml } from "@mas-chat/daemon-core";
 import { INBOX_CATEGORIES, MEMORY_SEARCH_SCOPES } from "@mas-chat/memory";
 import { readJsonBody, sendJson } from "../http-utils.js";
 import {
@@ -20,7 +21,8 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
 
   if (method === "GET" && pathname === "/api/board") {
     const board = await kernel.boardStore.read();
-    sendJson(res, 200, { ok: true, board });
+    const liveStateXml = buildLiveStateXml(kernel.stateStore);
+    sendJson(res, 200, { ok: true, board, liveStateXml });
     return true;
   }
 

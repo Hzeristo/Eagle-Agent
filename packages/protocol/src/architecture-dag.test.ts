@@ -44,7 +44,6 @@ const PACKAGE_LAYER_RANK: Readonly<Record<string, number>> = {
   "@mas-chat/runtime-openai": 2,
   "@mas-chat/runtime-gemini": 2,
   "@mas-chat/backends": 3,
-  "@mas-chat/application": 4,
   "@mas-chat/daemon-core": 4,
   "@mas-chat/daemon": 5,
   "@mas-chat/cli": 5,

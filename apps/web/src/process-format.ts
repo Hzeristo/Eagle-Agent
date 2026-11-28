@@ -1,7 +1,11 @@
 import {
   analyzeTurn,
+  type AssistantMessagePhase,
   type BackendProvider,
   type ResolvedTurn,
+  type SourceCitation,
+  type ToolActivityDescriptor,
+  type ToolStatus,
 } from "@mas-chat/protocol";
 import { describeToolActivity } from "./process-tool-renderers.js";
 import {
@@ -16,6 +20,42 @@ import {
   type TurnProcessStep,
   type WebTurnProjection,
 } from "./process-types-and-clamp.js";
+
+export type SanitizedClientTurnPart =
+  | {
+      readonly expandable: boolean;
+      readonly id: string;
+      readonly kind: "reasoning";
+      readonly summaryText: string;
+    }
+  | {
+      readonly callId: string;
+      readonly descriptor: ToolActivityDescriptor;
+      readonly id: string;
+      readonly isError: boolean;
+      readonly kind: "tool_exchange";
+      readonly origin: "local" | "hosted";
+      readonly status: ToolStatus;
+      readonly toolName: string;
+      readonly toolType: string;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "steer";
+      readonly text: string;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "commentary";
+      readonly text: string;
+    }
+  | {
+      readonly citations: readonly SourceCitation[];
+      readonly id: string;
+      readonly kind: "final_answer";
+      readonly phase: AssistantMessagePhase;
+      readonly text: string;
+    };
 
 export {
   describeToolActivity,
@@ -60,17 +100,17 @@ export function summarizeProcessSteps(
 }
 
 /**
- * Pure Layer-5 presentation mapping from canonical `TurnAnatomy` into Web UI view-model.
+ * Pure Layer-5 presentation mapping from sanitized daemon turn parts into Web UI steps & prose.
  */
-export function projectTurnForWeb(
-  turn: ResolvedTurn,
+export function projectSanitizedPartsForWeb(
+  parts: readonly SanitizedClientTurnPart[],
   provider: BackendProvider,
+  userText = "",
 ): WebTurnProjection {
-  const anatomy = analyzeTurn(turn, provider);
   const processSteps: TurnProcessStep[] = [];
   const assistantMessages: WebTurnProjection["assistantMessages"] = [];
 
-  for (const part of anatomy.parts) {
+  for (const part of parts) {
     if (part.kind === "reasoning") {
       if (!part.summaryText) continue;
       const split = splitReasoningHeadline(part.summaryText, part.expandable);
@@ -125,14 +165,29 @@ export function projectTurnForWeb(
         id: part.id,
         phase: part.phase,
         text: part.text,
-        citations: part.citations,
+        citations: [...part.citations],
       });
     }
   }
 
   return {
-    userText: anatomy.userInput.text,
+    userText,
     assistantMessages,
     ...(processSteps.length > 0 ? { processSteps } : {}),
   };
+}
+
+/**
+ * Pure Layer-5 presentation mapping from canonical `TurnAnatomy` into Web UI view-model.
+ */
+export function projectTurnForWeb(
+  turn: ResolvedTurn,
+  provider: BackendProvider,
+): WebTurnProjection {
+  const anatomy = analyzeTurn(turn, provider);
+  return projectSanitizedPartsForWeb(
+    anatomy.parts,
+    provider,
+    anatomy.userInput.text,
+  );
 }

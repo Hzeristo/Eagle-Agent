@@ -419,8 +419,7 @@ export interface RunBackend {
     options?: AbortSignal | BackendAttachOptions,
   ): TurnExecution;
   /** Post-crash orphan recovery cancellation (live active runs use `TurnExecution.interrupt`). */
-  cancelOrphaned?(session: RunSession): Promise<NormalizedEvent>;
-  cancel(session: RunSession): Promise<NormalizedEvent>;
+  cancelOrphaned(session: RunSession): Promise<NormalizedEvent>;
   promptInput(prompt: string): NativeItem[];
   start(items: NativeItem[], options: BackendStartOptions): TurnExecution;
 }

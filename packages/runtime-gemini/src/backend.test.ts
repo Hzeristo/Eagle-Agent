@@ -597,7 +597,7 @@ describe("Gemini native background backend", () => {
       }),
     );
     await started;
-    const stopped = await backend.cancel(await store.inspectSession("session"));
+    const stopped = await backend.cancelOrphaned(await store.inspectSession("session"));
     abort.abort();
     await running;
     expect(stopped).toMatchObject({

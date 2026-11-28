@@ -258,7 +258,7 @@ describe("Gemini local tool continuations", () => {
       const next = await iterator.next();
       if (next.value?.sourceType === "local.tool.result") break;
     }
-    expect(await backend.cancel(await store.inspectSession("session"))).toMatchObject(
+    expect(await backend.cancelOrphaned(await store.inspectSession("session"))).toMatchObject(
       { status: "cancelled" },
     );
     expect(await iterator.next()).toMatchObject({ done: true });
@@ -286,7 +286,7 @@ describe("Gemini local tool continuations", () => {
           resolveCancel = resolve;
         }),
     );
-    const cancel = backend.cancel(await store.inspectSession("session"));
+    const cancel = backend.cancelOrphaned(await store.inspectSession("session"));
     await iterator.next();
     resolveCancel({ id: "task-0", status: "cancelled" });
     await expect(cancel).rejects.toBeInstanceOf(RunInterruptedError);

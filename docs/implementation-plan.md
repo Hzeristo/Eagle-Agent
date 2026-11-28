@@ -14,8 +14,8 @@
 | **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）、`@mas-chat/daemon-core` 与 Slice 3.5 单真源透明工具中台（`.pyi`/`.d.ts` 桩编译） | 🟢 **已清债验收封板** | 34 test files / 300 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 零信任单实例守护进程 + 多路复用 SSE + 休眠自愈）与无锁薄客户端 `apps/cli` | 🟢 **已清债验收封板** | 37 test files / 307 tests 通过，`build` & `typecheck` 零错误 | 无（6 组 Slice 4 审阅技术债已全部清零） |
 | **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、正交领域模块解耦与深模块封装、CI 依赖与纯度棘轮，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟢 **已清债验收封板** | Pillar 1–7 全绿，3 道 CI 架构棘轮锁死，`build` & `typecheck` 零错误 | 无（Slice 5 启动前置质量门禁已全部清零） |
-| **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源会话承载并正式删除旧 `packages/application`） | ⚪ 待启动 | — | 依赖 Slice 4.5 封板 |
-| **Slice 6** | `@mas-chat/sandbox-compute`（Ring 1 近存受控算力舱：`node --permission` + Python PEP 578/`sandbox-exec`/`taskpolicy -b` + 只读 `PtcHostBridge`） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `workspaces/` |
+| **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源会话承载并正式删除旧 `packages/application`） | 🟢 **已清债验收封板** | 39 test files / 323 tests 通过，`build` & `typecheck` 零错误 | 无（接缝 `B1` 已彻底清退，前后端全链路验收通过） |
+| **Slice 6** | `@mas-chat/sandbox-compute`（Ring 1 近存受控算力舱：`node --permission` + Python PEP 578/`sandbox-exec`/`taskpolicy -b` + 只读 `PtcHostBridge`） | ⚪ 待启动 | — | 依赖 Slice 5 封板（已就绪）；合龙 `sandbox_artifact` 与 `workspaces/` |
 
 ---
 
@@ -155,13 +155,22 @@
 
 ---
 
+### 2.2f Slice 5 三栏全双工桌面工作台与接缝清退台账（已验收封板）
+
+- [x] **无锁同源零信任回环网关（`apps/web/src/{server,http,daemon-bridge}.ts`）**：`apps/web` 彻底卸除本地 SQLite / 文件锁与 `@mas-chat/backends` 依赖，通过单飞互斥自动探活或拉起唯一单写者 `apps/daemon`（与 `mas-chat` CLI 零锁冲突共存）；入口首行校验回环 `Host`（阻断 DNS Rebinding）、`Origin`、`Sec-Fetch-Site` 及恒定时间 `X-Mas-Workbench-Token`（由同源 `GET /` 注入 `<meta name="mas-wb-token">` 并配 `HttpOnly; SameSite=Strict` 会话 Cookie），人类浏览器访问 `http://127.0.0.1:8787` 零手工粘令牌即开即用；遇到旧版 Schema v3 目录不静默改写，提供显式一键事务迁移面板（`POST /api/workbench/migrate`）。
+- [x] **脱敏时间线投影与内核信封解析（`apps/daemon/src/turn-projection.ts` + `apps/web/src/turn-envelope.ts`）**：守护进程新增 `GET /api/bots/:botId/timeline`、增强 `GET /api/jobs/:jobId?includeTurns=1` 与 `GET /api/board`（含 `<live_state>`），在服务端出口物理剥离 Gemini/OpenAI 推理签名、原始 `code_execution` 代码/报错与巨型工具原始返回值；前端 `parseComposedUserEnvelope` 干净剥离 `<prior_epoch_cushion>` / `<board_delta>` / `<live_state>` 并将 `<trigger_batch>` 与 `<neutral_review_packet>` 还原为结构化交付卡片与 `EntityRef` 链式召回芯片。
+- [x] **单向纯状态机 Store 与三栏全双工桌面工作台（`workbench-store.ts` + `public/{left-rail,center-pane,right-workbench,recall-drawer}.js`）**：严格遵守单源状态投影与单调 `Last-Event-ID` 幂等去重；落地左栏多模常驻席位切换、信号晋升（`Promote`）与手动换帧（`Rollover`），中栏跨 Epoch 连续流、运行中不锁编辑器的四档全双工输入台（Gear 1 `coalesce` / Gear 2 `Enter` 步间引导 / Gear 3 `Ctrl+Enter` 保前缀抢占 / Gear 4 `Esc` 急停）及一键跨席位中性二审，右栏四合一工作台（`BOARD.md` 三路合并与冲突处理、Worker 直投与实时流偷看/纠偏/处置、四层记忆浏览编辑与手动 `Dream` 反刍、三维分账与 `180k` 冷热折叠水位仪）。
+- [x] **正式物理清退过渡接缝 `B1`**：物理删除 `packages/application`（同步从 `pnpm-lock.yaml` 清退 `proper-lockfile`），删除 `RunBackend.cancel` 历史兼容别名（统一收敛至运行期 `TurnExecution.interrupt` 与冷恢复 `RunBackend.cancelOrphaned`）。
+
+---
+
 ### 2.3 跨切片架构过渡接缝登记表（Category B — 职责明确归属 Slice 2–5，当前严禁越界硬改）
 
 以下“表面不对称之处”均系 v3 单会话架构向 v4 常驻多 Bot 守护进程演进的**受控过渡接缝**，有明确的下游切片回收计划：
 
 | 编号 | 当前过渡形态 | 为何不在 Slice 1 强改 | 计划回收切片与验收判据 |
 | --- | --- | --- | --- |
-| **B1** | ✅ **已在 `daemon-core` & `apps/cli` 回收（Slice 3–4）**：`apps/cli` 已切换为无本地锁薄客户端，仅保留隔离的 `packages/application` 支撑尚未切流的 v3 `apps/web` | `apps/web`（Slice 5）分阶段切向 `apps/daemon` | **Slice 5**：`apps/web` 切换至 `apps/daemon` 后物理删除 `packages/application` 与 `RunBackend.cancel` |
+| **B1** | ✅ **已在 Slice 5 全面回收**：`apps/web` 与 `apps/cli` 全部切换为无本地锁薄客户端，已物理删除 `packages/application` 与 `RunBackend.cancel` | — | **已完成（Slice 5）** |
 | **B2** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 注入 `DEFAULT_BOT_MAX_TOOL_ROUNDS = 6`，`WorkerPoolScheduler` 注入 `DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24` | — | **已完成（Slice 3）** |
 | **B3** | ✅ **已在 Slice 3 回收**：`worker` 与 `recall` `ToolPack` 已在 `@mas-chat/daemon-core` 正式实现并挂载至 `BackendRegistry` | — | **已完成（Slice 3）** |
 | **B4** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 与 `WorkerPoolScheduler` 在触发 Gear 1 `coalesce` / Gear 3 `preempt_step` 时自动写入 `state.sqlite` `friction_events` | — | **已完成（Slice 3）** |
@@ -198,7 +207,7 @@
 | `formatInlineAndSpill` & `assertEntityRef` & `ToolActivityDescriptor.{jobId, refs, spilledChars}` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `createRecallToolPack` | `apps/web/src/process-format.ts` 与常驻 Bot `<trigger_batch>` 注入 | 🟢 **Live（Slice 3 合龙）** |
 | `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` | `protocol/src/tool-host.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（受限链式召回） | 🟢 **Live（Slice 3 合龙）** |
 | `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events`（支持 `Last-Event-ID` & `?afterSeq=`） | 🟢 **Live（Slice 4 合龙）** |
-| `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/daemon` & `apps/cli`（`bot signals/promote`、`job disposition`、`review` 跨模无偏二审；Slice 5 接入 `apps/web`） | 🟢 **Live（Slice 4 合龙）** |
+| `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/daemon`、`apps/cli` 与 `apps/web`（信号晋升、交付件三态处置、跨模无偏二审三端全面贯通） | 🟢 **Live（Slice 4–5 合龙）** |
 | `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 6 按需挂载）** |
 | `renderCompactToolSdkBlock` / `formatPtcFailureResult` | `protocol/src/tool-stub-compiler.ts` | `LocalToolHost.sdkOperations` & `@mas-chat/sandbox-compute` `PtcHostBridge` | Slice 6 工作台系统提示 `<tool_hub_sdk>` 注入与 `PtcRunFailure` 结构化错误结果封装 | 🟡 **Reserved → Slice 6 合龙** |
 | `ToolCapabilityScope`: `"sandbox_artifact"` | `protocol/src/tool-host.ts` | `@mas-chat/sandbox-compute`（Tier-2 受控工作台 + 只读 `PtcHostBridge`） | 常驻 Bot / Worker（Compute-to-Data，`artifact:` 召回读取器与动态血缘已在 Slice 3.5 就绪） | 🟡 **Reserved → Slice 6 合龙** |
@@ -232,10 +241,10 @@
 - **准出门禁**：跨进程 SSE 断线重连无丢包无重放重复测试、CLI 全子命令端到端集成测试全绿。
 
 ### Slice 5 — `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台
-- [ ] 左栏常驻多 Bot 席位切换、运行态脉冲与未读交付徽章。
-- [ ] 中栏跨 Epoch 连续对话流、内嵌 `Inline & Spill` 交付卡片、全双工输入框（`Enter` 步间 Steer / `Ctrl+Enter` 保前缀抢占 / `Esc` 急停 / 一键中性打包交另一 Bot 独立审阅）。
-- [ ] 右栏 `BOARD.md` 实时编辑器 + `<live_state>` 看板、Worker 任务台（直投 / 实时流偷看 / 空中纠偏）、Memory & Dream 审阅面板、按 Bot/Worker/Sidecar 分账的立体计费面板。
-- **准出门禁**：前后端全链路交互测试与构建产物零警告验收。
+- [x] 左栏常驻多 Bot 席位切换、运行态脉冲与未读交付徽章（含 `staged` 信号一键 `Promote` 与手动换帧）。
+- [x] 中栏跨 Epoch 连续对话流、内嵌 `Inline & Spill` 交付卡片、全双工输入框（Gear 1 `coalesce` / Gear 2 `Enter` 步间 Steer / Gear 3 `Ctrl+Enter` 保前缀抢占 / Gear 4 `Esc` 急停 / 一键中性打包交另一 Bot 独立审阅）。
+- [x] 右栏 `BOARD.md` 实时编辑器 + `<live_state>` 看板、Worker 任务台（直投 / 实时流偷看 / 空中纠偏 / 交付处置）、Memory & Dream 审阅面板、按 Bot/Worker/Sidecar 分账的立体计费与 `180k` 冷热折叠水位面板。
+- **准出门禁**：前后端全链路交互测试与构建产物零警告验收（已通过，并正式物理删除 `packages/application` 与 `RunBackend.cancel`）。
 
 ### Slice 6 — `@mas-chat/sandbox-compute` Ring 1 近存受控算力舱与只读受限 `Programmatic Tool Calling`
 - [ ] 新建零厂商 SDK 依赖包 `packages/sandbox-compute`（Layer 1），挂载至 `ToolCapabilityScope = "sandbox_artifact"`，将底层执行器抽象为可插拔 `ComputeRunner` 端口（预留远期 `MicroVmRunner` 升级缝）。

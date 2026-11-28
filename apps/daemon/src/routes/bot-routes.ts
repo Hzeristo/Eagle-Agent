@@ -12,10 +12,12 @@ import {
   BOT_INTERRUPT_KINDS,
   parseSafeIntText,
   queryOptEnum,
+  queryOptSafeInt,
   resolveBindingInput,
   resolveOptionalBindingInput,
   type SubRouteHandler,
 } from "../route-decoders.js";
+import { loadProjectedTurnsForRun } from "../turn-projection.js";
 import { driveBotTurnStream } from "../turn-stream.js";
 
 export const handleBotRoutes: SubRouteHandler = async (
@@ -87,7 +89,51 @@ export const handleBotRoutes: SubRouteHandler = async (
         targetKind: "bot",
         targetId: botId,
       });
-      sendJson(res, 200, { ok: true, bot, epochs, signals });
+      const isRunning = kernel.botSupervisor.isBotRunning(botId);
+      const liveState = kernel.botSupervisor.inspectLiveBotState(botId);
+      sendJson(res, 200, {
+        ok: true,
+        bot,
+        isRunning,
+        ...(liveState ? { liveState } : {}),
+        epochs,
+        signals,
+      });
+      return true;
+    }
+
+    if (method === "GET" && subAction === "timeline") {
+      const bot = kernel.stateStore.getBot(botId);
+      if (!bot) throw new NotFoundError(`Unknown bot '${botId}'`);
+      const limitEpochs =
+        queryOptSafeInt(url, "limitEpochs", { min: 1, max: 100 }) ?? 20;
+      const allEpochs = kernel.stateStore.listEpochs(botId);
+      const selectedEpochs = allEpochs.slice(-limitEpochs);
+      const projectedEpochs = await Promise.all(
+        selectedEpochs.map(async (epoch) => ({
+          epoch,
+          turns: await loadProjectedTurnsForRun(
+            kernel.journalStore,
+            epoch.epochId,
+            epoch.binding.provider,
+          ),
+        })),
+      );
+      const signals = kernel.stateStore.listSignals({
+        targetKind: "bot",
+        targetId: botId,
+      });
+      const isRunning = kernel.botSupervisor.isBotRunning(botId);
+      const liveState = kernel.botSupervisor.inspectLiveBotState(botId);
+      sendJson(res, 200, {
+        ok: true,
+        bot,
+        isRunning,
+        ...(liveState ? { liveState } : {}),
+        totalEpochCount: allEpochs.length,
+        epochs: projectedEpochs,
+        signals,
+      });
       return true;
     }
 

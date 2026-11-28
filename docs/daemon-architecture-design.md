@@ -228,7 +228,7 @@
 - ✅ **Slice 2（已完成）**：`@mas-chat/memory`（单层扁平四层记忆沙箱、`kind: "rubric"`、全景题要检索、`BOARD.md` 小节级三路合并）。
 - ✅ **Slice 3 & 3.5（已完成）**：Schema v4 `state.sqlite`、`@mas-chat/daemon-core`（主从调度、直通订阅、`recall`、`DreamRunner`）及单真源透明工具中台（`.pyi`/`.d.ts` 桩编译器、`doc:`/`artifact:` 动态血缘闭环）。
 - ✅ **Slice 4（已完成）**：`apps/daemon`（`127.0.0.1` 零信任单写者守护进程 + 多路复用 SSE + 休眠自愈）与零本地锁薄客户端 `apps/cli`。
-- 🔜 **Slice 5（下一棒）**：`apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（服务端权威单向 SSE 投影，并正式物理删除过渡包 `packages/application`）。
+- ✅ **Slice 5（已完成）**：`apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源零信任回环网关 + 单向单源 `WorkbenchStore` `Last-Event-ID` SSE 投影，并已物理删除过渡包 `packages/application` 与 `RunBackend.cancel`）。
 - 🔜 **Slice 6（收官闭环）**：`@mas-chat/sandbox-compute` Ring 1 近存受控算力舱（Node 24 `--permission` + Python PEP 578 / `sandbox-exec` / `taskpolicy -b` 能效核钳制 + 只读 `PtcHostBridge` + `workspaces/` & `artifacts/` 闭环）。
 
 ### 第二阶段：Ring 2 原生系统服务按需挂载阶梯（Post-Slice 6 → Desktop Super Agent）

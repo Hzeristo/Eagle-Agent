@@ -6,9 +6,18 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const ICON_NODES = {
   "chevron-right": [["path", { d: "m9 18 6-6-6-6" }]],
   "chevron-left": [["path", { d: "m15 18-6-6 6-6" }]],
+  "chevron-down": [["path", { d: "m6 9 6 6 6-6" }]],
   "arrow-up": [
     ["path", { d: "M12 19V5" }],
     ["path", { d: "m5 12 7-7 7 7" }],
+  ],
+  "arrow-down": [
+    ["path", { d: "M12 5v14" }],
+    ["path", { d: "m19 12-7 7-7-7" }],
+  ],
+  plus: [
+    ["path", { d: "M12 5v14" }],
+    ["path", { d: "M5 12h14" }],
   ],
   "square-stop": [
     [
@@ -55,6 +64,11 @@ const ICON_NODES = {
     ["circle", { cx: "6", cy: "18", r: "3" }],
     ["path", { d: "M18 9a9 9 0 0 1-9 9" }],
   ],
+  layers: [
+    ["path", { d: "m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" }],
+    ["path", { d: "m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" }],
+    ["path", { d: "m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" }],
+  ],
   archive: [
     ["rect", { width: "20", height: "5", x: "2", y: "3", rx: "1" }],
     ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" }],
@@ -99,6 +113,65 @@ const ICON_NODES = {
     ["polyline", { points: "4 17 10 11 4 5" }],
     ["line", { x1: "12", x2: "20", y1: "19", y2: "19" }],
   ],
+  cpu: [
+    ["rect", { x: "4", y: "4", width: "16", height: "16", rx: "2" }],
+    ["rect", { x: "9", y: "9", width: "6", height: "6", rx: "1" }],
+    ["path", { d: "M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2" }],
+  ],
+  bot: [
+    ["path", { d: "M12 8V4H8" }],
+    ["rect", { width: "16", height: "12", x: "4", y: "8", rx: "2" }],
+    ["path", { d: "M2 14h2M20 14h2M15 13v2M9 13v2" }],
+  ],
+  zap: [
+    [
+      "polygon",
+      {
+        points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2",
+      },
+    ],
+  ],
+  "corner-down-right": [
+    ["polyline", { points: "15 10 20 15 15 20" }],
+    ["path", { d: "M4 4v7a4 4 0 0 0 4 4h12" }],
+  ],
+  scale: [
+    ["path", { d: "m16 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" }],
+    ["path", { d: "m2 16 3-8 3 8c-.87.65-1.92 1-3 1s-2.13-.35-3-1Z" }],
+    ["path", { d: "M7 21h10M12 3v18M3 7h2c2 0 5-1 7-2 2 1 5 2 7 2h2" }],
+  ],
+  "panel-left": [
+    ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2.5" }],
+    ["path", { d: "M9 4v16" }],
+  ],
+  "panel-right": [
+    ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2.5" }],
+    ["path", { d: "M15 4v16" }],
+  ],
+  "clipboard-list": [
+    ["rect", { width: "8", height: "4", x: "8", y: "2", rx: "1", ry: "1" }],
+    ["path", { d: "M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" }],
+    ["path", { d: "M12 11h4M12 16h4M8 11h.01M8 16h.01" }],
+  ],
+  brain: [
+    ["path", { d: "M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" }],
+    ["path", { d: "M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" }],
+    ["path", { d: "M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" }],
+  ],
+  coins: [
+    ["circle", { cx: "8", cy: "8", r: "6" }],
+    ["path", { d: "M18.09 10.37A6 6 0 1 1 10.34 18" }],
+    ["path", { d: "M7 6h1v4" }],
+  ],
+  bell: [
+    ["path", { d: "M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" }],
+    ["path", { d: "M10.3 21a1.94 1.94 0 0 0 3.4 0" }],
+  ],
+  "file-text": [
+    ["path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }],
+    ["path", { d: "M14 2v4a2 2 0 0 0 2 2h4" }],
+    ["path", { d: "M10 9H8M16 13H8M16 17H8" }],
+  ],
   "alert-circle": [
     ["circle", { cx: "12", cy: "12", r: "9.5" }],
     ["line", { x1: "12", x2: "12", y1: "8", y2: "12.5" }],
@@ -118,6 +191,8 @@ export function toolIconName(toolIconKind) {
       return "globe";
     case "code":
       return "terminal";
+    case "tool":
+      return "cpu";
     default:
       return "book-open";
   }

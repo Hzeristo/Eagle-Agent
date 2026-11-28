@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#121315" />
-    <title>阅读室</title>
+    <title>常驻书斋 · MAS Workbench</title>
     <script src="/theme-init.js"></script>
     <link rel="stylesheet" href="/fonts.css" />
     <link rel="stylesheet" href="/style.css" />
@@ -13,10 +13,20 @@
   <body>
     <div class="shell">
       <div id="app-frame" class="app-frame">
+        <!-- Left Pane: Resident Multi-Bot Seats & Signal Tray -->
         <aside id="sidebar" class="sidebar">
           <div class="sidebar-inner">
             <div class="sidebar-header">
-              <div class="sidebar-brand">阅读室</div>
+              <div class="wb-brand-row">
+                <span
+                  id="wb-conn-dot"
+                  class="wb-conn-dot"
+                  data-status="connecting"
+                  data-tooltip="守护进程连接中…"
+                  data-tooltip-pos="bottom"
+                ></span>
+                <div class="sidebar-brand">常驻书斋</div>
+              </div>
               <div class="sidebar-header-actions">
                 <button
                   id="theme-toggle"
@@ -38,8 +48,8 @@
                   id="sidebar-toggle"
                   class="icon-ghost-button"
                   type="button"
-                  aria-label="收起侧边栏"
-                  data-tooltip="收起侧边栏"
+                  aria-label="收起左侧席位栏"
+                  data-tooltip="收起左侧栏"
                   data-tooltip-pos="bottom"
                 >
                   <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -49,62 +59,126 @@
                 </button>
               </div>
             </div>
+
             <div class="sidebar-controls">
-              <button id="new-session" class="sidebar-tool-btn sidebar-new-session" type="button">
+              <button id="new-bot-btn" class="sidebar-tool-btn sidebar-new-session" type="button">
                 <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-                  <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+                  <path d="M12 5v14" />
+                  <path d="M5 12h14" />
                 </svg>
-                <span>新会话</span>
+                <span>新建常驻席位</span>
               </button>
-              <div id="backend-picker" class="backend-picker">
-                <button
-                  id="backend-trigger"
-                  class="backend-trigger"
-                  type="button"
-                  aria-haspopup="listbox"
-                  aria-expanded="false"
-                  aria-label="新会话默认后端"
-                  data-tooltip="新会话后端"
-                  data-tooltip-pos="bottom"
-                >
-                  <span id="backend-trigger-label" class="backend-trigger-label">选择后端</span>
-                  <svg class="ui-icon backend-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="m6 9 6 6 6-6" />
-                  </svg>
-                </button>
-                <div id="backend-menu" class="backend-menu" role="listbox" aria-label="新会话默认后端" data-open="false"></div>
-              </div>
             </div>
+
             <div class="session-history">
-              <div class="sidebar-section-label">历史会话</div>
-              <div id="session-list" class="session-list" role="listbox" aria-label="历史会话"></div>
+              <div class="sidebar-section-label">常驻多模席位 (Resident Bots)</div>
+              <div id="bot-list" class="session-list" role="listbox" aria-label="常驻席位列表"></div>
+            </div>
+
+            <div id="selected-bot-tools" class="wb-rail-footer" hidden>
+              <div id="signal-tray-wrap" class="wb-signal-tray-wrap" hidden>
+                <div id="signal-tray-title" class="sidebar-section-label">未决信号</div>
+                <div id="signal-tray" class="wb-signal-tray"></div>
+              </div>
+              <div class="wb-rail-quick-actions">
+                <button
+                  id="rollover-btn"
+                  type="button"
+                  class="sidebar-tool-btn wb-flex-btn"
+                  data-tooltip="手动归档当前物理帧并开启新 Epoch"
+                >
+                  手动换帧
+                </button>
+                <button
+                  id="inspect-bot-btn"
+                  type="button"
+                  class="sidebar-tool-btn wb-flex-btn"
+                  data-tooltip="检视 180k 上下文冷热折叠水位"
+                >
+                  180k 水位
+                </button>
+              </div>
             </div>
           </div>
         </aside>
+
+        <!-- Center Pane: Cross-Epoch Stream + Inline & Spill + 4-Gear Full-Duplex Composer -->
         <div class="main-column">
           <div id="sidebar-backdrop" class="sidebar-backdrop" data-open="false"></div>
-          <button
-            id="sidebar-open"
-            class="icon-ghost-button sidebar-open-floating"
-            type="button"
-            aria-label="展开侧边栏"
-            data-tooltip="展开侧边栏"
-            data-tooltip-pos="bottom"
-            data-visible="false"
-          >
-            <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="4" width="18" height="16" rx="2.5" />
-              <path d="M9 4v16" />
-            </svg>
-          </button>
+
+          <header class="wb-center-topbar">
+            <div class="wb-topbar-left">
+              <button
+                id="sidebar-open"
+                class="icon-ghost-button wb-topbar-expand"
+                type="button"
+                aria-label="展开左侧席位栏"
+                data-tooltip="展开左侧栏"
+                data-tooltip-pos="bottom"
+                data-visible="false"
+              >
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                  <path d="M9 4v16" />
+                </svg>
+              </button>
+              <div class="wb-topbar-identity">
+                <strong id="top-bot-title" class="wb-topbar-title">常驻书斋</strong>
+                <span id="top-bot-meta" class="wb-topbar-meta">连接初始化中…</span>
+              </div>
+            </div>
+
+            <div class="wb-topbar-right">
+              <button
+                id="top-review-btn"
+                type="button"
+                class="wb-mini-btn"
+                data-tooltip="一键打包交另一常驻 Bot 独立无偏二审"
+                data-tooltip-pos="bottom"
+                hidden
+              >
+                独立二审
+              </button>
+              <button
+                id="top-waterlevel-btn"
+                type="button"
+                class="wb-mini-btn"
+                data-tooltip="检视当前席位上下文折叠水位"
+                data-tooltip-pos="bottom"
+                hidden
+              >
+                水位
+              </button>
+              <button
+                id="right-toggle-btn"
+                class="icon-ghost-button"
+                type="button"
+                aria-label="切换右侧工作台"
+                aria-expanded="true"
+                data-tooltip="收起右侧工作台"
+                data-tooltip-pos="bottom"
+              >
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5" />
+                  <path d="M15 4v16" />
+                </svg>
+              </button>
+            </div>
+          </header>
+
+          <div id="wb-banner-error" class="wb-banner-error" role="alert" hidden>
+            <span id="wb-banner-error-text"></span>
+            <button id="wb-banner-error-close" type="button" class="icon-ghost-button" aria-label="关闭提示">×</button>
+          </div>
+
           <main class="conversation-wrap">
             <div id="messages" class="messages" aria-live="polite">
               <section id="empty-state" class="empty-state">
                 <h2>展卷共读</h2>
-                <p>择定篇章、人物或一处台词细节，随时开始文本细读与批评。</p>
+                <p>正在连接本地常驻守护进程与记忆沙箱…</p>
               </section>
             </div>
+
             <div class="composer-shell">
               <button
                 id="scroll-bottom"
@@ -119,23 +193,38 @@
                   <path d="m19 12-7 7-7-7" />
                 </svg>
               </button>
+
+              <div id="duplex-bar" class="wb-duplex-bar" hidden>
+                <span class="wb-duplex-hint">全双工四档控制：</span>
+                <button
+                  id="gear-coalesce-btn"
+                  type="button"
+                  class="wb-gear-pill"
+                  data-armed="false"
+                  data-tooltip="Gear 1 · 首字输出前无感撤回并合流重发"
+                >
+                  Gear 1 合流
+                </button>
+                <button
+                  id="gear-steer-btn"
+                  type="button"
+                  class="wb-gear-pill"
+                  data-tooltip="Gear 2 · 下一工具步边界顺滑注入 <steer_update> (Enter)"
+                >
+                  Gear 2 步间引导 (Enter)
+                </button>
+                <button
+                  id="gear-preempt-btn"
+                  type="button"
+                  class="wb-gear-pill accent"
+                  data-tooltip="Gear 3 · 保 0..k-1 前缀缓存外科手术抢占当前步 (Ctrl/Cmd+Enter)"
+                >
+                  Gear 3 保前缀抢占 (Ctrl+Enter)
+                </button>
+              </div>
+
               <form id="composer" class="composer">
                 <div class="composer-row">
-                  <div class="composer-context">
-                    <button id="cancel-fork" class="fork-context-pill" type="button" hidden>
-                      <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <line x1="6" x2="6" y1="3" y2="15" />
-                        <circle cx="18" cy="6" r="3" />
-                        <circle cx="6" cy="18" r="3" />
-                        <path d="M18 9a9 9 0 0 1-9 9" />
-                      </svg>
-                      <span>分支草稿</span>
-                      <svg class="ui-icon fork-cancel-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <path d="M18 6 6 18" />
-                        <path d="m6 6 12 12" />
-                      </svg>
-                    </button>
-                  </div>
                   <div class="composer-editor">
                     <div id="prompt" class="markdown-editor-host"></div>
                   </div>
@@ -145,8 +234,8 @@
                         id="stop"
                         class="button primary icon-button morph-slot-btn"
                         type="button"
-                        aria-label="停止生成"
-                        data-tooltip="停止生成"
+                        aria-label="Gear 4 硬急停 (Esc)"
+                        data-tooltip="Gear 4 硬急停 (Esc)"
                         data-active="false"
                       >
                         <svg class="ui-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
@@ -158,7 +247,7 @@
                         class="button primary icon-button morph-slot-btn"
                         type="submit"
                         aria-label="发送消息"
-                        data-tooltip="发送消息"
+                        data-tooltip="发送消息 (Enter)"
                         data-active="true"
                       >
                         <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -173,8 +262,56 @@
             </div>
           </main>
         </div>
+
+        <!-- Right Pane: 4-Tab Workbench Inspector -->
+        <aside id="right-workbench" class="wb-right-pane" aria-label="右侧协同工作台">
+          <div class="wb-right-inner">
+            <div class="wb-right-header">
+              <div class="wb-tabs" role="tablist" aria-label="工作台面板切换">
+                <button type="button" class="wb-tab-btn active" role="tab" aria-selected="true" data-tab="board">
+                  白板
+                </button>
+                <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="jobs">
+                  任务台
+                </button>
+                <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="memory">
+                  记忆与反刍
+                </button>
+                <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="billing">
+                  账单与水位
+                </button>
+              </div>
+              <button
+                id="right-close-btn"
+                type="button"
+                class="icon-ghost-button"
+                aria-label="收起右侧工作台"
+                data-tooltip="收起右侧栏"
+                data-tooltip-pos="bottom"
+              >
+                <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 6 6 18" />
+                  <path d="m6 6 12 12" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="wb-right-body">
+              <section id="wb-pane-board" class="wb-tab-pane" role="tabpanel"></section>
+              <section id="wb-pane-jobs" class="wb-tab-pane" role="tabpanel" hidden></section>
+              <section id="wb-pane-memory" class="wb-tab-pane" role="tabpanel" hidden></section>
+              <section id="wb-pane-billing" class="wb-tab-pane" role="tabpanel" hidden></section>
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
+
+    <!-- Modal Overlay (Create Bot / Neutral Cross-Bot Review) -->
+    <div id="wb-modal-backdrop" class="wb-modal-backdrop" data-open="false">
+      <div id="wb-modal-host" class="wb-modal-host"></div>
+    </div>
+
     <script type="module" src="/app.js"></script>
   </body>
 </html>

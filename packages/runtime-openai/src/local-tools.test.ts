@@ -598,7 +598,7 @@ describe("OpenAI Responses local tool continuations", () => {
       if (next.value?.sourceType === "local.tool.result") break;
     }
 
-    const cancelled = await backend.cancel(await store.inspectSession("session"));
+    const cancelled = await backend.cancelOrphaned(await store.inspectSession("session"));
     expect(cancelled).toMatchObject({
       kind: "terminal",
       status: "cancelled",
@@ -639,7 +639,7 @@ describe("OpenAI Responses local tool continuations", () => {
     await iterator.next();
     await iterator.next();
     const snapshotDuringResp0 = await store.inspectSession("session");
-    const pendingCancel = backend.cancel(snapshotDuringResp0);
+    const pendingCancel = backend.cancelOrphaned(snapshotDuringResp0);
 
     while (true) {
       const next = await iterator.next();

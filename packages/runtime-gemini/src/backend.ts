@@ -171,10 +171,6 @@ export class GeminiBackend implements RunBackend {
     ).execution;
   }
 
-  cancel(session: RunSession): Promise<NormalizedEvent> {
-    return this.cancelOrphaned(session);
-  }
-
   async cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
     const maxToolRounds =
       this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS;

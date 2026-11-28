@@ -385,7 +385,7 @@ describe("Gemini background task lifecycle", () => {
     await iterator.return(undefined);
     const snapshot = await store.inspectSession("session");
     cancel.mockResolvedValue(complete);
-    expect(await backend.cancel(snapshot)).toMatchObject({
+    expect(await backend.cancelOrphaned(snapshot)).toMatchObject({
       sourceType: "interaction.cancel",
       status: "completed",
     });
@@ -407,7 +407,7 @@ describe("Gemini background task lifecycle", () => {
       Object.assign(new Error("unavailable"), { status: 503 }),
     );
     await expect(
-      backend.cancel(await store.inspectSession("session")),
+      backend.cancelOrphaned(await store.inspectSession("session")),
     ).rejects.toBeInstanceOf(RunInterruptedError);
     expect((await store.getMetadata("session")).activeTurnId).toBe("turn");
     expect(
@@ -428,7 +428,7 @@ describe("Gemini background task lifecycle", () => {
       Object.assign(new Error("already completed"), { status: 400 }),
     );
     retrieve.mockResolvedValue(complete);
-    expect(await backend.cancel(await store.inspectSession("session"))).toMatchObject(
+    expect(await backend.cancelOrphaned(await store.inspectSession("session"))).toMatchObject(
       { status: "completed" },
     );
     expect((await store.readJournal("session")).at(-1)).toMatchObject({
@@ -566,7 +566,7 @@ describe("Gemini background task lifecycle", () => {
       ],
     });
 
-    const terminal = await backend.cancel(await store.inspectSession("session"));
+    const terminal = await backend.cancelOrphaned(await store.inspectSession("session"));
     expect(terminal).toMatchObject({
       kind: "terminal",
       status: "cancelled",
@@ -718,7 +718,7 @@ describe("Gemini background task lifecycle", () => {
       expect(attachErr.domainCategory).toBe("conflict");
     }
 
-    const cancelled = await backend.cancel(await store.inspectSession("session"));
+    const cancelled = await backend.cancelOrphaned(await store.inspectSession("session"));
     expect(cancelled).toMatchObject({
       kind: "terminal",
       status: "cancelled",

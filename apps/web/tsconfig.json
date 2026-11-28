@@ -1,6 +1,11 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "rootDir": "src",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo"
@@ -17,16 +22,10 @@
       "path": "../../packages/config"
     },
     {
-      "path": "../../packages/application"
-    },
-    {
       "path": "../../packages/protocol"
     },
     {
       "path": "../../packages/storage"
-    },
-    {
-      "path": "../../packages/backends"
     }
   ]
 }

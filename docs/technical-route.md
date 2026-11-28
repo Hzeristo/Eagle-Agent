@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（确立 v4.2 同心三环架构与桌面操作系统原生借力准则；完成 Slice 4 `apps/daemon` 与薄客户端 `apps/cli` 封板）
+最近更新：2026-11-28（完成 Slice 5 三栏全双工桌面工作台 `apps/web` 封板，物理删除 `packages/application` 与 `RunBackend.cancel`）
+
+### 2026-11-28：Slice 5 三栏常驻多 Bot 全双工桌面工作台（`apps/web`）封板与 `packages/application` 正式退役
+
+完成桌面端三栏个人智能体工作台切换，彻底收口 Ring 0（Slices 1–5）架构闭环：
+
+- **无锁同源零信任回环网关（`apps/web/src/{server,http,daemon-bridge}.ts`）**：`apps/web` 卸除本地存储锁与 `@mas-chat/backends` 依赖，通过 `daemon.json` 与 `/api/ping` 自动复用或单飞拉起唯一单写者守护进程 `apps/daemon`（与 `mas-chat` CLI 100% 零锁共存）；首行强制校验回环 `Host`、`Origin`、`Sec-Fetch-Site` 及恒定时间 `X-Mas-Workbench-Token`（由同源 `GET /` 注入 `<meta name="mas-wb-token">` 并配 `HttpOnly; SameSite=Strict` 会话 Cookie），兼顾浏览器打开即用与跨站/DNS 重绑定零信任防御；对遗留 Schema v3 目录坚持零静默改写，提供显式一键事务升级入口。
+- **服务端出口脱敏时间线与前端单源状态投影**：`apps/daemon` 补齐 `GET /api/bots/:botId/timeline`、`GET /api/jobs/:jobId?includeTurns=1` 与带 `<live_state>` 的 `GET /api/board`，在服务端物理剥离推理签名、原始 `code_execution` 源码/堆栈与巨型工具原始载荷；前端以纯函数 `WorkbenchStore`（单调 `Last-Event-ID` 幂等去重）与 `parseComposedUserEnvelope` 驱动左栏多模常驻席位/信号晋升/手动换帧、中栏跨 Epoch 连续流与四档全双工输入台（Gear 1～4 + 跨席位无偏二审）、右栏四合一工作台（`BOARD.md` 三路合并、Worker 任务台、四层记忆与手动 `Dream`、三维分角色账单与 `180k` 冷热水位仪）及侧滑 `EntityRef` 链式续读抽屉。
+- **物理清退历史单会话过渡层**：整包物理删除 `packages/application`（同步移除 `proper-lockfile` 依赖）与 `RunBackend.cancel` 兼容方法。
 
 ### 2026-11-27：确立同心三环架构（Ring 0–2）、操作系统原生借力准则（OS-as-a-Service）与四级可变性门禁（v4.2）
 

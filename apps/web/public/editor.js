@@ -108,7 +108,16 @@ function insertSpaceAndExitMarks(view, from, to) {
 
 export function createMarkdownEditor(
   host,
-  { initialValue = "", minHeight = "30px", onSubmit, onCancel } = {},
+  {
+    initialValue = "",
+    minHeight = "30px",
+    placeholder = "输入消息…… (Enter 发送，Shift+Enter 换行)",
+    onSubmit,
+    onModSubmit,
+    onCancel,
+    onEscape,
+    onChange,
+  } = {},
 ) {
   let editor;
   let skipNormalization = false;
@@ -116,6 +125,7 @@ export function createMarkdownEditor(
   let compositionActive = false;
   let compositionEndTimer = null;
   let hasPendingInput = false;
+  let dynamicPlaceholder = placeholder;
 
   function flushMarkdownInput() {
     if (
@@ -177,7 +187,9 @@ export function createMarkdownEditor(
       StarterKit,
       Markdown,
       mathematics,
-      Placeholder.configure({ placeholder: "输入消息……" }),
+      Placeholder.configure({
+        placeholder: () => dynamicPlaceholder,
+      }),
     ],
     content: initialValue,
     contentType: "markdown",
@@ -197,6 +209,7 @@ export function createMarkdownEditor(
             compositionEndTimer = null;
             compositionActive = false;
             flushMarkdownInput();
+            onChange?.();
           }, 30);
           return false;
         },
@@ -237,6 +250,11 @@ export function createMarkdownEditor(
           onCancel();
           return true;
         }
+        if (event.key === "Escape" && onEscape) {
+          if (onEscape() === true) {
+            return true;
+          }
+        }
         if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
           skipNormalization = true;
           window.setTimeout(() => {
@@ -249,9 +267,12 @@ export function createMarkdownEditor(
   });
 
   editor.on("update", ({ transaction }) => {
-    if (normalizing || !transaction.docChanged) return;
-    hasPendingInput = true;
-    flushMarkdownInput();
+    if (!transaction.docChanged) return;
+    if (!normalizing) {
+      hasPendingInput = true;
+      flushMarkdownInput();
+    }
+    onChange?.();
   });
   editor.on("destroy", () => {
     window.clearTimeout(compositionEndTimer);
@@ -272,10 +293,21 @@ export function createMarkdownEditor(
       }
       event.preventDefault();
       event.stopPropagation();
+      if ((event.ctrlKey || event.metaKey) && onModSubmit) {
+        onModSubmit();
+        return;
+      }
       onSubmit?.();
     },
     true,
   );
+  editor.setPlaceholder = (nextText) => {
+    if (dynamicPlaceholder === nextText) return;
+    dynamicPlaceholder = nextText;
+    if (!editor.isDestroyed) {
+      editor.view.dispatch(editor.state.tr);
+    }
+  };
   markdownEditors.set(host, editor);
   return editor;
 }

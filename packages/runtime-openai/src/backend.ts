@@ -212,10 +212,6 @@ export class OpenAIBackend implements RunBackend {
     ).execution;
   }
 
-  cancel(session: RunSession): Promise<NormalizedEvent> {
-    return this.cancelOrphaned(session);
-  }
-
   cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
     return cancelOrphanedOpenAIRun(session, {
       store: this.#store,

@@ -45,7 +45,7 @@ function stub(): RunBackend {
   return {
     promptInput: () => [],
     start: () => emptyExec(),
-    cancel: async () => ({
+    cancelOrphaned: async () => ({
       kind: "terminal" as const,
       sourceType: "local.abort",
       eventIndex: 0,
