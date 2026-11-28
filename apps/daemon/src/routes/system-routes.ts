@@ -1,4 +1,8 @@
-import { parseBackend, publicConfig } from "@mas-chat/config";
+import {
+  parseBackend,
+  publicConfig,
+  resolveAmbientProvider,
+} from "@mas-chat/config";
 import {
   KERNEL_EVENT_KINDS,
   type KernelEventKind,
@@ -9,6 +13,7 @@ import { BadRequestError, readJsonBody, sendJson } from "../http-utils.js";
 import {
   bodyDecoders,
   parseSafeIntText,
+  queryOptBoolean,
   queryOptEnum,
   queryOptNonEmptyString,
   queryOptSafeInt,
@@ -32,23 +37,17 @@ export const handleSystemRoutes: SubRouteHandler = async (
     const prompt = config.readPrompt();
     const workerPrompt = config.readWorkerPrompt();
     const status = kernel.inspectStatus();
+    const groupedSignalCounts = kernel.stateStore.getBotSignalCounts();
     const botSignalCounts: Record<string, { pending: number; staged: number }> =
       {};
     for (const bot of status.bots) {
-      const sigs = kernel.stateStore.listSignals({
-        targetKind: "bot",
-        targetId: bot.botId,
-      });
-      let pending = 0;
-      let staged = 0;
-      for (const sig of sigs) {
-        if (sig.status === "pending") pending += 1;
-        else if (sig.status === "staged") staged += 1;
-      }
-      botSignalCounts[bot.botId] = { pending, staged };
+      botSignalCounts[bot.botId] = groupedSignalCounts[bot.botId] ?? {
+        pending: 0,
+        staged: 0,
+      };
     }
     const unconsumedFrictionCount =
-      kernel.stateStore.listUnconsumedFrictionEvents(500).length;
+      kernel.stateStore.countUnconsumedFrictionEvents();
 
     sendJson(res, 200, {
       ok: true,
@@ -103,15 +102,37 @@ export const handleSystemRoutes: SubRouteHandler = async (
         )
       : undefined;
 
+    const wantHandshake = queryOptBoolean(url, "handshake") === true;
+    const handshake = kernel.eventBus.snapshotHandshake();
+    const resetRequired =
+      afterSeq > handshake.latestSeq ||
+      (afterSeq > 0 && afterSeq + 1 < handshake.oldestBufferedSeq);
+
     let unsubscribe: (() => void) | undefined;
     const sink = createBoundedSseSink({
       req,
       res,
       sseCleanups,
+      extraHeaders: {
+        "X-Mas-Boot-Id": handshake.bootId,
+        "X-Mas-Oldest-Seq": String(handshake.oldestBufferedSeq),
+        "X-Mas-Latest-Seq": String(handshake.latestSeq),
+      },
       onClose: () => {
         unsubscribe?.();
       },
     });
+
+    if (wantHandshake && !sink.isClosed) {
+      sink.writeFrame({
+        event: "stream_handshake",
+        data: {
+          ...handshake,
+          afterSeq,
+          resetRequired,
+        },
+      });
+    }
 
     let lastSentSeq = afterSeq;
     const matchesFilter = (ev: KernelStreamEvent): boolean => {
@@ -160,9 +181,11 @@ export const handleSystemRoutes: SubRouteHandler = async (
 
   if (method === "GET" && pathname === "/api/tools/catalog") {
     const rawProvider = queryOptNonEmptyString(url, "provider");
-    const provider = parseBackend(
-      rawProvider ?? config.selectedBackend ?? "openai",
-    );
+    const provider = resolveAmbientProvider(config, {
+      ...(rawProvider ? { explicitProvider: parseBackend(rawProvider) } : {}),
+      activeBots: kernel.stateStore.listBots(),
+      allowUnconfiguredFallback: true,
+    });
     const actor = queryOptEnum(url, "actor", TOOL_ACTOR_KINDS) ?? "bot";
     const stubsLang = queryOptEnum(url, "stubs", STUB_LANGUAGES);
     const catalog = kernel.backends.describeToolCatalogForRole({

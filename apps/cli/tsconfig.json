@@ -15,7 +15,7 @@
   "references": [
     { "path": "../../packages/protocol" },
     { "path": "../../packages/config" },
-    { "path": "../../packages/storage" },
-    { "path": "../../packages/daemon-core" }
+    { "path": "../../packages/loopback" },
+    { "path": "../../packages/storage" }
   ]
 }

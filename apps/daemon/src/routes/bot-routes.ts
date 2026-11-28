@@ -1,3 +1,5 @@
+import { resolveAmbientProvider } from "@mas-chat/config";
+import { DaemonKernelError } from "@mas-chat/daemon-core";
 import { assertSafeId, SIGNAL_STATUSES } from "@mas-chat/storage";
 import {
   BadRequestError,
@@ -115,7 +117,6 @@ export const handleBotRoutes: SubRouteHandler = async (
           turns: await loadProjectedTurnsForRun(
             kernel.journalStore,
             epoch.epochId,
-            epoch.binding.provider,
           ),
         })),
       );
@@ -165,12 +166,19 @@ export const handleBotRoutes: SubRouteHandler = async (
       const existingBot = kernel.stateStore.getBot(botId);
       if (existingBot) {
         if (body.backend !== undefined || body.model !== undefined) {
+          if (kernel.botSupervisor.isBotRunning(botId)) {
+            throw new DaemonKernelError(
+              "bot_busy",
+              `Bot '${botId}' already has an active turn`,
+            );
+          }
           const binding = resolveBindingInput(
             config,
             body.backend,
             body.model,
             existingBot.binding.provider,
           );
+          kernel.backends.get(binding);
           await kernel.botSupervisor.ensureBot({ botId, binding });
         }
       } else if (
@@ -178,7 +186,19 @@ export const handleBotRoutes: SubRouteHandler = async (
         body.model !== undefined ||
         config.selectedBackend !== undefined
       ) {
-        const binding = resolveBindingInput(config, body.backend, body.model);
+        const fallbackProvider =
+          body.backend === undefined
+            ? resolveAmbientProvider(config, {
+                activeBots: kernel.stateStore.listBots(),
+              })
+            : undefined;
+        const binding = resolveBindingInput(
+          config,
+          body.backend,
+          body.model,
+          fallbackProvider,
+        );
+        kernel.backends.get(binding);
         await kernel.botSupervisor.ensureBot({ botId, binding });
       }
 
@@ -281,10 +301,7 @@ export const handleBotRoutes: SubRouteHandler = async (
       "signalId",
       { min: 1 },
     );
-    const promoted = kernel.stateStore.promoteStagedSignal(signalId);
-    if (promoted.targetKind === "bot") {
-      kernel.triggerBatcher.notifyBotWake(promoted.targetId);
-    }
+    const promoted = kernel.triggerBatcher.promoteSignal(signalId);
     sendJson(res, 200, { ok: true, signal: promoted });
     return true;
   }

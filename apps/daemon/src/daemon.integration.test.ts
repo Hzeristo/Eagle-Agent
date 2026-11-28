@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, utimes } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,11 +8,15 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "@mas-chat/config";
 import { DaemonKernelError } from "@mas-chat/daemon-core";
-import { parseSseStream, type JsonObject } from "@mas-chat/protocol";
+import {
+  JOURNAL_SCHEMA_VERSION,
+  parseSseStream,
+  type JsonObject,
+} from "@mas-chat/protocol";
 import { createGeminiBackend } from "@mas-chat/runtime-gemini";
 import { createOpenAIBackend } from "@mas-chat/runtime-openai";
-import { SessionStore } from "@mas-chat/storage";
 import { statusForDaemonError } from "./http-utils.js";
+import { parseDaemonCliArgs } from "./cli-args.js";
 import {
   DAEMON_LOCK_FILE,
   DaemonLeaseError,
@@ -156,40 +160,62 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     const { root, dataDir, env, config } = await makeWorkspace();
 
     // 1. Seed a legacy v3 session directory without v4 format.json
-    const v3Store = new SessionStore(dataDir);
-    await v3Store.ensureFormat();
     const legacySid = "s-legacy-v3";
-    await v3Store.createSession(legacySid, {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await v3Store.beginTurn(
-      legacySid,
-      "t-v3-1",
-      [{ role: "user", content: "v3 历史问题" }],
-      {
-        model: "gpt-6-astra",
-        stream: true,
-        store: false,
-        background: true,
-        tools: [],
-      },
+    const legacyAt = "2026-11-27T00:00:00.000Z";
+    const legacyDir = path.join(dataDir, "sessions", legacySid);
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(
+      path.join(dataDir, "format.json"),
+      JSON.stringify({ schemaVersion: 3 }),
+      "utf8",
     );
-    await v3Store.recordTurnOutput(legacySid, "t-v3-1", {
-      status: "completed",
-      items: [
-        {
-          id: "m1",
-          type: "message",
-          role: "assistant",
-          phase: "final_answer",
+    await writeFile(
+      path.join(legacyDir, "turns.jsonl"),
+      `${[
+        JSON.stringify({
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
+          kind: "session.created",
+          sessionId: legacySid,
+          at: legacyAt,
+          binding: {
+            provider: "openai",
+            api: "responses",
+            model: "gpt-6-astra",
+          },
+        }),
+        JSON.stringify({
+          schemaVersion: JOURNAL_SCHEMA_VERSION,
+          kind: "turn.committed",
+          sessionId: legacySid,
+          turnId: "t-v3-1",
+          startedAt: legacyAt,
+          at: legacyAt,
+          lineage: { parentTurnId: null },
+          configuration: {
+            model: "gpt-6-astra",
+            stream: true,
+            store: false,
+            background: true,
+            tools: [],
+          },
+          inputItems: [{ role: "user", content: "v3 历史问题" }],
           status: "completed",
-          content: [{ type: "output_text", text: "v3 历史回答", annotations: [] }],
-        },
-      ],
-    });
-    v3Store.close();
+          outputItems: [
+            {
+              id: "m1",
+              type: "message",
+              role: "assistant",
+              phase: "final_answer",
+              status: "completed",
+              content: [
+                { type: "output_text", text: "v3 历史回答", annotations: [] },
+              ],
+            },
+          ],
+        }),
+      ].join("\n")}\n`,
+      "utf8",
+    );
 
     // Daemon MUST refuse to silently overwrite unmarked/legacy v3 directory!
     await expect(startDaemonServer(config)).rejects.toMatchObject({
@@ -915,6 +941,119 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
       },
     );
     expect(staleArchive.status).toBe(409);
+    const staleArchiveBody = (await staleArchive.json()) as {
+      conflicts?: unknown[];
+      headContent?: string;
+      headRevision?: number;
+      ok: boolean;
+    };
+    expect(staleArchiveBody.ok).toBe(false);
+    expect(staleArchiveBody.headRevision).toBeGreaterThan(rev1);
+    expect(staleArchiveBody.headContent).toContain("- v2-head");
+    expect(Array.isArray(staleArchiveBody.conflicts)).toBe(true);
+
+    // 4b. `GET /api/memory/file` returns raw unnumbered/untruncated content & `GET /api/memory/read` records 0 recall_hit!
+    const longTopicBody = [
+      "---",
+      "kind: topic",
+      "summary: Long raw editor topic",
+      "updatedAt: 2026-11-28",
+      "---",
+      "# Long Topic",
+      ...Array.from({ length: 240 }, (_, idx) => `Line ${idx + 1}`),
+    ].join("\n");
+    const writeMemRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/memory/write`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          path: "topics/long-editor.md",
+          content: longTopicBody,
+        }),
+      },
+    );
+    expect(writeMemRes.status).toBe(200);
+
+    const rawFileRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/memory/file?path=${encodeURIComponent("topics/long-editor.md")}`,
+      { headers: authHeaders },
+    );
+    expect(rawFileRes.status).toBe(200);
+    const rawFileJson = (await rawFileRes.json()) as {
+      content: string;
+      lineCount: number;
+      ok: boolean;
+      path: string;
+    };
+    expect(rawFileJson.ok).toBe(true);
+    expect(rawFileJson.path).toBe("topics/long-editor.md");
+    expect(rawFileJson.lineCount).toBeGreaterThan(240);
+    expect(rawFileJson.content).toBe(`${longTopicBody}\n`);
+    expect(rawFileJson.content).not.toMatch(/^1\t/);
+
+    const userSpanRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/memory/read?path=${encodeURIComponent("topics/long-editor.md")}&startLine=1&endLine=5`,
+      { headers: authHeaders },
+    );
+    expect(userSpanRes.status).toBe(200);
+    expect(daemon.kernel.stateStore.getRecallHitCounts().size).toBe(0);
+
+    // 4c. Validate-before-mutate on `POST /api/bots/:id/say`: blank prompt returns 400 without creating bot!
+    const blankSayRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/bots/ghost-blank-bot/say`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: "   ", backend: "openai" }),
+      },
+    );
+    expect(blankSayRes.status).toBe(400);
+    expect(daemon.kernel.stateStore.getBot("ghost-blank-bot")).toBeUndefined();
+
+    // 4d. `GET /api/events?handshake=1` exposes `X-Mas-Boot-Id` + `stream_handshake` first frame!
+    const hsAbort = new AbortController();
+    const hsRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/events?afterSeq=999999&handshake=1`,
+      {
+        headers: {
+          Authorization: `Bearer ${daemon.endpoint.token}`,
+          Accept: "text/event-stream",
+        },
+        signal: hsAbort.signal,
+      },
+    );
+    expect(hsRes.status).toBe(200);
+    expect(hsRes.headers.get("x-mas-boot-id")).toBe(daemon.kernel.eventBus.bootId);
+    for await (const frame of parseSseStream(hsRes.body!)) {
+      expect(frame.event).toBe("stream_handshake");
+      const hsData = JSON.parse(frame.data) as {
+        bootId: string;
+        resetRequired: boolean;
+      };
+      expect(hsData.bootId).toBe(daemon.kernel.eventBus.bootId);
+      expect(hsData.resetRequired).toBe(true);
+      break;
+    }
+    hsAbort.abort();
+
+    // 4e. Fail-closed `parseDaemonCliArgs`
+    expect(
+      parseDaemonCliArgs([
+        "--data-dir",
+        "/tmp/custom-mas",
+        "--host=127.0.0.1",
+        "--port",
+        "4319",
+      ]),
+    ).toEqual({
+      dataDir: "/tmp/custom-mas",
+      daemonHost: "127.0.0.1",
+      daemonPort: 4319,
+    });
+    expect(() => parseDaemonCliArgs(["--unknown"])).toThrow();
+    expect(() => parseDaemonCliArgs(["--port", "abc"])).toThrow();
+    expect(() => parseDaemonCliArgs(["--host", "0.0.0.0"])).toThrow();
 
     // 5. `/api/recall` maps `not_found` / missing epoch/turn -> 404 and invalid ref -> 400
     const missingEpochRecall = await fetch(
@@ -937,29 +1076,30 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     // 6. `createBoundedSseSink` evicts slow consumers exceeding `maxBufferedBytes`
     let closeReason: string | undefined;
     let destroyed = false;
-    const fakeRes = {
+    const rawFakeRes = {
       headersSent: false,
       destroyed: false,
       writableEnded: false,
       writableLength: 0,
       writeHead() {
-        this.headersSent = true;
+        rawFakeRes.headersSent = true;
       },
       flushHeaders() {},
       write(chunk: string) {
-        this.writableLength += Buffer.byteLength(chunk);
+        rawFakeRes.writableLength += Buffer.byteLength(chunk);
         return false;
       },
       end() {
-        this.writableEnded = true;
+        rawFakeRes.writableEnded = true;
       },
       destroy() {
-        this.destroyed = true;
+        rawFakeRes.destroyed = true;
         destroyed = true;
       },
       once() {},
       off() {},
-    } as unknown as http.ServerResponse;
+    };
+    const fakeRes = rawFakeRes as unknown as http.ServerResponse;
 
     const sink = createBoundedSseSink({
       res: fakeRes,

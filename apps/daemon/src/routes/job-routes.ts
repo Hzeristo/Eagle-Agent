@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { resolveAmbientProvider } from "@mas-chat/config";
 import { isErrnoCode, TOOL_CAPABILITY_SCOPES } from "@mas-chat/protocol";
 import {
   assertSafeId,
@@ -121,10 +122,15 @@ export const handleJobRoutes: SubRouteHandler = async (
     const ownerBot = ownerBotId
       ? kernel.stateStore.getBot(ownerBotId)
       : undefined;
+    const ownerProvider = (ownerBot?.workerBinding ?? ownerBot?.binding)
+      ?.provider;
     const fallbackProvider =
-      (ownerBot?.workerBinding ?? ownerBot?.binding)?.provider ??
-      config.selectedBackend ??
-      "openai";
+      body.backend === undefined && body.model !== undefined
+        ? (ownerProvider ??
+          resolveAmbientProvider(config, {
+            activeBots: kernel.stateStore.listBots(),
+          }))
+        : ownerProvider;
     const binding = resolveOptionalBindingInput(
       config,
       body.backend,
@@ -180,11 +186,7 @@ export const handleJobRoutes: SubRouteHandler = async (
         if (!isErrnoCode(error, "ENOENT")) throw error;
       }
       const turns = includeTurns
-        ? await loadProjectedTurnsForRun(
-            kernel.journalStore,
-            jobId,
-            job.binding.provider,
-          )
+        ? await loadProjectedTurnsForRun(kernel.journalStore, jobId)
         : undefined;
       const relatedRefs = kernel.stateStore.getOneHopRelatedRefs(`job:${jobId}`);
       sendJson(res, 200, {

@@ -1,7 +1,9 @@
 import {
+  assertNever,
   inspectSessionContext,
   isErrnoCode,
   isJsonObject,
+  type DomainErrorCategory,
   type JsonObject,
 } from "@mas-chat/protocol";
 import {
@@ -22,17 +24,30 @@ import {
 
 function statusForRecallFailure(result: JsonObject): number {
   const err = isJsonObject(result.error) ? result.error : undefined;
-  const code = typeof err?.code === "string" ? err.code : "";
-  if (code === "ref_not_authorized") return 403;
-  if (
-    code === "not_found" ||
-    code === "unknown_run" ||
-    code === "unknown_turn" ||
-    code === "unknown_epoch"
-  ) {
-    return 404;
+  const category = err?.category as DomainErrorCategory | undefined;
+  if (!category) return 400;
+  switch (category) {
+    case "bad_request":
+      return 400;
+    case "unauthorized":
+      return 401;
+    case "forbidden":
+      return 403;
+    case "not_found":
+      return 404;
+    case "conflict":
+      return 409;
+    case "payload_too_large":
+      return 413;
+    case "unprocessable":
+      return 422;
+    case "rate_limited":
+      return 429;
+    case "upstream_failure":
+      return 502;
+    default:
+      return assertNever(category);
   }
-  return 400;
 }
 
 export const handleInspectRoutes: SubRouteHandler = async (
@@ -100,11 +115,11 @@ export const handleInspectRoutes: SubRouteHandler = async (
 
     const epoch = kernel.stateStore.getEpoch(runId);
     const isJob = !epoch && kernel.stateStore.getJob(runId) !== undefined;
+    const activePrompt = isJob
+      ? config.readWorkerPrompt()
+      : config.readPrompt();
     const systemInstructions =
-      epoch?.frozenInstructions ??
-      (isJob
-        ? config.readWorkerPrompt().developerPrompt
-        : config.readPrompt().developerPrompt);
+      epoch?.frozenInstructions ?? activePrompt.developerPrompt;
     const customSpecs = kernel.backends.createToolHostForRole({
       provider: snapshot.metadata.binding.provider,
       actor: isJob ? "worker" : "bot",
@@ -118,6 +133,12 @@ export const handleInspectRoutes: SubRouteHandler = async (
         ...(customSpecs ? { customSpecs } : {}),
         foldTriggerChars,
         developerPrompt: systemInstructions,
+        ...(activePrompt.sessionFollowingInstruction
+          ? {
+              sessionFollowingInstruction:
+                activePrompt.sessionFollowingInstruction,
+            }
+          : {}),
       },
     );
     sendJson(res, 200, { ok: true, report });

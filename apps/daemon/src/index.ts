@@ -2,6 +2,7 @@
 
 import { loadConfig } from "@mas-chat/config";
 import { isErrnoCode } from "@mas-chat/protocol";
+import { parseDaemonCliArgs } from "./cli-args.js";
 import { startDaemonServer } from "./server.js";
 
 for (const stream of [process.stdout, process.stderr]) {
@@ -13,7 +14,8 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 async function main(): Promise<void> {
-  const config = loadConfig();
+  const overrides = parseDaemonCliArgs(process.argv.slice(2));
+  const config = loadConfig({ overrides });
   let shuttingDown = false;
 
   const handle = await startDaemonServer(config, {

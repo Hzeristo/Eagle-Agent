@@ -1,5 +1,7 @@
+import { resolveAmbientProvider } from "@mas-chat/config";
 import { buildLiveStateXml } from "@mas-chat/daemon-core";
-import { INBOX_CATEGORIES, MEMORY_SEARCH_SCOPES } from "@mas-chat/memory";
+import { MEMORY_SEARCH_SCOPES } from "@mas-chat/memory";
+import { INBOX_CATEGORIES } from "@mas-chat/protocol";
 import { readJsonBody, sendJson } from "../http-utils.js";
 import {
   bodyDecoders,
@@ -93,11 +95,19 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     return true;
   }
 
+  if (method === "GET" && pathname === "/api/memory/file") {
+    const relPath = queryReqNonEmptyString(url, "path");
+    const doc = await kernel.memoryStore.readRawDocument(relPath);
+    sendJson(res, 200, { ok: true, ...doc });
+    return true;
+  }
+
   if (method === "GET" && pathname === "/api/memory/read") {
     const relPath = queryReqNonEmptyString(url, "path");
     const startLine = queryOptSafeInt(url, "startLine", { min: 1 });
     const endLine = queryOptSafeInt(url, "endLine", { min: 1 });
     const span = await kernel.memoryStore.readSpan(relPath, {
+      actor: "user",
       ...(startLine !== undefined ? { startLine } : {}),
       ...(endLine !== undefined ? { endLine } : {}),
     });
@@ -150,11 +160,17 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
   if (method === "POST" && pathname === "/api/dream") {
     const body = await readJsonBody(req);
     const force = bodyDecoders.optBoolean(body.force, "force");
+    const fallbackProvider =
+      body.backend === undefined && body.model !== undefined
+        ? resolveAmbientProvider(config, {
+            activeBots: kernel.stateStore.listBots(),
+          })
+        : undefined;
     const binding = resolveOptionalBindingInput(
       config,
       body.backend,
       body.model,
-      config.selectedBackend ?? "openai",
+      fallbackProvider,
     );
     const outcome = await kernel.dreamRunner.runDream({
       ...(binding ? { binding } : {}),

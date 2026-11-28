@@ -1,9 +1,9 @@
 import { parseBackend, type AppConfig } from "@mas-chat/config";
+import { INBOX_CATEGORIES } from "@mas-chat/protocol";
 import { runWithCliArgs, splitCliSubcommand } from "../args.js";
 import { connectDaemonClient } from "../daemon-client.js";
 
 const MEMORY_SEARCH_SCOPES = ["all", "memory", "transcripts"] as const;
-const INBOX_CATEGORIES = ["user", "feedback", "project", "reference"] as const;
 
 export async function runBoardCommand(
   config: AppConfig,
