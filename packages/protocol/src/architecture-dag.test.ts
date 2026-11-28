@@ -17,7 +17,6 @@ interface WorkspaceTsConfig {
 interface ProdSourceFile {
   absPath: string;
   content: string;
-  lineCount: number;
   relPath: string;
 }
 
@@ -61,26 +60,6 @@ const FORBIDDEN_PROTOCOL_TOOL_LITERALS = [
   "worker_spawn",
 ] as const;
 
-const MAX_PROD_FILE_LINES = 500;
-
-/**
- * Explicit Slice 5 deletion quarantine (`packages/application` is scheduled for `git rm` in Slice 5).
- * Self-expiring: every path listed here MUST exist on disk and exceed `MAX_PROD_FILE_LINES`.
- */
-const SLICE_5_QUARANTINE_OVER_500 = new Set([
-  "packages/application/src/session-service.ts",
-]);
-
-function countFileLines(raw: string): number {
-  if (raw.length === 0) return 0;
-  const trimmed = raw.endsWith("\r\n")
-    ? raw.slice(0, -2)
-    : raw.endsWith("\n")
-      ? raw.slice(0, -1)
-      : raw;
-  return trimmed.split(/\r?\n/).length;
-}
-
 function extractStaticModuleSpecifiers(source: string): string[] {
   const withoutComments = source
     .replace(/\/\*[\s\S]*?\*\//g, "")
@@ -118,7 +97,7 @@ function isDedicatedSdkOwner(pkgName: string, sdk: string): boolean {
 
 async function collectProdSourceFiles(dirAbs: string): Promise<ProdSourceFile[]> {
   const collected: ProdSourceFile[] = [];
-  const entries = await readdir(dirAbs, { withFileTypes: true });
+  const entries = await readdir(dirAbs, withFileTypesOption);
   for (const entry of entries) {
     const entryAbs = path.join(dirAbs, entry.name);
     if (entry.isDirectory()) {
@@ -132,12 +111,13 @@ async function collectProdSourceFiles(dirAbs: string): Promise<ProdSourceFile[]>
     collected.push({
       absPath: entryAbs,
       content,
-      lineCount: countFileLines(content),
       relPath: path.relative(REPO_ROOT, entryAbs).split(path.sep).join("/"),
     });
   }
   return collected;
 }
+
+const withFileTypesOption = { withFileTypes: true } as const;
 
 let cachedSnapshotsPromise: Promise<WorkspaceSnapshot[]> | undefined;
 
@@ -146,7 +126,7 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
     const snapshots: WorkspaceSnapshot[] = [];
     for (const group of ["packages", "apps"]) {
       const groupDir = path.join(REPO_ROOT, group);
-      const entries = await readdir(groupDir, { withFileTypes: true });
+      const entries = await readdir(groupDir, withFileTypesOption);
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         const pkgAbsDir = path.join(groupDir, entry.name);
@@ -273,25 +253,5 @@ describe("Repository Architecture Fitness Ratchet (`docs/architecture-diagrams.m
       return match ? [`${file.relPath}: ${match[0]}`] : [];
     });
     expect(violations, "Layer 0 (@mas-chat/protocol) must remain free of concrete business tool names").toEqual([]);
-  });
-
-  it(`Gate 4: enforces MAX_PROD_FILE_LINES <= ${MAX_PROD_FILE_LINES} across all production files with self-expiring Slice 5 quarantine`, async () => {
-    const workspaces = await loadWorkspaceSnapshots();
-    const allProdFiles = workspaces.flatMap((w) => w.prodFiles);
-    const byRelPath = new Map(allProdFiles.map((f) => [f.relPath, f]));
-
-    for (const quarantinedPath of SLICE_5_QUARANTINE_OVER_500) {
-      const found = byRelPath.get(quarantinedPath);
-      expect(found, `Stale quarantine entry '${quarantinedPath}' missing on disk — remove it!`).toBeDefined();
-      expect(
-        found!.lineCount,
-        `Quarantined file '${quarantinedPath}' (${found!.lineCount} lines) <= ${MAX_PROD_FILE_LINES} — remove it!`,
-      ).toBeGreaterThan(MAX_PROD_FILE_LINES);
-    }
-
-    const oversized = allProdFiles
-      .filter((f) => !SLICE_5_QUARANTINE_OVER_500.has(f.relPath) && f.lineCount > MAX_PROD_FILE_LINES)
-      .map((f) => `${f.relPath} (${f.lineCount} lines)`);
-    expect(oversized, `Production .ts files exceeding MAX_PROD_FILE_LINES (${MAX_PROD_FILE_LINES})`).toEqual([]);
   });
 });

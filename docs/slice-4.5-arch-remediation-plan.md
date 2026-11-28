@@ -1,17 +1,17 @@
 # Slice 4.5 构造性整固与清债定案（Fused Fix-by-Construction Plan）
 
-状态：Completed & Sealed（Batch A / B / C 全绿封板：40 test files / 355 tests 通过，全仓活跃生产文件最大 446 行，CI 四道架构棘轮已锁死）  
+状态：Completed & Sealed（Batch A / B / C 全绿封板：40 test files / 354 tests 通过，遵循深模块内聚原则移除机械行数熔断，CI 三道架构棘轮已锁死）  
 日期：2026-11-28  
 输入基线：`HEAD = aa318f3` + v4.2 同心三环架构规范（[daemon-architecture-design.md](./daemon-architecture-design.md)）+ 双会话交叉会审共识
 
 ---
 
-## 0. 核心工程哲学：Fix by Construction（构造即正确）+ 明确减法（`M0`）
+## 0. 核心工程哲学：Fix by Construction（构造即正确）+ 深模块内聚 + 明确减法（`M0`）
 
-将 Pre-Slice 5 全仓审阅暴露的 ~34 项离散缺陷与 21 个 >500 行大文件，彻底从“靠每个调用点人工自律打 `if-else` 补丁”升级为 **7 个编译器级不变量、单咽喉运行期原语与 CI 架构适应度棘轮（`Pillar 1`–`Pillar 7`）**，使非法状态在 TypeScript 编译期不可表达、在运行期原语中物理不可达、在 `pnpm test` 门禁前自动红灯。
+将 Pre-Slice 5 全仓审阅暴露的 ~34 项离散缺陷与多职责混杂大文件，彻底从“靠每个调用点人工自律打 `if-else` 补丁”升级为 **7 个编译器级不变量、单咽喉运行期原语与 CI 架构适应度棘轮（`Pillar 1`–`Pillar 7`）**，使非法状态在 TypeScript 编译期不可表达、在运行期原语中物理不可达、在 `pnpm test` 门禁前自动红灯。模块组织奉行 Ousterhout **Deep Modules（深模块）** 原则：按真正的领域正交边界解耦（如仓储、路由、命令、取消与工具执行器），**废除机械行数上限熔断**，绝不为了凑行数将单一类的 `#private` 状态外翻成跨文件参数袋。
 
 **范围减法铁律（`M0`）**：
-- 对将在 **Slice 5 整包物理删除** 的隔离过渡包 `packages/application` 与即将重写的旧版 v3 `apps/web`，仅移除 `packages/application/package.json` 残留的无用 `"openai"` 依赖以通过 SDK 隔离门禁，不浪费工时重构其内部逻辑（在 `MAX_PROD_FILE_LINES = 500` 门禁中设显式带自动过期校验的 Slice 5 待删豁免清单，Slice 5 封板即清零）。
+- 对将在 **Slice 5 整包物理删除** 的隔离过渡包 `packages/application` 与即将重写的旧版 v3 `apps/web`，仅移除 `packages/application/package.json` 残留的无用 `"openai"` 依赖以通过 SDK 隔离门禁，不浪费工时重构其内部逻辑。
 
 ---
 
@@ -61,9 +61,9 @@
 - 在 `apps/daemon/src/server.ts` 请求处理**第一行**（含 `/api/ping` 在内的一切路由之前）调用 `enforceLoopbackZeroTrust(req, lease.token)`：严格净化校验回环 `Host` 与 `Origin`（拒绝凭据段与非法路径/协议）、执行恒定时间 Bearer 比对；`startDaemonServer` 入口强校验回环绑定地址；`probeDaemonPing` 同步携带 Bearer Token 并核验 `dataDirectory`；`startDetachedDaemon` 补齐 `windowsHide: true` 与安全 `stderr` 处理防 `EPIPE`。
 - 为 Slice 5 铺平同源工作台承载通道（消除跨端口 CORS 预检并准备整包退役 `packages/application`）。
 
-### Pillar 7 · Layer 0 业务零耦合归位 + CI 可执行架构适应度棘轮（`MAX_PROD_FILE_LINES = 500`）
+### Pillar 7 · Layer 0 业务零耦合归位 + 深模块内聚 + CI 可执行架构适应度棘轮
 1. 将 6 个本地业务 `ProtocolToolSpec` 与网页折叠提示语迁回各自所属 `ToolPack`（`web-tools`、`memory`、`daemon-core`），全链路贯通 `toolHost.specs` → `folding.ts` / `anatomy.ts` / `inspect`；补全 `network.ts` IPv6 NAT64/6to4/Teredo 内网段拦截与 `entities.ts` `#anchor` 路径守门。
-2. 升级 `architecture-dag.test.ts` 自动强锁 4 道门禁：① 全依赖字段（含 `devDependencies`）+ 非测试 `src/**/*.ts` 静态导入单向 DAG 与厂商 SDK 隔离；② 各包 `tsconfig.json` 强制排除 `src/**/*.test.ts`；③ `@mas-chat/protocol` 零具名业务工具硬编码；④ **全仓生产源文件 `<= 500` 行硬上限棘轮**（将全部 21 个超标模块拆至 `<= 460` 行高内聚子模块）。
+2. 升级 `architecture-dag.test.ts` 自动强锁 3 道真实架构门禁：① 全依赖字段（含 `devDependencies`）+ 非测试 `src/**/*.ts` 静态导入单向 DAG 与厂商 SDK 隔离；② 各包 `tsconfig.json` 强制排除 `src/**/*.test.ts`；③ `@mas-chat/protocol` 零具名业务工具硬编码（不设机械文件行数熔断，保持深模块 `#private` 封装完整）。
 
 ---
 

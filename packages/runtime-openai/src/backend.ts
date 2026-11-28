@@ -6,14 +6,17 @@ import {
   createTurnExecutionController,
   latestCompletedTurnIdFromTurns,
   resolveTurns,
+  settleLocalStopTurn,
   TurnStateMachine,
   unpackAttachOptions,
   type BackendAttachOptions,
   type BackendStartOptions,
+  type JsonObject,
   type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
   type RunBackend,
+  type RunConfigurationSnapshot,
   type RunSession,
   type TurnExecution,
   type TurnExecutionController,
@@ -21,28 +24,98 @@ import {
   type TurnRunStore,
 } from "@mas-chat/protocol";
 
-import type { ActiveOpenAIRun } from "./local-tool-runner.js";
+import {
+  ForegroundResponseNotResumableError,
+  openAIErrorRecord,
+} from "./errors.js";
+import {
+  restoreActiveTurn,
+  type ActiveOpenAIRun,
+} from "./local-tool-runner.js";
 import {
   countVisibleMessageChars,
   createResponseProjection,
+  extractFunctionCalls,
 } from "./reducer.js";
 import {
   buildOpenAIInput,
+  buildStatelessResponseRequest,
+  snapshotRunConfiguration,
   type OpenAIRequestSettings,
   type StatelessRequestOptions,
 } from "./request.js";
-import { consumeOpenAIRun } from "./stream-consumer.js";
+import {
+  consumeOpenAIRun,
+  resolveRunStepSignal,
+} from "./stream-consumer.js";
 import type { ResponsesTransport } from "./transport.js";
 import { cancelOrphanedOpenAIRun } from "./turn-cancel.js";
-import {
-  attachForegroundDetachHook,
-  driveOpenAIAttach,
-  isUnsupportedBackgroundError,
-  prepareOpenAITurn,
-  type PreparedOpenAITurn,
-} from "./turn-lifecycle.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
+
+interface PreparedOpenAITurn {
+  background: boolean;
+  baseInput: ResponseInputItem[];
+  configuration: RunConfigurationSnapshot;
+  stream: AsyncIterable<JsonObject>;
+  turnId: string;
+}
+
+function isUnsupportedBackgroundError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const status = (error as Error & { status?: unknown }).status;
+  return (
+    status === 400 &&
+    /unsupported\s+parameter\s*:\s*background/i.test(error.message)
+  );
+}
+
+/**
+ * Wraps a `TurnExecution` handle so consumer detach (`return` / `throw` / `asyncDispose`)
+ * aborts any active foreground transport signal immediately and awaits foreground `stopTurn`
+ * sealing before resolving.
+ */
+function attachForegroundDetachHook(
+  execution: TurnExecution,
+  options: {
+    readonly driverSettled: Promise<void>;
+    readonly isForegroundRun: () => boolean;
+    readonly onDetach: () => void;
+  },
+): TurnExecution {
+  const origReturn = execution.return.bind(execution);
+  const origThrow = execution.throw.bind(execution);
+  const origDispose = execution[Symbol.asyncDispose]?.bind(execution);
+
+  execution.return = async () => {
+    options.onDetach();
+    const result = await origReturn();
+    if (options.isForegroundRun()) {
+      await options.driverSettled;
+    }
+    return result;
+  };
+  execution.throw = async (error: unknown) => {
+    options.onDetach();
+    try {
+      return await origThrow(error);
+    } finally {
+      if (options.isForegroundRun()) {
+        await options.driverSettled;
+      }
+    }
+  };
+  if (origDispose) {
+    execution[Symbol.asyncDispose] = async () => {
+      options.onDetach();
+      await origDispose();
+      if (options.isForegroundRun()) {
+        await options.driverSettled;
+      }
+    };
+  }
+  return execution;
+}
 
 export class OpenAIBackend implements RunBackend {
   readonly #store: TurnRunStore;
@@ -135,15 +208,7 @@ export class OpenAIBackend implements RunBackend {
         : 0,
     });
     return createTurnExecutionController(machine, options.signal, (ctx) =>
-      driveOpenAIAttach(session, options, ctx, {
-        store: this.#store,
-        transport: this.#transport,
-        effectiveToolHost: this.#resolveRunToolHost(options.toolHost),
-        maxToolRounds:
-          options.maxToolRounds ??
-          this.#settings.maxToolRounds ??
-          DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
-      }),
+      this.#driveAttach(session, options, ctx),
     ).execution;
   }
 
@@ -158,6 +223,147 @@ export class OpenAIBackend implements RunBackend {
       defaultToolHost: this.#defaultToolHost,
       maxToolRounds:
         this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
+    });
+  }
+
+  async #prepareTurn(options: {
+    readonly background: boolean;
+    readonly ctx: TurnExecutionController;
+    readonly foregroundDetachSignal?: AbortSignal;
+    readonly history: ResponseInputItem[];
+    readonly lineage: TurnLineage;
+    readonly newItems: ResponseInputItem[];
+    readonly requestOptions: StatelessRequestOptions;
+    readonly sessionId: string;
+    readonly turnId: string;
+  }): Promise<PreparedOpenAITurn> {
+    const request = buildStatelessResponseRequest(
+      options.history,
+      options.newItems,
+      options.requestOptions,
+      options.background,
+    );
+    const configuration = snapshotRunConfiguration(
+      request,
+      options.requestOptions.foldedThroughTurnId,
+    );
+    await this.#store.beginTurn(
+      options.sessionId,
+      options.turnId,
+      options.newItems as unknown as NativeItem[],
+      configuration,
+      options.lineage,
+    );
+
+    const signal = resolveRunStepSignal(
+      options.ctx,
+      options.background,
+      options.foregroundDetachSignal,
+    );
+    try {
+      return {
+        stream: await this.#transport.create(request, signal),
+        turnId: options.turnId,
+        background: options.background,
+        baseInput: [...options.history, ...options.newItems],
+        configuration,
+      };
+    } catch (error) {
+      if (!options.background && options.ctx.channel.consumerDetached) {
+        await settleLocalStopTurn({
+          store: this.#store,
+          sessionId: options.sessionId,
+          activeTurnId: options.turnId,
+        });
+        throw new ConsumerDetachedError();
+      }
+      if (this.#store.abortTurnIfActive) {
+        await this.#store.abortTurnIfActive(
+          options.sessionId,
+          options.turnId,
+          openAIErrorRecord(error),
+        );
+      } else {
+        await this.#store.failTurnIfActive(
+          options.sessionId,
+          options.turnId,
+          openAIErrorRecord(error),
+        );
+      }
+      throw error;
+    }
+  }
+
+  async #driveAttach(
+    session: RunSession,
+    options: BackendAttachOptions,
+    ctx: TurnExecutionController,
+  ): Promise<void> {
+    const { metadata } = session;
+    const { sessionId } = metadata;
+    if (metadata.activeTurnId === undefined || !session.inflight) {
+      throw new Error(`Session ${sessionId} has no resumable response`);
+    }
+
+    const effectiveToolHost = this.#resolveRunToolHost(options.toolHost);
+    const maxToolRounds =
+      options.maxToolRounds ??
+      this.#settings.maxToolRounds ??
+      DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
+
+    const run = restoreActiveTurn(
+      session,
+      effectiveToolHost,
+      maxToolRounds,
+      options.toolContext,
+    );
+    const pendingCalls =
+      run.terminal?.status === "completed"
+        ? extractFunctionCalls(run.terminal.items)
+        : [];
+
+    if (run.terminal !== undefined && pendingCalls.length === 0) {
+      const responseId = metadata.responseId ?? run.projection.responseId;
+      await this.#store.recordTurnOutput(sessionId, metadata.activeTurnId, {
+        ...(responseId === undefined ? {} : { responseId }),
+        status: run.terminal.status,
+        items: [...run.prefix, ...run.terminal.items],
+        ...(run.terminal.response === undefined
+          ? {}
+          : { response: run.terminal.response }),
+        interactionIndex: run.interactionIndex,
+      });
+      ctx.machine.markTerminal(run.terminal.status);
+      return;
+    }
+
+    if (!run.background) {
+      ctx.machine.markTerminal("failed");
+      throw new ForegroundResponseNotResumableError(sessionId);
+    }
+
+    if (pendingCalls.length > 0) {
+      await consumeOpenAIRun(run, undefined, ctx, {
+        store: this.#store,
+        transport: this.#transport,
+      });
+      return;
+    }
+
+    const responseId = metadata.responseId ?? run.projection.responseId;
+    if (responseId === undefined) {
+      ctx.machine.markTerminal("failed");
+      throw new Error(`Session ${sessionId} has no resumable response`);
+    }
+
+    const stream = await this.#transport.resume(
+      responseId,
+      run.projection.lastSequenceNumber,
+      ctx.stepSignal(),
+    );
+    await consumeOpenAIRun(run, stream, ctx, {
+      store: this.#store,
+      transport: this.#transport,
     });
   }
 
@@ -239,7 +445,7 @@ export class OpenAIBackend implements RunBackend {
 
       let prepared: PreparedOpenAITurn;
       try {
-        prepared = await prepareOpenAITurn({
+        prepared = await this.#prepareTurn({
           sessionId,
           history,
           newItems: currentItems,
@@ -249,8 +455,6 @@ export class OpenAIBackend implements RunBackend {
           turnId: candidateTurnId,
           ctx,
           foregroundDetachSignal,
-          store: this.#store,
-          transport: this.#transport,
         });
       } catch (error) {
         if (ctx.machine.coalescingInput !== undefined) {
@@ -282,7 +486,7 @@ export class OpenAIBackend implements RunBackend {
         onEnterForeground();
         const fallbackTurnId = this.#turnId();
         ctx.machine.turnStarted(fallbackTurnId, 0);
-        prepared = await prepareOpenAITurn({
+        prepared = await this.#prepareTurn({
           sessionId,
           history,
           newItems: currentItems,
@@ -298,8 +502,6 @@ export class OpenAIBackend implements RunBackend {
           turnId: fallbackTurnId,
           ctx,
           foregroundDetachSignal,
-          store: this.#store,
-          transport: this.#transport,
         });
       }
 

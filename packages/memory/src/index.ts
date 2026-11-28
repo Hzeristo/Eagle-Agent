@@ -62,9 +62,8 @@ export {
   type TranscriptSearchPort,
 } from "./memory-store.js";
 
-export { buildBoardDeltaFromDocs } from "./board-delta.js";
-
 export {
+  buildBoardDeltaFromDocs,
   MAX_BOARD_BYTES,
   MAX_BOARD_LINES,
   mergeParsedBoardThreeWay,

@@ -1,4 +1,4 @@
-import { mkdir, readFile, stat } from "node:fs/promises";
+import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   isErrnoCode,
@@ -13,38 +13,42 @@ import {
   type MemorySearchScope,
 } from "./errors.js";
 import {
+  extractRelatedEntityRefs,
+  formatInboxNoteMarkdown,
   INBOX_CATEGORIES,
+  parseInboxNoteDocument,
   parseTopicDocument,
+  parseTopicDocumentLenient,
   sanitizeNoteSlug,
+  validateNeutralMemoryIndex,
   type InboxCategory,
+  type ParsedTopicMetadata,
 } from "./frontmatter.js";
 import {
   MemoryIndexDb,
   type MemorySearchPanoramaCard,
 } from "./memory-index-db.js";
 import {
-  readMemorySpanFromDisk,
-  type MemoryRecallTelemetryEvent,
-} from "./memory-reader.js";
-import {
+  buildIndexedInboxRecord,
+  buildIndexedTopicRecord,
+  buildIndexedTopRecord,
   DEFAULT_NEUTRAL_MEMORY_INDEX,
   DEFAULT_USER_PROFILE,
   inspectMemoryOverviewFromDisk,
   memoryRootExists,
+  readVirtualSeedCraftIfUninitialized,
   syncMemoryIndexFromDisk,
   type MemoryIndexOverview,
 } from "./memory-scanner.js";
 import {
-  appendInboxNoteToDisk,
-  removeInboxNoteFromDisk,
-  writeManagedFileToDisk,
-} from "./memory-writer.js";
-import {
+  countLines,
   createMemorySnapshotBackup,
+  normalizeNewlines,
   resolveContainedSandboxPath,
   resolveMemoryFileTarget,
   restoreMemorySnapshotBackup,
   writeTextAtomically,
+  writeTextExclusiveNew,
   type MemorySnapshotMetadata,
 } from "./sandbox-fs.js";
 import {
@@ -53,7 +57,6 @@ import {
   type TranscriptSearchPort,
 } from "./transcript-search.js";
 
-export type { MemoryRecallTelemetryEvent } from "./memory-reader.js";
 export type {
   InboxIndexEntry,
   MemoryIndexOverview,
@@ -64,6 +67,15 @@ export {
   type TranscriptSearchCard,
   type TranscriptSearchPort,
 } from "./transcript-search.js";
+
+const DEFAULT_MAX_READ_LINES = 200;
+
+export interface MemoryRecallTelemetryEvent {
+  readonly actor: ToolActorKind;
+  readonly kind: string;
+  readonly path: string;
+  readonly ref: string;
+}
 
 export interface MemoryStoreOptions {
   /** Root `<MAS_CHAT_DATA_DIR>` (memory sandbox lives at `<dataDirectory>/memory`). */
@@ -227,16 +239,132 @@ export class MemoryStore {
       ? trimmedPath.slice(4)
       : trimmedPath;
 
-    return readMemorySpanFromDisk({
-      memoryRoot: this.memoryRoot,
+    return this.#readSpanFromDisk(
       cleanedPath,
       actor,
-      allowedRefs: options.allowedRefs,
+      options.allowedRefs,
       startLine,
       endLineArg,
-      seedReadingCraftPath: this.#seedReadingCraftPath,
-      onRecallHit: this.#onRecallHit,
+    );
+  }
+
+  /**
+   * Pure CQS `memory.read` span reader enforcing Worker `rubric`-only isolation and
+   * strict 1-based line range bounds (`1 <= startLine <= endLine`, `startLine <= totalLines`).
+   */
+  async #readSpanFromDisk(
+    cleanedPath: string,
+    actor: ToolActorKind,
+    allowedRefs: ReadonlySet<string> | undefined,
+    startLine: number,
+    endLineArg: number | undefined,
+  ): Promise<JsonObject> {
+    const target = await resolveMemoryFileTarget(this.memoryRoot, cleanedPath);
+
+    let raw: string | undefined;
+    try {
+      raw = normalizeNewlines(await readFile(target.absolutePath, "utf8"));
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+      if (target.relPath === "topics/reading-craft.md") {
+        raw = await readVirtualSeedCraftIfUninitialized(
+          this.memoryRoot,
+          this.#seedReadingCraftPath,
+        );
+      }
+    }
+
+    if (raw === undefined) {
+      throw new MemorySandboxError(
+        "not_found",
+        `Memory file '${target.relPath}' does not exist`,
+      );
+    }
+
+    let docKind: string = target.layer;
+    let summary = "";
+    let relatedRefs: readonly string[] = [];
+
+    if (target.layer === "topic") {
+      const parsed = parseTopicDocumentLenient(
+        raw,
+        target.relPath,
+        new Date().toISOString().slice(0, 10),
+      );
+      docKind = parsed.kind;
+      summary = parsed.summary;
+      relatedRefs = parsed.relatedRefs;
+    } else {
+      relatedRefs = extractRelatedEntityRefs(raw, target.entityRef);
+    }
+
+    if (actor === "worker") {
+      if (
+        docKind !== "rubric" ||
+        !allowedRefs ||
+        !allowedRefs.has(target.entityRef)
+      ) {
+        throw new MemorySandboxError(
+          "capability_denied",
+          `Worker cannot read '${target.relPath}': workers are restricted to authorized kind="rubric" files in rubricRefs`,
+        );
+      }
+    }
+
+    const allLines = raw.endsWith("\n")
+      ? raw.slice(0, -1).split("\n")
+      : raw.split("\n");
+    const totalLines = raw.length === 0 ? 0 : allLines.length;
+    if (
+      (totalLines === 0 && startLine > 1) ||
+      (totalLines > 0 && startLine > totalLines)
+    ) {
+      throw new MemorySandboxError(
+        "invalid_arguments",
+        `startLine (${startLine}) exceeds file line count (${totalLines})`,
+      );
+    }
+
+    const requestedEnd =
+      endLineArg === undefined
+        ? startLine + DEFAULT_MAX_READ_LINES - 1
+        : endLineArg;
+    const endLine = totalLines === 0 ? 0 : Math.min(totalLines, requestedEnd);
+
+    const selected =
+      totalLines === 0 ? [] : allLines.slice(startLine - 1, endLine);
+    const numberedContent = selected
+      .map((line, idx) => `${startLine + idx}: ${line}`)
+      .join("\n");
+    const hasMore = endLine < totalLines;
+
+    this.#onRecallHit?.({
+      path: target.relPath,
+      ref: target.entityRef,
+      kind: docKind,
+      actor,
     });
+
+    return {
+      ok: true,
+      path: target.relPath,
+      ref: target.entityRef,
+      document: {
+        title: target.relPath,
+        path: target.relPath,
+        ref: target.entityRef,
+        kind: docKind,
+        ...(summary ? { summary } : {}),
+        line_count: totalLines,
+        related_refs: [...relatedRefs],
+      },
+      start_line: totalLines === 0 ? 0 : startLine,
+      end_line: endLine,
+      line_count: totalLines,
+      has_more: hasMore,
+      ...(hasMore ? { next_line: endLine + 1 } : {}),
+      content: numberedContent,
+    };
   }
 
   async search(
@@ -314,7 +442,7 @@ export class MemoryStore {
       INBOX_CATEGORIES,
     );
     const rawSlug = memoryBoundary.reqNonEmptyString(options.slug, "slug");
-    sanitizeNoteSlug(rawSlug);
+    const safeSlug = sanitizeNoteSlug(rawSlug);
     const content = memoryBoundary.reqNonEmptyString(
       options.content,
       "content",
@@ -331,17 +459,85 @@ export class MemoryStore {
     const createdAt = (options.now ?? new Date()).toISOString();
 
     return this.#serialized(() =>
-      appendInboxNoteToDisk({
-        memoryRoot: this.memoryRoot,
-        ensureInitialized: () => this.initialize(),
-        indexDb: this.#indexDb,
+      this.#appendInboxNoteUnlocked({
         category,
-        rawSlug,
+        safeSlug,
         content,
         createdAt,
         ...(sourceSessionId ? { sourceSessionId } : {}),
         ...(sourceTurnId ? { sourceTurnId } : {}),
       }),
+    );
+  }
+
+  async #appendInboxNoteUnlocked(options: {
+    category: InboxCategory;
+    content: string;
+    createdAt: string;
+    safeSlug: string;
+    sourceSessionId?: string;
+    sourceTurnId?: string;
+  }): Promise<{
+    category: InboxCategory;
+    createdAt: string;
+    path: string;
+    ref: string;
+  }> {
+    const {
+      category,
+      content,
+      createdAt,
+      safeSlug,
+      sourceSessionId,
+      sourceTurnId,
+    } = options;
+    const datePrefix = createdAt.slice(0, 10);
+    const markdown = formatInboxNoteMarkdown({
+      category,
+      content,
+      createdAt,
+      ...(sourceSessionId ? { sourceSessionId } : {}),
+      ...(sourceTurnId ? { sourceTurnId } : {}),
+    });
+
+    await this.initialize();
+    for (let suffix = 1; suffix <= 99; suffix += 1) {
+      const fileStem =
+        suffix === 1
+          ? `${datePrefix}-${safeSlug}`
+          : `${datePrefix}-${safeSlug}-${suffix}`;
+      const relPath = `inbox/${fileStem}.md`;
+      const target = await resolveMemoryFileTarget(this.memoryRoot, relPath);
+      try {
+        const { byteLength, mtimeMs } = await writeTextExclusiveNew(
+          target.absolutePath,
+          markdown,
+        );
+        if (this.#indexDb?.isOpen) {
+          const parsed = parseInboxNoteDocument(markdown, relPath);
+          this.#indexDb.applyDiff({
+            removedPaths: [],
+            upserts: [
+              buildIndexedInboxRecord(
+                relPath,
+                markdown,
+                parsed,
+                mtimeMs,
+                byteLength,
+              ),
+            ],
+          });
+        }
+        return { path: relPath, ref: target.entityRef, category, createdAt };
+      } catch (error) {
+        if (isErrnoCode(error, "EEXIST")) continue;
+        throw error;
+      }
+    }
+
+    throw new MemorySandboxError(
+      "already_exists",
+      `Too many inbox notes with slug '${safeSlug}' on ${datePrefix}`,
     );
   }
 
@@ -362,27 +558,106 @@ export class MemoryStore {
     );
 
     return this.#serialized(() =>
-      writeManagedFileToDisk({
-        memoryRoot: this.memoryRoot,
-        ensureInitialized: () => this.initialize(),
-        indexDb: this.#indexDb,
-        cleanPath,
-        cleanContent,
-      }),
+      this.#writeManagedFileUnlocked(cleanPath, cleanContent),
     );
+  }
+
+  async #writeManagedFileUnlocked(
+    cleanPath: string,
+    cleanContent: string,
+  ): Promise<{
+    byteLength: number;
+    lineCount: number;
+    path: string;
+    ref: string;
+  }> {
+    const normalized = normalizeNewlines(cleanContent);
+    const finalRaw = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
+
+    const target = await resolveMemoryFileTarget(this.memoryRoot, cleanPath);
+    let parsedTopic: ParsedTopicMetadata | undefined;
+    if (target.layer === "index") {
+      validateNeutralMemoryIndex(finalRaw);
+    } else if (target.layer === "topic") {
+      parsedTopic = parseTopicDocument(finalRaw, target.relPath);
+    }
+
+    await this.initialize();
+    const verifiedTarget = await resolveMemoryFileTarget(
+      this.memoryRoot,
+      cleanPath,
+    );
+    const { byteLength, mtimeMs } = await writeTextAtomically(
+      verifiedTarget.absolutePath,
+      finalRaw,
+    );
+
+    if (this.#indexDb?.isOpen) {
+      const doc =
+        verifiedTarget.layer === "topic"
+          ? buildIndexedTopicRecord(
+              verifiedTarget.relPath,
+              finalRaw,
+              parsedTopic!,
+              mtimeMs,
+              byteLength,
+            )
+          : verifiedTarget.layer === "inbox"
+            ? buildIndexedInboxRecord(
+                verifiedTarget.relPath,
+                finalRaw,
+                parseInboxNoteDocument(finalRaw, verifiedTarget.relPath),
+                mtimeMs,
+                byteLength,
+              )
+            : buildIndexedTopRecord(
+                verifiedTarget.relPath as "MEMORY.md" | "user.md",
+                verifiedTarget.layer,
+                finalRaw,
+                mtimeMs,
+                byteLength,
+              );
+      this.#indexDb.applyDiff({ removedPaths: [], upserts: [doc] });
+    }
+
+    return {
+      path: verifiedTarget.relPath,
+      ref: verifiedTarget.entityRef,
+      lineCount: parsedTopic ? parsedTopic.lineCount : countLines(finalRaw),
+      byteLength,
+    };
   }
 
   async removeInboxNote(relPath: string): Promise<void> {
     const cleanPath = memoryBoundary.reqNonEmptyString(relPath, "path");
     return this.#serialized(() =>
-      removeInboxNoteFromDisk({
-        memoryRoot: this.memoryRoot,
-        ensureInitialized: () => this.initialize(),
-        indexDb: this.#indexDb,
-        cleanPath,
-        rawPath: relPath,
-      }),
+      this.#removeInboxNoteUnlocked(cleanPath, relPath),
     );
+  }
+
+  async #removeInboxNoteUnlocked(
+    cleanPath: string,
+    rawPath: string,
+  ): Promise<void> {
+    const target = await resolveMemoryFileTarget(this.memoryRoot, cleanPath);
+    if (target.layer !== "inbox") {
+      throw new MemorySandboxError(
+        "forbidden_target",
+        `removeInboxNote only operates on 'inbox/*.md' (got '${rawPath}')`,
+      );
+    }
+    await this.initialize();
+    const verifiedTarget = await resolveMemoryFileTarget(
+      this.memoryRoot,
+      cleanPath,
+    );
+    await rm(verifiedTarget.absolutePath, { force: true });
+    if (this.#indexDb?.isOpen) {
+      this.#indexDb.applyDiff({
+        removedPaths: [verifiedTarget.relPath],
+        upserts: [],
+      });
+    }
   }
 
   createSnapshot(snapshotId?: string): Promise<MemorySnapshotMetadata> {

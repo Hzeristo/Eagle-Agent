@@ -1,17 +1,25 @@
+import { mkdir, open, readdir, readFile, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import {
+  deriveSessionPreview,
+  extractPlainTurnText,
+  JOURNAL_SCHEMA_VERSION,
   normalizeSessionTitle,
+  resolveTurns,
   type HistoricalJournalRecord,
+  type InflightTurnSnapshot,
   type JournalRecord,
   type JsonObject,
   type NativeItem,
   type RunConfigurationSnapshot,
   type SessionBinding,
+  type SessionCreatedRecord,
   type SessionForkMetadata,
   type SessionMetadata,
   type SessionQueryFilter,
   type SessionSearchHit,
   type SessionSummary,
+  type SessionTitledRecord,
   type SessionTitleSource,
   type StoredSessionSnapshot,
   type TokenUsage,
@@ -23,32 +31,44 @@ import {
 } from "@mas-chat/protocol";
 import { SessionStateError } from "./errors.js";
 import {
+  appendAndSync,
   assertSafeId,
   ensureDataDirectoryFormat,
+  isErrorCode,
+  SAFE_ID,
   verifyDataDirectoryFormat,
 } from "./fs-atomic.js";
 import { SessionIndexDb } from "./index-db.js";
-import { JournalTurnEngine } from "./journal-turn-engine.js";
-import { overlayInflightMetadata, toSessionSummary } from "./metadata.js";
 import {
-  loadSessionFromDiskLocation,
-  locateDiskSession,
-  scanDiskSessionDirectories,
-  type ActiveSessionContext,
-  type DiskSessionLocation,
-} from "./session-disk-scanner.js";
+  JournalTurnEngine,
+  type JournalTurnEngineAdapter,
+} from "./journal-turn-engine.js";
 import {
-  createSessionStoreEngineAdapter,
-  reconcileSessionIndexWithDisk,
-} from "./session-store-adapter.js";
-import {
-  appendV3SessionTitleUnlocked,
-  archiveV3SessionUnlocked,
-  createV3ForkedSessionOnDisk,
-  createV3SessionOnDisk,
-  rebuildV3IndexFromDisk,
-  resolveV3MetadataUnlocked,
-} from "./session-store-commands.js";
+  extractIndexedTurns,
+  initialMetadata,
+  overlayInflightMetadata,
+  rebuildSealedMetadata,
+  toSessionSummary,
+  type IndexedTurnText,
+  type SessionIndexEntry,
+} from "./metadata.js";
+import { parseInflight, parseJournal } from "./parse-journal.js";
+
+interface ActiveSessionContext {
+  archived: boolean;
+  journalMtimeMs: number;
+  journalSize: number;
+}
+
+interface DiskSessionLocation {
+  archived: boolean;
+  directory: string;
+  inflightExists: boolean;
+  inflightPath: string;
+  journalMtimeMs: number;
+  journalPath: string;
+  journalSize: number;
+}
 
 export class SessionStore implements TurnRunStore {
   static readonly #openStores = new Set<SessionStore>();
@@ -75,12 +95,7 @@ export class SessionStore implements TurnRunStore {
     this.indexPath = path.join(this.rootDirectory, "index.sqlite");
     this.#indexDb = new SessionIndexDb(this.indexPath);
     this.#engine = new JournalTurnEngine<ActiveSessionContext>(
-      createSessionStoreEngineAdapter({
-        getDb: () => this.#db(),
-        inflightPath: (id, archived) => this.inflightPath(id, archived),
-        journalPath: (id, archived) => this.journalPath(id, archived),
-        loadSessionUnlocked: (id) => this.#loadSessionUnlocked(id),
-      }),
+      this.#createEngineAdapter(),
     );
   }
 
@@ -99,6 +114,122 @@ export class SessionStore implements TurnRunStore {
     return this.#indexDb;
   }
 
+  #createEngineAdapter(): JournalTurnEngineAdapter<ActiveSessionContext> {
+    return {
+      loadUnlocked: async (sessionId) => {
+        const loaded = await this.#loadSessionUnlocked(sessionId);
+        return {
+          archived: loaded.archived,
+          context: {
+            archived: loaded.archived,
+            journalMtimeMs: loaded.location.journalMtimeMs,
+            journalSize: loaded.location.journalSize,
+          },
+          inflightPath: loaded.location.inflightPath,
+          journalPath: loaded.location.journalPath,
+          snapshot: loaded.snapshot,
+        };
+      },
+      resolvePathsFromContext: (sessionId, ctx) => ({
+        archived: ctx.archived,
+        inflightPath: this.inflightPath(sessionId, ctx.archived),
+        journalPath: this.journalPath(sessionId, ctx.archived),
+      }),
+      onTurnBegun: ({ id, context, inflight, metadata, records }) => {
+        const db = this.#db();
+        const existingPreview = db.getSession(id)?.preview;
+        const preview =
+          existingPreview ??
+          deriveSessionPreview(
+            resolveTurns(records, inflight),
+            metadata.binding.provider,
+            metadata.fork,
+          );
+        this.#syncSessionIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: true,
+          journalMtimeMs: context.journalMtimeMs,
+          journalSize: context.journalSize,
+          preview,
+        });
+      },
+      onInflightFlushed: ({ context, metadata }) => {
+        this.#syncSessionIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: true,
+          journalMtimeMs: context.journalMtimeMs,
+          journalSize: context.journalSize,
+          preserveExistingPreview: true,
+        });
+      },
+      onTurnSealed: ({
+        id,
+        context,
+        committed,
+        metadata,
+        journalMtimeMs,
+        journalSize,
+      }) => {
+        const db = this.#db();
+        let preview = db.getSession(id)?.preview;
+        const turnText = extractPlainTurnText(
+          committed,
+          metadata.binding.provider,
+        );
+        if (
+          preview === undefined &&
+          committed.lineage.fork?.kind !== "transport_fallback"
+        ) {
+          const cleanUser = turnText.userText.replace(/\s+/g, " ").trim();
+          if (cleanUser) preview = cleanUser.slice(0, 96);
+        }
+        this.#syncSessionIndexEntry(metadata, {
+          archived: context.archived,
+          hasInflight: false,
+          journalMtimeMs,
+          journalSize,
+          preview,
+          ...(turnText.userText || turnText.assistantText
+            ? {
+                newTurn: {
+                  sessionId: id,
+                  turnId: committed.turnId,
+                  userText: turnText.userText,
+                  assistantText: turnText.assistantText,
+                },
+              }
+            : {}),
+        });
+      },
+      onDigestAppended: ({
+        id,
+        active,
+        loaded,
+        journalMtimeMs,
+        journalSize,
+        turns,
+      }) => {
+        if (active) {
+          active.context.journalMtimeMs = journalMtimeMs;
+          active.context.journalSize = journalSize;
+        }
+        const db = this.#db();
+        const fallbackPreview = deriveSessionPreview(
+          turns,
+          loaded.snapshot.metadata.binding.provider,
+          loaded.snapshot.metadata.fork,
+        );
+        this.#syncSessionIndexEntry(loaded.snapshot.metadata, {
+          archived: loaded.archived,
+          hasInflight: loaded.snapshot.metadata.activeTurnId !== undefined,
+          journalMtimeMs,
+          journalSize,
+          preview: db.getSession(id)?.preview ?? fallbackPreview,
+        });
+      },
+    };
+  }
+
   async createSession(
     sessionId: string,
     binding: SessionBinding,
@@ -106,13 +237,29 @@ export class SessionStore implements TurnRunStore {
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
     await this.ensureFormat();
-    return createV3SessionOnDisk(
-      this.sessionsDirectory,
-      this.#db(),
-      sessionId,
+
+    const at = now.toISOString();
+    const directory = path.join(this.sessionsDirectory, sessionId);
+    await mkdir(this.sessionsDirectory, { recursive: true });
+    await mkdir(directory);
+
+    const record: SessionCreatedRecord = {
+      schemaVersion: JOURNAL_SCHEMA_VERSION,
+      kind: "session.created",
       binding,
-      now,
-    );
+      sessionId,
+      at,
+    };
+    const metadata = initialMetadata(sessionId, record);
+    const journalPath = path.join(directory, "turns.jsonl");
+    const { mtimeMs, size } = await appendAndSync(journalPath, record);
+    this.#syncSessionIndexEntry(metadata, {
+      archived: false,
+      hasInflight: false,
+      journalMtimeMs: mtimeMs,
+      journalSize: size,
+    });
+    return metadata;
   }
 
   async createSessionFromHistory(
@@ -124,27 +271,84 @@ export class SessionStore implements TurnRunStore {
   ): Promise<SessionMetadata> {
     assertSafeId(sessionId);
     await this.ensureFormat();
-    return createV3ForkedSessionOnDisk(
-      this.sessionsDirectory,
-      this.#db(),
-      sessionId,
-      history,
-      fork,
-      binding,
-      now,
+
+    const at = now.toISOString();
+    const records: JournalRecord[] = [
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        binding,
+        sessionId,
+        at,
+        fork,
+      },
+      ...history.map((record) => ({ ...record, sessionId })),
+    ];
+    const metadata = rebuildSealedMetadata(sessionId, records);
+    const directory = path.join(this.sessionsDirectory, sessionId);
+    await mkdir(this.sessionsDirectory, { recursive: true });
+    await mkdir(directory);
+    const journalPath = path.join(directory, "turns.jsonl");
+    const handle = await open(journalPath, "wx");
+    let mtimeMs = 0;
+    let size = 0;
+    try {
+      await handle.writeFile(
+        records.map((record) => JSON.stringify(record)).join("\n") + "\n",
+        "utf8",
+      );
+      await handle.sync();
+      const info = await handle.stat();
+      mtimeMs = Math.trunc(info.mtimeMs);
+      size = info.size;
+    } finally {
+      await handle.close();
+    }
+
+    const turns = resolveTurns(records);
+    const preview = deriveSessionPreview(turns, binding.provider, fork);
+    this.#db().replaceSession(
+      {
+        metadata,
+        archived: false,
+        hasInflight: false,
+        journalMtimeMs: mtimeMs,
+        journalSize: size,
+        ...(preview === undefined ? {} : { preview }),
+      },
+      extractIndexedTurns(sessionId, records, binding.provider),
     );
+    return metadata;
   }
 
   async archiveSession(sessionId: string): Promise<SessionMetadata> {
     return this.#engine.withLock(sessionId, async () => {
       const inspected = await this.#loadSessionUnlocked(sessionId);
-      return archiveV3SessionUnlocked(
-        this.sessionsDirectory,
-        this.archivedDirectory,
-        this.#db(),
-        sessionId,
-        inspected,
+      if (inspected.archived) return inspected.snapshot.metadata;
+      if (inspected.snapshot.metadata.activeTurnId !== undefined) {
+        throw new SessionStateError(
+          `Session ${sessionId} is still running and cannot be archived`,
+          "conflict",
+        );
+      }
+      const source = path.join(this.sessionsDirectory, sessionId);
+      const target = path.join(this.archivedDirectory, sessionId);
+      await mkdir(this.archivedDirectory, { recursive: true });
+      await rename(source, target);
+      const turns = resolveTurns(inspected.snapshot.records);
+      const preview = deriveSessionPreview(
+        turns,
+        inspected.snapshot.metadata.binding.provider,
+        inspected.snapshot.metadata.fork,
       );
+      this.#syncSessionIndexEntry(inspected.snapshot.metadata, {
+        archived: true,
+        hasInflight: false,
+        journalMtimeMs: inspected.location.journalMtimeMs,
+        journalSize: inspected.location.journalSize,
+        preview,
+      });
+      return inspected.snapshot.metadata;
     });
   }
 
@@ -173,21 +377,43 @@ export class SessionStore implements TurnRunStore {
       if (current.title === clean && current.titleSource === source) {
         return current;
       }
-      const location = await locateDiskSession(
-        this.sessionsDirectory,
-        this.archivedDirectory,
+      const location = await this.#locateDiskSession(sessionId);
+      const record: SessionTitledRecord = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.titled",
         sessionId,
-      );
-      return appendV3SessionTitleUnlocked(
-        this.#db(),
-        this.#engine,
-        sessionId,
-        clean,
+        at: (options.now ?? new Date()).toISOString(),
+        title: clean,
         source,
-        current,
-        location,
-        options,
+        ...(options.usage === undefined ? {} : { usage: options.usage }),
+      };
+      const { mtimeMs, size } = await appendAndSync(
+        location.journalPath,
+        record,
       );
+      const active = this.#engine.getActiveEntry(sessionId);
+      if (active) {
+        active.baseMetadata = {
+          ...active.baseMetadata,
+          title: clean,
+          titleSource: source,
+        };
+        active.context.journalMtimeMs = mtimeMs;
+        active.context.journalSize = size;
+      }
+      const nextMeta: SessionMetadata = {
+        ...current,
+        title: clean,
+        titleSource: source,
+      };
+      this.#syncSessionIndexEntry(nextMeta, {
+        archived: location.archived,
+        hasInflight: nextMeta.activeTurnId !== undefined,
+        journalMtimeMs: mtimeMs,
+        journalSize: size,
+        preserveExistingPreview: true,
+      });
+      return nextMeta;
     });
   }
 
@@ -208,7 +434,14 @@ export class SessionStore implements TurnRunStore {
     lineage?: TurnLineage,
     now = new Date(),
   ): Promise<SessionMetadata> {
-    return this.#engine.beginTurn(sessionId, turnId, items, configuration, lineage, now);
+    return this.#engine.beginTurn(
+      sessionId,
+      turnId,
+      items,
+      configuration,
+      lineage,
+      now,
+    );
   }
 
   async checkpointTurn(
@@ -220,7 +453,10 @@ export class SessionStore implements TurnRunStore {
     return this.#engine.checkpointTurn(sessionId, turnId, checkpoint, now);
   }
 
-  async flushTurn(sessionId: string, turnId: string): Promise<SessionMetadata | undefined> {
+  async flushTurn(
+    sessionId: string,
+    turnId: string,
+  ): Promise<SessionMetadata | undefined> {
     return this.#engine.flushTurn(sessionId, turnId);
   }
 
@@ -231,7 +467,13 @@ export class SessionStore implements TurnRunStore {
     prefix: NativeItem[],
     configuration: RunConfigurationSnapshot,
   ): Promise<SessionMetadata> {
-    return this.#engine.beginInteraction(sessionId, turnId, interactionIndex, prefix, configuration);
+    return this.#engine.beginInteraction(
+      sessionId,
+      turnId,
+      interactionIndex,
+      prefix,
+      configuration,
+    );
   }
 
   async recordToolResult(
@@ -241,7 +483,13 @@ export class SessionStore implements TurnRunStore {
     callId: string,
     item: NativeItem,
   ): Promise<SessionMetadata> {
-    return this.#engine.recordToolResult(sessionId, turnId, interactionIndex, callId, item);
+    return this.#engine.recordToolResult(
+      sessionId,
+      turnId,
+      interactionIndex,
+      callId,
+      item,
+    );
   }
 
   async recordTurnOutput(
@@ -253,7 +501,9 @@ export class SessionStore implements TurnRunStore {
   }
 
   async stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata> {
-    return this.#engine.stopTurn(sessionId, turnId, () => this.#getMetadataUnlocked(sessionId));
+    return this.#engine.stopTurn(sessionId, turnId, () =>
+      this.#getMetadataUnlocked(sessionId),
+    );
   }
 
   async abortTurnIfActive(
@@ -275,20 +525,32 @@ export class SessionStore implements TurnRunStore {
   }
 
   async getMetadata(sessionId: string): Promise<SessionMetadata> {
-    return this.#engine.withLock(sessionId, () => this.#getMetadataUnlocked(sessionId));
+    return this.#engine.withLock(sessionId, () =>
+      this.#getMetadataUnlocked(sessionId),
+    );
   }
 
   async readJournal(sessionId: string): Promise<JournalRecord[]> {
-    return this.#engine.withLock(sessionId, async () => (await this.#loadSessionUnlocked(sessionId)).snapshot.records);
+    return this.#engine.withLock(
+      sessionId,
+      async () => (await this.#loadSessionUnlocked(sessionId)).snapshot.records,
+    );
   }
 
   async inspectSession(sessionId: string): Promise<StoredSessionSnapshot> {
-    return this.#engine.withLock(sessionId, async () => (await this.#loadSessionUnlocked(sessionId)).snapshot);
+    return this.#engine.withLock(
+      sessionId,
+      async () => (await this.#loadSessionUnlocked(sessionId)).snapshot,
+    );
   }
 
-  async querySessions(filter: SessionQueryFilter = {}): Promise<SessionSummary[]> {
+  async querySessions(
+    filter: SessionQueryFilter = {},
+  ): Promise<SessionSummary[]> {
     const formatState = await this.#verifyReadableFormat();
-    if (formatState === "empty" || !(await this.#ensureIndexSynced())) return [];
+    if (formatState === "empty" || !(await this.#ensureIndexSynced())) {
+      return [];
+    }
 
     const entries = this.#db().queryEntries({
       ...filter,
@@ -300,7 +562,10 @@ export class SessionStore implements TurnRunStore {
         return active
           ? toSessionSummary({
               ...entry,
-              metadata: overlayInflightMetadata(active.baseMetadata, active.snapshot),
+              metadata: overlayInflightMetadata(
+                active.baseMetadata,
+                active.snapshot,
+              ),
             })
           : toSessionSummary(entry);
       })
@@ -311,20 +576,62 @@ export class SessionStore implements TurnRunStore {
     return this.querySessions({ includeArchived: true });
   }
 
-  async searchTurns(query: string, filter: TurnSearchFilter = {}): Promise<SessionSearchHit[]> {
+  async searchTurns(
+    query: string,
+    filter: TurnSearchFilter = {},
+  ): Promise<SessionSearchHit[]> {
     const formatState = await this.#verifyReadableFormat();
-    if (formatState === "empty" || !(await this.#ensureIndexSynced())) return [];
+    if (formatState === "empty" || !(await this.#ensureIndexSynced())) {
+      return [];
+    }
     return this.#db().searchTurns(query, filter);
   }
 
   async rebuildIndex(): Promise<void> {
     await this.ensureFormat();
-    await rebuildV3IndexFromDisk(this.sessionsDirectory, this.archivedDirectory, this.#db(), this.#engine);
+    const diskEntries = await this.#scanDiskSessionDirectories();
+    const rebuilt: Array<{
+      entry: SessionIndexEntry;
+      turns: readonly IndexedTurnText[];
+    }> = [];
+
+    for (const disk of diskEntries) {
+      const loaded = await this.#loadSessionFromDiskLocation(disk);
+      const turns = resolveTurns(
+        loaded.snapshot.records,
+        loaded.snapshot.inflight,
+      );
+      const preview = deriveSessionPreview(
+        turns,
+        loaded.snapshot.metadata.binding.provider,
+        loaded.snapshot.metadata.fork,
+      );
+      rebuilt.push({
+        entry: {
+          metadata: loaded.snapshot.metadata,
+          archived: disk.archived,
+          hasInflight: loaded.snapshot.inflight !== undefined,
+          journalMtimeMs: disk.journalMtimeMs,
+          journalSize: disk.journalSize,
+          ...(preview === undefined ? {} : { preview }),
+        },
+        turns: extractIndexedTurns(
+          disk.sessionId,
+          loaded.snapshot.records,
+          loaded.snapshot.metadata.binding.provider,
+        ),
+      });
+    }
+
+    this.#db().rebuildAll(rebuilt);
     this.#indexReconciled = true;
   }
 
   sessionDirectory(sessionId: string, archived = false): string {
-    return path.join(archived ? this.archivedDirectory : this.sessionsDirectory, sessionId);
+    return path.join(
+      archived ? this.archivedDirectory : this.sessionsDirectory,
+      sessionId,
+    );
   }
 
   journalPath(sessionId: string, archived = false): string {
@@ -332,7 +639,10 @@ export class SessionStore implements TurnRunStore {
   }
 
   inflightPath(sessionId: string, archived = false): string {
-    return path.join(this.sessionDirectory(sessionId, archived), "inflight.json");
+    return path.join(
+      this.sessionDirectory(sessionId, archived),
+      "inflight.json",
+    );
   }
 
   async ensureFormat(): Promise<void> {
@@ -349,20 +659,248 @@ export class SessionStore implements TurnRunStore {
       await this.#formatReady;
       return "ready";
     }
-    return verifyDataDirectoryFormat(this.rootDirectory, this.sessionsDirectory, this.archivedDirectory);
+    return verifyDataDirectoryFormat(
+      this.rootDirectory,
+      this.sessionsDirectory,
+      this.archivedDirectory,
+    );
+  }
+
+  #syncSessionIndexEntry(
+    metadata: SessionMetadata,
+    options: {
+      archived: boolean;
+      hasInflight: boolean;
+      journalMtimeMs: number;
+      journalSize: number;
+      newTurn?: IndexedTurnText;
+      preserveExistingPreview?: boolean;
+      preview?: string | undefined;
+    },
+  ): void {
+    const db = this.#db();
+    const preview = options.preserveExistingPreview
+      ? (options.preview ?? db.getSession(metadata.sessionId)?.preview)
+      : options.preview;
+    db.upsertSession(
+      {
+        metadata,
+        archived: options.archived,
+        hasInflight: options.hasInflight,
+        journalMtimeMs: options.journalMtimeMs,
+        journalSize: options.journalSize,
+        ...(preview === undefined ? {} : { preview }),
+      },
+      options.newTurn,
+    );
+  }
+
+  #replaceSingleSessionInIndex(
+    sessionId: string,
+    loaded: {
+      archived: boolean;
+      location: DiskSessionLocation;
+      snapshot: StoredSessionSnapshot;
+    },
+  ): void {
+    const turns = resolveTurns(
+      loaded.snapshot.records,
+      loaded.snapshot.inflight,
+    );
+    const preview = deriveSessionPreview(
+      turns,
+      loaded.snapshot.metadata.binding.provider,
+      loaded.snapshot.metadata.fork,
+    );
+    this.#db().replaceSession(
+      {
+        metadata: loaded.snapshot.metadata,
+        archived: loaded.archived,
+        hasInflight: loaded.snapshot.inflight !== undefined,
+        journalMtimeMs: loaded.location.journalMtimeMs,
+        journalSize: loaded.location.journalSize,
+        ...(preview === undefined ? {} : { preview }),
+      },
+      extractIndexedTurns(
+        sessionId,
+        loaded.snapshot.records,
+        loaded.snapshot.metadata.binding.provider,
+      ),
+    );
+  }
+
+  async #locateDiskSession(sessionId: string): Promise<DiskSessionLocation> {
+    for (const archived of [false, true]) {
+      const directory = path.join(
+        archived ? this.archivedDirectory : this.sessionsDirectory,
+        sessionId,
+      );
+      const journalPath = path.join(directory, "turns.jsonl");
+      try {
+        const journalInfo = await stat(journalPath);
+        const inflightPath = path.join(directory, "inflight.json");
+        let inflightExists = false;
+        try {
+          await stat(inflightPath);
+          inflightExists = true;
+        } catch (error) {
+          if (!isErrorCode(error, "ENOENT")) throw error;
+        }
+        return {
+          archived,
+          directory,
+          journalPath,
+          inflightPath,
+          inflightExists,
+          journalMtimeMs: Math.trunc(journalInfo.mtimeMs),
+          journalSize: journalInfo.size,
+        };
+      } catch (error) {
+        if (!isErrorCode(error, "ENOENT")) throw error;
+      }
+    }
+    throw Object.assign(new Error(`ENOENT: no such session '${sessionId}'`), {
+      code: "ENOENT",
+    });
+  }
+
+  async #scanDiskSessionDirectories(): Promise<
+    Array<DiskSessionLocation & { sessionId: string }>
+  > {
+    const readDir = async (directory: string, archived: boolean) => {
+      try {
+        return (await readdir(directory, { withFileTypes: true })).map(
+          (entry) => ({ entry, archived }),
+        );
+      } catch (error) {
+        if (isErrorCode(error, "ENOENT")) return [];
+        throw error;
+      }
+    };
+
+    const entries = [
+      ...(await readDir(this.sessionsDirectory, false)),
+      ...(await readDir(this.archivedDirectory, true)),
+    ];
+    const results: Array<DiskSessionLocation & { sessionId: string }> = [];
+    for (const { entry, archived } of entries) {
+      if (!entry.isDirectory() || !SAFE_ID.test(entry.name)) continue;
+      const directory = path.join(
+        archived ? this.archivedDirectory : this.sessionsDirectory,
+        entry.name,
+      );
+      const journalPath = path.join(directory, "turns.jsonl");
+      try {
+        const journalInfo = await stat(journalPath);
+        const inflightPath = path.join(directory, "inflight.json");
+        let inflightExists = false;
+        try {
+          await stat(inflightPath);
+          inflightExists = true;
+        } catch (error) {
+          if (!isErrorCode(error, "ENOENT")) throw error;
+        }
+        results.push({
+          sessionId: entry.name,
+          archived,
+          directory,
+          journalPath,
+          inflightPath,
+          inflightExists,
+          journalMtimeMs: Math.trunc(journalInfo.mtimeMs),
+          journalSize: journalInfo.size,
+        });
+      } catch (error) {
+        if (!isErrorCode(error, "ENOENT")) throw error;
+      }
+    }
+    return results;
+  }
+
+  async #loadSessionFromDiskLocation(
+    target: DiskSessionLocation & { sessionId: string },
+  ): Promise<{
+    archived: boolean;
+    location: DiskSessionLocation;
+    snapshot: StoredSessionSnapshot;
+  }> {
+    const text = await readFile(target.journalPath, "utf8");
+    const records = parseJournal(text, target.sessionId);
+    const baseMetadata = rebuildSealedMetadata(target.sessionId, records);
+
+    const inMemory = this.#engine.getActiveEntry(target.sessionId);
+    let inflight: InflightTurnSnapshot | undefined;
+    if (inMemory) {
+      inMemory.baseMetadata = baseMetadata;
+      inflight = inMemory.snapshot;
+    } else if (target.inflightExists) {
+      const committedIds = new Set<string>();
+      for (const record of records) {
+        if (record.kind === "turn.committed") committedIds.add(record.turnId);
+      }
+      try {
+        const rawInflight = await readFile(target.inflightPath, "utf8");
+        inflight = parseInflight(
+          rawInflight,
+          target.sessionId,
+          baseMetadata.binding.provider,
+          committedIds,
+        );
+      } catch (error) {
+        if (!isErrorCode(error, "ENOENT")) throw error;
+      }
+    }
+
+    const metadata = inflight
+      ? overlayInflightMetadata(baseMetadata, inflight)
+      : baseMetadata;
+
+    return {
+      archived: target.archived,
+      location: target,
+      snapshot: {
+        metadata,
+        records,
+        ...(inflight === undefined ? {} : { inflight }),
+        archived: target.archived,
+      },
+    };
   }
 
   async #getMetadataUnlocked(sessionId: string): Promise<SessionMetadata> {
     await this.#verifyReadableFormat();
-    return resolveV3MetadataUnlocked({
+    const active = this.#engine.getActiveEntry(sessionId);
+    if (active) {
+      return overlayInflightMetadata(active.baseMetadata, active.snapshot);
+    }
+    if (this.#indexReconciled) {
+      const indexed = this.#db().getSession(sessionId);
+      if (indexed && !indexed.hasInflight) {
+        return indexed.metadata;
+      }
+    }
+    const location = await this.#locateDiskSession(sessionId);
+    if (this.#indexDb.isOpen) {
+      const indexed = this.#db().getSession(sessionId);
+      if (
+        indexed &&
+        indexed.archived === location.archived &&
+        indexed.journalMtimeMs === location.journalMtimeMs &&
+        indexed.journalSize === location.journalSize &&
+        indexed.hasInflight === location.inflightExists &&
+        !location.inflightExists
+      ) {
+        return indexed.metadata;
+      }
+    }
+    const loaded = await this.#loadSessionFromDiskLocation({
       sessionId,
-      sessionsDirectory: this.sessionsDirectory,
-      archivedDirectory: this.archivedDirectory,
-      engine: this.#engine,
-      getDb: () => this.#db(),
-      isDbOpen: this.#indexDb.isOpen,
-      indexReconciled: this.#indexReconciled,
+      ...location,
     });
+    if (this.#indexDb.isOpen) {
+      this.#replaceSingleSessionInIndex(sessionId, loaded);
+    }
+    return loaded.snapshot.metadata;
   }
 
   async #loadSessionUnlocked(sessionId: string): Promise<{
@@ -371,20 +909,51 @@ export class SessionStore implements TurnRunStore {
     snapshot: StoredSessionSnapshot;
   }> {
     await this.#verifyReadableFormat();
-    const location = await locateDiskSession(this.sessionsDirectory, this.archivedDirectory, sessionId);
-    return loadSessionFromDiskLocation({ sessionId, ...location }, this.#engine);
+    const location = await this.#locateDiskSession(sessionId);
+    return this.#loadSessionFromDiskLocation({ sessionId, ...location });
   }
 
   async #ensureIndexSynced(): Promise<boolean> {
     if (this.#indexReconciled) return true;
-    const diskEntries = await scanDiskSessionDirectories(this.sessionsDirectory, this.archivedDirectory);
-    const synced = await reconcileSessionIndexWithDisk({
-      diskEntries,
-      getDb: () => this.#db(),
-      isDbOpen: this.#indexDb.isOpen,
-      loadFromLocation: (disk) => loadSessionFromDiskLocation(disk, this.#engine),
-    });
-    if (synced) this.#indexReconciled = true;
-    return synced;
+    const diskEntries = await this.#scanDiskSessionDirectories();
+    if (diskEntries.length === 0) {
+      if (this.#indexDb.isOpen) {
+        this.#db().rebuildAll([]);
+      }
+      return false;
+    }
+
+    const db = this.#db();
+    const indexedById = new Map(
+      db
+        .queryEntries({ includeArchived: true })
+        .map((entry) => [entry.metadata.sessionId, entry] as const),
+    );
+    const seenIds = new Set<string>();
+
+    for (const disk of diskEntries) {
+      seenIds.add(disk.sessionId);
+      const indexed = indexedById.get(disk.sessionId);
+      const upToDate =
+        indexed !== undefined &&
+        indexed.archived === disk.archived &&
+        indexed.journalMtimeMs === disk.journalMtimeMs &&
+        indexed.journalSize === disk.journalSize &&
+        indexed.hasInflight === disk.inflightExists;
+      if (upToDate) continue;
+
+      const loaded = await this.#loadSessionFromDiskLocation(disk);
+      this.#replaceSingleSessionInIndex(disk.sessionId, loaded);
+    }
+
+    const removed: string[] = [];
+    for (const indexedId of indexedById.keys()) {
+      if (!seenIds.has(indexedId)) removed.push(indexedId);
+    }
+    if (removed.length > 0) {
+      db.deleteSessions(removed);
+    }
+    this.#indexReconciled = true;
+    return true;
   }
 }

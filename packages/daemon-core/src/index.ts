@@ -57,9 +57,9 @@ export {
   type NeutralReviewRequest,
   type RegisterBotInput,
 } from "./bot-supervisor.js";
-export { readUtf8ByteTail } from "./dream-harvest.js";
 export {
   DreamRunner,
+  readUtf8ByteTail,
   type DreamRunnerDependencies,
   type DreamRunOutcome,
 } from "./dream-runner.js";

@@ -13,7 +13,7 @@
 | **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已清债验收封板** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
 | **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）、`@mas-chat/daemon-core` 与 Slice 3.5 单真源透明工具中台（`.pyi`/`.d.ts` 桩编译） | 🟢 **已清债验收封板** | 34 test files / 300 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 零信任单实例守护进程 + 多路复用 SSE + 休眠自愈）与无锁薄客户端 `apps/cli` | 🟢 **已清债验收封板** | 37 test files / 307 tests 通过，`build` & `typecheck` 零错误 | 无（6 组 Slice 4 审阅技术债已全部清零） |
-| **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、全仓生产文件 `<= 500` 行拆分与 CI 棘轮门禁，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟢 **已清债验收封板** | Pillar 1–7（Batch A–C）全绿，4 道 CI 架构棘轮锁死，`build` & `typecheck` 零错误 | 无（Slice 5 启动前置质量门禁已全部清零） |
+| **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、正交领域模块解耦与深模块封装、CI 依赖与纯度棘轮，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟢 **已清债验收封板** | Pillar 1–7 全绿，3 道 CI 架构棘轮锁死，`build` & `typecheck` 零错误 | 无（Slice 5 启动前置质量门禁已全部清零） |
 | **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源会话承载并正式删除旧 `packages/application`） | ⚪ 待启动 | — | 依赖 Slice 4.5 封板 |
 | **Slice 6** | `@mas-chat/sandbox-compute`（Ring 1 近存受控算力舱：`node --permission` + Python PEP 578/`sandbox-exec`/`taskpolicy -b` + 只读 `PtcHostBridge`） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `workspaces/` |
 
@@ -151,7 +151,7 @@
 - [x] **Pillar 4 · `KeyedMutex` + 主动后台泵 RAII 句柄 + 唯一休眠安全锁 `acquirePidSafeFileLock`**：`BotSupervisor` 以 `KeyedMutex<BotId>` 串行化单 Bot 操作并同步启动后台流泵（断连绝不卡死 `bot_busy`）；`WorkerPoolScheduler` 同步登记活跃槽闭合取消盲窗，`DaemonKernel.close()` 严格保序收尾；`MemoryStore` 采用差集快照回滚保留并发新增 `inbox/*.md`；`acquirePidSafeFileLock` 统一合盖休眠保活与原子 `rename` 死锁回收。
 - [x] **Pillar 5 · 里程碑惰性 `O(1)` 归约 + `ToolHub` 标准指纹看门狗 + 有界 `SseSink` + 强制有界查询**：`GeminiAssembler` 仅在里程碑物化输出消除逐增量 `O(N²)` 克隆；重复调用熔断看门狗下沉至 `ToolHub` 执行口对 `(toolName, canonicalJsonStringify(rawArgs))` 计次并稳定配对 `:sub:n` 序号；SSE 全链路收敛至有界 `createBoundedSseSink`（慢客户端防爆）与 W3C `parseSseStream`；`listJobs({ limit })` 强制有界查询，`DreamRunner` 采用 `Buffer` 字节尾切片。
 - [x] **Pillar 6 · 首行单咽喉回环零信任门卫（`enforceLoopbackZeroTrust`）**：`apps/daemon` 在请求入口首行统一净化校验回环 `Host`/`Origin` 与恒定时间 Bearer Token（含 `/api/ping` 探活与 `dataDirectory` 核验），为 Slice 5 同源桌面工作台铺平通道。
-- [x] **Pillar 7 · Layer 0 业务零耦合归位 + 4 道 CI 架构适应度棘轮**：6 个业务 `ProtocolToolSpec` 归位各自 `ToolPack`，补齐 IPv6 NAT64/6to4/Teredo SSRF 段与 `#anchor` 守门；全仓 `tsconfig.json` 排除测试产物污染，拆分全部超标模块，并由 `architecture-dag.test.ts` 自动强锁全依赖字段/静态导入单向 DAG、厂商 SDK 隔离、Layer 0 零工具名硬编码与生产文件 `MAX_PROD_FILE_LINES = 500` 硬上限棘轮。
+- [x] **Pillar 7 · Layer 0 业务零耦合归位、正交深模块内聚与 3 道 CI 架构适应度棘轮**：6 个业务 `ProtocolToolSpec` 归位各自 `ToolPack`，补齐 IPv6 NAT64/6to4/Teredo SSRF 段与 `#anchor` 守门；全仓 `tsconfig.json` 排除测试产物污染，按领域正交边界（仓储/路由/命令/流与取消原语）解耦混杂模块并保持类私有状态深模块内聚，由 `architecture-dag.test.ts` 自动强锁全依赖字段/静态导入单向 DAG、厂商 SDK 隔离与 Layer 0 零工具名硬编码（不设机械行数熔断）。
 
 ---
 

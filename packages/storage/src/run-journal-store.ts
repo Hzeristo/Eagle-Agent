@@ -3,6 +3,8 @@ import path from "node:path";
 import {
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
+  type BackendProvider,
+  type InflightTurnSnapshot,
   type JournalRecord,
   type JsonObject,
   type NativeItem,
@@ -14,6 +16,7 @@ import {
   type StoredSessionSnapshot,
   type TokenUsage,
   type TurnCheckpoint,
+  type TurnCommittedRecord,
   type TurnLineage,
   type TurnOutputCommit,
   type TurnRunStore,
@@ -22,24 +25,40 @@ import {
 import { SessionStateError } from "./errors.js";
 import { appendAndSync, assertSafeId, isErrorCode } from "./fs-atomic.js";
 import { JournalTurnEngine } from "./journal-turn-engine.js";
-import { initialMetadata, overlayInflightMetadata } from "./metadata.js";
-import { parseJournal } from "./parse-journal.js";
 import {
-  loadRunSnapshotReadOnly,
-  resolveRunJournalLocation,
-  syncRunActiveTurnPointer,
-  syncRunSealedTurnState,
-  type RunJournalLocation,
-  type RunJournalStoreOptions,
-  type RunTurnCommittedHookEvent,
-} from "./run-journal-loader.js";
+  initialMetadata,
+  overlayInflightMetadata,
+  rebuildSealedMetadata,
+} from "./metadata.js";
+import { parseInflight, parseJournal } from "./parse-journal.js";
 import type { StateStore } from "./state-store.js";
 
-export type {
-  RunJournalLocation,
-  RunJournalStoreOptions,
-  RunTurnCommittedHookEvent,
-} from "./run-journal-loader.js";
+export interface RunJournalLocation {
+  readonly archived: boolean;
+  readonly botId?: string;
+  readonly directory: string;
+  readonly kind: "epoch" | "job" | "ephemeral";
+  readonly runId: string;
+}
+
+export interface RunTurnCommittedHookEvent {
+  readonly assistantText: string;
+  readonly botId?: string;
+  readonly foldedThroughTurnId?: string | null;
+  readonly kind: "epoch" | "job";
+  readonly model: string;
+  readonly provider: BackendProvider;
+  readonly record: TurnCommittedRecord;
+  readonly runId: string;
+  readonly turnCount: number;
+  readonly userText: string;
+}
+
+export interface RunJournalStoreOptions {
+  readonly now?: () => Date;
+  readonly onTurnCommitted?: (event: RunTurnCommittedHookEvent) => void;
+  readonly stateStore: StateStore;
+}
 
 /**
  * Schema v4 `TurnRunStore` over `bots/<botId>/epochs/<epochId>/turns.jsonl`,
@@ -79,7 +98,7 @@ export class RunJournalStore implements TurnRunStore {
         journalPath: path.join(location.directory, "turns.jsonl"),
       }),
       onTurnBegun: ({ context, inflight }) => {
-        syncRunActiveTurnPointer(this.#stateStore, context, inflight.turnId);
+        this.#syncActiveTurnPointer(context, inflight.turnId);
       },
       onTurnSealed: ({ id, context, committed, metadata, turnCount }) => {
         if (context.kind === "ephemeral") return;
@@ -87,8 +106,7 @@ export class RunJournalStore implements TurnRunStore {
           committed,
           metadata.binding.provider,
         );
-        syncRunSealedTurnState(
-          this.#stateStore,
+        this.#syncSealedTurnState(
           context,
           metadata.binding,
           committed,
@@ -145,12 +163,47 @@ export class RunJournalStore implements TurnRunStore {
   }
 
   resolveLocation(runId: string): RunJournalLocation {
-    return resolveRunJournalLocation(
-      this.rootDirectory,
-      this.#stateStore,
-      this.#ephemeralRuns,
-      runId,
-    );
+    assertSafeId(runId);
+    const ephemeralDir = this.#ephemeralRuns.get(runId);
+    if (ephemeralDir !== undefined) {
+      return {
+        runId,
+        kind: "ephemeral",
+        archived: false,
+        directory: ephemeralDir,
+      };
+    }
+    const epoch = this.#stateStore.getEpoch(runId);
+    if (epoch) {
+      assertSafeId(epoch.botId);
+      assertSafeId(epoch.epochId);
+      return {
+        runId,
+        kind: "epoch",
+        botId: epoch.botId,
+        archived: epoch.status === "archived",
+        directory: path.join(
+          this.rootDirectory,
+          "bots",
+          epoch.botId,
+          "epochs",
+          epoch.epochId,
+        ),
+      };
+    }
+    const job = this.#stateStore.getJob(runId);
+    if (job) {
+      assertSafeId(job.jobId);
+      return {
+        runId,
+        kind: "job",
+        archived: false,
+        directory: path.join(this.rootDirectory, "jobs", job.jobId),
+      };
+    }
+    throw Object.assign(new Error(`ENOENT: unknown v4 run '${runId}'`), {
+      code: "ENOENT",
+    });
   }
 
   async searchTurns(
@@ -344,6 +397,108 @@ export class RunJournalStore implements TurnRunStore {
     snapshot: StoredSessionSnapshot;
   }> {
     const location = this.resolveLocation(runId);
-    return loadRunSnapshotReadOnly(location, this.#engine);
+    const journalPath = path.join(location.directory, "turns.jsonl");
+    const inflightPath = path.join(location.directory, "inflight.json");
+    const rawJournal = await readFile(journalPath, "utf8");
+    const records = parseJournal(rawJournal, runId);
+    const baseMetadata = rebuildSealedMetadata(runId, records);
+
+    const active = this.#engine.getActiveEntry(runId);
+    let inflight: InflightTurnSnapshot | undefined;
+    if (active) {
+      active.baseMetadata = baseMetadata;
+      inflight = active.snapshot;
+    } else {
+      const committedIds = new Set<string>();
+      for (const r of records) {
+        if (r.kind === "turn.committed") committedIds.add(r.turnId);
+      }
+      try {
+        const rawInflight = await readFile(inflightPath, "utf8");
+        inflight = parseInflight(
+          rawInflight,
+          runId,
+          baseMetadata.binding.provider,
+          committedIds,
+        );
+      } catch (error) {
+        if (!isErrorCode(error, "ENOENT")) throw error;
+      }
+    }
+
+    const metadata = inflight
+      ? overlayInflightMetadata(baseMetadata, inflight)
+      : baseMetadata;
+
+    return {
+      location,
+      snapshot: {
+        metadata,
+        records,
+        ...(inflight ? { inflight } : {}),
+        archived: location.archived,
+      },
+    };
+  }
+
+  #syncActiveTurnPointer(location: RunJournalLocation, turnId: string): void {
+    if (!this.#stateStore.isOpen || location.kind === "ephemeral") return;
+    if (location.kind === "epoch") {
+      this.#stateStore.updateEpoch(location.runId, { activeTurnId: turnId });
+    } else {
+      this.#stateStore.updateJob(location.runId, { activeTurnId: turnId });
+    }
+  }
+
+  #syncSealedTurnState(
+    location: RunJournalLocation,
+    binding: SessionBinding,
+    committed: TurnCommittedRecord,
+    turnCount: number,
+    userText: string,
+    assistantText: string,
+  ): void {
+    if (!this.#stateStore.isOpen || location.kind === "ephemeral") return;
+    if (location.kind === "epoch") {
+      this.#stateStore.updateEpoch(location.runId, {
+        activeTurnId: null,
+        turnCount,
+        ...(committed.configuration.foldedThroughTurnId !== undefined
+          ? { foldedThroughTurnId: committed.configuration.foldedThroughTurnId }
+          : {}),
+        updatedAt: committed.at,
+      });
+      if (location.botId) {
+        this.#stateStore.recordEpochTurn(
+          location.botId,
+          committed.turnId,
+          location.runId,
+          committed.at,
+        );
+      }
+    } else {
+      this.#stateStore.updateJob(location.runId, {
+        activeTurnId: null,
+        turnCount,
+        ...(committed.configuration.foldedThroughTurnId !== undefined
+          ? { foldedThroughTurnId: committed.configuration.foldedThroughTurnId }
+          : {}),
+        updatedAt: committed.at,
+      });
+    }
+
+    if (committed.status === "completed") {
+      this.#stateStore.indexCommittedTurn({
+        ownerKind: location.kind,
+        ownerId: location.runId,
+        ...(location.botId ? { botId: location.botId } : {}),
+        binding,
+        turnId: committed.turnId,
+        userText,
+        assistantText,
+        createdAt: committed.at,
+        archived: location.archived,
+      });
+    }
   }
 }
