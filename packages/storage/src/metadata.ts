@@ -119,8 +119,8 @@ export function rebuildSealedMetadata(
         ...(record.responseId === undefined
           ? {}
           : { responseId: record.responseId }),
-        lastSequenceNumber: -1,
-        lastEventIndex: -1,
+        lastSequenceNumber: record.lastSequenceNumber ?? -1,
+        lastEventIndex: record.lastEventIndex ?? -1,
         status: record.status,
         updatedAt:
           record.at.localeCompare(metadata.updatedAt) < 0

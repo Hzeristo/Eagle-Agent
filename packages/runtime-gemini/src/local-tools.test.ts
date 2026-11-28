@@ -14,18 +14,60 @@ import {
   type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
+  type SessionBinding,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+import { RunJournalStore, StateStore } from "@mas-chat/storage";
 import { GeminiBackend } from "./backend.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 import { buildGeminiRequest } from "./request.js";
 import { createGeminiBackend } from "./factory.js";
 
+class TestRunStore extends RunJournalStore {
+  readonly #stateStore: StateStore;
+  #seq = 0;
+
+  constructor(rootDirectory: string) {
+    const stateStore = new StateStore(rootDirectory);
+    super({ stateStore });
+    this.#stateStore = stateStore;
+    this.#seq = stateStore.listEpochs().length;
+  }
+
+  async createSession(sessionId: string, sessionBinding: SessionBinding) {
+    await this.#stateStore.initialize();
+    const botId = `bot-${sessionId}`;
+    this.#stateStore.upsertBot({
+      botId,
+      displayName: botId,
+      binding: sessionBinding,
+      maxToolRounds: 6,
+    });
+    this.#stateStore.createEpoch({
+      epochId: sessionId,
+      botId,
+      seq: ++this.#seq,
+      binding: sessionBinding,
+      status: "active",
+      initialBoardRev: 0,
+      seenBoardRev: 0,
+    });
+    return this.createRunJournal(sessionId, sessionBinding);
+  }
+
+  inspectSession(sessionId: string) {
+    return this.inspectRun(sessionId);
+  }
+
+  close(): void {
+    this.#stateStore.close();
+  }
+}
+
 const roots: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
@@ -159,7 +201,7 @@ async function setup(
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "chatter-local-tools-"));
   roots.push(root);
-  const store = new SessionStore(root);
+  const store = new TestRunStore(root);
   await store.createSession("session", binding);
   let index = 0;
   const create = vi.fn(async (_request: ReturnType<typeof buildGeminiRequest>) =>
@@ -409,7 +451,7 @@ describe("Gemini local tool continuations", () => {
       ...final.outputItems.slice(0, 4),
     ]);
     store.close();
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     const snapshot = await reopened.inspectSession("session");
     expect(
       buildFoldedHistoryFromTurns(
@@ -445,7 +487,7 @@ describe("Gemini local tool continuations", () => {
     );
     store.close();
 
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     const restored = new GeminiBackend(
       reopened,
@@ -478,7 +520,7 @@ describe("Gemini local tool continuations", () => {
     ).rejects.toBeInstanceOf(RunInterruptedError);
     store.close();
 
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     vi.mocked(transport.retrieve).mockResolvedValue({
       id: "task-1",
       status: "in_progress",
@@ -620,7 +662,7 @@ describe("Gemini local tool continuations", () => {
     expect(create).toHaveBeenCalledTimes(4);
     store.close();
 
-    const snapshot = await new SessionStore(store.rootDirectory).inspectSession(
+    const snapshot = await new TestRunStore(store.rootDirectory).inspectSession(
       "session",
     );
     expect(snapshot.metadata.status).toBe("failed");

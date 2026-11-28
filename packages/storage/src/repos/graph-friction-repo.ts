@@ -98,6 +98,18 @@ export class GraphFrictionRepo {
     };
   }
 
+  countUnconsumedFrictionEvents(): number {
+    const db = this.#kernelDb.openReadable();
+    if (!db) return 0;
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM friction_events
+         WHERE consumed_by_dream_id IS NULL`,
+      )
+      .get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
   listUnconsumedFrictionEvents(limit = 200): FrictionEventRecord[] {
     const safeLimit = storageBoundaryDecoders.reqSafeInt(limit, "limit", {
       min: 1,

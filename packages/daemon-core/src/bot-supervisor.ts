@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   assertEntityRef,
   buildTurnDigestPromptSlice,
+  encodeNeutralReviewPacket,
   extractPlainTurnText,
   inspectSessionContext,
   isErrnoCode,
@@ -91,21 +92,7 @@ export function buildNeutralReviewPrompt(input: {
   readonly question: string;
   readonly refs: readonly EntityRef[];
 }): string {
-  const groupAttr = input.groupId
-    ? ` group=${JSON.stringify(input.groupId)}`
-    : "";
-  const lines = [
-    `<neutral_review_packet${groupAttr}>`,
-    "Evaluate the following question independently from primary evidence without assuming prior conclusions.",
-    `Question: ${input.question.trim()}`,
-  ];
-  if (input.refs.length > 0) {
-    lines.push(
-      `Primary Evidence Refs (inspect via recall): ${input.refs.join(", ")}`,
-    );
-  }
-  lines.push("</neutral_review_packet>");
-  return lines.join("\n");
+  return encodeNeutralReviewPacket(input);
 }
 
 const PREPARED_BOT_TURN_BRAND: unique symbol = Symbol("PreparedBotTurn");
@@ -132,6 +119,7 @@ interface PreparedBotTurn {
   readonly bot: BotRecord;
   readonly cleanPrompt: string;
   readonly epochPlan: EpochStartPlan;
+  readonly preEncodedPrompt?: boolean;
   readonly promptProfile: PromptProfile;
   readonly reviewGroupRef?: EntityRef;
   readonly signal?: AbortSignal;
@@ -279,6 +267,7 @@ export class BotSupervisor {
       ...(groupId ? { groupId } : {}),
     });
     return this.#startBotTurn(request.reviewerBotId, packet, {
+      preEncodedPrompt: true,
       ...(reviewGroupRef ? { reviewGroupRef } : {}),
     });
   }
@@ -663,7 +652,11 @@ export class BotSupervisor {
   async #startBotTurn(
     botId: string,
     prompt: string,
-    options?: { reviewGroupRef?: EntityRef; signal?: AbortSignal },
+    options?: {
+      preEncodedPrompt?: boolean;
+      reviewGroupRef?: EntityRef;
+      signal?: AbortSignal;
+    },
   ): Promise<{
     epochId: string;
     events: AsyncIterable<NormalizedEvent>;
@@ -693,7 +686,11 @@ export class BotSupervisor {
   async #prepareBotTurn(
     botId: string,
     prompt: string,
-    options?: { reviewGroupRef?: EntityRef; signal?: AbortSignal },
+    options?: {
+      preEncodedPrompt?: boolean;
+      reviewGroupRef?: EntityRef;
+      signal?: AbortSignal;
+    },
   ): Promise<PreparedBotTurn> {
     const cleanPrompt = prompt.trim();
     if (!cleanPrompt) {
@@ -714,6 +711,7 @@ export class BotSupervisor {
     const existingEpoch = bot.activeEpochId
       ? this.#deps.stateStore.getEpoch(bot.activeEpochId)
       : undefined;
+    const promptProfile = this.#deps.config.readPrompt();
     let epochPlan: EpochStartPlan;
     let targetBinding: SessionBinding = bot.binding;
 
@@ -746,13 +744,29 @@ export class BotSupervisor {
         const snapshot = await this.#deps.journalStore.inspectRun(
           existingEpoch.epochId,
         );
+        const probeSpecs = this.#deps.createBotToolHost(
+          bot.botId,
+          snapshot.metadata.binding.provider,
+        )?.specs;
         const inspection = inspectSessionContext(
           snapshot.records,
           snapshot.metadata.binding,
-          { foldTriggerChars: this.#deps.config.foldTriggerChars },
+          {
+            foldTriggerChars: this.#deps.config.foldTriggerChars,
+            ...(existingEpoch.frozenInstructions
+              ? { developerPrompt: existingEpoch.frozenInstructions }
+              : {}),
+            ...(promptProfile.sessionFollowingInstruction
+              ? {
+                  sessionFollowingInstruction:
+                    promptProfile.sessionFollowingInstruction,
+                }
+              : {}),
+            ...(probeSpecs ? { customSpecs: probeSpecs } : {}),
+          },
         );
         if (
-          inspection.totals.outboundChars >=
+          inspection.systemInstructionChars + inspection.totals.outboundChars >=
           this.#deps.config.daemon.epochCeilingChars
         ) {
           epochPlan = {
@@ -768,7 +782,6 @@ export class BotSupervisor {
     }
 
     const backend = this.#deps.resolveBackend(targetBinding);
-    const promptProfile = this.#deps.config.readPrompt();
 
     return {
       [PREPARED_BOT_TURN_BRAND]: true,
@@ -777,6 +790,7 @@ export class BotSupervisor {
       epochPlan,
       backend,
       promptProfile,
+      ...(options?.preEncodedPrompt ? { preEncodedPrompt: true } : {}),
       ...(options?.reviewGroupRef ? { reviewGroupRef: options.reviewGroupRef } : {}),
       ...(options?.signal ? { signal: options.signal } : {}),
     };
@@ -869,6 +883,7 @@ export class BotSupervisor {
     const isFirstTurnOfEpoch = epoch.turnCount === 0;
     const composedPrompt = composeTurnInputWithTail({
       userPrompt: cleanPrompt,
+      ...(prepared.preEncodedPrompt ? { preEncodedPrompt: true } : {}),
       ...(isFirstTurnOfEpoch && epoch.carryover.length > 0
         ? {
             carryover: epoch.carryover,
@@ -1059,7 +1074,15 @@ export class BotSupervisor {
         return;
       }
 
-      const slice = buildTurnDigestPromptSlice(target, bot.binding.provider);
+      const customSpecs = this.#deps.createBotToolHost(
+        bot.botId,
+        bot.binding.provider,
+      )?.specs;
+      const slice = buildTurnDigestPromptSlice(
+        target,
+        bot.binding.provider,
+        customSpecs,
+      );
       const generated = await this.#deps.generateTurnDigest(
         bot.binding.provider,
         slice,

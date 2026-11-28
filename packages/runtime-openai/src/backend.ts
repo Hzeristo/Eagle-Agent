@@ -72,14 +72,16 @@ function isUnsupportedBackgroundError(error: unknown): boolean {
 
 /**
  * Wraps a `TurnExecution` handle so consumer detach (`return` / `throw` / `asyncDispose`)
- * aborts any active foreground transport signal immediately and awaits foreground `stopTurn`
- * sealing before resolving.
+ * immediately aborts the local HTTP stream reader signal (closing the local TCP stream
+ * without cancelling remote `background: true` tasks) and awaits `finally` settlement
+ * (`flushDirtyOpenAISnapshot` for background runs, `stopTurn` sealing for foreground runs)
+ * before resolving, preventing race conditions with subsequent `attach()` calls.
  */
-function attachForegroundDetachHook(
+function attachConsumerDetachHook(
   execution: TurnExecution,
   options: {
     readonly driverSettled: Promise<void>;
-    readonly isForegroundRun: () => boolean;
+    readonly hasDriverStarted: () => boolean;
     readonly onDetach: () => void;
   },
 ): TurnExecution {
@@ -90,7 +92,7 @@ function attachForegroundDetachHook(
   execution.return = async () => {
     options.onDetach();
     const result = await origReturn();
-    if (options.isForegroundRun()) {
+    if (options.hasDriverStarted()) {
       await options.driverSettled;
     }
     return result;
@@ -100,7 +102,7 @@ function attachForegroundDetachHook(
     try {
       return await origThrow(error);
     } finally {
-      if (options.isForegroundRun()) {
+      if (options.hasDriverStarted()) {
         await options.driverSettled;
       }
     }
@@ -109,7 +111,7 @@ function attachForegroundDetachHook(
     execution[Symbol.asyncDispose] = async () => {
       options.onDetach();
       await origDispose();
-      if (options.isForegroundRun()) {
+      if (options.hasDriverStarted()) {
         await options.driverSettled;
       }
     };
@@ -150,44 +152,51 @@ export class OpenAIBackend implements RunBackend {
     return this.#defaultToolHost;
   }
 
-  start(items: NativeItem[], options: BackendStartOptions): TurnExecution {
-    const initialTurnId = this.#turnId();
-    const foregroundDetach = new AbortController();
-    let isForegroundRun = false;
+  #createManagedExecution(
+    machine: TurnStateMachine,
+    callerSignal: AbortSignal | undefined,
+    drive: (
+      ctx: TurnExecutionController,
+      consumerDetachSignal: AbortSignal,
+    ) => Promise<void>,
+  ): TurnExecution {
+    const consumerDetach = new AbortController();
+    let driverStarted = false;
     let resolveDriverSettled!: () => void;
     const driverSettled = new Promise<void>((resolve) => {
       resolveDriverSettled = resolve;
     });
-
-    const machine = new TurnStateMachine({
-      phase: "PREPARING",
-      turnId: initialTurnId,
-    });
     const { execution } = createTurnExecutionController(
       machine,
-      options.signal,
+      callerSignal,
       async (ctx) => {
+        driverStarted = true;
         try {
-          await this.#driveStart(
-            items,
-            options,
-            ctx,
-            initialTurnId,
-            foregroundDetach.signal,
-            () => {
-              isForegroundRun = true;
-            },
-          );
+          await drive(ctx, consumerDetach.signal);
         } finally {
           resolveDriverSettled();
         }
       },
     );
-    return attachForegroundDetachHook(execution, {
+    return attachConsumerDetachHook(execution, {
       driverSettled,
-      isForegroundRun: () => isForegroundRun,
-      onDetach: () => foregroundDetach.abort(new ConsumerDetachedError()),
+      hasDriverStarted: () => driverStarted,
+      onDetach: () => consumerDetach.abort(new ConsumerDetachedError()),
     });
+  }
+
+  start(items: NativeItem[], options: BackendStartOptions): TurnExecution {
+    const initialTurnId = this.#turnId();
+    const machine = new TurnStateMachine({
+      phase: "PREPARING",
+      turnId: initialTurnId,
+    });
+    return this.#createManagedExecution(
+      machine,
+      options.signal,
+      (ctx, consumerDetachSignal) =>
+        this.#driveStart(items, options, ctx, initialTurnId, consumerDetachSignal),
+    );
   }
 
   attach(
@@ -207,9 +216,12 @@ export class OpenAIBackend implements RunBackend {
         ? countVisibleMessageChars(inflight.reducedItems)
         : 0,
     });
-    return createTurnExecutionController(machine, options.signal, (ctx) =>
-      this.#driveAttach(session, options, ctx),
-    ).execution;
+    return this.#createManagedExecution(
+      machine,
+      options.signal,
+      (ctx, consumerDetachSignal) =>
+        this.#driveAttach(session, options, ctx, consumerDetachSignal),
+    );
   }
 
   cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
@@ -224,8 +236,8 @@ export class OpenAIBackend implements RunBackend {
 
   async #prepareTurn(options: {
     readonly background: boolean;
+    readonly consumerDetachSignal?: AbortSignal;
     readonly ctx: TurnExecutionController;
-    readonly foregroundDetachSignal?: AbortSignal;
     readonly history: ResponseInputItem[];
     readonly lineage: TurnLineage;
     readonly newItems: ResponseInputItem[];
@@ -253,8 +265,7 @@ export class OpenAIBackend implements RunBackend {
 
     const signal = resolveRunStepSignal(
       options.ctx,
-      options.background,
-      options.foregroundDetachSignal,
+      options.consumerDetachSignal,
     );
     try {
       return {
@@ -265,7 +276,7 @@ export class OpenAIBackend implements RunBackend {
         configuration,
       };
     } catch (error) {
-      if (!options.background && options.ctx.channel.consumerDetached) {
+      if (options.ctx.channel.consumerDetached) {
         await settleLocalStopTurn({
           store: this.#store,
           sessionId: options.sessionId,
@@ -294,6 +305,7 @@ export class OpenAIBackend implements RunBackend {
     session: RunSession,
     options: BackendAttachOptions,
     ctx: TurnExecutionController,
+    consumerDetachSignal: AbortSignal,
   ): Promise<void> {
     const { metadata } = session;
     const { sessionId } = metadata;
@@ -342,6 +354,7 @@ export class OpenAIBackend implements RunBackend {
       await consumeOpenAIRun(run, undefined, ctx, {
         store: this.#store,
         transport: this.#transport,
+        consumerDetachSignal,
       });
       return;
     }
@@ -355,11 +368,12 @@ export class OpenAIBackend implements RunBackend {
     const stream = await this.#transport.resume(
       responseId,
       run.projection.lastSequenceNumber,
-      ctx.stepSignal(),
+      resolveRunStepSignal(ctx, consumerDetachSignal),
     );
     await consumeOpenAIRun(run, stream, ctx, {
       store: this.#store,
       transport: this.#transport,
+      consumerDetachSignal,
     });
   }
 
@@ -368,8 +382,7 @@ export class OpenAIBackend implements RunBackend {
     options: BackendStartOptions,
     ctx: TurnExecutionController,
     initialTurnId: string,
-    foregroundDetachSignal: AbortSignal,
-    onEnterForeground: () => void,
+    consumerDetachSignal: AbortSignal,
   ): Promise<void> {
     const { metadata, records } = options.session;
     const { sessionId } = metadata;
@@ -450,9 +463,15 @@ export class OpenAIBackend implements RunBackend {
           lineage: currentLineage,
           turnId: candidateTurnId,
           ctx,
-          foregroundDetachSignal,
+          consumerDetachSignal,
         });
       } catch (error) {
+        if (
+          error instanceof ConsumerDetachedError ||
+          ctx.channel.consumerDetached
+        ) {
+          throw new ConsumerDetachedError();
+        }
         if (ctx.machine.coalescingInput !== undefined) {
           const merged = [...ctx.machine.coalescingInput];
           currentItems = merged as unknown as ResponseInputItem[];
@@ -476,10 +495,6 @@ export class OpenAIBackend implements RunBackend {
           ctx.machine.markTerminal("failed");
           throw error;
         }
-        if (ctx.channel.consumerDetached) {
-          throw new ConsumerDetachedError();
-        }
-        onEnterForeground();
         const fallbackTurnId = this.#turnId();
         ctx.machine.turnStarted(fallbackTurnId, 0);
         prepared = await this.#prepareTurn({
@@ -497,7 +512,7 @@ export class OpenAIBackend implements RunBackend {
           },
           turnId: fallbackTurnId,
           ctx,
-          foregroundDetachSignal,
+          consumerDetachSignal,
         });
       }
 
@@ -512,6 +527,7 @@ export class OpenAIBackend implements RunBackend {
         maxToolRounds,
         prefix: [],
         projection: createResponseProjection(),
+        snapshotDirty: false,
         terminal: undefined,
         toolContext: options.toolContext,
         toolHost: effectiveToolHost,
@@ -521,7 +537,7 @@ export class OpenAIBackend implements RunBackend {
       const outcome = await consumeOpenAIRun(run, prepared.stream, ctx, {
         store: this.#store,
         transport: this.#transport,
-        foregroundDetachSignal,
+        consumerDetachSignal,
       });
       if (outcome.kind === "coalesce_restart") {
         currentItems = outcome.mergedInput as unknown as ResponseInputItem[];

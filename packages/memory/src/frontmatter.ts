@@ -1,6 +1,14 @@
-import { isValidEntityRef, type EntityRef } from "@mas-chat/protocol";
+import {
+  extractInlineEntityRefs,
+  INBOX_CATEGORIES,
+  isValidEntityRef,
+  type EntityRef,
+  type InboxCategory,
+} from "@mas-chat/protocol";
 import { MemorySandboxError } from "./errors.js";
 import { countLines, normalizeNewlines } from "./sandbox-fs.js";
+
+export { INBOX_CATEGORIES, type InboxCategory };
 
 export const MAX_MEMORY_INDEX_LINES = 200;
 export const MAX_MEMORY_INDEX_BYTES = 16 * 1024;
@@ -10,14 +18,6 @@ export const MAX_INBOX_NOTE_CHARS = 2_000;
 
 export const TOPIC_KINDS = ["topic", "rubric"] as const;
 export type TopicKind = (typeof TOPIC_KINDS)[number];
-
-export const INBOX_CATEGORIES = [
-  "user",
-  "feedback",
-  "project",
-  "reference",
-] as const;
-export type InboxCategory = (typeof INBOX_CATEGORIES)[number];
 
 export interface ParsedTopicMetadata {
   readonly body: string;
@@ -105,11 +105,6 @@ export function extractMarkdownHeadings(markdownBody: string): string[] {
   return headings;
 }
 
-const WIKI_TOPIC_LINK_RE = /\[\[topics\/([A-Za-z0-9._-]+?)(?:\.md)?(?:[#|][^\]]*)?\]\]/g;
-const INLINE_ENTITY_REF_RE =
-  /(?:^|[^\p{L}\p{N}_])((?:mem|doc|turn|epoch|job|group|board|archive|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
-const TRAILING_PUNCTUATION_RE = /[.,;:!?)，。；：！？、）》」』】]+$/u;
-
 /**
  * Extracts deduplicated 1-hop `EntityRef` cross-references (`[[topics/...]]` and inline `EntityRef`s,
  * including Unicode/CJK `board#<slug>` and `archive:YYYY-MM#<slug>` anchors), excluding self-references.
@@ -119,8 +114,10 @@ export function extractRelatedEntityRefs(
   selfEntityRef?: string,
 ): string[] {
   const seen = new Set<string>();
+  const wikiTopicLinkRe =
+    /\[\[topics\/([A-Za-z0-9._-]+?)(?:\.md)?(?:[#|][^\]]*)?\]\]/g;
 
-  for (const match of markdown.matchAll(WIKI_TOPIC_LINK_RE)) {
+  for (const match of markdown.matchAll(wikiTopicLinkRe)) {
     const slug = match[1];
     if (!slug) continue;
     const candidate = `mem:topics/${slug}.md`;
@@ -129,11 +126,9 @@ export function extractRelatedEntityRefs(
     }
   }
 
-  for (const match of markdown.matchAll(INLINE_ENTITY_REF_RE)) {
-    const raw = match[1]?.replace(TRAILING_PUNCTUATION_RE, "");
-    if (!raw) continue;
-    if (raw !== selfEntityRef && isValidEntityRef(raw)) {
-      seen.add(raw);
+  for (const ref of extractInlineEntityRefs(markdown)) {
+    if (ref !== selfEntityRef) {
+      seen.add(ref);
     }
   }
 

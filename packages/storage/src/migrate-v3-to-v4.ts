@@ -15,6 +15,7 @@ import {
   type SessionCreatedRecord,
 } from "@mas-chat/protocol";
 import { SessionStateError } from "./errors.js";
+import { acquirePidSafeFileLock } from "./file-lock.js";
 import { isErrorCode, SAFE_ID, writeJsonAtomically } from "./fs-atomic.js";
 import { parseJournal } from "./parse-journal.js";
 import {
@@ -212,22 +213,44 @@ export async function migrateV3ToV4(
   options: V3ToV4MigrationOptions = {},
 ): Promise<V3ToV4MigrationResult> {
   const root = path.resolve(dataDirectory);
-  const version = await inspectDataDirectoryVersion(root);
-  if (version === 4) {
-    await quarantineLegacyV3Folders(root);
-    return {
-      alreadyV4: true,
-      createdBotIds: [],
-      migratedEpochs: 0,
-      migratedTurns: 0,
-    };
-  }
-  if (version === "empty") {
+  const initialVersion = await inspectDataDirectoryVersion(root);
+  if (initialVersion === "empty") {
     throw new SessionStateError(
       "Cannot migrate an empty directory; call StateStore.initialize() directly for fresh v4 directories",
       "migration_required",
     );
   }
+
+  const daemonLock = await acquirePidSafeFileLock(
+    path.join(root, "daemon.lock"),
+  );
+  try {
+    const version = await inspectDataDirectoryVersion(root);
+    if (version === 4) {
+      await quarantineLegacyV3Folders(root);
+      return {
+        alreadyV4: true,
+        createdBotIds: [],
+        migratedEpochs: 0,
+        migratedTurns: 0,
+      };
+    }
+    if (version === "empty") {
+      throw new SessionStateError(
+        "Cannot migrate an empty directory; call StateStore.initialize() directly for fresh v4 directories",
+        "migration_required",
+      );
+    }
+    return await runLockedMigrationV3ToV4(root, options);
+  } finally {
+    await daemonLock.release();
+  }
+}
+
+async function runLockedMigrationV3ToV4(
+  root: string,
+  options: V3ToV4MigrationOptions,
+): Promise<V3ToV4MigrationResult> {
 
   const maxToolRounds = options.defaultBotMaxToolRounds ?? 6;
   const seenSessionIds = new Set<string>();

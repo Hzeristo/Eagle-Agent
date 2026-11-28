@@ -117,6 +117,50 @@ export class SignalsSubscriptionsRepo {
     });
   }
 
+  getSignalCountsForTarget(
+    targetKind: SignalTargetKind,
+    targetId: string,
+  ): { pending: number; staged: number } {
+    const db = this.#kernelDb.openReadable();
+    if (!db) return { pending: 0, staged: 0 };
+    const rows = db
+      .prepare(
+        `SELECT status, COUNT(*) AS cnt
+         FROM signals
+         WHERE target_kind = ? AND target_id = ? AND status IN ('pending', 'staged')
+         GROUP BY status`,
+      )
+      .all(targetKind, targetId) as Array<{ cnt: number; status: string }>;
+    let pending = 0;
+    let staged = 0;
+    for (const row of rows) {
+      if (row.status === "pending") pending = Number(row.cnt);
+      else if (row.status === "staged") staged = Number(row.cnt);
+    }
+    return { pending, staged };
+  }
+
+  getBotSignalCounts(): Record<string, { pending: number; staged: number }> {
+    const db = this.#kernelDb.openReadable();
+    if (!db) return {};
+    const rows = db
+      .prepare(
+        `SELECT target_id, status, COUNT(*) AS cnt
+         FROM signals
+         WHERE target_kind = 'bot' AND status IN ('pending', 'staged')
+         GROUP BY target_id, status`,
+      )
+      .all() as Array<{ cnt: number; status: string; target_id: string }>;
+    const out: Record<string, { pending: number; staged: number }> = {};
+    for (const row of rows) {
+      const entry = out[row.target_id] ?? { pending: 0, staged: 0 };
+      if (row.status === "pending") entry.pending = Number(row.cnt);
+      else if (row.status === "staged") entry.staged = Number(row.cnt);
+      out[row.target_id] = entry;
+    }
+    return out;
+  }
+
   listSignals(filter: {
     status?: SignalStatus;
     targetId?: string;

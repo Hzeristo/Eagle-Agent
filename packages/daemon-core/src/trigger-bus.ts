@@ -1,4 +1,7 @@
+import { randomUUID } from "node:crypto";
 import {
+  encodeScopeEventXml,
+  encodeTriggerBatchXml,
   exhaustiveTuple,
   type BackendProvider,
   type EntityRef,
@@ -54,6 +57,7 @@ export const KERNEL_EVENT_KINDS = exhaustiveTuple<KernelEventKind>()([
 
 export interface KernelStreamEvent {
   readonly at: string;
+  readonly bootId?: string;
   readonly botId?: string;
   readonly epochId?: string;
   readonly jobId?: string;
@@ -62,11 +66,19 @@ export interface KernelStreamEvent {
   readonly seq: number;
 }
 
+export interface KernelStreamHandshake {
+  readonly bootId: string;
+  readonly latestSeq: number;
+  readonly oldestBufferedSeq: number;
+}
+
 /**
  * In-memory replayable multiplexed event ring backed by a fixed-capacity circular array
- * (`O(1)` publish without `Array.shift()`).
+ * (`O(1)` publish without `Array.shift()`), stamped with a per-process `bootId` epoch
+ * and `oldestBufferedSeq` ring-eviction watermark.
  */
 export class KernelEventBus {
+  readonly bootId: string;
   readonly #maxRetained: number;
   readonly #now: () => Date;
   readonly #ring: Array<KernelStreamEvent | undefined>;
@@ -75,9 +87,17 @@ export class KernelEventBus {
   #count = 0;
   #seq = 0;
 
-  constructor(options?: number | { maxRetained?: number; now?: () => Date }) {
+  constructor(
+    options?:
+      | number
+      | { bootId?: string; maxRetained?: number; now?: () => Date },
+  ) {
     const rawCap =
       typeof options === "number" ? options : (options?.maxRetained ?? 2_000);
+    this.bootId =
+      typeof options === "object" && options?.bootId
+        ? options.bootId
+        : randomUUID();
     this.#maxRetained = Math.max(1, Math.trunc(rawCap));
     this.#now =
       typeof options === "number"
@@ -90,11 +110,25 @@ export class KernelEventBus {
     return this.#seq;
   }
 
+  get oldestBufferedSeq(): number {
+    if (this.#count === 0) return this.#seq + 1;
+    return this.#ring[this.#head]?.seq ?? this.#seq + 1;
+  }
+
+  snapshotHandshake(): KernelStreamHandshake {
+    return {
+      bootId: this.bootId,
+      latestSeq: this.#seq,
+      oldestBufferedSeq: this.oldestBufferedSeq,
+    };
+  }
+
   publish(
-    event: Omit<KernelStreamEvent, "at" | "seq"> & { at?: string },
+    event: Omit<KernelStreamEvent, "at" | "bootId" | "seq"> & { at?: string },
   ): KernelStreamEvent {
     const stamped: KernelStreamEvent = {
       ...event,
+      bootId: this.bootId,
       seq: ++this.#seq,
       at: event.at ?? this.#now().toISOString(),
     };
@@ -160,9 +194,34 @@ export interface FastPathRouteOutcome {
 export class SubscriptionRouter {
   readonly #stateStore: StateStore;
   readonly #activeJobs = new Map<string, ActiveExecutionBinding>();
+  #botSignalSink:
+    | ((input: {
+        readonly dedupeKey?: string;
+        readonly deliveryPolicy: TriggerDeliveryPolicy;
+        readonly kind: SignalKind;
+        readonly payload: JsonObject;
+        readonly ref?: EntityRef;
+        readonly source: SignalSource;
+        readonly targetBotId: string;
+      }) => SignalRecord)
+    | undefined;
 
   constructor(stateStore: StateStore) {
     this.#stateStore = stateStore;
+  }
+
+  bindBotSignalSink(
+    sink: (input: {
+      readonly dedupeKey?: string;
+      readonly deliveryPolicy: TriggerDeliveryPolicy;
+      readonly kind: SignalKind;
+      readonly payload: JsonObject;
+      readonly ref?: EntityRef;
+      readonly source: SignalSource;
+      readonly targetBotId: string;
+    }) => SignalRecord,
+  ): void {
+    this.#botSignalSink = sink;
   }
 
   registerActiveJob(
@@ -200,7 +259,11 @@ export class SubscriptionRouter {
     );
     const deliveredJobIds: string[] = [];
     const queuedBotIds: string[] = [];
-    const envelope = `<scope_event scope=${JSON.stringify(options.scopeKey)} source=${JSON.stringify(options.source)}>\n${options.message.trim()}\n</scope_event>`;
+    const envelope = encodeScopeEventXml({
+      scopeKey: options.scopeKey,
+      source: options.source,
+      message: options.message,
+    });
 
     for (const sub of subscribers) {
       if (sub.subscriberKind === "job") {
@@ -223,23 +286,38 @@ export class SubscriptionRouter {
         }
       } else {
         const policy = options.deliveryPolicy ?? "notify";
-        this.#stateStore.enqueueSignal({
-          source: options.source,
-          kind: "scope_event",
-          targetKind: "bot",
-          targetId: sub.subscriberId,
-          deliveryPolicy: policy,
-          dedupeKey: `scope:${options.scopeKey}`,
-          payload: {
-            scopeKey: options.scopeKey,
-            message: options.message,
-          },
-          ...(options.ref ? { ref: options.ref } : {}),
-        });
-        queuedBotIds.push(sub.subscriberId);
+        if (this.#botSignalSink) {
+          this.#botSignalSink({
+            source: options.source,
+            kind: "scope_event",
+            targetBotId: sub.subscriberId,
+            deliveryPolicy: policy,
+            dedupeKey: `scope:${options.scopeKey}`,
+            payload: {
+              scopeKey: options.scopeKey,
+              message: options.message,
+            },
+            ...(options.ref ? { ref: options.ref } : {}),
+          });
+        } else {
+          this.#stateStore.enqueueSignal({
+            source: options.source,
+            kind: "scope_event",
+            targetKind: "bot",
+            targetId: sub.subscriberId,
+            deliveryPolicy: policy,
+            dedupeKey: `scope:${options.scopeKey}`,
+            payload: {
+              scopeKey: options.scopeKey,
+              message: options.message,
+            },
+            ...(options.ref ? { ref: options.ref } : {}),
+          });
+        }
         if (policy === "notify") {
           onBotNotified?.(sub.subscriberId);
         }
+        queuedBotIds.push(sub.subscriberId);
       }
     }
 
@@ -267,6 +345,7 @@ export class TriggerBatcher {
     this.#stateStore = stateStore;
     this.#eventBus = eventBus;
     this.#router = router;
+    this.#router.bindBotSignalSink((input) => this.enqueueBotSignal(input));
   }
 
   onBotWake(listener: (botId: string) => void): () => void {
@@ -302,6 +381,10 @@ export class TriggerBatcher {
       ...(input.ref ? { ref: input.ref } : {}),
     });
 
+    const counts = this.#stateStore.getSignalCountsForTarget(
+      "bot",
+      input.targetBotId,
+    );
     this.#eventBus.publish({
       kind: "signal_enqueued",
       botId: input.targetBotId,
@@ -309,6 +392,7 @@ export class TriggerBatcher {
         signalId: record.signalId,
         signalKind: record.kind,
         status: record.status,
+        counts,
         ...(record.ref ? { ref: record.ref } : {}),
       },
     });
@@ -317,6 +401,30 @@ export class TriggerBatcher {
       this.notifyBotWake(input.targetBotId);
     }
     return record;
+  }
+
+  promoteSignal(signalId: number): SignalRecord {
+    const promoted = this.#stateStore.promoteStagedSignal(signalId);
+    if (promoted.targetKind === "bot") {
+      const counts = this.#stateStore.getSignalCountsForTarget(
+        "bot",
+        promoted.targetId,
+      );
+      this.#eventBus.publish({
+        kind: "signal_enqueued",
+        botId: promoted.targetId,
+        payload: {
+          signalId: promoted.signalId,
+          signalKind: promoted.kind,
+          status: promoted.status,
+          promoted: true,
+          counts,
+          ...(promoted.ref ? { ref: promoted.ref } : {}),
+        },
+      });
+      this.notifyBotWake(promoted.targetId);
+    }
+    return promoted;
   }
 
   /**
@@ -332,26 +440,56 @@ export class TriggerBatcher {
       return { records: [], xml: null };
     }
 
-    const items = drained.map((sig) => {
-      const refAttr = sig.ref ? ` ref=${JSON.stringify(sig.ref)}` : "";
-      const body =
-        typeof sig.payload.formattedBlock === "string"
-          ? sig.payload.formattedBlock
-          : typeof sig.payload.message === "string"
-            ? sig.payload.message
-            : JSON.stringify(sig.payload);
-      return `  <trigger id="${sig.signalId}" source=${JSON.stringify(sig.source)} kind=${JSON.stringify(sig.kind)}${refAttr}>\n${body}\n  </trigger>`;
+    const counts = this.#stateStore.getSignalCountsForTarget("bot", botId);
+    this.#eventBus.publish({
+      kind: "signal_enqueued",
+      botId,
+      payload: {
+        status: "consumed",
+        drainedCount: drained.length,
+        counts,
+      },
     });
+
+    const xml = encodeTriggerBatchXml(
+      drained.map((sig) => ({
+        id: sig.signalId,
+        source: sig.source,
+        kind: sig.kind,
+        ...(sig.ref ? { ref: sig.ref } : {}),
+        body:
+          typeof sig.payload.formattedBlock === "string"
+            ? sig.payload.formattedBlock
+            : typeof sig.payload.message === "string"
+              ? sig.payload.message
+              : JSON.stringify(sig.payload),
+      })),
+    );
 
     return {
       records: drained,
-      xml: `<trigger_batch count="${drained.length}">\n${items.join("\n")}\n</trigger_batch>`,
+      xml,
     };
   }
 
   requeueBotSignals(records: readonly SignalRecord[]): void {
     if (records.length === 0) return;
     this.#stateStore.requeueSignalsToPending(records.map((r) => r.signalId));
+    const affectedBots = new Set<string>();
+    for (const r of records) {
+      if (r.targetKind === "bot") affectedBots.add(r.targetId);
+    }
+    for (const botId of affectedBots) {
+      const counts = this.#stateStore.getSignalCountsForTarget("bot", botId);
+      this.#eventBus.publish({
+        kind: "signal_enqueued",
+        botId,
+        payload: {
+          status: "requeued",
+          counts,
+        },
+      });
+    }
   }
 
   registerAdapter(adapter: TriggerSourceAdapter): void {

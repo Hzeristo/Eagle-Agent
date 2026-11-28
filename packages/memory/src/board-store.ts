@@ -1,6 +1,10 @@
 import { mkdir, open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { isErrnoCode } from "@mas-chat/protocol";
+import {
+  encodeBoardDeltaXml,
+  isErrnoCode,
+  type JsonObject,
+} from "@mas-chat/protocol";
 import {
   buildBoardDeltaFromDocs,
   buildBoardPatchCandidateDoc,
@@ -635,7 +639,20 @@ export class BoardStore {
         throw new MemorySandboxError(
           "board_conflict",
           `Base revision ${baseRevision} has rolled out of the retention ring (current head revision is ${state.currentRevision}); re-read BOARD.md first`,
-          { headRevision: state.currentRevision },
+          {
+            headRevision: state.currentRevision,
+            headContent: diskContent,
+            conflicts: [
+              {
+                slug: targetSlug,
+                heading: targetSec.heading,
+                ref: targetSec.ref,
+                baseContent: null,
+                headContent: targetSec.body,
+                candidateContent: null,
+              },
+            ],
+          },
         );
       }
 
@@ -653,7 +670,11 @@ export class BoardStore {
         throw new MemorySandboxError(
           "board_conflict",
           `Cannot archive section '${targetSec.heading}': section was concurrently modified at revision ${state.currentRevision}`,
-          { headRevision: state.currentRevision },
+          {
+            headRevision: state.currentRevision,
+            headContent: diskContent,
+            conflicts: merged.conflicts as unknown as JsonObject[],
+          },
         );
       }
 
@@ -725,7 +746,11 @@ export class BoardStore {
         inspected.effectiveRevision,
       );
     }
-    return `<board_delta rev="${rev}->${inspected.effectiveRevision}">\n${inspected.content.trim()}\n</board_delta>`;
+    return encodeBoardDeltaXml(
+      rev,
+      inspected.effectiveRevision,
+      inspected.content.trim(),
+    );
   }
 
   async buildEpochBoardSnapshot(): Promise<{

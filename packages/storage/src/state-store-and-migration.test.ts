@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { JOURNAL_SCHEMA_VERSION } from "@mas-chat/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ensureV4DataDirectoryFormat,
@@ -9,7 +10,6 @@ import {
   migrateV3ToV4,
   RunJournalStore,
   SessionStateError,
-  SessionStore,
   StateStore,
 } from "./index.js";
 
@@ -22,7 +22,6 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
-  SessionStore.closeAll();
   StateStore.closeAll();
   await Promise.all(
     tempDirs
@@ -49,8 +48,10 @@ describe("Schema v4 StateStore, CQS zero-side-effect reads, and lossless v3 -> v
     expect(stateStore.readBoardRevisionState()).toBeUndefined();
     expect(boardBackend.readState()).toBeUndefined();
     expect(stateStore.listSignals({})).toEqual([]);
+    expect(stateStore.getBotSignalCounts()).toEqual({});
     expect(stateStore.getOneHopRelatedRefs("job:j1")).toEqual([]);
     expect(stateStore.listUnconsumedFrictionEvents()).toEqual([]);
+    expect(stateStore.countUnconsumedFrictionEvents()).toBe(0);
     expect(stateStore.searchTurns("anything")).toEqual([]);
     expect(stateStore.getDailyBackgroundCostUsd()).toBe(0);
 
@@ -71,57 +72,83 @@ describe("Schema v4 StateStore, CQS zero-side-effect reads, and lossless v3 -> v
 
   it("migrates multi-provider v3 sessions, digests, signatures, usage, and BOARD.md losslessly to Schema v4", async () => {
     const root = await makeTempDir();
-    const v3Store = new SessionStore(root);
-
-    // 1. OpenAI active session with 2 turns, slot usage, and a Layer-2 turn.digest
-    await v3Store.createSession("s-openai-1", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await v3Store.beginTurn(
-      "s-openai-1",
-      "t-oa-1",
-      [{ type: "message", role: "user", content: "核查斯特拉斯堡冬景章节" }],
-      {
-        model: "gpt-6-astra",
-        stream: true,
-        store: false,
-        background: true,
-        tools: [],
-      },
+    await writeFile(
+      path.join(root, "format.json"),
+      JSON.stringify({ schemaVersion: 3 }),
+      "utf8",
     );
-    await v3Store.recordTurnOutput("s-openai-1", "t-oa-1", {
-      responseId: "resp-oa-1",
-      status: "completed",
-      items: [
-        {
-          type: "reasoning",
-          id: "rs_1",
-          encrypted_content: "enc_secret_blob_1",
-          summary: [{ type: "summary_text", text: "先查目录" }],
+
+    const oaAt = "2026-11-27T01:00:00.000Z";
+    const oaTurnUsage = {
+      inputTokens: 1_200,
+      cachedInputTokens: 800,
+      reasoningTokens: 300,
+      visibleOutputTokens: 120,
+      toolUseTokens: 0,
+      totalTokens: 1_620,
+    };
+    const oaSessionDir = path.join(root, "sessions", "s-openai-1");
+    await mkdir(oaSessionDir, { recursive: true });
+    const oaLines = [
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        sessionId: "s-openai-1",
+        at: oaAt,
+        binding: {
+          provider: "openai",
+          api: "responses",
+          model: "gpt-6-astra",
         },
-        {
-          type: "message",
-          role: "assistant",
-          phase: "final_answer",
-          content: [{ type: "output_text", text: "第 3907 节写到了初雪与脚步声。" }],
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-openai-1",
+        turnId: "t-oa-1",
+        startedAt: oaAt,
+        at: oaAt,
+        lineage: { parentTurnId: null },
+        configuration: {
+          model: "gpt-6-astra",
+          stream: true,
+          store: false,
+          background: true,
+          tools: [],
         },
-      ],
-      usage: {
-        inputTokens: 1_200,
-        cachedInputTokens: 800,
-        reasoningTokens: 300,
-        visibleOutputTokens: 120,
-        toolUseTokens: 0,
-        totalTokens: 1_620,
-      },
-    });
-    await v3Store.setTurnDigest(
-      "s-openai-1",
-      "t-oa-1",
-      "- 核实 3907 节初雪脚印线索",
-      {
+        inputItems: [
+          { type: "message", role: "user", content: "核查斯特拉斯堡冬景章节" },
+        ],
+        responseId: "resp-oa-1",
+        status: "completed",
+        outputItems: [
+          {
+            type: "reasoning",
+            id: "rs_1",
+            encrypted_content: "enc_secret_blob_1",
+            summary: [{ type: "summary_text", text: "先查目录" }],
+          },
+          {
+            type: "message",
+            role: "assistant",
+            phase: "final_answer",
+            content: [
+              { type: "output_text", text: "第 3907 节写到了初雪与脚步声。" },
+            ],
+          },
+        ],
+        usage: {
+          interactions: [oaTurnUsage],
+          totals: oaTurnUsage,
+        },
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.digest",
+        sessionId: "s-openai-1",
+        turnId: "t-oa-1",
+        at: oaAt,
+        digest: "- 核实 3907 节初雪脚印线索",
         usage: {
           inputTokens: 400,
           cachedInputTokens: 0,
@@ -130,53 +157,73 @@ describe("Schema v4 StateStore, CQS zero-side-effect reads, and lossless v3 -> v
           toolUseTokens: 0,
           totalTokens: 430,
         },
-      },
+      }),
+    ];
+    const originalOpenAiBytes = `${oaLines.join("\n")}\n`;
+    await writeFile(
+      path.join(oaSessionDir, "turns.jsonl"),
+      originalOpenAiBytes,
+      "utf8",
     );
 
     // 2. Gemini archived session with cryptographic thought/tool signatures
-    await v3Store.createSession("s-gemini-arch", {
-      provider: "gemini",
-      api: "interactions",
-      model: "gemini-4-argon",
-    });
-    await v3Store.beginTurn(
-      "s-gemini-arch",
-      "t-gm-1",
-      [{ type: "user_input", content: [{ type: "text", text: "曜子的立场变化" }] }],
-      {
-        model: "gemini-4-argon",
-        stream: true,
-        store: true,
-        background: true,
-        tools: [],
-      },
-    );
-    await v3Store.recordTurnOutput("s-gemini-arch", "t-gm-1", {
-      responseId: "inter-gm-1",
-      status: "completed",
-      items: [
-        {
-          type: "thought",
-          summary: "对照前后场次",
-          signature: "sig_gemini_crypto_99",
+    const gmAt = "2026-11-27T02:00:00.000Z";
+    const gmArchiveDir = path.join(root, "archive", "s-gemini-arch");
+    await mkdir(gmArchiveDir, { recursive: true });
+    const gmLines = [
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        sessionId: "s-gemini-arch",
+        at: gmAt,
+        binding: {
+          provider: "gemini",
+          api: "interactions",
+          model: "gemini-4-argon",
         },
-        {
-          type: "model_output",
-          content: [{ type: "text", text: "她在音乐会前选择了沉默退让。" }],
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-gemini-arch",
+        turnId: "t-gm-1",
+        startedAt: gmAt,
+        at: gmAt,
+        lineage: { parentTurnId: null },
+        configuration: {
+          model: "gemini-4-argon",
+          stream: true,
+          store: true,
+          background: true,
+          tools: [],
         },
-      ],
-    });
-    await v3Store.archiveSession("s-gemini-arch");
-
-    const originalOpenAiBytes = await readFile(
-      path.join(root, "sessions", "s-openai-1", "turns.jsonl"),
+        inputItems: [
+          {
+            type: "user_input",
+            content: [{ type: "text", text: "曜子的立场变化" }],
+          },
+        ],
+        responseId: "inter-gm-1",
+        status: "completed",
+        outputItems: [
+          {
+            type: "thought",
+            summary: "对照前后场次",
+            signature: "sig_gemini_crypto_99",
+          },
+          {
+            type: "model_output",
+            content: [{ type: "text", text: "她在音乐会前选择了沉默退让。" }],
+          },
+        ],
+      }),
+    ];
+    const originalGeminiBytes = `${gmLines.join("\n")}\n`;
+    await writeFile(
+      path.join(gmArchiveDir, "turns.jsonl"),
+      originalGeminiBytes,
       "utf8",
     );
-    const originalGeminiBytes = await readFile(
-      path.join(root, "archive", "s-gemini-arch", "turns.jsonl"),
-      "utf8",
-    );
-    v3Store.close();
 
     // Seed pre-migration v3 BOARD.md + .revisions.json
     const boardDir = path.join(root, "board");

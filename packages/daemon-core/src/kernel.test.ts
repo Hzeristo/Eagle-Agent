@@ -213,12 +213,14 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
 
     // Pure CQS check: inspectStatus before initialize() creates zero files/directories!
     expect(kernel.inspectStatus()).toEqual({
+      bootId: expect.any(String),
       boardRevision: 0,
       bots: [],
       jobs: [],
       dailyBackgroundCostUsd: 0,
       usageByRole: [],
       latestEventSeq: 0,
+      oldestBufferedSeq: 1,
     });
     expect(existsSync(config.dataDirectory)).toBe(false);
 
@@ -1215,7 +1217,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
   });
 
   it("exposes transparent Tool Hub catalogs/stubs, authorizes run-minted doc: refs dynamically, and recalls artifact: slices", async () => {
-    const { config } = await makeWorkspace();
+    const { config } = await makeWorkspace({ MAS_CHAT_BACKEND: "openai" });
     const webDocsDir = path.join(config.dataDirectory, "web-documents");
     const mockWebPack = createWebToolPack(
       { directory: webDocsDir },
@@ -1507,7 +1509,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
   });
 
   it("distinguishes paginated recall offsets without false watchdog kills while stopping 4x identical recall loops (P0-1)", async () => {
-    const { config } = await makeWorkspace();
+    const { config } = await makeWorkspace({ MAS_CHAT_BACKEND: "openai" });
     let reqIdx = 0;
 
     const kernel = new DaemonKernel(config, {
@@ -1621,7 +1623,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
   });
 
   it("closes the Worker inspectRun cancellation gap (P0-4), validates recall/worker schemas with validateReturns=true, and fails closed on #bad anchors", async () => {
-    const { config } = await makeWorkspace();
+    const { config } = await makeWorkspace({ MAS_CHAT_BACKEND: "openai" });
     let backendStartCount = 0;
 
     const kernel = new DaemonKernel(config, {
@@ -2019,5 +2021,203 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     const resumed = await bootedKernel.workerPool.waitForJob("queued-on-boot");
     expect(resumed.status).toBe("completed");
     expect(resumed.deliverableSummary).toContain("重启后自动消费队列完成");
+  });
+
+  it("enforces symmetric ambient provider resolution, gates recall_hit strictly to bot|worker, seals orphans without credentials, and tracks bootId/oldestBufferedSeq/signal counts", async () => {
+    // 1. Ambiguous dual-key workspace with 0 bots fails closed instead of implicitly picking openai!
+    const { config: ambiguousCfg } = await makeWorkspace();
+    const ambiguousKernel = new DaemonKernel(ambiguousCfg);
+    activeKernels.push(ambiguousKernel);
+    await ambiguousKernel.initialize();
+    await expect(
+      ambiguousKernel.workerPool.dispatchJob({
+        objective: "Ambiguous ownerless worker",
+        refs: [],
+      }),
+    ).rejects.toThrow(/Select openai or gemini explicitly/i);
+
+    // 2. Gemini-only workspace dispatches ownerless Worker & Dream on gemini, and user/dream reads record 0 recall_hit!
+    const { config: geminiOnlyCfg, dir: geminiDir } = await makeWorkspace({
+      OPENAI_API_KEY: "",
+      GEMINI_API_KEY: "test-gemini-only-key",
+    });
+    const geminiKernel = new DaemonKernel(geminiOnlyCfg, {
+      backends: {
+        openai: createOpenAIBackend,
+        gemini: (gemCfg, deps) =>
+          createGeminiBackend(gemCfg, {
+            ...deps,
+            transport: {
+              async create() {
+                return (async function* () {
+                  yield {
+                    event_type: "interaction.created",
+                    event_id: "ev_1",
+                    interaction: { id: "int_gem_1", status: "in_progress" },
+                  };
+                  yield {
+                    event_type: "step.start",
+                    event_id: "ev_2",
+                    index: 0,
+                    step: {
+                      type: "model_output",
+                      content: [
+                        { type: "text", text: "Gemini ownerless job & dream ok." },
+                      ],
+                    },
+                  };
+                  yield {
+                    event_type: "step.stop",
+                    event_id: "ev_3",
+                    index: 0,
+                  };
+                  yield {
+                    event_type: "interaction.completed",
+                    event_id: "ev_4",
+                    interaction: {
+                      id: "int_gem_1",
+                      status: "completed",
+                      usage: {
+                        total_input_tokens: 10,
+                        total_output_tokens: 5,
+                        total_tokens: 15,
+                      },
+                    },
+                  };
+                })();
+              },
+              async retrieve(id) {
+                return { id, status: "completed", outputs: [] };
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(id) {
+                return { id, status: "cancelled", outputs: [] };
+              },
+            },
+          }),
+      },
+    });
+    activeKernels.push(geminiKernel);
+    await geminiKernel.initialize();
+
+    await geminiKernel.memoryStore.writeManagedFile(
+      "topics/check.md",
+      "---\nkind: topic\nsummary: Check topic\nupdatedAt: 2026-11-28\n---\n# Check\nBody line.\n",
+    );
+    await geminiKernel.boardStore.patch({
+      author: "astra",
+      section: "Focus",
+      sectionContent: "- Focus item",
+    });
+
+    // User recall & Dream read_memory must NOT record recall_hit friction!
+    const userRecall = await geminiKernel.recall({ ref: "mem:topics/check.md" });
+    expect(userRecall.ok).toBe(true);
+    const userBoardRecall = await geminiKernel.recall({ ref: "board#focus" });
+    expect(userBoardRecall.ok).toBe(true);
+
+    const gemJob = await geminiKernel.workerPool.dispatchJob({
+      objective: "Ownerless Gemini worker",
+      refs: [],
+    });
+    expect(gemJob.binding.provider).toBe("gemini");
+    const settledGemJob = await geminiKernel.workerPool.waitForJob(gemJob.jobId);
+    expect(settledGemJob.status).toBe("completed");
+
+    const gemDream = await geminiKernel.dreamRunner.runDream();
+    expect(gemDream.dreamId).toMatch(/^dream-/);
+    expect(geminiKernel.stateStore.getRecallHitCounts().size).toBe(0);
+
+    // 3. Cold-start watchdog gracefully seals attachable background orphan locally when provider key is missing!
+    const bot = await geminiKernel.botSupervisor.ensureBot({
+      botId: "oa-orphan-bot",
+      binding: { provider: "openai", api: "responses", model: "gpt-6" },
+    });
+    const orphanEpochId = bot.activeEpochId!;
+    await geminiKernel.journalStore.beginTurn(
+      orphanEpochId,
+      "turn-orphan-bg",
+      [{ role: "user", content: "orphan" }],
+      {
+        model: "gpt-6",
+        stream: true,
+        store: false,
+        background: true,
+        tools: [],
+      },
+    );
+    await geminiKernel.journalStore.checkpointTurn(
+      orphanEpochId,
+      "turn-orphan-bg",
+      {
+        responseId: "resp_orphan_no_key",
+        status: "in_progress",
+        sequenceNumber: 1,
+        flush: true,
+      },
+    );
+    await geminiKernel.close();
+
+    const noKeyConfig = loadConfig({
+      cwd: geminiDir,
+      envFileName: ".nonexistent.env",
+      env: {
+        MAS_CHAT_DATA_DIR: path.join(geminiDir, ".chat-runtime-v2"),
+        OPENAI_API_KEY: "",
+        GEMINI_API_KEY: "",
+      },
+    });
+    const coldKernel = new DaemonKernel(noKeyConfig);
+    activeKernels.push(coldKernel);
+    const coldSummary = await coldKernel.initialize();
+    expect(coldSummary.failedUnrecoverableRuns).toContain(orphanEpochId);
+
+    // 4. KernelEventBus bootId + oldestBufferedSeq watermark & TriggerBatcher authoritative signal counts!
+    const tinyBus = new KernelEventBus({ bootId: "boot-fixed", maxRetained: 3 });
+    expect(tinyBus.snapshotHandshake()).toEqual({
+      bootId: "boot-fixed",
+      latestSeq: 0,
+      oldestBufferedSeq: 1,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      tinyBus.publish({ kind: "board_updated", payload: { idx: i } });
+    }
+    expect(tinyBus.snapshotHandshake()).toEqual({
+      bootId: "boot-fixed",
+      latestSeq: 5,
+      oldestBufferedSeq: 3,
+    });
+
+    const signalCountsSeen: Array<{ pending: number; staged: number; status: string }> = [];
+    coldKernel.subscribeEvents((ev) => {
+      if (ev.kind === "signal_enqueued" && ev.botId === "oa-orphan-bot") {
+        const p = ev.payload as {
+          counts?: { pending: number; staged: number };
+          status: string;
+        };
+        if (p.counts) {
+          signalCountsSeen.push({ ...p.counts, status: p.status });
+        }
+      }
+    });
+    const stagedSig = coldKernel.triggerBatcher.enqueueBotSignal({
+      source: "user",
+      kind: "user_message",
+      targetBotId: "oa-orphan-bot",
+      deliveryPolicy: "stage_silent",
+      payload: { summary: "staged note" },
+    });
+    const promotedSig = coldKernel.triggerBatcher.promoteSignal(
+      stagedSig.signalId,
+    );
+    expect(promotedSig.status).toBe("pending");
+    coldKernel.triggerBatcher.drainBotTriggerBatchXml("oa-orphan-bot");
+    expect(signalCountsSeen).toEqual([
+      { status: "staged", pending: 0, staged: 1 },
+      { status: "pending", pending: 1, staged: 0 },
+      { status: "consumed", pending: 0, staged: 0 },
+    ]);
   });
 });

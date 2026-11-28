@@ -1,14 +1,25 @@
 import {
   createBoundaryDecoders,
+  EPOCH_ROLLOVER_REASONS,
   exhaustiveTuple,
+  USAGE_LEDGER_ROLES,
   type BackendProvider,
   type BoundaryDecoders,
   type EntityRef,
+  type EpochRolloverReason,
   type JsonObject,
   type SessionBinding,
   type TokenUsage,
+  type UsageLedgerRole,
 } from "@mas-chat/protocol";
 import { SessionStateError } from "./errors.js";
+
+export {
+  EPOCH_ROLLOVER_REASONS,
+  USAGE_LEDGER_ROLES,
+  type EpochRolloverReason,
+  type UsageLedgerRole,
+};
 
 export const SCHEMA_VERSION_V4 = 4 as const;
 
@@ -41,12 +52,6 @@ export const EPOCH_STATUSES = exhaustiveTuple<EpochStatus>()([
   "rolled_over",
   "archived",
 ]);
-
-export type EpochRolloverReason =
-  | "idle"
-  | "ceiling"
-  | "manual"
-  | "migrated_v3";
 
 export interface EpochCarryoverTurn {
   readonly assistantText: string;
@@ -290,13 +295,6 @@ export interface FrictionEventRecord {
   readonly kind: FrictionEventKind;
   readonly targetRef?: EntityRef;
 }
-
-export type UsageLedgerRole =
-  | "bot"
-  | "worker"
-  | "handover"
-  | "dream"
-  | "sidecar";
 
 export interface UsageLedgerEntry {
   readonly createdAt: string;

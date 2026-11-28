@@ -1,19 +1,20 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { isCodedDomainError } from "@mas-chat/protocol";
+import { isCodedDomainError, JOURNAL_SCHEMA_VERSION } from "@mas-chat/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  acquirePidSafeFileLock,
   DELIVERABLE_DISPOSITIONS,
   EPOCH_STATUSES,
   inspectDataDirectoryVersion,
   InvalidSessionIdError,
   JournalCorruptionError,
   migrateV3ToV4,
+  PidSafeFileLockError,
   RunJournalStore,
   SESSION_STATE_ERROR_CODES,
   SessionStateError,
-  SessionStore,
   SIGNAL_STATUSES,
   StateStore,
   WORKER_JOB_STATUSES,
@@ -28,7 +29,6 @@ async function makeTempDir(): Promise<string> {
 }
 
 afterEach(async () => {
-  SessionStore.closeAll();
   StateStore.closeAll();
   await Promise.all(
     tempDirs
@@ -356,37 +356,66 @@ describe("Slice 4.5 Storage: CodedDomainError, exhaustive tuples, SAVEPOINT, CAS
     expect(store.findEpochIdForTurn("carbon", "missing-turn")).toBeUndefined();
   });
 
-  it("keeps directory at Schema v3 if migrateV3ToV4 fails before final format.json commit and succeeds cleanly on retry", async () => {
+  it("keeps directory at Schema v3 if migrateV3ToV4 fails before final format.json commit, enforces daemon.lock mutual exclusion, and succeeds cleanly on retry", async () => {
     const root = await makeTempDir();
-    const v3 = new SessionStore(root);
-    await v3.createSession("s-retry-1", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await v3.beginTurn(
-      "s-retry-1",
-      "t-1",
-      [{ role: "user", content: "Atomic migration check" }],
-      {
-        model: "gpt-6-astra",
-        stream: true,
-        store: false,
-        background: true,
-        tools: [],
-      },
+    await writeFile(
+      path.join(root, "format.json"),
+      JSON.stringify({ schemaVersion: 3 }),
+      "utf8",
     );
-    await v3.recordTurnOutput("s-retry-1", "t-1", {
-      status: "completed",
-      items: [
-        {
-          type: "message",
-          role: "assistant",
-          content: [{ type: "output_text", text: "Verified" }],
+    const sessionDir = path.join(root, "sessions", "s-retry-1");
+    await mkdir(sessionDir, { recursive: true });
+    const nowIso = "2026-11-27T00:00:00.000Z";
+    const lines = [
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        sessionId: "s-retry-1",
+        at: nowIso,
+        binding: {
+          provider: "openai",
+          api: "responses",
+          model: "gpt-6-astra",
         },
-      ],
-    });
-    v3.close();
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-retry-1",
+        turnId: "t-1",
+        startedAt: nowIso,
+        at: nowIso,
+        lineage: { parentTurnId: null },
+        configuration: {
+          model: "gpt-6-astra",
+          stream: true,
+          store: false,
+          background: true,
+          tools: [],
+        },
+        inputItems: [{ role: "user", content: "Atomic migration check" }],
+        status: "completed",
+        outputItems: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Verified" }],
+          },
+        ],
+      }),
+    ];
+    await writeFile(
+      path.join(sessionDir, "turns.jsonl"),
+      `${lines.join("\n")}\n`,
+      "utf8",
+    );
+
+    // Concurrent daemon.lock holder MUST block migrateV3ToV4 with PidSafeFileLockError (409 Conflict)!
+    const externalLock = await acquirePidSafeFileLock(
+      path.join(root, "daemon.lock"),
+    );
+    await expect(migrateV3ToV4(root)).rejects.toThrow(PidSafeFileLockError);
+    await externalLock.release();
 
     // Simulate crash AFTER DB writes but BEFORE format.json switch
     await expect(

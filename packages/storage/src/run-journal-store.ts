@@ -13,6 +13,8 @@ import {
   type SessionCreatedRecord,
   type SessionMetadata,
   type SessionSearchHit,
+  type SessionTitledRecord,
+  type SessionTitleSource,
   type StoredSessionSnapshot,
   type TokenUsage,
   type TurnCheckpoint,
@@ -144,6 +146,14 @@ export class RunJournalStore implements TurnRunStore {
   jobDirectory(jobId: string): string {
     assertSafeId(jobId);
     return path.join(this.rootDirectory, "jobs", jobId);
+  }
+
+  journalPath(runId: string): string {
+    return path.join(this.resolveLocation(runId).directory, "turns.jsonl");
+  }
+
+  inflightPath(runId: string): string {
+    return path.join(this.resolveLocation(runId).directory, "inflight.json");
   }
 
   registerEphemeralRun(runId: string, directory: string): () => void {
@@ -390,6 +400,49 @@ export class RunJournalStore implements TurnRunStore {
     options?: { now?: Date; usage?: TokenUsage },
   ): Promise<boolean> {
     return this.#engine.setTurnDigest(runId, turnId, digest, options);
+  }
+
+  async setRunTitle(
+    runId: string,
+    title: string,
+    source: SessionTitleSource,
+    options?: {
+      now?: Date;
+      onlyIfNotUserTitled?: boolean;
+      usage?: TokenUsage;
+    },
+  ): Promise<SessionMetadata> {
+    const cleanTitle = title.trim();
+    if (!cleanTitle) {
+      throw new SessionStateError(
+        "Run title must not be empty",
+        "invalid_input",
+      );
+    }
+    return this.#engine.withLock(runId, async () => {
+      const loaded = await this.#loadRunReadOnly(runId);
+      if (
+        options?.onlyIfNotUserTitled === true &&
+        loaded.snapshot.metadata.titleSource === "user"
+      ) {
+        return loaded.snapshot.metadata;
+      }
+      const record: SessionTitledRecord = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.titled",
+        sessionId: runId,
+        at: (options?.now ?? this.#now()).toISOString(),
+        title: cleanTitle,
+        source,
+        ...(options?.usage === undefined ? {} : { usage: options.usage }),
+      };
+      await appendAndSync(
+        path.join(loaded.location.directory, "turns.jsonl"),
+        record,
+      );
+      const reloaded = await this.#loadRunReadOnly(runId);
+      return reloaded.snapshot.metadata;
+    });
   }
 
   async #loadRunReadOnly(runId: string): Promise<{

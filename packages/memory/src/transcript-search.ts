@@ -29,7 +29,7 @@ export type TranscriptSearchPort = (
 ) => Promise<readonly TranscriptSearchCard[]> | readonly TranscriptSearchCard[];
 
 /**
- * Pure adapter converting a `TurnRunStore` / `SessionStore` FTS turn-search function
+ * Pure adapter converting a `TurnRunStore` / `RunJournalStore` FTS turn-search function
  * into a deduplicated `TranscriptSearchPort` for `MemoryStore`.
  */
 export function createTranscriptSearchPort(

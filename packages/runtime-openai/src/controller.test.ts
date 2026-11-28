@@ -16,8 +16,9 @@ import {
   type NativeItem,
   type NormalizedEvent,
   type RunConfigurationSnapshot,
+  type SessionBinding,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+import { RunJournalStore, StateStore } from "@mas-chat/storage";
 
 import { OpenAIBackend } from "./backend.js";
 import {
@@ -34,10 +35,51 @@ import type { ResponsesTransport } from "./transport.js";
 
 const temporaryDirectories: string[] = [];
 
-async function temporaryStore(): Promise<SessionStore> {
+class TestRunStore extends RunJournalStore {
+  readonly #stateStore: StateStore;
+  #seq = 0;
+
+  constructor(rootDirectory: string) {
+    const stateStore = new StateStore(rootDirectory);
+    super({ stateStore });
+    this.#stateStore = stateStore;
+    this.#seq = stateStore.listEpochs().length;
+  }
+
+  async createSession(sessionId: string, binding: SessionBinding) {
+    await this.#stateStore.initialize();
+    const botId = `bot-${sessionId}`;
+    this.#stateStore.upsertBot({
+      botId,
+      displayName: botId,
+      binding,
+      maxToolRounds: 6,
+    });
+    this.#stateStore.createEpoch({
+      epochId: sessionId,
+      botId,
+      seq: ++this.#seq,
+      binding,
+      status: "active",
+      initialBoardRev: 0,
+      seenBoardRev: 0,
+    });
+    return this.createRunJournal(sessionId, binding);
+  }
+
+  inspectSession(sessionId: string) {
+    return this.inspectRun(sessionId);
+  }
+
+  close(): void {
+    this.#stateStore.close();
+  }
+}
+
+async function temporaryStore(): Promise<TestRunStore> {
   const directory = await mkdtemp(path.join(tmpdir(), "mas-chat-controller-"));
   temporaryDirectories.push(directory);
-  const store = new SessionStore(directory);
+  const store = new TestRunStore(directory);
   await store.createSession("session-1", {
     provider: "openai",
     api: "responses",
@@ -146,7 +188,7 @@ class FakeTransport implements ResponsesTransport {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -410,7 +452,7 @@ describe("OpenAIBackend", () => {
         },
       ],
     });
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     const accept = vi.spyOn(streamBoundary, "reduceResponseEvent");
     const normalized = await collect(
       new OpenAIBackend(reopened, transport).attach(
@@ -1255,5 +1297,183 @@ describe("OpenAIBackend", () => {
     expect(serializedInput).toContain(
       "re-invoke custom_lookup(ref) to recover raw lines",
     );
+  });
+
+  it("lazily flushes dirty streamed prefix items on consumer detach and stream failure without losing partial output", async () => {
+    const store = await temporaryStore();
+    const fixture = await loadFixture();
+    // 1. Consumer detaches (`break`) mid-stream after partial text deltas (`sequence_number <= 8`), then `attach` resumes only `> 8`!
+    const transport: ResponsesTransport = {
+      async create() {
+        return (async function* () {
+          for (const ev of fixture) {
+            yield ev;
+          }
+        })();
+      },
+      async resume(_responseId, startingAfter) {
+        return (async function* () {
+          for (const ev of fixture) {
+            const seq =
+              typeof ev.sequence_number === "number" ? ev.sequence_number : -1;
+            if (seq > startingAfter) {
+              yield ev;
+            }
+          }
+        })();
+      },
+      async cancel(id) {
+        return { id, status: "cancelled", output: [] };
+      },
+    };
+    const backend = new OpenAIBackend(store, transport, {}, () => "turn-dirty");
+
+    const execution = backend.start([{ role: "user", content: "Question" }], {
+      session: await store.inspectSession("session-1"),
+    });
+    for await (const ev of execution.events) {
+      if (ev.sequenceNumber === 12) {
+        break;
+      }
+    }
+
+    const inflightSnap = await store.inspectSession("session-1");
+    expect(inflightSnap.metadata).toMatchObject({
+      activeTurnId: "turn-dirty",
+      responseId: "resp_fixture",
+      lastSequenceNumber: 12,
+      status: "in_progress",
+    });
+    expect(
+      JSON.stringify(inflightSnap.inflight?.reducedItems ?? []),
+    ).toContain("I found the relevant state guidance.");
+
+    const resumed = await collect(backend.attach(inflightSnap));
+    expect(resumed.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+
+    const turns = resolveTurns(await store.readJournal("session-1"));
+    expect(turns).toHaveLength(1);
+    expect(turns[0]?.status).toBe("completed");
+    expect(JSON.stringify(turns[0]?.outputItems ?? [])).toContain(
+      "Replay every native output item.",
+    );
+
+    // 2. Mid-stream network failure also flushes dirty partial items before sealing failed turn!
+    const failTransport: ResponsesTransport = {
+      async create() {
+        return (async function* () {
+          for (const ev of fixture.slice(0, 13)) {
+            yield ev;
+          }
+          throw new Error("socket hang up");
+        })();
+      },
+      async resume() {
+        throw new Error("unused");
+      },
+      async cancel(id) {
+        return { id, status: "cancelled", output: [] };
+      },
+    };
+    const failBackend = new OpenAIBackend(
+      store,
+      failTransport,
+      {},
+      () => "turn-dirty-fail",
+    );
+    await expect(
+      collect(
+        failBackend.start([{ role: "user", content: "Question 2" }], {
+          session: await store.inspectSession("session-1"),
+        }),
+      ),
+    ).rejects.toThrow("socket hang up");
+
+    const allTurns = resolveTurns(await store.readJournal("session-1"));
+    expect(allTurns.at(-1)?.status).toBe("failed");
+    expect(JSON.stringify(allTurns.at(-1)?.outputItems ?? [])).toContain(
+      "I found the relevant state guidance.",
+    );
+
+    // 3. Consumer detaches from a BACKGROUND stream while blocked in an idle network read (`stream.next()`):
+    // `exec.return()` must abort the local stream socket, flush dirty partial items to `inflight.json`,
+    // and settle the old driver BEFORE resolving so immediate `attach()` sees the prefix with zero race!
+    let notifyBgBlockedRead!: () => void;
+    const enteredBgBlockedRead = new Promise<void>((resolve) => {
+      notifyBgBlockedRead = resolve;
+    });
+    const stalledBgTransport: ResponsesTransport = {
+      async create(_req, signal) {
+        return (async function* () {
+          for (const ev of fixture.slice(0, 13)) {
+            yield ev;
+          }
+          notifyBgBlockedRead();
+          await new Promise<void>((_resolve, reject) => {
+            if (signal?.aborted) {
+              reject(new Error("local-stream-detached"));
+              return;
+            }
+            signal?.addEventListener(
+              "abort",
+              () => reject(new Error("local-stream-detached")),
+              { once: true },
+            );
+          });
+        })();
+      },
+      async resume(_responseId, startingAfter) {
+        return (async function* () {
+          for (const ev of fixture) {
+            const seq =
+              typeof ev.sequence_number === "number" ? ev.sequence_number : -1;
+            if (seq > startingAfter) {
+              yield ev;
+            }
+          }
+        })();
+      },
+      async cancel(id) {
+        return { id, status: "cancelled", output: [] };
+      },
+    };
+    const stalledBgBackend = new OpenAIBackend(
+      store,
+      stalledBgTransport,
+      {},
+      () => "turn-bg-stalled-detach",
+    );
+    const bgExec = stalledBgBackend.start(
+      [{ role: "user", content: "Question 3" }],
+      { session: await store.inspectSession("session-1") },
+    );
+    while (true) {
+      const step = await bgExec.next();
+      if (step.done || step.value?.sequenceNumber === 12) break;
+    }
+    const pendingRead = bgExec.next();
+    await enteredBgBlockedRead;
+    await bgExec.return(undefined);
+    await expect(pendingRead).resolves.toMatchObject({ done: true });
+
+    const bgInflight = await store.inspectSession("session-1");
+    expect(bgInflight.metadata).toMatchObject({
+      activeTurnId: "turn-bg-stalled-detach",
+      responseId: "resp_fixture",
+      lastSequenceNumber: 12,
+      status: "in_progress",
+    });
+    expect(
+      JSON.stringify(bgInflight.inflight?.reducedItems ?? []),
+    ).toContain("I found the relevant state guidance.");
+
+    const bgResumed = await collect(stalledBgBackend.attach(bgInflight));
+    expect(bgResumed.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
   });
 });

@@ -4,6 +4,8 @@ import type {
   EntityRef,
   JsonObject,
   LocalToolHost,
+  ProtocolToolSpec,
+  RecallActorKind,
   ToolCapabilityScope,
   ToolInvocationHook,
   ToolPack,
@@ -75,10 +77,12 @@ export interface DaemonKernelOptions {
 
 export interface KernelInspectionSnapshot {
   readonly boardRevision: number;
+  readonly bootId: string;
   readonly bots: readonly BotRecord[];
   readonly dailyBackgroundCostUsd: number;
   readonly jobs: readonly JobRecord[];
   readonly latestEventSeq: number;
+  readonly oldestBufferedSeq: number;
   readonly usageByRole: readonly UsageRoleRollup[];
 }
 
@@ -175,6 +179,11 @@ export class DaemonKernel {
       onMutation: (mutation) => this.#handleBoardMutation(mutation),
     });
 
+    const resolveCustomSpecs = (
+      provider: BackendProvider,
+    ): Readonly<Record<string, ProtocolToolSpec>> | undefined =>
+      this.backends.createToolHostForRole({ provider, actor: "bot" })?.specs;
+
     const recallPack = createRecallToolPack({
       dataDirectory: config.dataDirectory,
       stateStore: this.stateStore,
@@ -182,6 +191,7 @@ export class DaemonKernel {
       memoryStore: this.memoryStore,
       boardStore: this.boardStore,
       snapshotStore: this.snapshotStore,
+      resolveCustomSpecs,
     });
     this.#recallPack = recallPack;
 
@@ -280,6 +290,7 @@ export class DaemonKernel {
       now: this.#now,
       ...(options.customRates ? { customRates: options.customRates } : {}),
       resolveBackend: (binding) => this.backends.get(binding),
+      resolveCustomSpecs,
     });
   }
 
@@ -324,12 +335,14 @@ export class DaemonKernel {
   inspectStatus(): KernelInspectionSnapshot {
     const dayUtc = this.#now().toISOString().slice(0, 10);
     return {
+      bootId: this.eventBus.bootId,
       boardRevision: this.stateStore.getCurrentBoardRevision(),
       bots: this.stateStore.listBots(),
       jobs: this.stateStore.listJobs({ limit: 100 }),
       dailyBackgroundCostUsd: this.stateStore.getDailyBackgroundCostUsd(dayUtc),
       usageByRole: this.stateStore.summarizeUsageByRole(),
       latestEventSeq: this.eventBus.latestSeq,
+      oldestBufferedSeq: this.eventBus.oldestBufferedSeq,
     };
   }
 
@@ -341,6 +354,7 @@ export class DaemonKernel {
   }
 
   async recall(input: {
+    readonly actor?: RecallActorKind;
     readonly limit?: number;
     readonly offset?: number;
     readonly ref: string;
@@ -352,7 +366,12 @@ export class DaemonKernel {
         ...(input.offset === undefined ? {} : { offset: input.offset }),
         ...(input.limit === undefined ? {} : { limit: input.limit }),
       },
-      { actor: "bot", invocationId: "kernel-recall", sessionId: "", turnId: "" },
+      {
+        actor: input.actor ?? "user",
+        invocationId: "kernel-recall",
+        sessionId: "",
+        turnId: "",
+      },
     );
   }
 
@@ -427,15 +446,12 @@ export class DaemonKernel {
     for (const slug of mutation.changedSections) {
       const scopeKey = `board#${slug}`;
       this.#trackKernelTask(
-        this.router.routeScopeEvent(
-          {
-            scopeKey,
-            source: "board",
-            message: mutation.delta,
-            ref: scopeKey as EntityRef,
-          },
-          (botId) => this.triggerBatcher.notifyBotWake(botId),
-        ),
+        this.router.routeScopeEvent({
+          scopeKey,
+          source: "board",
+          message: mutation.delta,
+          ref: scopeKey as EntityRef,
+        }),
       );
     }
   }

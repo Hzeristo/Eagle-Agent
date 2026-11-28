@@ -1,8 +1,6 @@
 import {
   assertNever,
-  createBoundaryDecoders,
   exhaustiveTuple,
-  type BoundaryDecoders,
   type CodedDomainError,
   type DomainErrorCategory,
 } from "@mas-chat/protocol";
@@ -79,9 +77,3 @@ export class DaemonKernelError extends Error implements CodedDomainError {
     }
   }
 }
-
-export const daemonBoundary: BoundaryDecoders = createBoundaryDecoders(
-  (message) => {
-    throw new DaemonKernelError("invalid_arguments", message);
-  },
-);

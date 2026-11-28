@@ -11,13 +11,13 @@ import {
   type RunBackend,
   type ToolPack,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+import { RunJournalStore, StateStore } from "@mas-chat/storage";
 import { createBackendRegistry, type BackendFactories } from "./index.js";
 
 const directories: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     directories
       .splice(0)
@@ -65,10 +65,14 @@ describe("backend registry", () => {
     });
     const openai = vi.fn<BackendFactories["openai"]>(() => stub());
     const gemini = vi.fn<BackendFactories["gemini"]>(() => stub());
-    const registry = createBackendRegistry(new SessionStore(cwd), config, {
-      openai,
-      gemini,
-    });
+    const registry = createBackendRegistry(
+      new RunJournalStore({ stateStore: new StateStore(cwd) }),
+      config,
+      {
+        openai,
+        gemini,
+      },
+    );
     expect(openai).not.toHaveBeenCalled();
     expect(gemini).not.toHaveBeenCalled();
     const a = sessionBinding(config, "openai");

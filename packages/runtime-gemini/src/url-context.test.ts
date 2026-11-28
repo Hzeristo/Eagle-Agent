@@ -8,8 +8,9 @@ import {
   RunInterruptedError,
   type JsonObject,
   type NormalizedEvent,
+  type SessionBinding,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+import { RunJournalStore, StateStore } from "@mas-chat/storage";
 import { createGeminiBackend } from "./factory.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
@@ -43,10 +44,51 @@ const config = {
 const stream = async function* (values: JsonObject[]) {
   yield* structuredClone(values);
 };
+class TestRunStore extends RunJournalStore {
+  readonly #stateStore: StateStore;
+  #seq = 0;
+
+  constructor(rootDirectory: string) {
+    const stateStore = new StateStore(rootDirectory);
+    super({ stateStore });
+    this.#stateStore = stateStore;
+    this.#seq = stateStore.listEpochs().length;
+  }
+
+  async createSession(sessionId: string, sessionBinding: SessionBinding) {
+    await this.#stateStore.initialize();
+    const botId = `bot-${sessionId}`;
+    this.#stateStore.upsertBot({
+      botId,
+      displayName: botId,
+      binding: sessionBinding,
+      maxToolRounds: 6,
+    });
+    this.#stateStore.createEpoch({
+      epochId: sessionId,
+      botId,
+      seq: ++this.#seq,
+      binding: sessionBinding,
+      status: "active",
+      initialBoardRev: 0,
+      seenBoardRev: 0,
+    });
+    return this.createRunJournal(sessionId, sessionBinding);
+  }
+
+  inspectSession(sessionId: string) {
+    return this.inspectRun(sessionId);
+  }
+
+  close(): void {
+    this.#stateStore.close();
+  }
+}
+
 async function setup(initial = fixture) {
   const directory = await mkdtemp(path.join(tmpdir(), "chatter-url-context-"));
   roots.push(directory);
-  const store = new SessionStore(directory);
+  const store = new TestRunStore(directory);
   await store.createSession("session", binding);
   const requests: ReturnType<typeof buildGeminiRequest>[] = [];
   const transport: GeminiTransport = {
@@ -80,7 +122,7 @@ async function collect(events: AsyncIterable<NormalizedEvent>) {
 }
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
@@ -145,7 +187,7 @@ describe("Gemini URL Context", () => {
       { type: "url_context" },
     ]);
     store.close();
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     const next = createGeminiBackend(config, { store: reopened, transport });
     await collect(
       next.start(next.promptInput("Recall the source"), {
@@ -173,7 +215,7 @@ describe("Gemini URL Context", () => {
     ).rejects.toBeInstanceOf(RunInterruptedError);
     store.close();
 
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = new TestRunStore(store.rootDirectory);
     const next = createGeminiBackend(config, { store: reopened, transport });
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
     await collect(next.attach!(await reopened.inspectSession("session")));

@@ -57,6 +57,7 @@ export {
   type MemoryIndexOverview,
   type MemoryRecallTelemetryEvent,
   type MemoryStoreOptions,
+  type RawMemoryDocument,
   type TopicIndexEntry,
   type TranscriptSearchCard,
   type TranscriptSearchPort,

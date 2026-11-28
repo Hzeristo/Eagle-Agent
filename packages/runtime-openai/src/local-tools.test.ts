@@ -14,8 +14,9 @@ import {
   type LocalToolHost,
   type NativeItem,
   type NormalizedEvent,
+  type SessionBinding,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+import { RunJournalStore, StateStore } from "@mas-chat/storage";
 import { OpenAIBackend } from "./backend.js";
 import { StreamEndedWithoutTerminalError } from "./errors.js";
 import { createOpenAIBackend } from "./factory.js";
@@ -27,10 +28,51 @@ import {
 } from "./reducer.js";
 import type { ResponsesTransport } from "./transport.js";
 
+class TestRunStore extends RunJournalStore {
+  readonly #stateStore: StateStore;
+  #seq = 0;
+
+  constructor(rootDirectory: string) {
+    const stateStore = new StateStore(rootDirectory);
+    super({ stateStore });
+    this.#stateStore = stateStore;
+    this.#seq = stateStore.listEpochs().length;
+  }
+
+  async createSession(sessionId: string, sessionBinding: SessionBinding) {
+    await this.#stateStore.initialize();
+    const botId = `bot-${sessionId}`;
+    this.#stateStore.upsertBot({
+      botId,
+      displayName: botId,
+      binding: sessionBinding,
+      maxToolRounds: 6,
+    });
+    this.#stateStore.createEpoch({
+      epochId: sessionId,
+      botId,
+      seq: ++this.#seq,
+      binding: sessionBinding,
+      status: "active",
+      initialBoardRev: 0,
+      seenBoardRev: 0,
+    });
+    return this.createRunJournal(sessionId, sessionBinding);
+  }
+
+  inspectSession(sessionId: string) {
+    return this.inspectRun(sessionId);
+  }
+
+  close(): void {
+    this.#stateStore.close();
+  }
+}
+
 const roots: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
@@ -272,7 +314,7 @@ async function setup(
 ) {
   const root = await mkdtemp(path.join(tmpdir(), "chatter-openai-tools-"));
   roots.push(root);
-  const store = new SessionStore(root);
+  const store = new TestRunStore(root);
   await store.createSession("session", binding);
   let index = 0;
   const requests: ResponseCreateParamsStreaming[] = [];
@@ -498,7 +540,7 @@ describe("OpenAI Responses local tool continuations", () => {
 
     const root2 = await mkdtemp(path.join(tmpdir(), "chatter-openai-attach-"));
     roots.push(root2);
-    const store2 = new SessionStore(root2);
+    const store2 = new TestRunStore(root2);
     await store2.createSession("s2", binding);
     const resumeMock = vi.fn(async () => streamEvents(remainingSecondResponse));
     const disconnectingTransport: ResponsesTransport = {
@@ -563,7 +605,7 @@ describe("OpenAI Responses local tool continuations", () => {
     expect((await store2.getMetadata("s2")).lastSequenceNumber).toBe(2);
     store2.close();
 
-    const reopened2 = new SessionStore(root2);
+    const reopened2 = new TestRunStore(root2);
     const resumedBackend = new OpenAIBackend(
       reopened2,
       disconnectingTransport,

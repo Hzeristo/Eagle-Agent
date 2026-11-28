@@ -23,7 +23,6 @@ import {
 import {
   countVisibleMessageChars,
   extractFunctionCalls,
-  partialItemsFromProjection,
   reduceResponseEvent,
   serializeOpenAIState,
   type TerminalResponse,
@@ -33,6 +32,7 @@ import {
   abortOpenAIBetweenInteractions,
   finalizeAbortedOpenAITurn,
   finalizeCoalescedOpenAIAttempt,
+  flushDirtyOpenAISnapshot,
   preemptOpenAIStreamStep,
 } from "./turn-cancel.js";
 
@@ -41,7 +41,7 @@ export type OpenAIConsumeOutcome =
   | { readonly kind: "coalesce_restart"; readonly mergedInput: NativeItem[] };
 
 export interface OpenAIStreamConsumerDeps {
-  readonly foregroundDetachSignal?: AbortSignal;
+  readonly consumerDetachSignal?: AbortSignal;
   readonly store: TurnRunStore;
   readonly transport: ResponsesTransport;
 }
@@ -63,30 +63,24 @@ function isTransientContinuationError(error: unknown): boolean {
 
 export function resolveRunStepSignal(
   ctx: TurnExecutionController,
-  background: boolean,
-  foregroundDetachSignal?: AbortSignal,
+  consumerDetachSignal?: AbortSignal,
 ): AbortSignal | undefined {
   const stepSignal = ctx.stepSignal();
-  if (background || !foregroundDetachSignal) return stepSignal;
+  if (!consumerDetachSignal) return stepSignal;
   return stepSignal
-    ? AbortSignal.any([stepSignal, foregroundDetachSignal])
-    : foregroundDetachSignal;
+    ? AbortSignal.any([stepSignal, consumerDetachSignal])
+    : consumerDetachSignal;
 }
 
 async function openContinuationWithRetry(
   request: ResponseCreateParamsStreaming,
   ctx: TurnExecutionController,
   transport: ResponsesTransport,
-  background: boolean,
-  foregroundDetachSignal?: AbortSignal,
+  consumerDetachSignal?: AbortSignal,
 ): Promise<AsyncIterable<JsonObject>> {
   let attempts = 0;
   while (true) {
-    const signal = resolveRunStepSignal(
-      ctx,
-      background,
-      foregroundDetachSignal,
-    );
+    const signal = resolveRunStepSignal(ctx, consumerDetachSignal);
     signal?.throwIfAborted();
     try {
       return await transport.create(request, signal);
@@ -122,6 +116,7 @@ async function checkpointContinuationStep(options: {
   const { emitEvent, normalizedEvents, responseId, run, store, terminal } =
     options;
   run.terminal = terminal;
+  run.snapshotDirty = false;
   const stepUsage = normalizeTokenUsage(run.projection.usage, "openai");
   const persisted = await store.checkpointTurn(run.sessionId, run.turnId, {
     responseId,
@@ -169,16 +164,18 @@ export async function consumeOpenAIRun(
   let detachSealPromise: Promise<void> | undefined;
 
   const sealDetachedForegroundRun = (): Promise<void> => {
-    detachSealPromise ??= settleLocalStopTurn({
-      store: deps.store,
-      sessionId: run.sessionId,
-      activeTurnId: run.turnId,
-      ...(run.projection.responseId === undefined
-        ? {}
-        : { responseId: run.projection.responseId }),
-    }).then(() => {
+    detachSealPromise ??= (async () => {
+      await flushDirtyOpenAISnapshot(deps.store, run);
+      await settleLocalStopTurn({
+        store: deps.store,
+        sessionId: run.sessionId,
+        activeTurnId: run.turnId,
+        ...(run.projection.responseId === undefined
+          ? {}
+          : { responseId: run.projection.responseId }),
+      });
       sealed = true;
-    });
+    })();
     return detachSealPromise;
   };
 
@@ -198,8 +195,7 @@ export async function consumeOpenAIRun(
       req,
       ctx,
       deps.transport,
-      run.background,
-      deps.foregroundDetachSignal,
+      deps.consumerDetachSignal,
     );
 
   const handleInterruptBoundary = async (
@@ -328,11 +324,13 @@ export async function consumeOpenAIRun(
             break;
           }
 
+          const hadResponseId = run.projection.responseId !== undefined;
           const result = reduceResponseEvent(run.projection, event);
           run.projection = result.state;
           if (result.duplicate || result.ignored) continue;
 
           const responseId = run.projection.responseId!;
+          const acquiredResponseId = !hadResponseId;
           ctx.machine.responseIdAssigned(responseId);
 
           for (const normalized of result.normalized) {
@@ -381,9 +379,8 @@ export async function consumeOpenAIRun(
             break;
           }
 
-          const liveItems =
-            result.terminal?.items ??
-            partialItemsFromProjection(run.projection);
+          const shouldMaterialize =
+            acquiredResponseId || result.terminal !== undefined;
           const stepUsage = normalizeTokenUsage(
             run.projection.usage,
             "openai",
@@ -395,17 +392,23 @@ export async function consumeOpenAIRun(
               responseId,
               status: run.projection.status,
               interactionIndex: run.interactionIndex,
-              reducedItems: liveItems,
-              providerState: serializeOpenAIState(
-                run.projection,
-                result.terminal,
-              ),
+              ...(shouldMaterialize
+                ? {
+                    reducedItems: result.terminal?.items ?? [],
+                    providerState: serializeOpenAIState(
+                      run.projection,
+                      result.terminal,
+                    ),
+                    flush: true,
+                  }
+                : {}),
               ...(stepUsage === undefined ? {} : { usage: stepUsage }),
               ...(result.unsequenced
                 ? {}
                 : { sequenceNumber: run.projection.lastSequenceNumber }),
             },
           );
+          run.snapshotDirty = !shouldMaterialize;
           run.eventIndex = persisted.lastEventIndex;
 
           if (result.terminal) {
@@ -418,6 +421,7 @@ export async function consumeOpenAIRun(
                 : { response: result.terminal.response }),
               interactionIndex: run.interactionIndex,
             });
+            run.snapshotDirty = false;
             sealed = true;
             ctx.machine.markTerminal(result.terminal.status);
             sawTerminal = true;
@@ -447,7 +451,7 @@ export async function consumeOpenAIRun(
       } catch (streamErr) {
         if (
           streamErr instanceof ConsumerDetachedError ||
-          (!run.background && ctx.channel.consumerDetached)
+          ctx.channel.consumerDetached
         ) {
           if (!run.background) void sealDetachedForegroundRun();
           throw streamErr instanceof ConsumerDetachedError
@@ -481,13 +485,14 @@ export async function consumeOpenAIRun(
   } catch (error) {
     if (
       error instanceof ConsumerDetachedError ||
-      (!run.background && ctx.channel.consumerDetached)
+      ctx.channel.consumerDetached
     ) {
       if (!run.background && !sealed) void sealDetachedForegroundRun();
       throw error instanceof ConsumerDetachedError
         ? error
         : new ConsumerDetachedError();
     }
+    await flushDirtyOpenAISnapshot(deps.store, run);
     await deps.store.failTurnIfActive(
       run.sessionId,
       run.turnId,
@@ -502,6 +507,8 @@ export async function consumeOpenAIRun(
     } else if (!sealed) {
       if (!run.background) {
         await sealDetachedForegroundRun();
+      } else if (run.snapshotDirty) {
+        await flushDirtyOpenAISnapshot(deps.store, run);
       } else {
         await deps.store.flushTurn(run.sessionId, run.turnId);
       }

@@ -252,8 +252,8 @@ function applyTurnCheckpoint(
 }
 
 /**
- * Shared single-key serialized `TurnRunStore` state & persistence engine used by both
- * Schema v3 `SessionStore` and Schema v4 `RunJournalStore`.
+ * Shared single-key serialized `TurnRunStore` state & persistence engine backing
+ * Schema v4 `RunJournalStore`.
  */
 export class JournalTurnEngine<TContext> {
   readonly #adapter: JournalTurnEngineAdapter<TContext>;
@@ -725,8 +725,16 @@ export class JournalTurnEngine<TContext> {
     }
     const turnUsage =
       committed.usage ?? (slots ? summarizeTurnUsage(slots) : undefined);
-    const finalRecord: TurnCommittedRecord =
-      turnUsage === undefined ? committed : { ...committed, usage: turnUsage };
+    const finalRecord: TurnCommittedRecord = {
+      ...committed,
+      ...(entry.snapshot.lastSequenceNumber >= 0
+        ? { lastSequenceNumber: entry.snapshot.lastSequenceNumber }
+        : {}),
+      ...(entry.snapshot.eventIndex + 1 >= 0
+        ? { lastEventIndex: entry.snapshot.eventIndex + 1 }
+        : {}),
+      ...(turnUsage === undefined ? {} : { usage: turnUsage }),
+    };
 
     const { mtimeMs, size } = await appendAndSync(journalPath, finalRecord);
     await rm(inflightPath, { force: true });

@@ -2,6 +2,7 @@ import type { ResponseCreateParamsStreaming } from "openai/resources/responses/r
 import {
   buildCancellationRaceTerminalEvent,
   coerceCancelledIfNonTerminal,
+  isTurnOwnershipLostError,
   normalizeTokenUsage,
   RunInterruptedError,
   type JsonObject,
@@ -25,8 +26,43 @@ import {
   acceptCancellation,
   extractFunctionCalls,
   partialItemsFromProjection,
+  serializeOpenAIState,
 } from "./reducer.js";
 import type { ResponsesTransport } from "./transport.js";
+
+/**
+ * Materializes `reducedItems` and `providerState` into `inflight.json` only when
+ * non-flushing streaming deltas left the in-memory `ResponseProjection` ahead of storage,
+ * keeping per-delta checkpoints `O(1)` while guaranteeing lossless `attach` recovery.
+ */
+export async function flushDirtyOpenAISnapshot(
+  store: TurnRunStore,
+  run: ActiveOpenAIRun,
+): Promise<void> {
+  if (!run.snapshotDirty) return;
+  run.snapshotDirty = false;
+  const stepUsage = normalizeTokenUsage(run.projection.usage, "openai");
+  try {
+    const metadata = await store.checkpointTurn(run.sessionId, run.turnId, {
+      ...(run.projection.responseId === undefined
+        ? {}
+        : { responseId: run.projection.responseId }),
+      status: run.projection.status,
+      interactionIndex: run.interactionIndex,
+      reducedItems:
+        run.terminal?.items ?? partialItemsFromProjection(run.projection),
+      providerState: serializeOpenAIState(run.projection, run.terminal),
+      ...(stepUsage === undefined ? {} : { usage: stepUsage }),
+      ...(run.projection.lastSequenceNumber >= 0
+        ? { sequenceNumber: run.projection.lastSequenceNumber }
+        : {}),
+      flush: true,
+    });
+    run.eventIndex = metadata.lastEventIndex;
+  } catch (error) {
+    if (!isTurnOwnershipLostError(error)) throw error;
+  }
+}
 
 export interface OpenAITurnCancelDeps {
   readonly defaultToolHost: LocalToolHost | undefined;

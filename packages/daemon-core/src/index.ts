@@ -28,6 +28,7 @@ export {
   type FastPathRouteOutcome,
   type KernelEventKind,
   type KernelStreamEvent,
+  type KernelStreamHandshake,
   type TriggerSourceAdapter,
 } from "./trigger-bus.js";
 export {

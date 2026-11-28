@@ -1,3 +1,4 @@
+import { encodeBoardDeltaXml } from "@mas-chat/protocol";
 import { MemorySandboxError } from "./errors.js";
 import { countLines, normalizeNewlines } from "./sandbox-fs.js";
 
@@ -472,7 +473,7 @@ export function buildBoardDeltaFromDocs(
 
   if (deltaBlocks.length === 0) return null;
 
-  return `<board_delta rev="${fromRev}->${toRev}">\n${deltaBlocks.join("\n\n")}\n</board_delta>`;
+  return encodeBoardDeltaXml(fromRev, toRev, deltaBlocks.join("\n\n"));
 }
 
 export function buildBoardPatchCandidateDoc(

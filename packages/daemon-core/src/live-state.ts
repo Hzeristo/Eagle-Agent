@@ -1,4 +1,5 @@
 import {
+  composeTurnInputEnvelope,
   normalizeSteerNativeItems,
   type BackendProvider,
   type NativeItem,
@@ -121,33 +122,10 @@ export function composeTurnInputWithTail(input: {
   readonly boardDelta?: string | null;
   readonly carryover?: readonly EpochCarryoverTurn[];
   readonly liveState?: string;
+  readonly preEncodedPrompt?: boolean;
   readonly previousEpochId?: string;
   readonly triggerBatch?: string | null;
   readonly userPrompt: string;
 }): string {
-  const blocks: string[] = [];
-
-  if (input.carryover && input.carryover.length > 0) {
-    const carryLines = input.carryover.map(
-      (turn) =>
-        `<turn id="${turn.turnId}">\nUser: ${turn.userText}\nAssistant: ${turn.assistantText}\n</turn>`,
-    );
-    blocks.push(
-      `<prior_epoch_cushion${input.previousEpochId ? ` ref="epoch:${input.previousEpochId}"` : ""}>\n${carryLines.join("\n")}\n</prior_epoch_cushion>`,
-    );
-  }
-
-  blocks.push(input.userPrompt.trim());
-
-  if (input.boardDelta && input.boardDelta.trim()) {
-    blocks.push(input.boardDelta.trim());
-  }
-  if (input.triggerBatch && input.triggerBatch.trim()) {
-    blocks.push(input.triggerBatch.trim());
-  }
-  if (input.liveState && input.liveState.trim()) {
-    blocks.push(input.liveState.trim());
-  }
-
-  return blocks.filter((b) => b.length > 0).join("\n\n");
+  return composeTurnInputEnvelope(input);
 }

@@ -376,6 +376,11 @@ export class BotsEpochsRepo {
           "conflict",
         );
       }
+      if (targetStatus === "archived") {
+        db.prepare(
+          "UPDATE turns_fts_meta SET archived = 1 WHERE owner_kind = 'epoch' AND owner_id = ?",
+        ).run(epochId);
+      }
       return this.getEpoch(epochId)!;
     });
   }

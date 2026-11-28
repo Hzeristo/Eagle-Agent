@@ -2,9 +2,10 @@ import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   isErrnoCode,
-  TOOL_ACTOR_KINDS,
+  RECALL_ACTOR_KINDS,
+  shouldRecordRecallHit,
   type JsonObject,
-  type ToolActorKind,
+  type RecallActorKind,
 } from "@mas-chat/protocol";
 import {
   MEMORY_SEARCH_SCOPES,
@@ -71,10 +72,20 @@ export {
 const DEFAULT_MAX_READ_LINES = 200;
 
 export interface MemoryRecallTelemetryEvent {
-  readonly actor: ToolActorKind;
+  readonly actor: "bot" | "worker";
   readonly kind: string;
   readonly path: string;
   readonly ref: string;
+}
+
+export interface RawMemoryDocument {
+  readonly content: string;
+  readonly kind: string;
+  readonly lineCount: number;
+  readonly path: string;
+  readonly ref: string;
+  readonly relatedRefs: readonly string[];
+  readonly summary?: string;
 }
 
 export interface MemoryStoreOptions {
@@ -209,10 +220,71 @@ export class MemoryStore {
     );
   }
 
+  async readRawDocument(rawPath: string): Promise<RawMemoryDocument> {
+    const trimmedPath = memoryBoundary.reqNonEmptyString(rawPath, "path");
+    await this.#opQueue;
+    const cleanedPath = trimmedPath.startsWith("mem:")
+      ? trimmedPath.slice(4)
+      : trimmedPath;
+    const target = await resolveMemoryFileTarget(this.memoryRoot, cleanedPath);
+
+    let raw: string | undefined;
+    try {
+      raw = normalizeNewlines(await readFile(target.absolutePath, "utf8"));
+    } catch (error) {
+      if (!isErrnoCode(error, "ENOENT")) throw error;
+      if (target.relPath === "topics/reading-craft.md") {
+        raw = await readVirtualSeedCraftIfUninitialized(
+          this.memoryRoot,
+          this.#seedReadingCraftPath,
+        );
+      } else if (!(await memoryRootExists(this.memoryRoot))) {
+        if (target.relPath === "MEMORY.md") {
+          raw = DEFAULT_NEUTRAL_MEMORY_INDEX;
+        } else if (target.relPath === "user.md") {
+          raw = DEFAULT_USER_PROFILE;
+        }
+      }
+    }
+
+    if (raw === undefined) {
+      throw new MemorySandboxError(
+        "not_found",
+        `Memory file '${target.relPath}' does not exist`,
+      );
+    }
+
+    let docKind: string = target.layer;
+    let summary: string | undefined;
+    let relatedRefs: readonly string[] = [];
+    if (target.layer === "topic") {
+      const parsed = parseTopicDocumentLenient(
+        raw,
+        target.relPath,
+        new Date().toISOString().slice(0, 10),
+      );
+      docKind = parsed.kind;
+      summary = parsed.summary || undefined;
+      relatedRefs = parsed.relatedRefs;
+    } else {
+      relatedRefs = extractRelatedEntityRefs(raw, target.entityRef);
+    }
+
+    return {
+      path: target.relPath,
+      ref: target.entityRef,
+      kind: docKind,
+      ...(summary ? { summary } : {}),
+      lineCount: countLines(raw),
+      relatedRefs: [...relatedRefs],
+      content: raw,
+    };
+  }
+
   async readSpan(
     rawPath: string,
     options: {
-      actor?: ToolActorKind;
+      actor?: RecallActorKind;
       allowedRefs?: ReadonlySet<string>;
       endLine?: number;
       startLine?: number;
@@ -220,7 +292,8 @@ export class MemoryStore {
   ): Promise<JsonObject> {
     const trimmedPath = memoryBoundary.reqNonEmptyString(rawPath, "path");
     const actor =
-      memoryBoundary.optEnum(options.actor, "actor", TOOL_ACTOR_KINDS) ?? "bot";
+      memoryBoundary.optEnum(options.actor, "actor", RECALL_ACTOR_KINDS) ??
+      "bot";
     const startLine =
       memoryBoundary.optSafeInt(options.startLine, "startLine", { min: 1 }) ??
       1;
@@ -254,7 +327,7 @@ export class MemoryStore {
    */
   async #readSpanFromDisk(
     cleanedPath: string,
-    actor: ToolActorKind,
+    actor: RecallActorKind,
     allowedRefs: ReadonlySet<string> | undefined,
     startLine: number,
     endLineArg: number | undefined,
@@ -338,12 +411,14 @@ export class MemoryStore {
       .join("\n");
     const hasMore = endLine < totalLines;
 
-    this.#onRecallHit?.({
-      path: target.relPath,
-      ref: target.entityRef,
-      kind: docKind,
-      actor,
-    });
+    if (shouldRecordRecallHit(actor)) {
+      this.#onRecallHit?.({
+        path: target.relPath,
+        ref: target.entityRef,
+        kind: docKind,
+        actor,
+      });
+    }
 
     return {
       ok: true,

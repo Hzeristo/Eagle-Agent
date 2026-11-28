@@ -18,7 +18,7 @@ import {
   type ToolInvocationHook,
   type TurnExecution,
 } from "@mas-chat/protocol";
-import type { AppConfig } from "@mas-chat/config";
+import { resolveAmbientProvider, type AppConfig } from "@mas-chat/config";
 import {
   extractRelatedEntityRefs,
   type BoardStore,
@@ -394,7 +394,9 @@ export class WorkerPoolScheduler {
       if (bot?.workerBinding) return bot.workerBinding;
       if (bot) return bot.binding;
     }
-    const selected = this.#deps.config.selectedBackend ?? "openai";
+    const selected = resolveAmbientProvider(this.#deps.config, {
+      activeBots: this.#deps.stateStore.listBots(),
+    });
     const profile = this.#deps.config.providers[selected];
     return {
       provider: profile.provider,

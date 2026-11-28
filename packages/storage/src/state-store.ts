@@ -245,6 +245,17 @@ export class StateStore {
     return this.#signalsSubs.enqueueSignal(input);
   }
 
+  getSignalCountsForTarget(
+    targetKind: SignalTargetKind,
+    targetId: string,
+  ): { pending: number; staged: number } {
+    return this.#signalsSubs.getSignalCountsForTarget(targetKind, targetId);
+  }
+
+  getBotSignalCounts(): Record<string, { pending: number; staged: number }> {
+    return this.#signalsSubs.getBotSignalCounts();
+  }
+
   listSignals(filter: {
     status?: SignalStatus;
     targetId?: string;
@@ -287,16 +298,6 @@ export class StateStore {
     );
   }
 
-  removeSubscriber(
-    subscriberKind: SubscriberKind,
-    subscriberId: string,
-  ): number {
-    return this.#signalsSubs.removeSubscriptionsForSubscriber(
-      subscriberKind,
-      subscriberId,
-    );
-  }
-
   sweepOrphanedJobSubscriptions(): number {
     return this.#signalsSubs.sweepOrphanedJobSubscriptions();
   }
@@ -329,6 +330,10 @@ export class StateStore {
     targetRef?: EntityRef;
   }): FrictionEventRecord {
     return this.#graphFriction.recordFrictionEvent(input);
+  }
+
+  countUnconsumedFrictionEvents(): number {
+    return this.#graphFriction.countUnconsumedFrictionEvents();
   }
 
   listUnconsumedFrictionEvents(limit?: number): FrictionEventRecord[] {

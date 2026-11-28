@@ -7,15 +7,17 @@ import {
   composeLocalToolHost,
   isErrnoCode,
   resolveTurns,
+  type BackendProvider,
   type JsonObject,
   type LocalToolDefinition,
+  type ProtocolToolSpec,
   type RunBackend,
   type SessionBinding,
   type TokenUsage,
   type ToolPack,
   type TurnExecution,
 } from "@mas-chat/protocol";
-import type { AppConfig } from "@mas-chat/config";
+import { resolveAmbientProvider, type AppConfig } from "@mas-chat/config";
 import {
   resolveContainedSandboxPath,
   writeTextAtomically,
@@ -52,6 +54,9 @@ export interface DreamRunnerDependencies {
   readonly memoryStore: MemoryStore;
   readonly now?: () => Date;
   readonly resolveBackend?: (binding: SessionBinding) => RunBackend;
+  readonly resolveCustomSpecs?: (
+    provider: BackendProvider,
+  ) => Readonly<Record<string, ProtocolToolSpec>> | undefined;
   readonly stateStore: StateStore;
 }
 
@@ -567,10 +572,16 @@ export class DreamRunner {
         : -1;
       const freshTurns = foundIdx >= 0 ? turns.slice(foundIdx + 1) : turns;
 
+      const customSpecs = this.#deps.resolveCustomSpecs?.(
+        epoch.binding.provider,
+      );
       for (const t of freshTurns) {
         const ref = `turn:${epoch.botId}/${t.turnId}`;
         const anatomy = analyzeTurn(t, epoch.binding.provider);
-        const stubs = buildMechanicalToolStubsFromParts(anatomy.parts);
+        const stubs = buildMechanicalToolStubsFromParts(
+          anatomy.parts,
+          customSpecs,
+        );
         const steers = anatomy.parts
           .filter((p) => p.kind === "steer")
           .map((p) => `Steer: ${p.text}`);
@@ -706,6 +717,7 @@ export class DreamRunner {
           if (name === "read_memory") {
             const targetPath = typeof args.path === "string" ? args.path : "";
             return await memoryStore.readSpan(targetPath, {
+              actor: "dream",
               ...(typeof args.start_line === "number"
                 ? { startLine: args.start_line }
                 : {}),
@@ -799,7 +811,9 @@ export class DreamRunner {
   }
 
   #resolveDefaultDreamBinding(): SessionBinding {
-    const selected = this.#deps.config.selectedBackend ?? "openai";
+    const selected = resolveAmbientProvider(this.#deps.config, {
+      activeBots: this.#deps.stateStore.listBots(),
+    });
     const profile = this.#deps.config.providers[selected];
     return {
       provider: profile.provider,

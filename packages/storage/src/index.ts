@@ -16,17 +16,18 @@ export {
   parseInflight,
   parseJournal,
 } from "./parse-journal.js";
-export { SessionStore } from "./session-store.js";
 export {
   BOT_SEAT_STATUSES,
   DELIVERABLE_DISPOSITIONS,
   ensureV4DataDirectoryFormat,
+  EPOCH_ROLLOVER_REASONS,
   EPOCH_STATUSES,
   inspectDataDirectoryVersion,
   SCHEMA_VERSION_V4,
   SIGNAL_STATUSES,
   StateStore,
   TERMINAL_DELIVERABLE_DISPOSITIONS,
+  USAGE_LEDGER_ROLES,
   WORKER_JOB_STATUSES,
   type BoardSqlRevisionEntry,
   type BoardSqlRevisionState,

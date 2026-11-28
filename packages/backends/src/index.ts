@@ -22,12 +22,16 @@ import {
 } from "@mas-chat/protocol";
 import {
   requireApiKey,
+  resolveAmbientProvider,
   SEED_READING_CRAFT_TOPIC_PATH,
   type AppConfig,
   type GeminiConfig,
   type LocalWebToolsConfig,
   type OpenAIConfig,
+  type ResolveAmbientProviderOptions,
 } from "@mas-chat/config";
+
+export { resolveAmbientProvider, type ResolveAmbientProviderOptions };
 import {
   BoardStore,
   createBoardToolPack,

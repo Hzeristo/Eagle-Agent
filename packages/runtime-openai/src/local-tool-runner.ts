@@ -45,6 +45,7 @@ export interface ActiveOpenAIRun {
   prefix: NativeItem[];
   projection: ResponseProjection;
   sessionId: string;
+  snapshotDirty: boolean;
   terminal: TerminalResponse | undefined;
   toolContext: RunScopedToolContext | undefined;
   toolHost: LocalToolHost | undefined;
@@ -109,6 +110,7 @@ export function restoreActiveTurn(
     maxToolRounds,
     prefix: [...inflight.prefix],
     projection,
+    snapshotDirty: false,
     terminal: restored.terminal,
     toolContext,
     toolHost,
@@ -180,6 +182,7 @@ export async function advanceOpenAIInteraction(
   run.eventIndex = metadata.lastEventIndex;
   run.configuration = nextConfiguration;
   run.projection = createResponseProjection();
+  run.snapshotDirty = false;
   run.terminal = undefined;
   run.toolResults.clear();
 

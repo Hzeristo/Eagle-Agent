@@ -5,16 +5,20 @@ import {
   buildMechanicalToolStubsFromParts,
   EntityRefError,
   formatInlineAndSpill,
+  isCodedDomainError,
   isErrnoCode,
   parseEntityRef,
   parseStrictLineAnchor,
   resolveTurns,
+  shouldRecordRecallHit,
   type BackendProvider,
+  type DomainErrorCategory,
   type EntityRef,
   type JsonObject,
   type LocalToolDefinition,
   type ParsedEntityRef,
   type ParsedLineAnchor,
+  type ProtocolToolSpec,
   type ResolvedTurn,
   type TokenUsage,
   type ToolInvocationContext,
@@ -60,6 +64,9 @@ export interface RecallToolPackDependencies {
   readonly dataDirectory: string;
   readonly journalStore: RunJournalStore;
   readonly memoryStore: MemoryStore;
+  readonly resolveCustomSpecs?: (
+    provider: BackendProvider,
+  ) => Readonly<Record<string, ProtocolToolSpec>> | undefined;
   readonly snapshotStore: SnapshotStore;
   readonly stateStore: StateStore;
 }
@@ -71,8 +78,26 @@ interface RecallResolverRoots {
   readonly jobsRoot: string;
   readonly journalStore: RunJournalStore;
   readonly memoryStore: MemoryStore;
+  readonly resolveCustomSpecs?: (
+    provider: BackendProvider,
+  ) => Readonly<Record<string, ProtocolToolSpec>> | undefined;
   readonly snapshotStore: SnapshotStore;
   readonly stateStore: StateStore;
+}
+
+function recallFailure(
+  code: string,
+  category: DomainErrorCategory,
+  message: string,
+): { readonly error: JsonObject; readonly ok: false } {
+  return {
+    ok: false,
+    error: {
+      code,
+      category,
+      message,
+    },
+  };
 }
 
 type ResolvedRecallTarget =
@@ -177,9 +202,10 @@ function isWorkerRefAuthorized(
 function formatDehydratedTurnForRecall(
   turn: ResolvedTurn,
   provider: BackendProvider,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
 ): { content: string; summary: string } {
   const anatomy = analyzeTurn(turn, provider);
-  const stubs = buildMechanicalToolStubsFromParts(anatomy.parts);
+  const stubs = buildMechanicalToolStubsFromParts(anatomy.parts, customSpecs);
   const steers = anatomy.parts
     .filter((p) => p.kind === "steer")
     .map((p) => `[Steer]: ${p.text}`);
@@ -203,13 +229,11 @@ function formatDehydratedTurnForRecall(
 }
 
 function invalidAnchorResult(error: unknown): ResolvedRecallTarget {
-  return {
-    ok: false,
-    error: {
-      code: "invalid_ref",
-      message: error instanceof Error ? error.message : String(error),
-    },
-  };
+  return recallFailure(
+    "invalid_ref",
+    "bad_request",
+    error instanceof Error ? error.message : String(error),
+  );
 }
 
 async function resolveRecallEntity(
@@ -231,17 +255,15 @@ async function resolveRecallEntity(
         ? new Set([...context.allowedRefs].map((r) => r as EntityRef))
         : undefined;
       const span = await roots.memoryStore.readSpan(parsed.target, {
+        actor: context.actor,
         ...(lineSpan !== undefined
           ? {
               startLine: lineSpan.startLine,
               endLine: lineSpan.endLine ?? lineSpan.startLine,
             }
           : {}),
-        ...(context.actor === "worker"
-          ? {
-              actor: "worker" as const,
-              ...(allowedRefSet ? { allowedRefs: allowedRefSet } : {}),
-            }
+        ...(context.actor === "worker" && allowedRefSet
+          ? { allowedRefs: allowedRefSet }
           : {}),
       });
       return {
@@ -256,13 +278,11 @@ async function resolveRecallEntity(
       const board = await roots.boardStore.read();
       const sec = board.sections.find((s) => s.slug === parsed.anchor);
       if (!sec) {
-        return {
-          ok: false,
-          error: {
-            code: "not_found",
-            message: `Section '${parsed.anchor}' not found on BOARD.md`,
-          },
-        };
+        return recallFailure(
+          "not_found",
+          "not_found",
+          `Section '${parsed.anchor}' not found on BOARD.md`,
+        );
       }
       return {
         ok: true,
@@ -282,13 +302,11 @@ async function resolveRecallEntity(
         const blocks = rawArchive.split(/\n---\n/);
         const matched = blocks.find((b) => b.includes(marker));
         if (!matched) {
-          return {
-            ok: false,
-            error: {
-              code: "not_found",
-              message: `Archived section '${parsed.anchor}' not found in archive:${parsed.target}`,
-            },
-          };
+          return recallFailure(
+            "not_found",
+            "not_found",
+            `Archived section '${parsed.anchor}' not found in archive:${parsed.target}`,
+          );
         }
         return {
           ok: true,
@@ -312,13 +330,11 @@ async function resolveRecallEntity(
         jobRow?.visibility === "isolated" &&
         context.actorId !== parsed.target
       ) {
-        return {
-          ok: false,
-          error: {
-            code: "ref_not_authorized",
-            message: `Isolated double-blind job '${parsed.target}' cannot be inspected by peer worker '${context.actorId ?? ""}'`,
-          },
-        };
+        return recallFailure(
+          "ref_not_authorized",
+          "forbidden",
+          `Isolated double-blind job '${parsed.target}' cannot be inspected by peer worker '${context.actorId ?? ""}'`,
+        );
       }
       const delivPath = await resolveContainedSandboxPath(roots.jobsRoot, [
         parsed.target,
@@ -346,13 +362,11 @@ async function resolveRecallEntity(
       }
       const cached = await roots.snapshotStore.tryLoad(parsed.target);
       if (!cached) {
-        return {
-          ok: false,
-          error: {
-            code: "not_found",
-            message: `Cached document snapshot '${parsed.target}' not found in web-documents`,
-          },
-        };
+        return recallFailure(
+          "not_found",
+          "not_found",
+          `Cached document snapshot '${parsed.target}' not found in web-documents`,
+        );
       }
       const startIdx = span ? Math.max(0, span.startLine - 1) : 0;
       const endIdx = span
@@ -448,15 +462,17 @@ async function resolveRecallEntity(
       }
 
       if (!foundTurn) {
-        return {
-          ok: false,
-          error: {
-            code: "not_found",
-            message: `Turn '${turnId}' not found across epochs of bot '${botId}'`,
-          },
-        };
+        return recallFailure(
+          "not_found",
+          "not_found",
+          `Turn '${turnId}' not found across epochs of bot '${botId}'`,
+        );
       }
-      const formatted = formatDehydratedTurnForRecall(foundTurn, foundProvider);
+      const formatted = formatDehydratedTurnForRecall(
+        foundTurn,
+        foundProvider,
+        roots.resolveCustomSpecs?.(foundProvider),
+      );
       return {
         ok: true,
         canonicalGraphRef: parsed.raw,
@@ -468,16 +484,15 @@ async function resolveRecallEntity(
     case "epoch": {
       const epoch = roots.stateStore.getEpoch(parsed.target);
       if (!epoch) {
-        return {
-          ok: false,
-          error: {
-            code: "not_found",
-            message: `Epoch '${parsed.target}' not found`,
-          },
-        };
+        return recallFailure(
+          "not_found",
+          "not_found",
+          `Epoch '${parsed.target}' not found`,
+        );
       }
       const records = await roots.journalStore.readJournal(epoch.epochId);
       const turns = resolveTurns(records);
+      const epochSpecs = roots.resolveCustomSpecs?.(epoch.binding.provider);
       return {
         ok: true,
         canonicalGraphRef: parsed.raw,
@@ -485,20 +500,22 @@ async function resolveRecallEntity(
         content: turns
           .map(
             (t) =>
-              formatDehydratedTurnForRecall(t, epoch.binding.provider).content,
+              formatDehydratedTurnForRecall(
+                t,
+                epoch.binding.provider,
+                epochSpecs,
+              ).content,
           )
           .join("\n\n---\n\n"),
       };
     }
 
     default: {
-      return {
-        ok: false,
-        error: {
-          code: "unsupported_namespace",
-          message: `EntityRef namespace '${parsed.namespace}' is a reserved extension slot without a mounted connector`,
-        },
-      };
+      return recallFailure(
+        "unsupported_namespace",
+        "bad_request",
+        `EntityRef namespace '${parsed.namespace}' is a reserved extension slot without a mounted connector`,
+      );
     }
   }
 }
@@ -519,13 +536,11 @@ export function createRecallToolPack(
     specs: { recall: DAEMON_TOOL_SPECS.recall },
     async execute(_name, args, context: ToolInvocationContext) {
       if (typeof args.ref !== "string" || args.ref.trim().length === 0) {
-        return {
-          ok: false,
-          error: {
-            code: "invalid_ref",
-            message: "ref must be a non-empty string",
-          },
-        };
+        return recallFailure(
+          "invalid_ref",
+          "bad_request",
+          "ref must be a non-empty string",
+        );
       }
       if (
         args.offset !== undefined &&
@@ -533,13 +548,11 @@ export function createRecallToolPack(
           !Number.isSafeInteger(args.offset) ||
           args.offset < 0)
       ) {
-        return {
-          ok: false,
-          error: {
-            code: "invalid_arguments",
-            message: "offset must be a non-negative integer",
-          },
-        };
+        return recallFailure(
+          "invalid_arguments",
+          "bad_request",
+          "offset must be a non-negative integer",
+        );
       }
       if (
         args.limit !== undefined &&
@@ -548,39 +561,33 @@ export function createRecallToolPack(
           args.limit < 1 ||
           args.limit > 12_000)
       ) {
-        return {
-          ok: false,
-          error: {
-            code: "invalid_arguments",
-            message: "limit must be an integer between 1 and 12000",
-          },
-        };
+        return recallFailure(
+          "invalid_arguments",
+          "bad_request",
+          "limit must be an integer between 1 and 12000",
+        );
       }
 
       let parsed: ParsedEntityRef;
       try {
         parsed = parseEntityRef(args.ref);
       } catch (error) {
-        return {
-          ok: false,
-          error: {
-            code: "invalid_ref",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        };
+        return recallFailure(
+          "invalid_ref",
+          "bad_request",
+          error instanceof Error ? error.message : String(error),
+        );
       }
 
       if (
         context.actor === "worker" &&
         !isWorkerRefAuthorized(parsed, context.allowedRefs)
       ) {
-        return {
-          ok: false,
-          error: {
-            code: "ref_not_authorized",
-            message: `Worker '${context.actorId ?? "worker"}' is not authorized to recall '${parsed.raw}'; allowed closure is restricted to JobBrief.refs ∪ rubricRefs`,
-          },
-        };
+        return recallFailure(
+          "ref_not_authorized",
+          "forbidden",
+          `Worker '${context.actorId ?? "worker"}' is not authorized to recall '${parsed.raw}'; allowed closure is restricted to JobBrief.refs ∪ rubricRefs`,
+        );
       }
 
       const offset = args.offset ?? 0;
@@ -595,7 +602,11 @@ export function createRecallToolPack(
           return { ok: false, error: resolved.error };
         }
 
-        if (parsed.namespace !== "mem" && deps.stateStore.isOpen) {
+        if (
+          parsed.namespace !== "mem" &&
+          shouldRecordRecallHit(context.actor) &&
+          deps.stateStore.isOpen
+        ) {
           deps.stateStore.recordFrictionEvent({
             kind: "recall_hit",
             ...(context.actorId ? { actorId: context.actorId } : {}),
@@ -643,21 +654,20 @@ export function createRecallToolPack(
         };
       } catch (error) {
         if (isErrnoCode(error, "ENOENT")) {
-          return {
-            ok: false,
-            error: {
-              code: "not_found",
-              message: `Referenced entity '${parsed.raw}' does not exist on disk`,
-            },
-          };
+          return recallFailure(
+            "not_found",
+            "not_found",
+            `Referenced entity '${parsed.raw}' does not exist on disk`,
+          );
         }
-        return {
-          ok: false,
-          error: {
-            code: "recall_failed",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        };
+        if (isCodedDomainError(error)) {
+          return recallFailure(error.code, error.domainCategory, error.message);
+        }
+        return recallFailure(
+          "recall_failed",
+          "bad_request",
+          error instanceof Error ? error.message : String(error),
+        );
       }
     },
   };

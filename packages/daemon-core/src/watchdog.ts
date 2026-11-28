@@ -125,21 +125,33 @@ export class KernelWatchdog {
       const isAttachableBg =
         snapshot.inflight.responseId !== undefined &&
         snapshot.inflight.configuration.background === true;
-      const backend = options.resolveBackend(epoch.binding);
+
+      let backend: RunBackend | undefined;
+      if (isAttachableBg) {
+        try {
+          backend = options.resolveBackend(epoch.binding);
+        } catch {
+          backend = undefined;
+        }
+      }
 
       if (
         epoch.status === "active" &&
         isAttachableBg &&
         strategy === "attach_or_cancel" &&
         options.reattachEpoch &&
-        backend.attach
+        backend?.attach
       ) {
-        await options.reattachEpoch(epoch.botId, epoch.epochId, snapshot);
-        reattachedRuns.push(epoch.epochId);
-        continue;
+        try {
+          await options.reattachEpoch(epoch.botId, epoch.epochId, snapshot);
+          reattachedRuns.push(epoch.epochId);
+          continue;
+        } catch {
+          // Fall through to remote cancel / local fail if reattach fails.
+        }
       }
 
-      if (isAttachableBg && backend.cancelOrphaned) {
+      if (isAttachableBg && backend?.cancelOrphaned) {
         try {
           await backend.cancelOrphaned(snapshot);
           this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
@@ -191,21 +203,33 @@ export class KernelWatchdog {
       const isAttachableBg =
         snapshot.inflight.responseId !== undefined &&
         snapshot.inflight.configuration.background === true;
-      const backend = options.resolveBackend(job.binding);
+
+      let backend: RunBackend | undefined;
+      if (isAttachableBg) {
+        try {
+          backend = options.resolveBackend(job.binding);
+        } catch {
+          backend = undefined;
+        }
+      }
 
       if (
         (job.status === "running" || job.status === "queued") &&
         isAttachableBg &&
         strategy === "attach_or_cancel" &&
         options.reattachJob &&
-        backend.attach
+        backend?.attach
       ) {
-        await options.reattachJob(job.jobId, snapshot);
-        reattachedRuns.push(job.jobId);
-        continue;
+        try {
+          await options.reattachJob(job.jobId, snapshot);
+          reattachedRuns.push(job.jobId);
+          continue;
+        } catch {
+          // Fall through to remote cancel / local fail if reattach fails.
+        }
       }
 
-      if (isAttachableBg && backend.cancelOrphaned) {
+      if (isAttachableBg && backend?.cancelOrphaned) {
         try {
           await backend.cancelOrphaned(snapshot);
           this.#settleOrphanedJobCancelled(job);

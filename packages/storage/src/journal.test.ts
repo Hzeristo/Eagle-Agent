@@ -17,22 +17,81 @@ import {
   resolveTurns,
   type JsonObject,
   type RunConfigurationSnapshot,
+  type SessionBinding,
 } from "@mas-chat/protocol";
 
 import {
   parseJournal,
-  SessionStore,
-  type HistoricalJournalRecord,
+  RunJournalStore,
+  StateStore,
 } from "./index.js";
 
 import * as journalBoundary from "./parse-journal.js";
 
 const temporaryDirectories: string[] = [];
 
-async function temporaryStore(): Promise<SessionStore> {
+interface TestV4Harness {
+  close(): void;
+  createEpochRun(
+    runId: string,
+    binding: SessionBinding,
+    now?: Date,
+  ): Promise<void>;
+  readonly journalStore: RunJournalStore;
+  reopen(): Promise<TestV4Harness>;
+  readonly rootDirectory: string;
+  readonly stateStore: StateStore;
+}
+
+async function openV4Harness(
+  directory: string,
+  initialize = true,
+): Promise<TestV4Harness> {
+  const stateStore = new StateStore(directory);
+  if (initialize) {
+    await stateStore.initialize();
+  }
+  const journalStore = new RunJournalStore({ stateStore });
+  let seq = stateStore.listEpochs().length;
+  return {
+    rootDirectory: stateStore.rootDirectory,
+    stateStore,
+    journalStore,
+    async createEpochRun(runId: string, binding: SessionBinding, now?: Date) {
+      await stateStore.initialize();
+      const botId = `bot-${runId}`;
+      stateStore.upsertBot({
+        botId,
+        displayName: botId,
+        binding,
+        maxToolRounds: 6,
+        ...(now ? { createdAt: now.toISOString(), updatedAt: now.toISOString() } : {}),
+      });
+      stateStore.createEpoch({
+        epochId: runId,
+        botId,
+        seq: ++seq,
+        binding,
+        status: "active",
+        initialBoardRev: 0,
+        seenBoardRev: 0,
+        ...(now ? { createdAt: now.toISOString(), updatedAt: now.toISOString() } : {}),
+      });
+      await journalStore.createRunJournal(runId, binding, now);
+    },
+    close() {
+      stateStore.close();
+    },
+    reopen() {
+      return openV4Harness(directory, initialize);
+    },
+  };
+}
+
+async function temporaryStore(initialize = true): Promise<TestV4Harness> {
   const directory = await mkdtemp(path.join(tmpdir(), "mas-chat-storage-"));
   temporaryDirectories.push(directory);
-  return new SessionStore(directory);
+  return openV4Harness(directory, initialize);
 }
 
 const configuration: RunConfigurationSnapshot = {
@@ -49,7 +108,7 @@ const configuration: RunConfigurationSnapshot = {
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  SessionStore.closeAll();
+  StateStore.closeAll();
   await Promise.all(
     temporaryDirectories
       .splice(0)
@@ -57,7 +116,7 @@ afterEach(async () => {
   );
 });
 
-describe("session turns.jsonl, inflight.json write tiering, and SQLite index", () => {
+describe("RunJournalStore turns.jsonl, inflight.json write tiering, and StateStore FTS5 index", () => {
   it.each([
     {
       provider: "gemini",
@@ -83,7 +142,8 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
   ] as const)(
     "enforces $provider background=$background store=$store at its storage boundary",
     async (mode) => {
-      const store = await temporaryStore();
+      const harness = await temporaryStore();
+      const store = harness.journalStore;
       const binding =
         mode.provider === "gemini"
           ? ({
@@ -96,7 +156,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
               api: "responses",
               model: "gpt-6-astra",
             } as const);
-      await store.createSession("session", binding);
+      await harness.createEpochRun("session", binding);
       const attempt = store.beginTurn("session", "turn", [], {
         ...configuration,
         background: mode.background,
@@ -107,18 +167,18 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
         return;
       }
       await attempt;
-      const reopening = new SessionStore(store.rootDirectory).inspectSession(
-        "session",
-      );
-      await expect(reopening).resolves.toMatchObject({
+      harness.close();
+      const reopened = await harness.reopen();
+      await expect(reopened.journalStore.inspectRun("session")).resolves.toMatchObject({
         metadata: { activeTurnId: "turn" },
       });
     },
   );
 
   it("writes zero streaming deltas to disk, seals 1 line per turn in turns.jsonl, and unlinks inflight.json", async () => {
-    const store = await temporaryStore();
-    await store.createSession("session-1", {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("session-1", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -209,9 +269,10 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     expect(metadata.activeTurnId).toBeUndefined();
   });
 
-  it("serves session list & metadata from SQLite without parsing turns.jsonl, and self-heals if index.sqlite is deleted", async () => {
-    const store = await temporaryStore();
-    await store.createSession(
+  it("serves bots/epochs from StateStore without parsing turns.jsonl and indexes trigram + 2-char CJK searchTurns", async () => {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun(
       "s-jp",
       { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
       new Date("2026-11-20T00:00:00Z"),
@@ -242,54 +303,38 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
         },
       ],
     });
-    await store.setSessionTitle("s-jp", "冬马与雪菜对位考", "auto");
-    store.close();
+    await store.setRunTitle("s-jp", "冬马与雪菜对位考", "auto");
+    harness.close();
 
-    // Reopen fresh process: listSessionSummaries & getMetadata hit SQLite in O(1) with ZERO parseJournal calls!
-    const reopened = new SessionStore(store.rootDirectory);
+    // Reopen fresh process: listEpochs & listBots hit SQLite in O(1) with ZERO parseJournal calls!
+    const reopened = await harness.reopen();
     const parseSpy = vi.spyOn(journalBoundary, "parseJournal");
 
-    const summaries = await reopened.listSessionSummaries();
-    expect(summaries).toHaveLength(1);
-    expect(summaries[0]).toMatchObject({
-      sessionId: "s-jp",
-      title: "冬马与雪菜对位考",
-      preview: "冬馬かずさと雪菜の対比を分析して",
-      status: "completed",
+    const epochs = reopened.stateStore.listEpochs();
+    expect(epochs).toHaveLength(1);
+    expect(epochs[0]).toMatchObject({
+      epochId: "s-jp",
+      turnCount: 1,
     });
-    const meta = await reopened.getMetadata("s-jp");
-    expect(meta.title).toBe("冬马与雪菜对位考");
     expect(parseSpy).not.toHaveBeenCalled();
 
     // Trigram FTS5 (>= 3 chars) and 2-char CJK LIKE fallback both hit accurately!
-    const trigramHits = await reopened.searchTurns("ストラスブール");
+    const trigramHits = await reopened.journalStore.searchTurns("ストラスブール");
     expect(trigramHits).toHaveLength(1);
     expect(trigramHits[0]).toMatchObject({
-      sessionId: "s-jp",
+      sessionId: "bot-s-jp",
       turnId: "t1",
-      title: "冬马与雪菜对位考",
     });
 
-    const twoCharHits = await reopened.searchTurns("雪菜");
+    const twoCharHits = await reopened.journalStore.searchTurns("雪菜");
     expect(twoCharHits).toHaveLength(1);
     expect(twoCharHits[0]?.turnId).toBe("t1");
-
-    // Delete index.sqlite (and WAL/SHM) on disk -> store automatically rebuilds from turns.jsonl!
-    reopened.close();
-    await rm(store.indexPath, { force: true });
-    await rm(`${store.indexPath}-wal`, { force: true });
-    await rm(`${store.indexPath}-shm`, { force: true });
-
-    const healed = new SessionStore(store.rootDirectory);
-    const rebuiltList = await healed.listSessionSummaries();
-    expect(rebuiltList).toHaveLength(1);
-    expect(rebuiltList[0]?.title).toBe("冬马与雪菜对位考");
-    expect(await healed.searchTurns("冬馬かずさ")).toHaveLength(1);
   });
 
   it("rejects a stale turn's writes after a new turn takes ownership", async () => {
-    const store = await temporaryStore();
-    await store.createSession("session", {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("session", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -330,8 +375,9 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
   });
 
   it("rejects broken record references at the disk boundary", async () => {
-    const store = await temporaryStore();
-    await store.createSession("session", {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("session", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -360,9 +406,10 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     );
   });
 
-  it("moves an idle session into the archive directory and excludes it from default search", async () => {
-    const store = await temporaryStore();
-    await store.createSession("to-archive", {
+  it("archives an idle epoch in StateStore and excludes it from default searchTurns", async () => {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("to-archive", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -378,20 +425,10 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       items: [],
     });
 
-    await store.archiveSession("to-archive");
+    harness.stateStore.archiveActiveEpoch("to-archive");
 
-    await expect(
-      stat(path.join(store.sessionsDirectory, "to-archive")),
-    ).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(
-      stat(store.sessionDirectory("to-archive", true)),
-    ).resolves.toBeTruthy();
-    const listed = await store.listSessionSummaries();
-    expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({
-      archived: true,
-      sessionId: "to-archive",
-    });
+    const snap = await store.inspectRun("to-archive");
+    expect(snap.archived).toBe(true);
     expect(await store.searchTurns("searchable phrase")).toHaveLength(0);
     expect(
       await store.searchTurns("searchable phrase", {
@@ -400,46 +437,25 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     ).toHaveLength(1);
   });
 
-  it("lists and searches sessions in pure CQS read mode without creating directories or format.json", async () => {
+  it("lists and searches runs in pure CQS read mode without creating directories or format.json", async () => {
     const parent = await mkdtemp(path.join(tmpdir(), "mas-chat-cqs-"));
     temporaryDirectories.push(parent);
     const untouchedRoot = path.join(parent, "uninitialized-data-dir");
-    const empty = new SessionStore(untouchedRoot);
+    const empty = await openV4Harness(untouchedRoot, false);
 
-    expect(await empty.listSessionSummaries()).toEqual([]);
-    expect(await empty.querySessions()).toEqual([]);
-    expect(await empty.searchTurns("anything")).toEqual([]);
-    // Pure CQS: read queries must NOT create rootDirectory, format.json, or index.sqlite!
+    expect(empty.stateStore.listBots()).toEqual([]);
+    expect(empty.stateStore.listEpochs()).toEqual([]);
+    expect(await empty.journalStore.searchTurns("anything")).toEqual([]);
+    // Pure CQS: read queries must NOT create rootDirectory, format.json, or state.sqlite!
     await expect(stat(untouchedRoot)).rejects.toMatchObject({
       code: "ENOENT",
-    });
-
-    const store = await temporaryStore();
-    await store.createSession(
-      "older",
-      { provider: "openai", api: "responses", model: "gpt-6-astra" },
-      new Date("2026-09-20T00:00:00Z"),
-    );
-    await store.createSession(
-      "newer",
-      { provider: "openai", api: "responses", model: "gpt-6-astra" },
-      new Date("2026-09-21T00:00:00Z"),
-    );
-
-    const sessions = await store.listSessionSummaries();
-    expect(sessions.map((session) => session.sessionId)).toEqual([
-      "newer",
-      "older",
-    ]);
-    expect(sessions[0]).toMatchObject({
-      status: "idle",
-      archived: false,
     });
   });
 
   it("preserves sequence zero after rebuilding an unsequenced bootstrap across reopen", async () => {
-    const store = await temporaryStore();
-    await store.createSession("session-1", {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("session-1", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -454,74 +470,26 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       responseId: "resp-1",
       status: "in_progress",
     });
-    store.close();
+    harness.close();
 
-    const reopened = new SessionStore(store.rootDirectory);
+    const reopened = await harness.reopen();
     expect(
-      (await reopened.inspectSession("session-1")).metadata.lastSequenceNumber,
+      (await reopened.journalStore.inspectRun("session-1")).metadata
+        .lastSequenceNumber,
     ).toBe(-1);
-    expect((await reopened.getMetadata("session-1")).lastSequenceNumber).toBe(
-      -1,
-    );
+    expect(
+      (await reopened.journalStore.getMetadata("session-1")).lastSequenceNumber,
+    ).toBe(-1);
 
-    await reopened.checkpointTurn("session-1", "turn-1", {
+    await reopened.journalStore.checkpointTurn("session-1", "turn-1", {
       responseId: "resp-1",
       status: "in_progress",
       sequenceNumber: 0,
       flush: true,
     });
-    expect((await reopened.getMetadata("session-1")).lastSequenceNumber).toBe(
-      0,
-    );
-  });
-
-  it("creates an independent session from completed native history", async () => {
-    const store = await temporaryStore();
-    await store.createSession("source", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await store.beginTurn(
-      "source",
-      "turn-1",
-      [{ type: "message", role: "user", content: "Hello" }],
-      configuration,
-      { parentTurnId: null },
-    );
-    await store.recordTurnOutput("source", "turn-1", {
-      responseId: "resp-1",
-      status: "completed",
-      items: [
-        { id: "message-1", type: "message", role: "assistant", content: [] },
-      ],
-    });
-    const sourceRecords = await store.readJournal("source");
-    const history = sourceRecords.filter(
-      (record): record is HistoricalJournalRecord =>
-        record.kind === "turn.committed",
-    );
-
-    await store.createSessionFromHistory(
-      "forked",
-      history,
-      { sourceSessionId: "source", sourceTurnId: "turn-1" },
-      { provider: "openai", api: "responses", model: "gpt-6-astra" },
-      new Date("2026-09-26T00:00:00Z"),
-    );
-
-    const snapshot = await store.inspectSession("forked");
-    expect(snapshot.metadata).toMatchObject({
-      sessionId: "forked",
-      status: "completed",
-      fork: { sourceSessionId: "source", sourceTurnId: "turn-1" },
-    });
-    expect(snapshot.metadata.activeTurnId).toBeUndefined();
-    expect(snapshot.records).toHaveLength(2);
-    expect(snapshot.records.map((record) => record.sessionId)).toEqual([
-      "forked",
-      "forked",
-    ]);
+    expect(
+      (await reopened.journalStore.getMetadata("session-1")).lastSequenceNumber,
+    ).toBe(0);
   });
 
   it("ignores only a torn final JSONL line", async () => {
@@ -541,28 +509,35 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       ),
     ).toThrow("Invalid persisted session binding");
 
-    const store = await temporaryStore();
-    await store.createSession("session-torn", {
+    const harness = await temporaryStore();
+    await harness.createEpochRun("session-torn", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
     });
-    await appendFile(store.journalPath("session-torn"), '{"kind":', "utf8");
-    expect(
-      await new SessionStore(store.rootDirectory).readJournal("session-torn"),
-    ).toHaveLength(1);
+    await appendFile(
+      harness.journalStore.journalPath("session-torn"),
+      '{"kind":',
+      "utf8",
+    );
+    harness.close();
+    const reopened = await harness.reopen();
+    expect(await reopened.journalStore.readJournal("session-torn")).toHaveLength(
+      1,
+    );
   });
 
   it("persists session.titled records, rebuilds metadata on reopen, and protects user titles from auto overwrite", async () => {
-    const store = await temporaryStore();
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
     const createdAt = new Date("2026-11-20T00:00:00.000Z");
-    await store.createSession(
+    await harness.createEpochRun(
       "titled-session",
       { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
       createdAt,
     );
 
-    const autoMeta = await store.setSessionTitle(
+    const autoMeta = await store.setRunTitle(
       "titled-session",
       "  初拟主题  ",
       "auto",
@@ -574,7 +549,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       updatedAt: createdAt.toISOString(),
     });
 
-    const userMeta = await store.setSessionTitle(
+    const userMeta = await store.setRunTitle(
       "titled-session",
       "手动重命名主题",
       "user",
@@ -584,7 +559,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       titleSource: "user",
     });
 
-    const skippedAuto = await store.setSessionTitle(
+    const skippedAuto = await store.setRunTitle(
       "titled-session",
       "晚到的自动标题",
       "auto",
@@ -594,10 +569,12 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       title: "手动重命名主题",
       titleSource: "user",
     });
-    store.close();
+    harness.close();
 
-    const reopened = new SessionStore(store.rootDirectory);
-    expect(await reopened.getMetadata("titled-session")).toMatchObject({
+    const reopened = await harness.reopen();
+    expect(
+      await reopened.journalStore.getMetadata("titled-session"),
+    ).toMatchObject({
       title: "手动重命名主题",
       titleSource: "user",
     });
@@ -626,8 +603,9 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
   });
 
   it("persists turn.digest records and enforces the cold-watermark immutability lock", async () => {
-    const store = await temporaryStore();
-    await store.createSession("digest-session", {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun("digest-session", {
       provider: "openai",
       api: "responses",
       model: "gpt-6-astra",
@@ -695,17 +673,20 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       "- 核查了第 10-80 行",
     );
 
-    // Deleting index.sqlite and rebuilding preserves turn.digest from turns.jsonl.
-    await store.rebuildIndex();
-    const afterRebuild = resolveTurns(await store.readJournal("digest-session"));
-    expect(afterRebuild.find((t) => t.turnId === "t2")?.digest).toBe(
+    harness.close();
+    const reopened = await harness.reopen();
+    const afterReopen = resolveTurns(
+      await reopened.journalStore.readJournal("digest-session"),
+    );
+    expect(afterReopen.find((t) => t.turnId === "t2")?.digest).toBe(
       "- 核查了第 10-80 行",
     );
   });
 
-  it("supports SQL-filtered querySessions, session-scoped searchTurns, and Symbol.dispose", async () => {
-    const store = await temporaryStore();
-    await store.createSession(
+  it("supports session-scoped searchTurns across OpenAI and Gemini v4 runs", async () => {
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
+    await harness.createEpochRun(
       "s-oa",
       { provider: "openai", api: "responses", model: "gpt-6-astra" },
       new Date("2026-11-25T00:00:00.000Z"),
@@ -729,7 +710,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       now: new Date("2026-11-25T01:00:00.000Z"),
     });
 
-    await store.createSession(
+    await harness.createEpochRun(
       "s-gm",
       { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
       new Date("2026-11-26T00:00:00.000Z"),
@@ -748,27 +729,15 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       now: new Date("2026-11-26T01:00:00.000Z"),
     });
 
-    expect(
-      (await store.querySessions({ provider: "gemini" })).map((s) => s.sessionId),
-    ).toEqual(["s-gm"]);
-    expect(
-      (
-        await store.querySessions({
-          updatedAfter: "2026-11-25T12:00:00.000Z",
-        })
-      ).map((s) => s.sessionId),
-    ).toEqual(["s-gm"]);
-
     const allHits = await store.searchTurns("雪夜");
     expect(allHits).toHaveLength(2);
     const scopedHits = await store.searchTurns("雪夜", { sessionId: "s-oa" });
     expect(scopedHits.map((h) => h.turnId)).toEqual(["oa-t1"]);
 
-    store[Symbol.dispose]();
+    harness.close();
   });
 
   it("accumulates slot-indexed interaction usage idempotently, preserves billed turns on cancel/fail, strips redundant response arrays, and aggregates sidecar billing", async () => {
-    // Verify cross-provider arithmetic normalization invariant
     const oaUsage = normalizeTokenUsage(
       {
         input_tokens: 10_000,
@@ -809,16 +778,15 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       "gemini",
     )!;
 
-    const store = await temporaryStore();
-    await store.ensureFormat();
+    const harness = await temporaryStore();
+    const store = harness.journalStore;
     const binding = {
       provider: "gemini",
       api: "interactions",
       model: "gemini-4-carbon",
     } as const;
-    await store.createSession("s-bill", binding);
+    await harness.createEpochRun("s-bill", binding);
 
-    // Turn 1: 2 interactions, with duplicate checkpoint replay on slot 0 + echoed steps on response
     await store.beginTurn(
       "s-bill",
       "t1",
@@ -832,7 +800,6 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       usage: gmUsage0,
       flush: true,
     });
-    // Replayed duplicate event on slot 0 must overwrite idempotently, never double-count
     await store.checkpointTurn("s-bill", "t1", {
       status: "in_progress",
       interactionIndex: 0,
@@ -865,7 +832,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       },
     });
 
-    await store.setSessionTitle("s-bill", "计费核查", "auto", {
+    await store.setRunTitle("s-bill", "计费核查", "auto", {
       usage: {
         inputTokens: 400,
         cachedInputTokens: 0,
@@ -886,7 +853,6 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       },
     });
 
-    // Turn 2: Interaction 0 billed, then Interaction 1 cancelled locally via stopTurn
     await store.beginTurn(
       "s-bill",
       "t2-cancelled",
@@ -907,7 +873,6 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
     });
     await store.stopTurn("s-bill", "t2-cancelled");
 
-    // Turn 3: Continues from t1 (leaving t2-cancelled on an abandoned branch!)
     await store.beginTurn(
       "s-bill",
       "t3",
@@ -929,7 +894,7 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       items: [{ type: "model_output", content: [{ type: "text", text: "A3" }] }],
     });
 
-    const snap = await store.inspectSession("s-bill");
+    const snap = await store.inspectRun("s-bill");
     const committedT1 = snap.records.find(
       (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
         r.kind === "turn.committed" && r.turnId === "t1",
@@ -969,6 +934,6 @@ describe("session turns.jsonl, inflight.json write tiering, and SQLite index", (
       57_700 + 21_000 + 21_000 + 3_000,
     );
 
-    store[Symbol.dispose]();
+    harness.close();
   });
 });

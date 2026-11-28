@@ -1125,4 +1125,85 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
       (await store.search(["AbortedTopic"], { scope: "memory" })).memoryHits,
     ).toHaveLength(0);
   });
+
+  it("separates raw CQS document reads (>200 lines, zero line prefixes), gates recall_hit strictly to bot|worker, and includes headContent on archiveSection conflict", async () => {
+    const dataDir = await makeTempDir();
+    const hits: string[] = [];
+    const store = new MemoryStore({
+      dataDirectory: dataDir,
+      seedReadingCraftPath: SEED_CRAFT_PATH,
+      onRecallHit: (ev) => hits.push(`${ev.actor}:${ev.ref}`),
+    });
+
+    // Uninitialized virtual raw reads work without creating memory/ on disk or recording recall_hit
+    const rawVirtualIndex = await store.readRawDocument("MEMORY.md");
+    expect(rawVirtualIndex.content).toContain("# Memory Directory");
+    expect(rawVirtualIndex.content).not.toMatch(/^1:\s/);
+    expect(hits).toEqual([]);
+
+    // Write a 240-line topic file and verify readRawDocument returns all 240 lines unnumbered
+    const bodyLines = Array.from(
+      { length: 235 },
+      (_, idx) => `Line ${idx + 1} of long topic`,
+    ).join("\n");
+    const fullTopic = `---\nkind: "rubric"\nsummary: "240-line rubric"\nupdatedAt: "2026-11-28"\n---\n${bodyLines}\n`;
+    await store.writeManagedFile("topics/long-rubric.md", fullTopic);
+
+    const rawDoc = await store.readRawDocument("topics/long-rubric.md");
+    expect(rawDoc.lineCount).toBe(240);
+    expect(rawDoc.content).toBe(fullTopic);
+    expect(rawDoc.content).not.toContain("1: ---");
+    expect(hits).toEqual([]);
+
+    // user and dream reads must NEVER record recall_hit
+    await store.readSpan("topics/long-rubric.md", { actor: "user" });
+    await store.readSpan("topics/long-rubric.md", { actor: "dream" });
+    expect(hits).toEqual([]);
+
+    // bot and authorized worker reads DO record recall_hit
+    await store.readSpan("topics/long-rubric.md", { actor: "bot" });
+    await store.readSpan("topics/long-rubric.md", {
+      actor: "worker",
+      allowedRefs: new Set(["mem:topics/long-rubric.md"]),
+    });
+    expect(hits).toEqual([
+      "bot:mem:topics/long-rubric.md",
+      "worker:mem:topics/long-rubric.md",
+    ]);
+
+    // BoardStore.archiveSection conflict includes headRevision, headContent, and conflicts
+    const board = new BoardStore({ dataDirectory: dataDir });
+    await board.initialize();
+    const r1 = await board.patch({
+      author: "user",
+      section: "活跃焦点",
+      sectionContent: "- v1 item",
+    });
+    expect(r1.ok).toBe(true);
+    if (!r1.ok) throw new Error("expected patch ok");
+
+    const r2 = await board.patch({
+      author: "bot",
+      section: "活跃焦点",
+      sectionContent: "- v1 item\n- concurrent bot addition",
+    });
+    expect(r2.ok).toBe(true);
+
+    await expect(
+      board.archiveSection({
+        author: "user",
+        section: "活跃焦点",
+        baseRevision: r1.revision,
+      }),
+    ).rejects.toMatchObject({
+      code: "board_conflict",
+      details: {
+        headRevision: 2,
+        headContent: expect.stringContaining("concurrent bot addition"),
+        conflicts: expect.arrayContaining([
+          expect.objectContaining({ slug: "活跃焦点" }),
+        ]),
+      },
+    });
+  });
 });
