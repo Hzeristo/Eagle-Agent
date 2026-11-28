@@ -61,7 +61,7 @@ export const recallToolDefinition: LocalToolDefinition = {
   capability: "graph_recall",
   mutability: "read_only",
   description:
-    "Chain-of-recall reader for portable EntityRefs (`job:<id>`, `turn:<bot>/<turn>`, `epoch:<id>`, `doc:<snapshotId>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
+    "Chain-of-recall reader for portable EntityRefs (`job:<id>`, `turn:<bot>/<turn>`, `epoch:<id>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<owner>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
   parameters: {
     type: "object",
     additionalProperties: false,
@@ -69,7 +69,7 @@ export const recallToolDefinition: LocalToolDefinition = {
       ref: {
         type: "string",
         description:
-          "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
+          "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
       },
       offset: {
         type: "integer",
@@ -83,6 +83,33 @@ export const recallToolDefinition: LocalToolDefinition = {
       },
     },
     required: ["ref"],
+  },
+  returns: {
+    type: "object",
+    properties: {
+      ok: { type: "boolean" },
+      ref: { type: "string" },
+      summary: { type: "string" },
+      content: { type: "string" },
+      inline_text: { type: "string" },
+      offset: { type: "integer" },
+      total_chars: { type: "integer" },
+      spilled_chars: { type: "integer" },
+      has_more: { type: "boolean" },
+      next_offset: { type: "integer" },
+      related_refs: { type: "array", items: { type: "string" } },
+    },
+    required: [
+      "ok",
+      "ref",
+      "content",
+      "inline_text",
+      "offset",
+      "total_chars",
+      "spilled_chars",
+      "has_more",
+      "related_refs",
+    ],
   },
 };
 
@@ -108,11 +135,13 @@ function isWorkerRefAuthorized(
   if (!allowedRefs || allowedRefs.size === 0) return false;
   if (allowedRefs.has(parsed.raw)) return true;
 
-  // Line-span sub-anchors (`doc:xyz#L10-L50`, `mem:topics/foo.md#L1-L40`) are authorized
-  // when their base document/rubric EntityRef is in `JobBrief.refs ∪ JobBrief.rubricRefs`.
+  // Line-span sub-anchors (`doc:xyz#L10-L50`, `mem:topics/foo.md#L1-L40`, `artifact:job-1/out.csv#L1-L20`)
+  // are authorized when their base EntityRef is in `JobBrief.refs ∪ rubricRefs ∪ runMintedRefs`.
   if (
     parsed.anchor &&
-    (parsed.namespace === "doc" || parsed.namespace === "mem") &&
+    (parsed.namespace === "doc" ||
+      parsed.namespace === "mem" ||
+      parsed.namespace === "artifact") &&
     parseLineAnchor(parsed.anchor) !== undefined
   ) {
     const baseRef = `${parsed.namespace}:${parsed.target}`;
@@ -158,6 +187,7 @@ export function createRecallToolPack(
   deps: RecallToolPackDependencies,
 ): ToolPack {
   const archiveRoot = path.resolve(deps.dataDirectory, "board", "archive");
+  const artifactsRoot = path.resolve(deps.dataDirectory, "artifacts");
   const jobsRoot = path.resolve(deps.dataDirectory, "jobs");
 
   return {
@@ -327,6 +357,37 @@ export function createRecallToolPack(
               .map((line, idx) => `${startIdx + idx + 1}: ${line.text}`);
             resolvedSummary = `${cached.title} (${cached.source_url}, lines ${startIdx + 1}-${endIdx} of ${cached.lines.length})`;
             resolvedContent = sliceLines.join("\n");
+            break;
+          }
+
+          case "artifact": {
+            const segments = parsed.target
+              .split("/")
+              .filter((s) => s.length > 0);
+            const artifactPath = await resolveContainedSandboxPath(
+              artifactsRoot,
+              segments,
+            );
+            const rawArtifact = await readFile(artifactPath, "utf8");
+            canonicalGraphRef = `artifact:${parsed.target}`;
+            const allLines = rawArtifact.split(/\r?\n/);
+            const span = parseLineAnchor(parsed.anchor);
+            if (span) {
+              const startIdx = span.startLine
+                ? Math.max(0, span.startLine - 1)
+                : 0;
+              const endIdx = span.endLine
+                ? Math.min(allLines.length, span.endLine)
+                : allLines.length;
+              resolvedContent = allLines
+                .slice(startIdx, endIdx)
+                .map((line, idx) => `${startIdx + idx + 1}: ${line}`)
+                .join("\n");
+              resolvedSummary = `Artifact ${parsed.target} (lines ${startIdx + 1}-${endIdx} of ${allLines.length})`;
+            } else {
+              resolvedContent = rawArtifact;
+              resolvedSummary = `Artifact ${parsed.target} (${allLines.length} lines)`;
+            }
             break;
           }
 

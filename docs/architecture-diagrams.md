@@ -14,7 +14,7 @@
 ```mermaid
 flowchart TB
   subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态）"]
-    PROTO["@mas-chat/protocol (Pure FSM / EntityRef / ToolPack Port / Folding)"]
+    PROTO["@mas-chat/protocol (Pure FSM / EntityRef / Tool Hub & Stub Compiler / Folding)"]
     CFG["@mas-chat/config (Dual-Provider Env, Daemon Guardrails & Prompt Loader)"]
     CFG --> PROTO
   end
@@ -23,7 +23,7 @@ flowchart TB
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
     STORE["@mas-chat/storage (Schema v4 state.sqlite + RunJournalStore + v3->v4 Migrator)"]
-    SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Zero-Net Compute & Read-Only PTC Bridge)"]
+    SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
   subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
@@ -175,7 +175,7 @@ sequenceDiagram
   alt Step Requests Local Tools
     SDK-->>Exec: step terminal with function_calls
     Exec->>Store: checkpointTurn(flush=true)
-    Note over Exec,Tools: partitionToolCallsByMutability()
+    Note over Exec,Tools: partitionToolCallsByMutability(name, args.action)
     par Contiguous mutability == "read_only" batch
       Exec->>Tools: execute(call_1, stepSignal)
       Exec->>Tools: execute(call_2, stepSignal)
@@ -231,7 +231,7 @@ flowchart LR
     MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama) [Live]"]
     SQLITE["state.sqlite (bots / epochs / jobs / signals / entity_edges / friction_events / turns_fts / usage_ledger) [Live]"]
     JOURNALS["bots/*/epochs/*/turns.jsonl & jobs/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
-    ARTIFACTS["artifacts/* & web-documents/* (doc: + artifact: EntityRefs) [Slice 6]"]
+    ARTIFACTS["web-documents/* & artifacts/* [Live] + workspaces/* [Slice 6]"]
   end
 
   USER -->|"Say / Gear 1-4 Steer & Preempt"| BOT_A

@@ -231,9 +231,9 @@ describe("peer backend configuration", () => {
     expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
-    expect(prompt.version).toBe("2026-11-27.1");
+    expect(prompt.version).toBe("2026-11-27.2");
     const workerPrompt = config.readWorkerPrompt();
-    expect(workerPrompt.version).toBe("2026-11-27.1");
+    expect(workerPrompt.version).toBe("2026-11-27.2");
     expect(workerPrompt.developerPrompt).toContain("JobBrief");
     expect(DEFAULT_BOT_MAX_TOOL_ROUNDS).toBe(6);
     expect(DEFAULT_WORKER_MAX_TOOL_ROUNDS).toBe(24);

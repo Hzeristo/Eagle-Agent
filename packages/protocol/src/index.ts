@@ -251,6 +251,7 @@ export interface ToolNormalizedEvent extends NormalizedEventBase {
   itemId: string;
   kind: "tool";
   name?: string;
+  parentCallId?: string;
   status: ToolStatus;
   toolType: string;
 }
@@ -457,6 +458,7 @@ export interface ResolvedTurn {
 export * from "./usage.js";
 export * from "./entities.js";
 export * from "./tool-host.js";
+export * from "./tool-stub-compiler.js";
 export * from "./turn-state-machine.js";
 export * from "./turn-execution.js";
 export * from "./turns.js";

@@ -84,6 +84,7 @@ export function summarizeDocument(
 
   if (document.source === "baka_tsuki") {
     return {
+      ref: `doc:${document.document_id}`,
       page: document.target,
       url: document.final_url,
       line_count: document.lines.length,
@@ -100,6 +101,7 @@ export function summarizeDocument(
   }
 
   return {
+    ref: `doc:${document.document_id}`,
     url: document.final_url,
     title: document.title,
     line_count: document.lines.length,

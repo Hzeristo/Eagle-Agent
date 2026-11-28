@@ -10,6 +10,7 @@ import {
 import {
   parseCommand,
   resolveWebToolDefinitions,
+  resolveWebToolOperations,
   WEB_TOOL_TIMEOUT_MS,
   type WebToolDefinition,
   type WebToolSelection,
@@ -24,6 +25,7 @@ export {
   bakaTsukiToolDefinition,
   readWebToolDefinition,
   resolveWebToolDefinitions,
+  resolveWebToolOperations,
   WEB_TOOL_TIMEOUT_MS,
   type WebToolDefinition,
   type WebToolSelection,
@@ -43,15 +45,17 @@ export function createWebToolPack(
   const store = new SnapshotStore(settings.directory);
   const download = dependencies.download ?? downloadPage;
   const definitions = resolveWebToolDefinitions(settings);
+  const operations = resolveWebToolOperations(settings);
 
   return {
     name: "web-tools",
     definitions,
+    operations,
     specs: {
       read_web: PROTOCOL_TOOL_SPECS.read_web!,
       baka_tsuki: PROTOCOL_TOOL_SPECS.baka_tsuki!,
     },
-    async execute(name, arguments_, _context, parentSignal) {
+    async execute(name, arguments_, context, parentSignal) {
       const signal = parentSignal
         ? AbortSignal.any([
             parentSignal,
@@ -71,6 +75,9 @@ export function createWebToolPack(
             signal,
             parentSignal,
           );
+          for (const doc of batch.documents) {
+            context.mintAuthorizedRef?.(`doc:${doc.document_id}`);
+          }
           return executeReadBatch(batch, command.options);
         }
 
@@ -88,6 +95,9 @@ export function createWebToolPack(
           signal,
           parentSignal,
         );
+        for (const doc of batch.documents) {
+          context.mintAuthorizedRef?.(`doc:${doc.document_id}`);
+        }
         return executeReadBatch(batch, command.options);
       } catch (error) {
         if (parentSignal?.aborted) throw parentSignal.reason;

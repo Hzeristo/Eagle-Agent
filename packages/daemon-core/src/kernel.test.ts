@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,7 @@ import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
 import { createOpenAIBackend } from "@mas-chat/runtime-openai";
 import { createGeminiBackend } from "@mas-chat/runtime-gemini";
 import { StateStore } from "@mas-chat/storage";
+import { createWebToolPack } from "@mas-chat/web-tools";
 import { DaemonKernel, DaemonKernelError } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -1198,5 +1199,174 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(existsSync(path.join(config.dataDirectory, "index.sqlite"))).toBe(
       false,
     );
+  });
+
+  it("exposes transparent Tool Hub catalogs/stubs, authorizes run-minted doc: refs dynamically, and recalls artifact: slices", async () => {
+    const { config } = await makeWorkspace();
+    const webDocsDir = path.join(config.dataDirectory, "web-documents");
+    const mockWebPack = createWebToolPack(
+      { directory: webDocsDir },
+      {
+        download: async (url) => ({
+          url: url.href,
+          contentType: "text/plain; charset=utf-8",
+          body: Buffer.from("Metric Alpha: 98.4%\nMetric Beta: 41.2%\nNote: verified"),
+        }),
+      },
+    );
+
+    let stepSeq = 0;
+    let capturedRound2Outputs = "";
+
+    const kernel = new DaemonKernel(config, {
+      extraToolPacks: [mockWebPack],
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_hub_${++stepSeq}`;
+                const inputJson = JSON.stringify(req.input);
+
+                // Round 1: Worker fetches URL via `read_web` (no `doc:*` was in initial JobBrief.refs!)
+                if (!inputJson.includes("function_call_output")) {
+                  const events = openAIFunctionCallEvents(id, [
+                    {
+                      callId: "w_fetch_1",
+                      name: "read_web",
+                      args: { urls: ["https://example.com/metrics"] },
+                    },
+                  ]);
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Round 2: Extract `doc:<id>` from Round 1 output, then recall:
+                // (a) newly minted `doc:<id>#L1-L2`, (b) authorized `artifact:job-mint-1/summary.csv#L1-L2`,
+                // and (c) unauthorized `mem:user.md` (must remain blocked!)
+                if (!inputJson.includes("recall_minted_doc")) {
+                  const docRefMatch = /doc:[0-9a-f]{16}/.exec(inputJson);
+                  expect(docRefMatch).not.toBeNull();
+                  const mintedDocRef = docRefMatch![0]!;
+                  const events = openAIFunctionCallEvents(id, [
+                    {
+                      callId: "recall_minted_doc",
+                      name: "recall",
+                      args: { ref: `${mintedDocRef}#L1-L2` },
+                    },
+                    {
+                      callId: "recall_artifact",
+                      name: "recall",
+                      args: { ref: "artifact:job-mint-1/summary.csv#L1-L2" },
+                    },
+                    {
+                      callId: "recall_forbidden_mem",
+                      name: "recall",
+                      args: { ref: "mem:user.md" },
+                    },
+                  ]);
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                capturedRound2Outputs = inputJson;
+                const events = openAITextEvents(
+                  id,
+                  "核查闭环：已联合复核 doc 快照与 artifact:job-mint-1/summary.csv。",
+                );
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    // 1. Inspect CQS-pure Tool Hub catalogs & compiled Python stubs for Bot vs Worker!
+    const botCatalog = kernel.backends.describeToolCatalogForRole({
+      provider: "openai",
+      actor: "bot",
+    });
+    expect(botCatalog.sdkOperations.map((op) => op.id)).toEqual(
+      expect.arrayContaining([
+        "read_web",
+        "baka_tsuki_search",
+        "baka_tsuki_index",
+        "baka_tsuki_read",
+        "memory_index",
+        "memory_read",
+        "memory_search",
+        "board_read",
+        "worker_status",
+        "recall",
+      ]),
+    );
+    expect(botCatalog.sdkOperations.map((op) => op.id)).not.toEqual(
+      expect.arrayContaining(["memory_note", "board_patch", "worker_spawn"]),
+    );
+
+    const workerPyStubs = kernel.backends.compileSdkStubsForRole(
+      {
+        provider: "openai",
+        actor: "worker",
+        exposureOverrides: { baka_tsuki: "sdk_only" },
+      },
+      "python",
+    );
+    expect(workerPyStubs).toContain("def read_web(");
+    expect(workerPyStubs).toContain("def baka_tsuki_read(");
+    expect(workerPyStubs).toContain("def recall(");
+    expect(workerPyStubs).not.toContain("memory_read");
+    expect(workerPyStubs).not.toContain("board_read");
+
+    // 2. Stage an artifact file under `<dataDirectory>/artifacts/job-mint-1/summary.csv`
+    const artifactDir = path.join(config.dataDirectory, "artifacts", "job-mint-1");
+    await mkdir(artifactDir, { recursive: true });
+    await writeFile(
+      path.join(artifactDir, "summary.csv"),
+      "col,val\nalpha,98.4\nbeta,41.2\n",
+      "utf8",
+    );
+
+    // Objective `sandbox_artifact` capability is permitted on Workers, while `personal_memory` is forbidden!
+    await expect(
+      kernel.workerPool.dispatchJob({
+        objective: "非法请求个人记忆权限",
+        allowedCapabilities: ["public_web", "personal_memory"],
+      }),
+    ).rejects.toThrow(DaemonKernelError);
+
+    const job = await kernel.workerPool.dispatchJob({
+      jobId: "job-mint-1",
+      objective: "抓取指标页并与产物表格对勘",
+      allowedCapabilities: ["public_web", "graph_recall", "sandbox_artifact"],
+      refs: ["artifact:job-mint-1/summary.csv"],
+    });
+    const settled = await kernel.workerPool.waitForJob(job.jobId);
+    expect(settled.status).toBe("completed");
+
+    // Both run-minted `doc:<id>#L1-L2` AND `artifact:job-mint-1/summary.csv#L1-L2` succeeded, while `mem:user.md` was denied!
+    expect(capturedRound2Outputs).toContain("Metric Alpha: 98.4%");
+    expect(capturedRound2Outputs).toContain("1: col,val");
+    expect(capturedRound2Outputs).toContain("2: alpha,98.4");
+    expect(capturedRound2Outputs).toContain("ref_not_authorized");
+
+    // Run-minted `doc:<id>` was automatically recorded in `entity_edges` under `job:job-mint-1`!
+    const jobNeighbors = kernel.stateStore.getOneHopRelatedRefs("job:job-mint-1");
+    expect(jobNeighbors.some((r) => r.startsWith("doc:"))).toBe(true);
+    expect(jobNeighbors).toContain("artifact:job-mint-1/summary.csv");
   });
 });

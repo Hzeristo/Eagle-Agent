@@ -151,11 +151,28 @@ export function extractToolActivityDescriptor(options: {
   if (typeof result.spilled_chars === "number") {
     descriptor.spilledChars = result.spilled_chars;
   }
+  if (typeof result.bridge_calls === "number") {
+    descriptor.bridgeCallCount = result.bridge_calls;
+  }
+  const artifactRefs = stringList(result.artifacts);
+  if (artifactRefs.length > 0) {
+    descriptor.artifactRefs = artifactRefs.slice(0, 16);
+  }
+  const workspaceFiles = stringList(result.workspace_files);
+  if (workspaceFiles.length > 0) {
+    descriptor.workspaceFiles = workspaceFiles.slice(0, 16);
+  }
   if (typeof result.job_id === "string" && result.job_id.trim()) {
     descriptor.jobId = result.job_id.trim();
   }
   if (typeof result.ref === "string" && result.ref.trim()) {
     descriptor.ref = result.ref.trim();
+  } else if (
+    isJsonObject(result.document) &&
+    typeof result.document.ref === "string" &&
+    result.document.ref.trim()
+  ) {
+    descriptor.ref = result.document.ref.trim();
   }
   if (typeof result.path === "string" && result.path.trim()) {
     descriptor.path = result.path.trim();
@@ -229,6 +246,9 @@ export function extractToolActivityDescriptor(options: {
   if (isJsonObject(result.error)) {
     if (typeof result.error.code === "string") {
       descriptor.errorCode = result.error.code;
+    }
+    if (typeof result.error.kind === "string") {
+      descriptor.failureKind = result.error.kind;
     }
     if (typeof result.error.message === "string") {
       descriptor.errorMessage = result.error.message.trim();
@@ -394,18 +414,35 @@ function formatStandardFieldFallback(
         : `${toolName}${action}()`;
 
   if (failed) {
-    return `${head} -> ${describeErrorOutcome(result)}`;
+    const partialNote =
+      typeof result?.captured_stdout === "string" &&
+      result.captured_stdout.trim()
+        ? " [partial stdout preserved]"
+        : "";
+    return `${head} -> ${describeErrorOutcome(result)}${partialNote}`;
   }
 
+  const extras: string[] = [];
+  if (typeof result?.bridge_calls === "number" && result.bridge_calls > 0) {
+    extras.push(`${result.bridge_calls} bridge calls`);
+  }
+  const artifacts = stringList(result?.artifacts);
+  if (artifacts.length > 0) {
+    extras.push(`artifacts=${JSON.stringify(artifacts.slice(0, 4))}`);
+  }
+  const wsFiles = stringList(result?.workspace_files);
+  if (wsFiles.length > 0) {
+    extras.push(`files=${JSON.stringify(wsFiles.slice(0, 4))}`);
+  }
   const spilled =
     typeof result?.spilled_chars === "number" ? result.spilled_chars : 0;
   if (spilled > 0) {
-    return `${head} -> ok (+${spilled} chars spilled)`;
+    extras.push(`+${spilled} chars spilled`);
   }
   if (Array.isArray(result?.hits)) {
-    return `${head} -> ${result.hits.length} hits`;
+    extras.push(`${result.hits.length} hits`);
   }
-  return `${head} -> ok`;
+  return extras.length > 0 ? `${head} -> ok (${extras.join(", ")})` : `${head} -> ok`;
 }
 
 /**

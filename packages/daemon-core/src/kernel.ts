@@ -213,6 +213,7 @@ export class DaemonKernel {
         provider,
         allowedCapabilities,
         allowedRefs,
+        onMintRef,
       }) =>
         this.backends.createToolHostForRole({
           provider,
@@ -220,6 +221,7 @@ export class DaemonKernel {
           actorId: jobId,
           allowedCapabilities,
           allowedRefs,
+          ...(onMintRef ? { onMintRef } : {}),
         }),
     });
 

@@ -271,6 +271,7 @@ function searchContent(
     if (blocks.length > 0) {
       results.push({
         target: document.target,
+        ref: `doc:${document.document_id}`,
         line_count: document.lines.length,
         matches: blocks.map((block) => ({
           match_lines: block.matchLines,
@@ -444,6 +445,7 @@ function searchLinksBatch(
     if (matched.length > 0) {
       results.push({
         target: document.target,
+        ref: `doc:${document.document_id}`,
         links: matched,
         ...(moreInDocument
           ? {

@@ -182,65 +182,60 @@ export interface TurnExecution {
 - **Gear 4（`abort_turn` 硬急停与残局留存）**：服务端确认取消，干净封存 `status: "cancelled"` 与槽位账单，本地 `SnapshotStore` 已抓快照仍在，消息队列永不假死。
 - **冷折叠因果链保真**：在 `anatomy.ts` 与 `folding.ts` 中将 `outputItems` 内嵌的轮内 `<steer_update>` 转向节点提升为一等公民 `SteerTurnPart`，当该轮退入 `180k` 冷区去壳折叠时，与初始 `user` 及终态 `final_answer` 一并完整保留，杜绝“中途改口被洗丢”的历史精神分裂。
 
-### 4.3 可插拔能力包（`ToolPack`）与按运行作用域装配的 `LocalToolHost`
+### 4.3 对 LLM 透明的工具中台（`ToolPack` + `ToolOperationSpec` + 桩编译器 + `LocalToolHost`）
 
-为彻底解决早期「每加一个工具要连改 5 个包、且 `RunBackend` 按模型单例写死工具集无法按具体任务动态裁剪权限」的架构僵化，工具调用层在 `@mas-chat/protocol` 与 `@mas-chat/backends` 中重构为 **模块化 `ToolPack` 注册表 + 按次运行作用域注入（Run-Scoped `LocalToolHost`）**：
+为彻底消除早期「动作多路复用工具一刀切串行、新增工具连改多个包、以及顶层 JSON Schema 与程序化 SDK 双轨失步」的摩擦，工具调用层在 `@mas-chat/protocol` 与 `@mas-chat/backends` 中统一收敛为**单真源、双表面投影的透明工具中台（LLM-Transparent Tool Hub）**：
 
 ```ts
-export type ToolCapabilityScope =
-  | "public_web"        // 当前启用：read_web, baka_tsuki
-  | "personal_memory"   // 当前启用（仅 Bot）：memory (index | read | search | note)
-  | "working_board"     // 当前启用（仅 Bot）：board (patch | archive)
-  | "worker_control"    // 当前启用（仅 Bot）：worker (spawn | steer | status | cancel)
-  | "graph_recall"      // 当前启用（Bot 全图 / Worker 受限闭包）：recall
-  | "local_vault_ro"    // 预留槽位：用户显式挂载的只读本地文献库（PDF / MD / Zotero / CSV，realpath 白名单锁死）
-  | "academic_api"      // 预留槽位：结构化学术与开放知识只读连接器（arXiv / Semantic Scholar / OpenAlex / Crossref）
-  | "sandbox_artifact"  // Slice 6 启用：零外网近存计算小沙盒、只读受限 PTC 桥与 <MAS_CHAT_DATA_DIR>/artifacts/ 产物出口
-  | "state_kg"          // 预留槽位：非单调时序状态知识图谱查询与断言
-  | "skill_bank";       // 预留槽位：经验证程序化工作流模板调用
+export type ToolExposureMode = "top_level" | "sdk_only" | "both";
 
-export interface LocalToolDefinition {
-  readonly name: string;
+export interface ToolOperationSpec {
+  readonly id: string;            // 全局唯一 snake_case SDK 函数名 (如 memory_read, board_read, recall)
+  readonly toolName: string;      // 底层执行的 LocalToolDefinition.name
+  readonly action?: string;       // 多动作工具在 args.action 上的判别值
   readonly capability: ToolCapabilityScope;
-  readonly description: string;
-  readonly parameters: JsonObject;
-  /** 并发与抢占安全分级：read_only 支持同轮批内 Promise.all 并行执行，state_mutating 严格串行 */
   readonly mutability: "read_only" | "append_only" | "state_mutating";
-  readonly timeoutMs?: number;
+  readonly exposure?: ToolExposureMode; // read_only 默认 "both"；状态变更默认 "top_level"；低频专源可配 "sdk_only"
+  readonly summary: string;
+  readonly parameters: JsonObject;
+  readonly returns: JsonObject;   // 输出结构 Schema，供 .pyi / .d.ts 桩编译器确定性生成强类型签名
 }
 ```
 
-1. **客户端复用与逐次工具作用域解耦**：
-   - 每个 `(provider, api, model)` 后端实例仅持有底层 SDK Client 与 Transport；
-   - 具体某次运行的可用工具集、最大工具轮数（`maxToolRounds`）与调用者身份上下文（`ToolInvocationContext`：`actor = bot | worker | dream`、`allowedCapabilities`、`allowedRefs`）通过 `start()` / `attach()` 注入。同一 `gemini-4-carbon` 后端实例上一秒可作为挂载全套个人工具的常驻 Bot 运行，下一秒即可作为仅开放 `["public_web", "graph_recall"]` 且锁死在指定 `refs` 闭包内的无状态 Worker 运行。
-2. **基于 `mutability` 的同批只读并行加速与抢占安全**：
-   - 当模型单步并发发出多个工具调用（如同时读取 4 篇文献或召回 3 个节点）时，双 `runtime-*` 对连续 `mutability === "read_only"` 的调用自动并发执行（`Promise.all`），并按原始调用顺序确定性落盘至 `run.prefix`，将多目标检索的单步挂钟延迟压缩 3～4 倍；`state_mutating` 调用则严格保序串行。
-3. **自描述工具遥测与通用折叠兜底（零侵入扩展新工具）**：
-   - 每个 `ToolPack` 自带声明式 `ProtocolToolSpec`（实时流脱敏 `ToolActivityDescriptor` 提取器 + `<folded_tool_trace>` 机械存根格式化器），且 `tool-specs.ts` 内置通用标准字段（`action` / `ref` / `path` / `query` / `artifactId` / `skillId` / `spilledChars`）兜底协议——**未来新增任何工具包（如 `@mas-chat/sandbox-compute`、`@mas-chat/vault-tools`、`@mas-chat/scholar-tools`）均无需修改 `runtime-openai`、`runtime-gemini`、`anatomy.ts` 或 `folding.ts` 一行代码**。
+1. **单真源注册、双表面投影与 Token-0 前缀减负**：
+   - 每个 `ToolPack` 一次性声明顶层 `definitions` 与原子级 `operations: readonly ToolOperationSpec[]`（例如将 `memory` 拆解为只读 `memory_index` / `memory_read` / `memory_search` 与仅顶层暴露的 `memory_note`；将 `board` 拆解为只读 `board_read` 与仅顶层暴露的 `board_patch` / `board_archive`）；
+   - `composeLocalToolHost` 同时维护顶层原生 JSON `definitions`（`exposure: "top_level" | "both"`）与只读 SDK `sdkOperations`（`mutability === "read_only"` 且 `exposure: "sdk_only" | "both"`），并内置零依赖纯函数桩编译器（`compilePythonToolStubs` → `.pyi` `TypedDict` + 关键字函数签名；`compileTypeScriptToolStubs` → `.d.ts` `ToolArgsMap` / `ToolOutputMap` / `declare namespace tools`，Token 体积较原始 JSON Schema 压缩约 `4x`）；低频垂直工具（如 `baka_tsuki` 在非阅读议题下）可通过 `exposureOverrides` 折叠为 `"sdk_only"`，不挤占常驻 Token-0 预算。
+2. **动作级（Per-Action）只读并发加速与 CQS 程序化守卫**：
+   - `executeSandboxedToolBatches` 先解析参数并通过 `toolHost.resolveCallMutability(name, args)` 精确判定当次调用的真实可变性——同一步内的 `memory(read)`、`memory(search)`、`board(read)`、`worker(status)`、`recall` 与 `read_web` 自动合批 `Promise.all` 并行执行，而 `memory(note)`、`board(patch)`、`worker(spawn)` 严格串行隔离；
+   - `toolHost.executeSdkOperation(opId, sdkArgs, ...)` 在内核出口强制拦截一切非 `read_only` 操作（返回 `mutating_tool_forbidden_in_sdk`），从结构上保证 `PtcHostBridge` 100% 遵守 CQS。
+3. **动态血缘铸造（Run-Minted `EntityRef` Provenance）与自描述折叠兜底**：
+   - `@mas-chat/web-tools` 在文档摘要与检索命中中统一返回便携引用 `ref: "doc:<snapshotId>"`（隐藏内部裸字段），并通过 `context.mintAuthorizedRef` 将当轮新抓取的 `doc:*`（及后续工作台产出的 `artifact:*`）实时并入当前 Worker 运行期的授权闭包与 `state.sqlite` `cites` 图谱边，无缝打通「网页抓取 → `recall("doc:<id>#L...")` / 脚本流式切片」闭环而零泄露预存私人 `mem:*`；
+   - `executeSandboxedToolBatches` 原生透传 `emitProgress`（实时广播带 `parentCallId` 的 `local.tool.subcall` / `local.tool.subresult` 流事件）与 `ToolPreemptedError.partialResult`（Gear 3 抢占时无损保留已捕获的 `captured_stdout` 与工作台文件列表）。
 
-### 4.4 近存计算小沙盒与只读受限程序化工具调用（Near-Memory Compute & Read-Only PTC，Slice 6）
+### 4.4 受控状态化工作台与只读受限程序化工具调用（Tier-2 Controlled Workbench & Read-Only PTC，Slice 6）
 
-为消除传统声明式工具调用在长文档穷举扫描、多步翻页拼接与数值/统计核验上的 **Data-to-Compute 往返税与热轮干草堆膨胀**，同时弥补云端原生 `code_interpreter` / `code_execution` 无法零 Token 访问本地 `SnapshotStore`（`doc:*`）的物理隔阂，系统在严格维持「非宿主机 SWE 编码代理」红线的前提下，于 `ToolCapabilityScope = "sandbox_artifact"` 下挂载独立 Layer 1 基础设施包 **`@mas-chat/sandbox-compute`**（把逻辑派向数据，**Compute-to-Data**）：
+在「无状态一次性代码片段（Tier 1）」与「篡改宿主机仓库的 SWE Coding Agent（Tier 3，严禁）」之间，系统确立最契合通用 **Personal Agent** 的中间形态——**Tier 2：绑定 `Epoch / Job` 生命周期的受控状态化工作台（Stateful Controlled Workbench）+ 只读 PTC 桥**，挂载于 `ToolCapabilityScope = "sandbox_artifact"` 下的独立 Layer 1 包 **`@mas-chat/sandbox-compute`**：
 
 ```text
-  LLM (Bot / Worker)
-    │  单步提交单文件脚本 (eval_compute: python3 | worker_js)
+  LLM (Bot / Worker) ── 读取桩编译器生成的精简 .pyi / .d.ts SDK 签名 (<tool_hub_sdk>)
+    │  提交工作台脚本 (workbench_exec: python3 | worker_js, 支持同 Job/Epoch 跨步复用文件与变量, 可 reset)
     ▼
-  [@mas-chat/sandbox-compute : Ephemeral Sandbox (<MAS_CHAT_DATA_DIR>/sandbox/<runId>/)]
+  [@mas-chat/sandbox-compute : Controlled Workbench (<MAS_CHAT_DATA_DIR>/workspaces/<epochId|jobId>/)]
     │  • 0 宿主机环境变量 / 0 网络套接字 / 0 子进程逃逸 / 严禁 bash·pwsh·pip·npm
     │  • 同步风格 RPC 帧协议 (stdio JSON-RPC / SharedArrayBuffer + Atomics.wait)
     ▼
-  [PtcHostBridge (Daemon Host Side)]
-    ├─▶ 1. CQS 硬门禁：仅放行当前角色受权的 mutability === "read_only" 工具
-    │      (recall / read_web / baka_tsuki / [仅 Bot] memory.index|read|search)
-    │      物理屏蔽一切 state_mutating 工具 (board.patch / memory.note / worker.spawn)
-    ├─▶ 2. 双层预算闸门：maxBridgeCallsPerExec (Bot=12 / Worker=64) + 外网抓取上限 + 挂钟硬超时
-    ├─▶ 3. 权限闭包与动态血缘：复用 LocalToolHost 校验 refs ∪ rubricRefs，并将当轮新抓取的
-    │      doc:<id> 与产出的 artifact:<owner>/<file> 自动并入本轮 Run-Minted allowedRefs
-    ├─▶ 4. 实时白盒遥测：逐次跨桥调用向 KernelEventBus 广播带 parentCallId 的子进度事件，
-    │      同步驱动 recall_hit 计数与 KernelWatchdog 死循环检测，响应 stepController 毫秒级抢占
-    └─▶ 5. 受管收口：持久化 outputs/* 至 <MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>
-           (注册 entity_edges)，stdout/结果统一经 Inline & Spill (≤ 2,400 chars) 返回模型窗口
+  [PtcHostBridge -> LocalToolHost.executeSdkOperation (Daemon Host Side)]
+    ├─▶ 1. CQS 硬门禁：仅放行当前角色受权的 mutability === "read_only" 原子操作
+    │      (recall / read_web / baka_tsuki_* / [仅 Bot] memory_index|read|search, board_read, worker_status)
+    │      物理屏蔽一切变更动作 (board_patch / memory_note / worker_spawn)
+    ├─▶ 2. 双层预算与 DSH 式 6 类正交失败分类 (PtcFailureKind)：
+    │      parse_failure | thrown_exception | invalid_completion | output_overflow | budget_expiry | aborted
+    ├─▶ 3. 权限闭包与动态血缘：复用 LocalToolHost 校验 refs ∪ rubricRefs ∪ runMintedRefs，
+    │      当轮新抓 doc:<id> 与产出 artifact:<owner>/<file> 自动登记 cites 边并立即可供 recall
+    ├─▶ 4. 实时白盒遥测与保残局抢占：逐次跨桥子调用广播 local.tool.subcall (parentCallId)，
+    │      接入 KernelWatchdog 死循环熔断；Gear 3 抢占时抛出 ToolPreemptedError 保留已完成中间产物与 stdout
+    └─▶ 5. 受管收口：持久化导出文件至 <MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>
+           (支持 recall("artifact:<owner>/<file>#L1-L80"))，stdout 经 Inline & Spill 返回模型窗口
 ```
 
 **五项刚性安全与认识论不变量**：
@@ -281,8 +276,8 @@ export interface LocalToolDefinition {
 │                                      #   bots, epochs, jobs, board_state, board_revisions, signals,
 │                                      #   subscriptions, entity_edges, friction_events, turns_fts, usage_ledger
 ├── web-documents/                     # 共享不可变网页与台本快照缓存 (SnapshotStore, doc:<id>)
-├── artifacts/<owner-id>/              # [Slice 6] 沙箱结构化产物出口 (artifact:<owner>/<file>)
-├── sandbox/<run-id>/                  # [Slice 6] 即用即焚单次运行隔离草稿区（轮毕自动清理）
+├── artifacts/<owner-id>/              # 沙箱与工作台结构化产物出口 (artifact:<owner>/<file>，recall 已原生支持)
+├── workspaces/<epoch-or-job-id>/      # [Slice 6] 绑定 Epoch/Job 生命周期的受控工作台目录（结案/换帧自动清理）
 ├── vaults.json                        # [预留] 用户显式授权挂载的只读本地文献库白名单配置 (vault:<mount>/...)
 ├── board/
 │   ├── BOARD.md                       # 全局活跃工作白板（自由 Markdown，≤ 120 行 / ≤ 8 KB）

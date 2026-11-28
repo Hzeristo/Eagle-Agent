@@ -1,4 +1,9 @@
-import type { JsonObject, LocalToolDefinition } from "@mas-chat/protocol";
+import type {
+  JsonObject,
+  LocalToolDefinition,
+  ToolExposureMode,
+  ToolOperationSpec,
+} from "@mas-chat/protocol";
 import { normalizeBakaTsukiPage } from "./baka-tsuki-source.js";
 import { assertPublicHttpUrl, WebToolError } from "./network.js";
 
@@ -56,12 +61,50 @@ const sharedReadProperties: JsonObject = {
   },
 };
 
+const webReadResultSchema: JsonObject = {
+  type: "object",
+  properties: {
+    ok: { type: "boolean" },
+    document: {
+      type: "object",
+      properties: {
+        ref: { type: "string" },
+        url: { type: "string" },
+        title: { type: "string" },
+        page: { type: "string" },
+        line_count: { type: "integer" },
+      },
+      required: ["ref", "url", "line_count"],
+    },
+    start_line: { type: "integer" },
+    end_line: { type: "integer" },
+    has_more: { type: "boolean" },
+    next_line: { type: "integer" },
+    continuation: { type: "string" },
+    content: { type: "string" },
+    scanned_count: { type: "integer" },
+    results: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          target: { type: "string" },
+          ref: { type: "string" },
+          line_count: { type: "integer" },
+        },
+        required: ["target", "ref"],
+      },
+    },
+  },
+  required: ["ok", "has_more"],
+};
+
 export const readWebToolDefinition: WebToolDefinition = {
   name: "read_web",
   capability: "public_web",
   mutability: "read_only",
   description:
-    "Read or search public static HTML and plain-text webpages (for www.baka-tsuki.org pages, use baka_tsuki instead). Pass 1 URL in 'urls' without 'queries' to read continuous numbered lines ('1: ...\\n2: ...' in content; starting at line 1 includes the page's heading outline), or set view='links'/'headings' to inspect page structure. Pass 1 to 16 URLs with 'queries' to search literal phrases across pages and locate line numbers before reading a section sequentially. Pages are cached locally; when has_more is true, follow 'continuation'.",
+    "Read or search public static HTML and plain-text webpages (for www.baka-tsuki.org pages, use baka_tsuki instead). Pass 1 URL in 'urls' without 'queries' to read continuous numbered lines ('1: ...\\n2: ...' in content; starting at line 1 includes the page's heading outline and portable document.ref 'doc:<id>'), or set view='links'/'headings' to inspect page structure. Pass 1 to 16 URLs with 'queries' to search literal phrases across pages and locate line numbers before reading a section sequentially. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(
     {
       urls: {
@@ -74,6 +117,7 @@ export const readWebToolDefinition: WebToolDefinition = {
     },
     ["urls"],
   ),
+  returns: webReadResultSchema,
 };
 
 export const bakaTsukiToolDefinition: WebToolDefinition = {
@@ -81,7 +125,7 @@ export const bakaTsukiToolDefinition: WebToolDefinition = {
   capability: "public_web",
   mutability: "read_only",
   description:
-    "Read and search light novels and visual-novel scripts on Baka-Tsuki (www.baka-tsuki.org), such as Hyouka or White Album 2 (where route scripts live at subpages like 'White Album 2/Script/3907', full scene charts at 'White Album 2/ScriptChart', and side novels like 'White Album 2:雪が解け、そして雪が降るまで'). How to use: (1) Call action='index' on a work's main page or chart page to list its sections, linked pages, and subpage titles instead of guessing page names; use action='search' only to find work or page TITLES (it never searches dialogue or body text). (2) Call action='read' with 1 to 24 pages in 'pages' plus 'queries' to scan chapters/scripts and locate line numbers (note: bilingual JP/EN script tables keep only the original Japanese columns, so query scripts in Japanese). (3) For close reading, call action='read' on 1 page WITHOUT 'queries' (with optional start_line/end_line) to read continuous numbered lines ('1: ...\\n2: ...' in content)—on script pages, line numbers (1..line_count) match the script's own line numbers directly, and any pre-script translation notes appear in document.notes on line 1. Pages are cached locally; when has_more is true, follow 'continuation'.",
+    "Read and search light novels and visual-novel scripts on Baka-Tsuki (www.baka-tsuki.org), such as Hyouka or White Album 2 (where route scripts live at subpages like 'White Album 2/Script/3907', full scene charts at 'White Album 2/ScriptChart', and side novels like 'White Album 2:雪が解け、そして雪が降るまで'). How to use: (1) Call action='index' on a work's main page or chart page to list its sections, linked pages, and subpage titles instead of guessing page names; use action='search' only to find work or page TITLES (it never searches dialogue or body text). (2) Call action='read' with 1 to 24 pages in 'pages' plus 'queries' to scan chapters/scripts and locate line numbers (note: bilingual JP/EN script tables keep only the original Japanese columns, so query scripts in Japanese). (3) For close reading, call action='read' on 1 page WITHOUT 'queries' (with optional start_line/end_line) to read continuous numbered lines ('1: ...\\n2: ...' in content; document.ref provides the portable 'doc:<id>' EntityRef)—on script pages, line numbers (1..line_count) match the script's own line numbers directly, and any pre-script translation notes appear in document.notes on line 1. Pages are cached locally; when has_more is true, follow 'continuation'.",
   parameters: schema(
     {
       action: {
@@ -110,11 +154,13 @@ export const bakaTsukiToolDefinition: WebToolDefinition = {
     },
     ["action"],
   ),
+  returns: webReadResultSchema,
 };
 
 export interface WebToolSelection {
-  readonly generalWeb?: boolean;
   readonly bakaTsuki?: boolean;
+  readonly bakaTsukiExposure?: ToolExposureMode;
+  readonly generalWeb?: boolean;
 }
 
 export function resolveWebToolDefinitions(
@@ -122,10 +168,136 @@ export function resolveWebToolDefinitions(
 ): readonly WebToolDefinition[] {
   const general = selection.generalWeb ?? true;
   const bakaTsuki = selection.bakaTsuki ?? true;
+  const btDef: WebToolDefinition =
+    selection.bakaTsukiExposure !== undefined
+      ? { ...bakaTsukiToolDefinition, exposure: selection.bakaTsukiExposure }
+      : bakaTsukiToolDefinition;
   return [
     ...(general ? [readWebToolDefinition] : []),
-    ...(bakaTsuki ? [bakaTsukiToolDefinition] : []),
+    ...(bakaTsuki ? [btDef] : []),
   ];
+}
+
+export function resolveWebToolOperations(
+  selection: WebToolSelection = {},
+): readonly ToolOperationSpec[] {
+  const general = selection.generalWeb ?? true;
+  const bakaTsuki = selection.bakaTsuki ?? true;
+  const btExposure = selection.bakaTsukiExposure;
+  const ops: ToolOperationSpec[] = [];
+
+  if (general) {
+    ops.push({
+      id: "read_web",
+      toolName: "read_web",
+      capability: "public_web",
+      mutability: "read_only",
+      summary:
+        "Read or search 1-16 public HTTP(S) webpages as numbered lines and return portable doc:<id> refs.",
+      parameters: readWebToolDefinition.parameters,
+      returns: webReadResultSchema,
+    });
+  }
+
+  if (bakaTsuki) {
+    ops.push(
+      {
+        id: "baka_tsuki_search",
+        toolName: "baka_tsuki",
+        action: "search",
+        capability: "public_web",
+        mutability: "read_only",
+        ...(btExposure ? { exposure: btExposure } : {}),
+        summary:
+          "Search Baka-Tsuki work or page titles (title lookup only, never dialogue text).",
+        parameters: schema(
+          {
+            query: {
+              type: "string",
+              description: "Work or page title to look up.",
+            },
+          },
+          ["query"],
+        ),
+        returns: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            query: { type: "string" },
+            results: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  title: { type: "string" },
+                  url: { type: "string" },
+                  snippet: { type: "string" },
+                },
+                required: ["title", "url"],
+              },
+            },
+          },
+          required: ["ok", "results"],
+        },
+      },
+      {
+        id: "baka_tsuki_index",
+        toolName: "baka_tsuki",
+        action: "index",
+        capability: "public_web",
+        mutability: "read_only",
+        ...(btExposure ? { exposure: btExposure } : {}),
+        summary:
+          "List sections, linked pages, and subpages of a Baka-Tsuki work or chart page.",
+        parameters: schema(
+          {
+            page: {
+              type: "string",
+              description: "Baka-Tsuki page title or URL.",
+            },
+          },
+          ["page"],
+        ),
+        returns: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            page: { type: "string" },
+            url: { type: "string" },
+            sections: { type: "array", items: { type: "object" } },
+            linked_pages: { type: "array", items: { type: "string" } },
+            subpages: { type: "array", items: { type: "string" } },
+          },
+          required: ["ok", "page", "url"],
+        },
+      },
+      {
+        id: "baka_tsuki_read",
+        toolName: "baka_tsuki",
+        action: "read",
+        capability: "public_web",
+        mutability: "read_only",
+        ...(btExposure ? { exposure: btExposure } : {}),
+        summary:
+          "Read or search 1-24 Baka-Tsuki novel/script pages as numbered lines and return portable doc:<id> refs.",
+        parameters: schema(
+          {
+            pages: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "1 Baka-Tsuki page title/URL for sequential reading, or 1-24 pages with queries.",
+            },
+            ...sharedReadProperties,
+          },
+          ["pages"],
+        ),
+        returns: webReadResultSchema,
+      },
+    );
+  }
+
+  return ops;
 }
 
 export interface ReadFacetOptions {

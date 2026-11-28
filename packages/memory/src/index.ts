@@ -90,7 +90,9 @@ export {
 
 export {
   boardToolDefinition,
+  boardToolOperations,
   createBoardToolPack,
   createMemoryToolPack,
   memoryToolDefinition,
+  memoryToolOperations,
 } from "./tool-packs.js";

@@ -38,6 +38,7 @@ export {
   createWorkerToolPack,
   WorkerPoolScheduler,
   workerToolDefinition,
+  workerToolOperations,
   type DispatchWorkerJobInput,
   type WorkerPoolDependencies,
 } from "./worker-pool.js";

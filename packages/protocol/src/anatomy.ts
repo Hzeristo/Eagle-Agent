@@ -46,6 +46,8 @@ import { buildSessionInstructions, isJsonObject } from "./utils.js";
  */
 export interface ToolActivityDescriptor {
   action?: string;
+  artifactRefs?: string[];
+  bridgeCallCount?: number;
   category?: string;
   documentTitle?: string;
   endLine?: number;
@@ -53,6 +55,7 @@ export interface ToolActivityDescriptor {
   errorMessage?: string;
   failedCount?: number;
   failedTargets?: string[];
+  failureKind?: string;
   hitDocCount?: number;
   jobId?: string;
   lineCount?: number;
@@ -75,6 +78,7 @@ export interface ToolActivityDescriptor {
   url?: string;
   urls?: string[];
   view?: string;
+  workspaceFiles?: string[];
 }
 
 export interface ReasoningTurnPart {

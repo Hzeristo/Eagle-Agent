@@ -2,6 +2,7 @@ import {
   PROTOCOL_TOOL_SPECS,
   type JsonObject,
   type LocalToolDefinition,
+  type ToolOperationSpec,
   type ToolPack,
 } from "@mas-chat/protocol";
 import type { BoardStore } from "./board-store.js";
@@ -127,6 +128,243 @@ export const boardToolDefinition: LocalToolDefinition = {
   },
 };
 
+export const memoryToolOperations: readonly ToolOperationSpec[] = [
+  {
+    id: "memory_index",
+    toolName: "memory",
+    action: "index",
+    capability: "personal_memory",
+    mutability: "read_only",
+    summary:
+      "List personal memory index, topic pages (including rubrics), and recent inbox metadata.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+      required: [],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        topics: { type: "array", items: { type: "object" } },
+        inbox: { type: "array", items: { type: "object" } },
+      },
+      required: ["ok"],
+    },
+  },
+  {
+    id: "memory_read",
+    toolName: "memory",
+    action: "read",
+    capability: "personal_memory",
+    mutability: "read_only",
+    summary:
+      "Read numbered lines from MEMORY.md, user.md, topics/*.md, or inbox/*.md.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: "string",
+          description:
+            "Relative memory file path, e.g. 'user.md' or 'topics/reading-craft.md'.",
+        },
+        start_line: { type: "integer" },
+        end_line: { type: "integer" },
+      },
+      required: ["path"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        path: { type: "string" },
+        ref: { type: "string" },
+        start_line: { type: "integer" },
+        end_line: { type: "integer" },
+        line_count: { type: "integer" },
+        has_more: { type: "boolean" },
+        content: { type: "string" },
+      },
+      required: ["ok", "path", "content"],
+    },
+  },
+  {
+    id: "memory_search",
+    toolName: "memory",
+    action: "search",
+    capability: "personal_memory",
+    mutability: "read_only",
+    summary:
+      "Search personal memory topics and committed conversation transcripts with 1-hop relatedRefs.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        queries: {
+          type: "array",
+          items: { type: "string" },
+          description: "1 to 8 search keywords or phrases.",
+        },
+        scope: {
+          type: "string",
+          enum: ["memory", "transcripts", "all"],
+        },
+      },
+      required: ["queries"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        scope: { type: "string" },
+        hits: { type: "array", items: { type: "object" } },
+        memory_hits: { type: "array", items: { type: "object" } },
+        transcript_hits: { type: "array", items: { type: "object" } },
+      },
+      required: ["ok", "scope", "hits"],
+    },
+  },
+  {
+    id: "memory_note",
+    toolName: "memory",
+    action: "note",
+    capability: "personal_memory",
+    mutability: "append_only",
+    exposure: "top_level",
+    summary:
+      "Append an atomic durable note into memory/inbox/ (top-level declarative only).",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        category: {
+          type: "string",
+          enum: [...INBOX_CATEGORIES],
+        },
+        slug: { type: "string" },
+        content: { type: "string" },
+      },
+      required: ["category", "slug", "content"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        path: { type: "string" },
+        ref: { type: "string" },
+      },
+      required: ["ok", "path", "ref"],
+    },
+  },
+];
+
+export const boardToolOperations: readonly ToolOperationSpec[] = [
+  {
+    id: "board_read",
+    toolName: "board",
+    action: "read",
+    capability: "working_board",
+    mutability: "read_only",
+    summary:
+      "Read current BOARD.md content, revision number, and section headings.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+      required: [],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        revision: { type: "integer" },
+        updatedAt: { type: "string" },
+        line_count: { type: "integer" },
+        byte_length: { type: "integer" },
+        sections: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              heading: { type: "string" },
+              ref: { type: "string" },
+            },
+            required: ["slug", "heading", "ref"],
+          },
+        },
+        content: { type: "string" },
+      },
+      required: ["ok", "revision", "sections", "content"],
+    },
+  },
+  {
+    id: "board_patch",
+    toolName: "board",
+    action: "patch",
+    capability: "working_board",
+    mutability: "state_mutating",
+    exposure: "top_level",
+    summary:
+      "Patch or delete a ## section on BOARD.md with 3-way section merge (top-level declarative only).",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        base_revision: { type: "integer" },
+        section: { type: "string" },
+        section_content: { type: "string" },
+        delete_section: { type: "string" },
+        content: { type: "string" },
+      },
+      required: [],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        revision: { type: "integer" },
+        merged: { type: "boolean" },
+        changed_sections: { type: "array", items: { type: "string" } },
+      },
+      required: ["ok"],
+    },
+  },
+  {
+    id: "board_archive",
+    toolName: "board",
+    action: "archive",
+    capability: "working_board",
+    mutability: "state_mutating",
+    exposure: "top_level",
+    summary:
+      "Archive a completed ## section from BOARD.md to board/archive/YYYY-MM.md (top-level declarative only).",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        base_revision: { type: "integer" },
+        section: { type: "string" },
+        summary_note: { type: "string" },
+      },
+      required: ["section"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        revision: { type: "integer" },
+        removed_section_slug: { type: "string" },
+        archive_path: { type: "string" },
+        ref: { type: "string" },
+      },
+      required: ["ok", "revision", "ref"],
+    },
+  },
+];
+
 function stringArrayArg(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   return raw.filter((item): item is string => typeof item === "string");
@@ -136,6 +374,7 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
   return {
     name: "memory",
     definitions: [memoryToolDefinition],
+    operations: memoryToolOperations,
     specs: {
       memory: PROTOCOL_TOOL_SPECS.memory!,
     },
@@ -246,6 +485,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
   return {
     name: "board",
     definitions: [boardToolDefinition],
+    operations: boardToolOperations,
     specs: {
       board: PROTOCOL_TOOL_SPECS.board!,
     },

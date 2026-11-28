@@ -1,4 +1,6 @@
 import {
+  compilePythonToolStubs,
+  compileTypeScriptToolStubs,
   composeLocalToolHost,
   type BackendProvider,
   type ComposeToolHostOptions,
@@ -10,6 +12,8 @@ import {
   type SessionTitlePromptSlice,
   type SidecarGeneratedText,
   type ToolCapabilityScope,
+  type ToolHubCatalogSnapshot,
+  type ToolHubHost,
   type ToolPack,
   type TurnDigestPromptSlice,
   type TurnRunStore,
@@ -201,7 +205,7 @@ export function createBackendRegistry(
 
   function composeForRole(
     options: RoleToolHostOptions,
-  ): LocalToolHost | undefined {
+  ): ToolHubHost | undefined {
     const webPack = resolveWebPack(options.provider);
     const customPacks: ToolPack[] = [
       ...extraToolPacks,
@@ -227,7 +231,9 @@ export function createBackendRegistry(
         : options;
 
     const host = composeLocalToolHost(packs, effectiveOptions);
-    return host.definitions.length > 0 ? host : undefined;
+    return host.definitions.length > 0 || host.sdkOperations.length > 0
+      ? host
+      : undefined;
   }
 
   return {
@@ -240,10 +246,30 @@ export function createBackendRegistry(
       }
     },
 
+    compileSdkStubsForRole(
+      options: RoleToolHostOptions,
+      language: "python" | "typescript" = "python",
+    ): string {
+      const host = composeForRole(options);
+      if (!host || host.sdkOperations.length === 0) return "";
+      return language === "python"
+        ? compilePythonToolStubs(host.sdkOperations)
+        : compileTypeScriptToolStubs(host.sdkOperations);
+    },
+
     createToolHostForRole(
       options: RoleToolHostOptions,
-    ): LocalToolHost | undefined {
+    ): ToolHubHost | undefined {
       return composeForRole(options);
+    },
+
+    describeToolCatalogForRole(
+      options: RoleToolHostOptions,
+    ): ToolHubCatalogSnapshot {
+      const host = composeForRole(options);
+      return host
+        ? host.describeCatalog()
+        : { topLevelTools: [], sdkOperations: [] };
     },
 
     get(binding: SessionBinding): RunBackend {

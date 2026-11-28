@@ -1,0 +1,502 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  compilePythonToolStubs,
+  compileTypeScriptToolStubs,
+  composeLocalToolHost,
+  createTurnExecutionController,
+  executeSandboxedToolBatches,
+  formatPtcFailureResult,
+  partitionToolCallsByMutability,
+  renderCompactToolSdkBlock,
+  ToolPreemptedError,
+  TurnStateMachine,
+  type EntityRef,
+  type JsonObject,
+  type NativeItem,
+  type NormalizedEvent,
+  type ToolOperationSpec,
+  type ToolPack,
+  type TurnRunStore,
+} from "./index.js";
+
+function buildMockMultiActionPacks(): readonly ToolPack[] {
+  const memoryOps: readonly ToolOperationSpec[] = [
+    {
+      id: "memory_read",
+      toolName: "memory",
+      action: "read",
+      capability: "personal_memory",
+      mutability: "read_only",
+      summary: "Read numbered lines from personal memory.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          start_line: { type: "integer" },
+        },
+        required: ["path"],
+      },
+      returns: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          content: { type: "string" },
+        },
+        required: ["ok", "content"],
+      },
+    },
+    {
+      id: "memory_search",
+      toolName: "memory",
+      action: "search",
+      capability: "personal_memory",
+      mutability: "read_only",
+      summary: "Search personal memory topics.",
+      parameters: {
+        type: "object",
+        properties: {
+          queries: { type: "array", items: { type: "string" } },
+          scope: { type: "string", enum: ["memory", "transcripts", "all"] },
+        },
+        required: ["queries"],
+      },
+      returns: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          hits: { type: "array", items: { type: "string" } },
+        },
+        required: ["ok", "hits"],
+      },
+    },
+    {
+      id: "memory_note",
+      toolName: "memory",
+      action: "note",
+      capability: "personal_memory",
+      mutability: "append_only",
+      exposure: "top_level",
+      summary: "Append an inbox note.",
+      parameters: {
+        type: "object",
+        properties: { slug: { type: "string" }, content: { type: "string" } },
+        required: ["slug", "content"],
+      },
+      returns: {
+        type: "object",
+        properties: { ok: { type: "boolean" }, ref: { type: "string" } },
+        required: ["ok", "ref"],
+      },
+    },
+  ];
+
+  const memoryPack: ToolPack = {
+    name: "memory",
+    definitions: [
+      {
+        name: "memory",
+        capability: "personal_memory",
+        mutability: "append_only",
+        description: "Multiplexed memory tool.",
+        parameters: { type: "object", required: ["action"] },
+      },
+    ],
+    operations: memoryOps,
+    async execute(_name, args, context) {
+      if (args.action === "read") {
+        return { ok: true, content: `lines of ${String(args.path)}` };
+      }
+      if (args.action === "search") {
+        return { ok: true, hits: ["mem:topics/reading-craft.md"] };
+      }
+      if (args.action === "note") {
+        return { ok: true, ref: `mem:inbox/${String(args.slug)}.md`, actor: context.actor };
+      }
+      return { ok: false, error: { code: "bad_action", message: "bad" } };
+    },
+  };
+
+  const bakaPack: ToolPack = {
+    name: "baka",
+    definitions: [
+      {
+        name: "baka_tsuki",
+        capability: "public_web",
+        mutability: "read_only",
+        description: "Baka-Tsuki reader.",
+        parameters: { type: "object", required: ["action"] },
+      },
+    ],
+    operations: [
+      {
+        id: "baka_tsuki_read",
+        toolName: "baka_tsuki",
+        action: "read",
+        capability: "public_web",
+        mutability: "read_only",
+        summary: "Read Baka-Tsuki pages and mint doc refs.",
+        parameters: {
+          type: "object",
+          properties: {
+            pages: { type: "array", items: { type: "string" } },
+          },
+          required: ["pages"],
+        },
+        returns: {
+          type: "object",
+          properties: {
+            ok: { type: "boolean" },
+            ref: { type: "string" },
+          },
+          required: ["ok", "ref"],
+        },
+      },
+    ],
+    async execute(_name, _args, context) {
+      const minted: EntityRef = "doc:0123456789abcdef";
+      context.mintAuthorizedRef?.(minted);
+      return { ok: true, ref: minted };
+    },
+  };
+
+  return [memoryPack, bakaPack];
+}
+
+describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
+  it("resolves per-action mutability so read_only sub-actions batch concurrently while mutating sub-actions stay serial", () => {
+    const host = composeLocalToolHost(buildMockMultiActionPacks(), {
+      actor: "bot",
+      allowedCapabilities: ["personal_memory", "public_web"],
+    });
+
+    expect(host.resolveCallMutability("memory", { action: "read", path: "user.md" })).toBe(
+      "read_only",
+    );
+    expect(host.resolveCallMutability("memory", { action: "search", queries: ["x"] })).toBe(
+      "read_only",
+    );
+    expect(host.resolveCallMutability("memory", { action: "note", slug: "s", content: "c" })).toBe(
+      "append_only",
+    );
+    expect(host.resolveCallMutability("unknown_tool", {})).toBe("state_mutating");
+
+    const calls = [
+      { id: "c1", name: "memory", args: { action: "read", path: "user.md" } },
+      { id: "c2", name: "memory", args: { action: "search", queries: ["a"] } },
+      { id: "c3", name: "baka_tsuki", args: { action: "read", pages: ["WA2"] } },
+      { id: "c4", name: "memory", args: { action: "note", slug: "n1", content: "hi" } },
+      { id: "c5", name: "memory", args: { action: "read", path: "MEMORY.md" } },
+    ];
+
+    const batches = partitionToolCallsByMutability(
+      calls,
+      (c) => c.name,
+      (name, args) => host.resolveCallMutability(name, args),
+      (c) => c.args,
+    );
+
+    expect(batches).toHaveLength(3);
+    expect(batches[0]).toEqual({
+      parallel: true,
+      calls: [calls[0], calls[1], calls[2]],
+    });
+    expect(batches[1]).toEqual({
+      parallel: false,
+      calls: [calls[3]],
+    });
+    expect(batches[2]).toEqual({
+      parallel: false,
+      calls: [calls[4]],
+    });
+  });
+
+  it("enforces CQS on executeSdkOperation, supports sdk_only folding, and compiles deterministic .pyi and .d.ts stubs", async () => {
+    const mintedLog: EntityRef[] = [];
+    const allowedRefs = new Set<string>(["mem:topics/reading-craft.md"]);
+
+    const host = composeLocalToolHost(buildMockMultiActionPacks(), {
+      actor: "bot",
+      allowedCapabilities: ["personal_memory", "public_web"],
+      allowedRefs,
+      exposureOverrides: {
+        baka_tsuki: "sdk_only",
+      },
+      onMintRef: (ref) => mintedLog.push(ref),
+    });
+
+    // `baka_tsuki` is folded out of top-level JSON tools, saving Token-0 prefix budget!
+    expect(host.definitions.map((d) => d.name)).toEqual(["memory"]);
+    // Yet `baka_tsuki_read` + read-only memory operations remain live in the typed SDK!
+    expect(host.sdkOperations.map((op) => op.id)).toEqual([
+      "memory_read",
+      "memory_search",
+      "baka_tsuki_read",
+    ]);
+
+    // CQS gate blocks mutating `memory_note` from programmatic execution:
+    const rejected = await host.executeSdkOperation(
+      "memory_note",
+      { slug: "leak", content: "nope" },
+      "sdk-mut-1",
+    );
+    expect(rejected).toMatchObject({
+      ok: false,
+      error: { code: "mutating_tool_forbidden_in_sdk" },
+    });
+
+    // Read-only SDK dispatch injects `action: "read"` transparently and mints `doc:` refs live:
+    const progressEvents: string[] = [];
+    const btRes = await host.executeSdkOperation(
+      "baka_tsuki_read",
+      { pages: ["White Album 2"] },
+      "sdk-bt-1",
+      undefined,
+      {
+        emitProgress: (ev) => progressEvents.push(`${ev.operationId}:${ev.status}`),
+      },
+    );
+    expect(btRes).toEqual({ ok: true, ref: "doc:0123456789abcdef" });
+    expect(progressEvents).toEqual([
+      "baka_tsuki_read:in_progress",
+      "baka_tsuki_read:completed",
+    ]);
+    expect(mintedLog).toEqual(["doc:0123456789abcdef"]);
+    expect(allowedRefs.has("doc:0123456789abcdef")).toBe(true);
+
+    const pyStubs = compilePythonToolStubs(host.sdkOperations);
+    expect(pyStubs).toContain("class MemoryReadResult(TypedDict):");
+    expect(pyStubs).toContain(
+      "def memory_read(*, path: str, start_line: int | None = None) -> MemoryReadResult:",
+    );
+    expect(pyStubs).toContain(
+      'Literal["memory", "transcripts", "all"] | None = None',
+    );
+    expect(pyStubs).not.toContain("memory_note");
+
+    const tsStubs = compileTypeScriptToolStubs(host.sdkOperations);
+    expect(tsStubs).toContain("export interface ToolArgsMap");
+    expect(tsStubs).toContain("export interface ToolOutputMap");
+    expect(tsStubs).toContain("export declare namespace tools");
+    expect(tsStubs).toContain("export function baka_tsuki_read(args: BakaTsukiReadArgs): BakaTsukiReadResult;");
+    expect(tsStubs).not.toContain("memory_note");
+
+    const sdkBlock = renderCompactToolSdkBlock(host, "python");
+    expect(sdkBlock).toMatch(/^<tool_hub_sdk language="python" mode="read_only">/);
+    expect(sdkBlock).toContain("def baka_tsuki_read");
+  });
+
+  it("streams local.tool.subcall telemetry and preserves partial workbench output on Gear 3 preempt_step", async () => {
+    let triggerPreempt!: () => void;
+    const workbenchStarted = new Promise<void>((resolve) => {
+      triggerPreempt = resolve;
+    });
+
+    const workbenchPack: ToolPack = {
+      name: "workbench",
+      definitions: [
+        {
+          name: "workbench_exec",
+          capability: "sandbox_artifact",
+          mutability: "read_only",
+          description: "Execute script in controlled workbench.",
+          parameters: {
+            type: "object",
+            properties: { code: { type: "string" } },
+            required: ["code"],
+          },
+        },
+      ],
+      async execute(_name, _args, context, signal) {
+        context.emitProgress?.({
+          operationId: "recall",
+          toolName: "recall",
+          arguments: { ref: "doc:0123456789abcdef#L1-L20" },
+          status: "in_progress",
+        });
+        context.emitProgress?.({
+          operationId: "recall",
+          toolName: "recall",
+          arguments: { ref: "doc:0123456789abcdef#L1-L20" },
+          result: { ok: true, spilled_chars: 0 },
+          status: "completed",
+        });
+        triggerPreempt();
+        await new Promise<void>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }).catch(() => {
+          throw new ToolPreemptedError({
+            captured_stdout: "row_count=42\n",
+            bridge_calls: 1,
+            workspace_files: ["cleaned.csv"],
+          });
+        });
+        return { ok: true };
+      },
+    };
+
+    const host = composeLocalToolHost([workbenchPack], {
+      actor: "worker",
+      allowedCapabilities: ["sandbox_artifact"],
+    });
+
+    const recordedResults: JsonObject[] = [];
+    const mockStore: TurnRunStore = {
+      beginTurn: vi.fn(),
+      checkpointTurn: vi.fn(),
+      flushTurn: vi.fn(),
+      beginInteraction: vi.fn(),
+      recordToolResult: vi.fn(async (_sid, _tid, _idx, _cid, outputItem) => {
+        recordedResults.push(outputItem as JsonObject);
+        return {
+          sessionId: "s1",
+          activeTurnId: "turn-1",
+          status: "in_progress",
+          lastEventIndex: 3,
+        } as Awaited<ReturnType<TurnRunStore["recordToolResult"]>>;
+      }),
+      recordTurnOutput: vi.fn(),
+      failTurnIfActive: vi.fn(),
+      abortTurnIfActive: vi.fn(),
+      stopTurn: vi.fn(),
+      getMetadata: vi.fn(async () => ({
+        sessionId: "s1",
+        activeTurnId: "turn-1",
+        status: "in_progress",
+        lastEventIndex: 1,
+      })) as unknown as TurnRunStore["getMetadata"],
+    };
+
+    const machine = new TurnStateMachine({ turnId: "turn-1" });
+    let batchOutcome: "completed" | "terminated" | undefined;
+
+    const { execution } = createTurnExecutionController(
+      machine,
+      undefined,
+      async (controller) => {
+        machine.turnStarted("turn-1", 0);
+        machine.enterLocalTools();
+        batchOutcome = await executeSandboxedToolBatches({
+          budgetExceeded: false,
+          calls: [
+            {
+              callId: "call-wb-1",
+              name: "workbench_exec",
+              rawArgs: '{"code":"print(42)"}',
+            },
+          ],
+          ctx: controller,
+          interactionIndex: 0,
+          sessionId: "s1",
+          store: mockStore,
+          toolContext: { actor: "worker", actorId: "job-1" },
+          toolHost: host,
+          toolResults: new Map<string, NativeItem>(),
+          turnId: "turn-1",
+          getCallId: (c) => c.callId,
+          getToolName: (c) => c.name,
+          parseArguments: (c) => ({
+            ok: true,
+            args: JSON.parse(c.rawArgs) as JsonObject,
+          }),
+          buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
+          buildOutputItem: (c, result) =>
+            ({
+              type: "function_call_output",
+              call_id: c.callId,
+              output: result,
+            }) as unknown as NativeItem,
+          onEventIndex: () => undefined,
+          onCancelTurn: async () => undefined,
+          onCallerAborted: async () => "terminated",
+        });
+        machine.enterStepBoundary();
+        controller.resolvePreemptedStep(0);
+        machine.markTerminal("completed");
+      },
+    );
+
+    const collectedEvents: NormalizedEvent[] = [];
+    const drainPromise = (async () => {
+      for await (const ev of execution) {
+        collectedEvents.push(ev);
+      }
+    })();
+
+    await workbenchStarted;
+    // Trigger Gear 3 surgical step preemption while workbench is mid-execution!
+    const interruptPromise = execution.interrupt({
+      kind: "preempt_step",
+      steerItems: [
+        { role: "user", content: "Switch column filter" } as unknown as NativeItem,
+      ],
+    });
+
+    await expect(interruptPromise).resolves.toEqual({
+      kind: "preempted_step",
+      interactionIndex: 0,
+    });
+    await drainPromise;
+    expect(batchOutcome).toBe("completed");
+
+    // Partial output is preserved intact in the persisted tool result!
+    expect(recordedResults).toHaveLength(1);
+    expect(recordedResults[0]).toMatchObject({
+      call_id: "call-wb-1",
+      output: {
+        ok: false,
+        captured_stdout: "row_count=42\n",
+        bridge_calls: 1,
+        workspace_files: ["cleaned.csv"],
+        error: {
+          code: "preempted",
+          kind: "aborted",
+        },
+      },
+    });
+
+    // Sub-call events were streamed live with `parentCallId: "call-wb-1"`!
+    const subEvents = collectedEvents.filter(
+      (e) =>
+        e.kind === "tool" &&
+        (e.sourceType === "local.tool.subcall" ||
+          e.sourceType === "local.tool.subresult"),
+    );
+    expect(subEvents).toHaveLength(2);
+    expect(subEvents[0]).toMatchObject({
+      kind: "tool",
+      sourceType: "local.tool.subcall",
+      parentCallId: "call-wb-1",
+      name: "recall",
+      status: "in_progress",
+    });
+
+    // Also verify DSH 6-kind PtcRunFailure formatter:
+    expect(
+      formatPtcFailureResult({
+        kind: "thrown_exception",
+        message: "KeyError: 'price'",
+        capturedStdout: "parsed 10 rows\n",
+        bridgeCalls: 2,
+        workspaceFiles: ["draft.json"],
+        artifacts: ["artifact:job-1/table.csv"],
+      }),
+    ).toEqual({
+      ok: false,
+      error: {
+        code: "thrown_exception",
+        kind: "thrown_exception",
+        message: "KeyError: 'price'",
+      },
+      captured_stdout: "parsed 10 rows\n",
+      bridge_calls: 2,
+      workspace_files: ["draft.json"],
+      artifacts: ["artifact:job-1/table.csv"],
+    });
+  });
+});

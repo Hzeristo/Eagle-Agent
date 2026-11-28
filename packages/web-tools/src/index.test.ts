@@ -124,17 +124,27 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
     }));
     const tools = createWebTools({ directory: root }, { download });
 
+    const essayRef = `doc:${snapshotId("web:https://example.com/essay")}`;
+    const mintedRefs: string[] = [];
     const first = await tools.execute(
       "read_web",
       { urls: ["https://example.com/essay#section"] },
       "read-1",
+      undefined,
+      {
+        mintAuthorizedRef: (ref) => {
+          mintedRefs.push(ref);
+        },
+      },
     );
+    expect(mintedRefs).toEqual([essayRef]);
     expect(first).toEqual({
       ok: true,
       start_line: 1,
       end_line: 9,
       has_more: false,
       document: {
+        ref: essayRef,
         url: "https://example.com/essay",
         title: "Essay Index",
         line_count: 9,
@@ -172,6 +182,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       continuation:
         "Returned lines 1–3 of 9. Call with start_line: 4 to read further.",
       document: {
+        ref: essayRef,
         url: "https://example.com/essay",
         title: "Essay Index",
         line_count: 9,
@@ -197,6 +208,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       ok: true,
       has_more: false,
       document: {
+        ref: essayRef,
         url: "https://example.com/essay",
         title: "Essay Index",
         line_count: 9,
@@ -234,6 +246,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       results: [
         {
           target: "https://example.com/essay",
+          ref: essayRef,
           links: [
             {
               index: 2,
@@ -255,6 +268,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       ok: true,
       has_more: false,
       document: {
+        ref: essayRef,
         url: "https://example.com/essay",
         title: "Essay Index",
         line_count: 9,
@@ -422,6 +436,8 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       },
       "bt-read-search",
     );
+    const script3908Ref = `doc:${snapshotId("bt:White Album 2/Script/3908")}`;
+    const novelRef = `doc:${snapshotId("bt:White Album 2:雪が解け、そして雪が降るまで")}`;
     expect(found).toEqual({
       ok: true,
       scanned_count: 1,
@@ -438,6 +454,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       results: [
         {
           target: "White Album 2/Script/3908",
+          ref: script3908Ref,
           line_count: 797,
           matches: [
             {
@@ -500,6 +517,7 @@ describe("dehydrated write-through read_web and baka_tsuki contract", () => {
       end_line: 5,
       has_more: false,
       document: {
+        ref: novelRef,
         page: "White Album 2:雪が解け、そして雪が降るまで",
         url: "https://www.baka-tsuki.org/project/index.php?title=White_Album_2%3A%E9%9B%AA%E3%81%8C%E8%A7%A3%E3%81%91%E3%80%81%E3%81%9D%E3%81%97%E3%81%A6%E9%9B%AA%E3%81%8C%E9%99%8D%E3%82%8B%E3%81%BE%E3%81%A7",
         line_count: 5,

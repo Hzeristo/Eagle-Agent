@@ -15,6 +15,7 @@ import {
   type SessionBinding,
   type ToolCapabilityScope,
   type ToolInvocationContext,
+  type ToolOperationSpec,
   type ToolPack,
   type TurnExecution,
 } from "@mas-chat/protocol";
@@ -46,9 +47,15 @@ import type {
 } from "./trigger-bus.js";
 import type { KernelWatchdog } from "./watchdog.js";
 
-const ALLOWED_WORKER_CAPABILITY_UNIVERSE = new Set<ToolCapabilityScope>([
-  "public_web",
-  "graph_recall",
+/**
+ * Capabilities reserved strictly for foreground Resident Bots (`depth = 1` non-personalized boundary):
+ * Workers may be granted objective research/compute capabilities (`public_web`, `graph_recall`,
+ * `sandbox_artifact`, `local_vault_ro`, `academic_api`, `state_kg`, `skill_bank`), never personal/control scopes.
+ */
+const FORBIDDEN_WORKER_CAPABILITIES = new Set<ToolCapabilityScope>([
+  "personal_memory",
+  "working_board",
+  "worker_control",
 ]);
 
 const BLOCKED_MARKER_RE = /^\s*\[?\s*BLOCKED\s*:\s*(.+?)\]?(?:\n|$)/i;
@@ -75,8 +82,9 @@ export interface WorkerPoolDependencies {
   readonly config: AppConfig;
   readonly createWorkerToolHost: (options: {
     allowedCapabilities: readonly ToolCapabilityScope[];
-    allowedRefs: readonly EntityRef[];
+    allowedRefs: Iterable<string>;
     jobId: string;
+    onMintRef?: (ref: EntityRef) => void;
     provider: SessionBinding["provider"];
   }) => LocalToolHost | undefined;
   readonly eventBus: KernelEventBus;
@@ -210,7 +218,7 @@ export class WorkerPoolScheduler {
       "graph_recall",
     ];
     for (const cap of requestedCaps) {
-      if (!ALLOWED_WORKER_CAPABILITY_UNIVERSE.has(cap)) {
+      if (FORBIDDEN_WORKER_CAPABILITIES.has(cap)) {
         throw new DaemonKernelError(
           "invalid_brief",
           `Worker jobs cannot be granted capability '${cap}' (depth=1 non-personalized isolation)`,
@@ -520,16 +528,34 @@ export class WorkerPoolScheduler {
     const allowedClosure = [
       ...new Set<EntityRef>([...brief.refs, ...(brief.rubricRefs ?? [])]),
     ];
+    const liveAllowedRefs = new Set<string>(allowedClosure);
+    const mintedRefs = new Set<EntityRef>();
     const allowedCaps = (brief.allowedCapabilities ?? [
       "public_web",
       "graph_recall",
     ]) as ToolCapabilityScope[];
 
+    const onMintRef = (mintedRef: EntityRef): void => {
+      liveAllowedRefs.add(mintedRef);
+      if (mintedRefs.has(mintedRef)) return;
+      mintedRefs.add(mintedRef);
+      if (this.#deps.stateStore.isOpen) {
+        this.#deps.stateStore.recordEntityEdges([
+          {
+            fromRef: `job:${jobId}`,
+            relation: "cites",
+            toRef: mintedRef,
+          },
+        ]);
+      }
+    };
+
     const workerHost = this.#deps.createWorkerToolHost({
       jobId,
       provider: binding.provider,
       allowedCapabilities: allowedCaps,
-      allowedRefs: allowedClosure,
+      allowedRefs: liveAllowedRefs,
+      onMintRef,
     });
 
     const workerPrompt = this.#deps.config.readWorkerPrompt();
@@ -564,7 +590,8 @@ export class WorkerPoolScheduler {
           actor: "worker",
           actorId: jobId,
           allowedCapabilities: new Set(allowedCaps),
-          allowedRefs: new Set(allowedClosure),
+          allowedRefs: liveAllowedRefs,
+          mintAuthorizedRef: onMintRef,
         },
       });
 
@@ -880,6 +907,134 @@ export const workerToolDefinition: LocalToolDefinition = {
   },
 };
 
+export const workerToolOperations: readonly ToolOperationSpec[] = [
+  {
+    id: "worker_status",
+    toolName: "worker",
+    action: "status",
+    capability: "worker_control",
+    mutability: "read_only",
+    summary:
+      "Inspect a specific background Worker job or list recent Worker jobs and their deliverable status.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        job_id: { type: "string" },
+      },
+      required: [],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        job_id: { type: "string" },
+        ref: { type: "string" },
+        status: { type: "string" },
+        model: { type: "string" },
+        summary: { type: "string" },
+        spilled_chars: { type: "integer" },
+        jobs: { type: "array", items: { type: "object" } },
+      },
+      required: ["ok"],
+    },
+  },
+  {
+    id: "worker_spawn",
+    toolName: "worker",
+    action: "spawn",
+    capability: "worker_control",
+    mutability: "state_mutating",
+    exposure: "top_level",
+    summary:
+      "Dispatch an isolated non-personalized background Worker job (top-level declarative only).",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        objective: { type: "string" },
+        refs: { type: "array", items: { type: "string" } },
+        rubric_refs: { type: "array", items: { type: "string" } },
+        delivery_policy: {
+          type: "string",
+          enum: ["notify", "stage_silent"],
+        },
+        group_id: { type: "string" },
+        visibility: { type: "string", enum: ["standard", "isolated"] },
+      },
+      required: ["objective"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        job_id: { type: "string" },
+        ref: { type: "string" },
+        status: { type: "string" },
+        model: { type: "string" },
+        delivery_policy: { type: "string" },
+      },
+      required: ["ok", "job_id", "ref", "status"],
+    },
+  },
+  {
+    id: "worker_steer",
+    toolName: "worker",
+    action: "steer",
+    capability: "worker_control",
+    mutability: "state_mutating",
+    exposure: "top_level",
+    summary:
+      "Send a mid-flight course correction or surgical step preemption to an active Worker job.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        job_id: { type: "string" },
+        message: { type: "string" },
+        mode: { type: "string", enum: ["steer", "preempt_step"] },
+      },
+      required: ["job_id", "message"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        job_id: { type: "string" },
+        accepted: { type: "boolean" },
+        mode: { type: "string" },
+      },
+      required: ["ok", "job_id", "accepted"],
+    },
+  },
+  {
+    id: "worker_cancel",
+    toolName: "worker",
+    action: "cancel",
+    capability: "worker_control",
+    mutability: "state_mutating",
+    exposure: "top_level",
+    summary: "Cancel a queued or running background Worker job.",
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        job_id: { type: "string" },
+      },
+      required: ["job_id"],
+    },
+    returns: {
+      type: "object",
+      properties: {
+        ok: { type: "boolean" },
+        job_id: { type: "string" },
+        status: { type: "string" },
+      },
+      required: ["ok", "job_id", "status"],
+    },
+  },
+];
+
 export function createWorkerToolPack(
   scheduler: WorkerPoolScheduler,
   stateStore: StateStore,
@@ -887,6 +1042,7 @@ export function createWorkerToolPack(
   return {
     name: "worker",
     definitions: [workerToolDefinition],
+    operations: workerToolOperations,
     specs: { worker: PROTOCOL_TOOL_SPECS.worker! },
     async execute(_name, args, context: ToolInvocationContext) {
       if (context.actor === "worker") {

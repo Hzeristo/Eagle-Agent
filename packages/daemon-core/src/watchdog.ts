@@ -208,7 +208,8 @@ export class KernelWatchdog {
   }
 
   /**
-   * Monitors tool calls on a live Worker run and breaks identical-argument loops (`streak >= 3`).
+   * Monitors both top-level `function_call` and PTC/workbench `local.tool.subcall` events
+   * (`toolType === "function_call"`) on a live Worker run and breaks identical-argument loops (`streak >= 3`).
    */
   async observeWorkerEvent(
     runId: string,

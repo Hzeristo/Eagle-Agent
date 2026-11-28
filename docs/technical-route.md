@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（完成 Slice 3 Schema v4 `state.sqlite` 与 `@mas-chat/daemon-core` 封板；立项锁定 Slice 6 近存计算小沙盒与只读受限 `Programmatic Tool Calling` 架构边界）
+最近更新：2026-11-27（完成 Slice 3 封板与对 LLM 透明的工具中台 `ToolOperationSpec` / `.pyi`·`.d.ts` 桩编译器 / `doc:`·`artifact:` 动态血缘闭环升级；定型 Slice 6 Tier-2 受控工作台与只读 PTC 边界）
+
+### 2026-11-27：对 LLM 透明的工具中台（LLM-Transparent Tool Hub）、动态血缘闭环与 Tier-2 受控工作台对齐
+
+在推进 Slice 4 之前，针对既有工具层对多动作工具一刀切标记可变性、`web-tools` 未向模型暴露便携 `doc:<id>` 引用、Worker 动态抓取快照无法闭环召回以及单次即焚脚本无法支撑个人智能体多步数据探索的四项结构性张力，完成底层协议与全量 `ToolPack` 升级：
+
+- **单真源双表面工具中台（`ToolOperationSpec` + 确定性 `.pyi` / `.d.ts` 桩编译器）**：在 `@mas-chat/protocol` 引入原子级 `ToolOperationSpec`（涵盖输入 `parameters`、输出 `returns`、动作判别子 `action`、精确 `mutability` 与呈现模式 `exposure: "top_level" | "sdk_only" | "both"`）及零依赖桩编译器（`compilePythonToolStubs`、`compileTypeScriptToolStubs`、`renderCompactToolSdkBlock`）。`web-tools`、`memory`、`board`、`worker`、`recall` 五大工具包全部完成原子操作挂载：`resolveCallMutability(name, args)` 使 `memory(read)`、`memory(search)`、`board(read)`、`worker(status)` 自动进入 `Promise.all` 并行批次；`executeSdkOperation` 在内核出口硬性拦截一切非 `read_only` 操作（`mutating_tool_forbidden_in_sdk`）；`exposure: "sdk_only"` 允许将垂直领域工具从顶层 JSON Schema 折叠进精简类型桩以节省 Token-0 预算。
+- **修复 `doc:<id>` 断链并打通 Run-Minted `EntityRef` 动态闭包与 `artifact:` 召回**：`summarizeDocument` 与检索结果补齐便携 `ref: "doc:<snapshotId>"`（仍隐藏内部裸 `document_id`），`createWebToolPack` 在抓取完成时自动调用 `context.mintAuthorizedRef("doc:...")`，由 `WorkerPoolScheduler` 实时写入本轮可变 `allowedRefs` 集合与 `state.sqlite` `job:<id> --cites--> doc:<id>` 边；`createRecallToolPack` 正式激活 `artifact:<owner>/<file>[#L1-L80]` 沙箱内读取分支，并将 `WorkerPoolScheduler` 的静态两项白名单升级为黑名单守卫（严禁 `personal_memory`、`working_board`、`worker_control`，向客观能力域天然敞开）。
+- **从即焚片段升级为 Tier-2 受控状态化工作台（Stateful Controlled Workbench）与 6 类正交失败契约**：参考 Hermes 持久内核与 DSH 类型桩/失败分类范式，明确 Slice 6 工作台目录 `<MAS_CHAT_DATA_DIR>/workspaces/<epochId|jobId>/` 在同一 `Job` 或 `Epoch` 生命周期内跨步保留文件与可选解释器上下文（支持 `reset: true`，结案或换帧自动清理），而在宿主边界维持 100% CQS 只读桥接；协议层落地 `PtcFailureKind`（`parse_failure | thrown_exception | invalid_completion | output_overflow | budget_expiry | aborted`）、`ToolPreemptedError`（Gear 3 `preempt_step` 保残局输出）与带 `parentCallId` 的实时 `local.tool.subcall` 子进度事件（同步接入 `KernelWatchdog` 重复调用熔断）。`prompts/personal-agent.md` 与 `prompts/worker-executor.md` 同步拓宽为通用个人思考、核查与定量推演提示词。
 
 ### 2026-11-27：近存计算小沙盒与只读受限程序化工具调用（Near-Memory Sandbox & Read-Only PTC，Slice 6 立项定型）
 
