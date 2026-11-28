@@ -11,9 +11,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@mas-chat/application": "workspace:*",
-    "@mas-chat/backends": "workspace:*",
     "@mas-chat/config": "workspace:*",
+    "@mas-chat/daemon-core": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/storage": "workspace:*"
   }

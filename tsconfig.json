@@ -22,6 +22,9 @@
       "path": "./apps/cli"
     },
     {
+      "path": "./apps/daemon"
+    },
+    {
       "path": "./apps/web"
     },
     {

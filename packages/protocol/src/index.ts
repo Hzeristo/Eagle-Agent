@@ -467,4 +467,5 @@ export * from "./anatomy.js";
 export * from "./folding.js";
 export * from "./citations.js";
 export * from "./sidecar.js";
+export * from "./sse.js";
 export * from "./utils.js";

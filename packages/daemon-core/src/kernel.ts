@@ -2,6 +2,7 @@ import path from "node:path";
 import type {
   BackendProvider,
   EntityRef,
+  JsonObject,
   LocalToolHost,
   ToolCapabilityScope,
   ToolPack,
@@ -88,6 +89,7 @@ export class DaemonKernel {
   readonly #now: () => Date;
   readonly #orphanStrategy: "attach_or_cancel" | "cancel_all";
   readonly #pendingKernelTasks = new Set<Promise<void>>();
+  readonly #recallPack: ToolPack;
   #initialized = false;
 
   constructor(config: AppConfig, options: DaemonKernelOptions = {}) {
@@ -174,6 +176,7 @@ export class DaemonKernel {
       boardStore: this.boardStore,
       snapshotStore: this.snapshotStore,
     });
+    this.#recallPack = recallPack;
 
     this.watchdog = new KernelWatchdog(this.stateStore, this.journalStore, {
       now: this.#now,
@@ -328,6 +331,27 @@ export class DaemonKernel {
     afterSeq?: number,
   ): () => void {
     return this.eventBus.subscribe(listener, afterSeq);
+  }
+
+  async recall(input: {
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly ref: string;
+  }): Promise<JsonObject> {
+    return this.#recallPack.execute(
+      "recall",
+      {
+        ref: input.ref,
+        ...(input.offset === undefined ? {} : { offset: input.offset }),
+        ...(input.limit === undefined ? {} : { limit: input.limit }),
+      },
+      {
+        actor: "bot",
+        invocationId: "kernel-recall",
+        sessionId: "",
+        turnId: "",
+      },
+    );
   }
 
   async close(): Promise<void> {

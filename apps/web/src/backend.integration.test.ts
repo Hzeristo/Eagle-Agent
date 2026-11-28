@@ -10,7 +10,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
-import { SessionStore } from "@mas-chat/storage";
+import {
+  RunJournalStore,
+  SessionStore,
+  StateStore,
+} from "@mas-chat/storage";
 import type { JsonObject } from "@mas-chat/protocol";
 import { GeminiAssembler } from "../../../packages/runtime-gemini/src/reducer.js";
 
@@ -192,9 +196,16 @@ async function environment(baseURL: string) {
     GEMINI_CODE_EXECUTION: "false",
     GEMINI_URL_CONTEXT: "false",
     MAS_CHAT_DATA_DIR: data,
+    MAS_CHAT_DAEMON_PORT: "0",
     NO_PROXY: "127.0.0.1,localhost",
     no_proxy: "127.0.0.1,localhost",
   };
+  cleanup.push(async () => {
+    await exec(process.execPath, [cliPath, "daemon", "stop"], {
+      cwd,
+      env,
+    }).catch(() => undefined);
+  });
   return { cwd, data, env };
 }
 
@@ -330,14 +341,17 @@ describe("native SDK through application entry points", () => {
     expect(Object.keys(safe.providers)).toEqual(["openai", "gemini"]);
     expect(summary.stdout).not.toContain("fixture-key");
     await expect(
-      exec(process.execPath, [cliPath, "new", "Question"], { ...context, env }),
+      exec(process.execPath, [cliPath, "say", "argon", "Question"], {
+        ...context,
+        env,
+      }),
     ).rejects.toThrow();
     expect(endpoint.requests).toHaveLength(0);
     expect(
       (
         await exec(
           process.execPath,
-          [cliPath, "new", "--backend", "gemini", "Question"],
+          [cliPath, "say", "--backend", "gemini", "argon", "Question"],
           { ...context, env },
         )
       ).stdout.trim(),
@@ -362,22 +376,26 @@ describe("native SDK through application entry points", () => {
     const context = await environment(endpoint.url);
     const first = await exec(
       process.execPath,
-      [cliPath, "new", "Question"],
+      [cliPath, "say", "argon", "Question"],
       context,
     );
-    const id = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    const epochId = /epoch ([^\s\]]+)/.exec(first.stderr)![1]!;
     expect(first.stdout.trim()).toBe("OK");
     expect(
       (
         await exec(
           process.execPath,
-          [cliPath, "continue", id, "Again"],
+          [cliPath, "say", "argon", "Again"],
           context,
         )
       ).stdout.trim(),
     ).toBe("OK");
-    const store = new SessionStore(context.data);
-    expect((await store.getMetadata(id)).responseId).toBeUndefined();
+    await exec(process.execPath, [cliPath, "daemon", "stop"], context);
+    const stateStore = new StateStore(context.data);
+    await stateStore.initialize();
+    const journalStore = new RunJournalStore({ stateStore });
+    expect((await journalStore.getMetadata(epochId)).responseId).toBeUndefined();
+    stateStore.close();
     expect(
       (endpoint.requests[1]!.body.input as JsonObject[]).map(
         (step) => step.type,
@@ -385,23 +403,18 @@ describe("native SDK through application entry points", () => {
     ).toEqual(["user_input", "thought", "model_output", "user_input"]);
   });
 
-  it("runs CLI new/continue/retry/edit/fork and preserves native steps across process restarts", async () => {
+  it("runs CLI say and rollover while preserving bound bot model and native steps across CLI invocations", async () => {
     const endpoint = await nativeEndpoint();
     const context = await environment(endpoint.url);
     const first = await exec(
       process.execPath,
-      ["--use-env-proxy", cliPath, "new", "Question"],
+      ["--use-env-proxy", cliPath, "say", "argon", "Question"],
       context,
     );
     expect(first.stdout.trim()).toBe("The answer.");
-    const sessionId = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
-    const store = new SessionStore(context.data);
-    const root = (await store.readJournal(sessionId)).find(
-      (record) => record.kind === "turn.committed",
-    )!;
     await exec(
       process.execPath,
-      [cliPath, "continue", sessionId, "Follow-up"],
+      [cliPath, "say", "argon", "Follow-up"],
       {
         ...context,
         env: {
@@ -412,11 +425,10 @@ describe("native SDK through application entry points", () => {
       },
     );
     expect(endpoint.requests[1]!.body.model).toBe("gemini-4-argon");
-    expect(
-      (endpoint.requests[1]!.body.input as JsonObject[]).map(
-        (step) => step.type,
-      ),
-    ).toEqual([
+    const stepTypes = (endpoint.requests[1]!.body.input as JsonObject[]).map(
+      (step) => step.type,
+    );
+    expect(stepTypes).toEqual([
       "user_input",
       "thought",
       "google_search_call",
@@ -424,34 +436,31 @@ describe("native SDK through application entry points", () => {
       "model_output",
       "user_input",
     ]);
+    const rolled = await exec(
+      process.execPath,
+      [cliPath, "bot", "rollover", "argon", "--json"],
+      context,
+    );
+    expect(JSON.parse(rolled.stdout)).toMatchObject({ seq: 2 });
     await exec(
       process.execPath,
-      [cliPath, "retry", sessionId, root.turnId],
+      [cliPath, "say", "argon", "After rollover"],
       context,
     );
-    expect(endpoint.requests[2]!.body.input).toEqual(
-      endpoint.requests[0]!.body.input,
-    );
-    await exec(
-      process.execPath,
-      [cliPath, "edit", sessionId, root.turnId, "Edited"],
-      context,
-    );
-    const forked = await exec(
-      process.execPath,
-      [cliPath, "fork", sessionId, root.turnId, "Fork follow-up"],
-      context,
-    );
-    expect(forked.stderr).toMatch(/\[session /);
     expect(
       endpoint.requests.every(
         (request) =>
           request.url === "/v1beta/interactions" &&
           request.key === "fixture-key" &&
-          request.body.store === true && request.body.background === true,
+          request.body.store === true &&
+          request.body.background === true,
       ),
     ).toBe(true);
-    expect(await store.listSessionSummaries()).toHaveLength(2);
+    await exec(process.execPath, [cliPath, "daemon", "stop"], context);
+    const stateStore = new StateStore(context.data);
+    await stateStore.initialize();
+    expect(stateStore.listEpochs("argon")).toHaveLength(2);
+    stateStore.close();
   }, 20_000);
 
   it("serves Gemini HTTP/SSE, projects history without signatures, and stops the current connection", async () => {
@@ -554,12 +563,16 @@ describe("native SDK through application entry points", () => {
     endpoint.setBehavior("fail");
     const context = await environment(endpoint.url);
     await expect(
-      exec(process.execPath, [cliPath, "new", "Question"], context),
+      exec(process.execPath, [cliPath, "say", "argon", "Question"], context),
     ).rejects.toThrow();
     expect(endpoint.requests).toHaveLength(1);
-    expect(
-      (await new SessionStore(context.data).listSessionSummaries())[0]?.status,
-    ).toBe("failed");
+    await exec(process.execPath, [cliPath, "daemon", "stop"], context);
+    const stateStore = new StateStore(context.data);
+    await stateStore.initialize();
+    const journalStore = new RunJournalStore({ stateStore });
+    const epochId = stateStore.getBot("argon")!.activeEpochId!;
+    expect((await journalStore.getMetadata(epochId)).status).toBe("failed");
+    stateStore.close();
   });
 
   it("sends URL Context through the official SDK and replays URL results across CLI processes", async () => {
@@ -571,13 +584,12 @@ describe("native SDK through application entry points", () => {
     const context = await environment(endpoint.url);
     context.env.GEMINI_URL_CONTEXT = "true";
     context.env.GEMINI_CODE_EXECUTION = "true";
-    const first = await exec(process.execPath, [cliPath, "new", "Read this URL"], context);
-    const sessionId = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
+    const first = await exec(process.execPath, [cliPath, "say", "argon", "Read this URL"], context);
     expect(first.stdout.trim()).toBe("Read source.");
     expect(first.stderr).toContain("url_context_call");
     expect(first.stderr).toContain("[url_context_result: failed]");
     expect(first.stdout + first.stderr).not.toMatch(/synthetic-url|future_metadata|paywall/);
-    await exec(process.execPath, [cliPath, "continue", sessionId, "Recall the source"], context);
+    await exec(process.execPath, [cliPath, "say", "argon", "Recall the source"], context);
     expect(
       (endpoint.requests[0]!.body.tools as Array<{ name?: string; type: string }>).map(
         (tool) => tool.name ?? tool.type,
@@ -587,6 +599,8 @@ describe("native SDK through application entry points", () => {
       "baka_tsuki",
       "memory",
       "board",
+      "recall",
+      "worker",
       "google_search",
       "code_execution",
       "url_context",
@@ -657,14 +671,13 @@ describe("native SDK through application entry points", () => {
     const context = await environment(endpoint.url);
     const first = await exec(
       process.execPath,
-      [cliPath, "new", "Question"],
+      [cliPath, "say", "argon", "Question"],
       context,
     );
-    const session = /\[session ([^\]]+)\]/.exec(first.stderr)![1]!;
     expect(first.stdout.trim()).toBe("The answer.");
     await exec(
       process.execPath,
-      [cliPath, "continue", session, "Again"],
+      [cliPath, "say", "argon", "Again"],
       context,
     );
     expect(
@@ -678,7 +691,7 @@ describe("native SDK through application entry points", () => {
     const context = await environment(endpoint.url);
     let stderr = "";
     try {
-      await exec(process.execPath, [cliPath, "new", "Question"], {
+      await exec(process.execPath, [cliPath, "say", "argon", "Question"], {
         ...context,
         env: { ...context.env, GEMINI_IDLE_TIMEOUT_MS: "300" },
       });
@@ -688,16 +701,24 @@ describe("native SDK through application entry points", () => {
     expect(stderr).toContain("task remains available");
     expect(stderr).toContain("[stream");
     expect(endpoint.requests.filter((request) => request.url === "/v1beta/interactions")).toHaveLength(1);
-    const store = new SessionStore(context.data);
-    const session = (await store.listSessionSummaries())[0]!;
-    expect(session.status).toBe("in_progress");
-    expect(session.activeTurnId).toBeDefined();
-    expect(session.responseId).toBe("interaction-1");
-    expect(
-      (await store.readJournal(session.sessionId)).some(
-        (record) => record.kind === "turn.committed" && record.status === "failed",
+    const statusJson = JSON.parse(
+      (
+        await exec(process.execPath, [cliPath, "bot", "show", "argon"], {
+          ...context,
+          env: { ...context.env, GEMINI_IDLE_TIMEOUT_MS: "300" },
+        })
+      ).stdout,
+    ) as { bot: { activeEpochId: string } };
+    const epochId = statusJson.bot.activeEpochId;
+    const inflightRaw = JSON.parse(
+      await readFile(
+        path.join(context.data, "bots", "argon", "epochs", epochId, "inflight.json"),
+        "utf8",
       ),
-    ).toBe(false);
+    ) as { responseId: string; status: string; turnId: string };
+    expect(inflightRaw.status).toBe("in_progress");
+    expect(inflightRaw.turnId).toBeDefined();
+    expect(inflightRaw.responseId).toBe("interaction-1");
   });
 
   it("prints structured live-smoke diagnostics without provider-echoed credentials", async () => {
@@ -737,11 +758,15 @@ describe("native SDK through application entry points", () => {
       const endpoint = await nativeEndpoint();
       endpoint.setBehavior("hang");
       const context = await environment(endpoint.url);
-      const child = spawn(process.execPath, [cliPath, "new", "Question"], {
-        cwd: context.cwd,
-        env: context.env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      const child = spawn(
+        process.execPath,
+        [cliPath, "say", "argon", "Question"],
+        {
+          cwd: context.cwd,
+          env: context.env,
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
       cleanup.push(() => stop(child));
       child.stdout.resume();
       child.stderr.resume();
@@ -752,9 +777,13 @@ describe("native SDK through application entry points", () => {
       await endpoint.requestReceived;
       child.kill("SIGINT");
       await exited;
-      expect(
-        (await new SessionStore(context.data).listSessionSummaries())[0]?.status,
-      ).toBe("cancelled");
+      await exec(process.execPath, [cliPath, "daemon", "stop"], context);
+      const stateStore = new StateStore(context.data);
+      await stateStore.initialize();
+      const journalStore = new RunJournalStore({ stateStore });
+      const epochId = stateStore.getBot("argon")!.activeEpochId!;
+      expect((await journalStore.getMetadata(epochId)).status).toBe("cancelled");
+      stateStore.close();
     },
   );
 

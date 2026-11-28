@@ -1,20 +1,14 @@
-import {
-  acquireDataDirectoryLease,
-  SessionService,
-} from "@mas-chat/application";
-import { createBackendRegistry } from "@mas-chat/backends";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { loadConfig, sessionBinding } from "@mas-chat/config";
+import { DaemonKernel } from "@mas-chat/daemon-core";
 import {
   isJsonObject,
   toErrorRecord,
   type JsonObject,
   type NormalizedEvent,
 } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
-import {
-  loadConfig,
-  conversationPolicy,
-  sessionBinding,
-} from "@mas-chat/config";
 
 const DEFAULT_PROMPT =
   "Search the official OpenAI documentation and answer in one sentence: which parameter resumes a background Responses stream after a known sequence number? Include the official source citation.";
@@ -53,14 +47,19 @@ async function main(): Promise<void> {
     );
     return;
   }
-  const app = loadConfig();
-  const config = app.providers.openai;
+  const baseApp = loadConfig();
+  const config = baseApp.providers.openai;
   if (config.apiKeySource === "missing") {
     process.stdout.write(
       "OpenAI live smoke skipped: OPENAI_API_KEY is not configured.\n",
     );
     return;
   }
+
+  const dataDirectory = await mkdtemp(
+    path.join(tmpdir(), "chatter-openai-live-"),
+  );
+  const app = { ...baseApp, dataDirectory };
   const prompt = process.argv.slice(2).join(" ").trim() || DEFAULT_PROMPT;
   writeStage("config", {
     envFileLoaded: app.envFileLoaded,
@@ -72,46 +71,38 @@ async function main(): Promise<void> {
     reasoningEffort: config.reasoningEffort,
     webSearch: config.webSearch,
     codeInterpreter: config.codeInterpreter,
+    dataDirectory,
   });
 
-  const store = new SessionStore(app.dataDirectory);
-  const registry = createBackendRegistry(store, app);
+  const kernel = new DaemonKernel(app);
+  await kernel.initialize();
 
   try {
-    writeStage("models", {
-      status: "ok",
-      ...(await registry.inspectOpenAIModels()),
+    try {
+      writeStage("models", {
+        status: "ok",
+        ...(await kernel.backends.inspectOpenAIModels()),
+      });
+    } catch (error) {
+      writeStage("models", { status: "warning", error: toErrorRecord(error, 2) });
+    }
+
+    const bot = await kernel.botSupervisor.ensureBot({
+      botId: "astra-smoke",
+      binding: sessionBinding(app, "openai"),
     });
-  } catch (error) {
-    writeStage("models", { status: "warning", error: toErrorRecord(error, 2) });
-  }
-
-  const releaseLease = await acquireDataDirectoryLease(
-    app.dataDirectory,
-    () => store.ensureFormat(),
-  );
-  try {
-    const service = new SessionService(
-      store,
-      (binding) => registry.get(binding),
-      conversationPolicy(app),
-    );
-    const sessionId = await service.createSession(
-      sessionBinding(app, "openai"),
-    );
-    writeStage("session", { sessionId });
+    const epochId = bot.activeEpochId!;
+    writeStage("epoch", { botId: bot.botId, epochId });
     const counts: Record<string, number> = {};
 
-    for await (const event of await service.continueSession(
-      sessionId,
-      prompt,
-    )) {
+    const started = await kernel.botSupervisor.say(bot.botId, prompt);
+    for await (const event of started.events) {
       countEvent(counts, event);
     }
     process.stdout.write("\n");
 
-    const metadata = await store.getMetadata(sessionId);
-    const records = await store.readJournal(sessionId);
+    const metadata = await kernel.journalStore.getMetadata(epochId);
+    const records = await kernel.journalStore.readJournal(epochId);
     const committedTurns = records.filter(
       (record) => record.kind === "turn.committed",
     );
@@ -127,6 +118,7 @@ async function main(): Promise<void> {
       (item) => item.type === "web_search_call",
     );
     const messageItems = outputItems.filter((item) => item.type === "message");
+
     writeStage("result", {
       status: metadata.status,
       responseIdPresent: metadata.responseId !== undefined,
@@ -157,8 +149,7 @@ async function main(): Promise<void> {
       throw new Error(`Smoke response ended as ${metadata.status}`);
     }
   } finally {
-    store.close();
-    await releaseLease();
+    await kernel.close();
   }
 }
 

@@ -1,370 +1,838 @@
 #!/usr/bin/env node
 
-import { createBackendRegistry } from "@mas-chat/backends";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { loadConfig, parseBackend } from "@mas-chat/config";
+import type {
+  JsonObject,
+  NormalizedEvent,
+  SessionContextInspection,
+} from "@mas-chat/protocol";
+import { migrateV3ToV4 } from "@mas-chat/storage";
 import {
-  acquireDataDirectoryLease,
-  SessionService,
-} from "@mas-chat/application";
+  assertNoUnknownFlags,
+  requireText,
+  takeAllOptions,
+  takeEnumOption,
+  takeFlag,
+  takeNonNegativeIntOption,
+  takeOption,
+  takePositiveIntOption,
+} from "./args.js";
 import {
-  conversationPolicy,
-  loadConfig,
-  parseBackend,
-  publicConfig,
-  sessionBinding,
-  type AppConfig,
-} from "@mas-chat/config";
-import type { SessionContextInspection, TokenUsage } from "@mas-chat/protocol";
-import { SessionStore } from "@mas-chat/storage";
+  connectDaemonClient,
+  readDiscoveredDaemon,
+  startDetachedDaemon,
+} from "./daemon-client.js";
+import {
+  formatContextInspectionReport,
+  printableConfig,
+  USAGE,
+} from "./format.js";
 import { consoleWriter, renderEvent } from "./render.js";
 
-const USAGE = `MAS Chat
+const DAEMON_ENTRY_PATH = fileURLToPath(
+  new URL("../../daemon/dist/index.js", import.meta.url),
+);
 
-Usage:
-  mas-chat new [--backend openai|gemini] <prompt>
-  mas-chat continue <session-id> <prompt>
-  mas-chat retry <session-id> <turn-id>
-  mas-chat edit <session-id> <turn-id> <prompt>
-  mas-chat fork <session-id> <turn-id> <prompt>
-  mas-chat attach <session-id>
-  mas-chat cancel <session-id>
-  mas-chat sessions [--provider openai|gemini] [--archived] [--json]
-  mas-chat search <query> [--session <session-id>] [--archived] [--json]
-  mas-chat inspect <session-id> [--head <turn-id>] [--fold-trigger <chars|off>] [--json]
-  mas-chat config
+async function consumeBotTurnSse(
+  client: Awaited<ReturnType<typeof connectDaemonClient>>,
+  botId: string,
+  route: string,
+  body: JsonObject,
+): Promise<void> {
+  const streamAbort = new AbortController();
+  let abortRequested = false;
+  let abortPromise: Promise<unknown> | undefined;
+  let forceAbortTimer: ReturnType<typeof setTimeout> | undefined;
 
-Configuration:
-  Loads .env from the current directory.
-  Precedence: .env > process/system environment > defaults.
-  See .env.example for every supported setting.
-`;
-
-const READ_ONLY_COMMANDS = new Set(["sessions", "search", "inspect"]);
-
-function requireText(parts: string[], label: string): string {
-  const text = parts.join(" ").trim();
-  if (text === "") {
-    throw new Error(`${label} is required`);
-  }
-  return text;
-}
-
-function sessionService(store: SessionStore, config: AppConfig) {
-  const backends = createBackendRegistry(store, config);
-  const service = new SessionService(
-    store,
-    (binding) => backends.get(binding),
-    () => conversationPolicy(config),
-  );
-  return { backends, service };
-}
-
-function printableConfig(config: AppConfig) {
-  const prompt = config.readPrompt();
-  return {
-    ...publicConfig(config),
-    envFile: config.envFilePath,
-    envFileLoaded: config.envFileLoaded,
-    precedence: [".env", "process/system environment", "defaults"],
-    dataDirectory: config.dataDirectory,
-    promptFile: config.promptFilePath,
-    promptVersion: prompt.version,
-    developerPrompt: prompt.developerPrompt,
-    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
-    locked: {
-      stream: true,
-      openai: { store: false },
-      gemini: { store: true, background: true },
-    },
-  };
-}
-
-function formatTokenUsageInline(usage: TokenUsage): string {
-  const uncached = Math.max(0, usage.inputTokens - usage.cachedInputTokens);
-  const hitPct =
-    usage.inputTokens > 0
-      ? `${((usage.cachedInputTokens / usage.inputTokens) * 100).toFixed(1)}%`
-      : "0.0%";
-  const toolPart =
-    usage.toolUseTokens > 0 ? `, tool=${usage.toolUseTokens.toLocaleString()}` : "";
-  return `in=${usage.inputTokens.toLocaleString()} (cached=${usage.cachedInputTokens.toLocaleString()} [${hitPct}], uncached=${uncached.toLocaleString()}), reason=${usage.reasoningTokens.toLocaleString()}, out=${usage.visibleOutputTokens.toLocaleString()}${toolPart}, total=${usage.totalTokens.toLocaleString()}`;
-}
-
-function formatContextInspectionReport(report: SessionContextInspection): string {
-  const { billing } = report;
-  const lines: string[] = [
-    `Session:      ${report.sessionId} (${report.binding.provider}/${report.binding.api} · ${report.binding.model})`,
-    `Head Turn:    ${report.headTurnId ?? "(empty)"}`,
-    `Instructions: ${report.systemInstructionChars.toLocaleString()} chars`,
-    `Watermark:    persisted=${report.watermark.persistedFoldedThroughTurnId ?? "none"} -> next=${report.watermark.nextFoldedThroughTurnId ?? "none"} (candidateCold=${report.watermark.candidateColdScaffoldingChars.toLocaleString()} / trigger=${report.watermark.foldTriggerChars === null ? "off" : report.watermark.foldTriggerChars.toLocaleString()})`,
-    `Totals:       turns=${report.totals.turnCount} (cold=${report.totals.coldTurnCount}, hot=${report.totals.hotTurnCount}) | rawPlain=${report.totals.rawPlainChars.toLocaleString()} -> outbound=${report.totals.outboundChars.toLocaleString()} (saved=${report.totals.savedChars.toLocaleString()}) | opaqueSignatures=${report.totals.opaqueSignatureChars.toLocaleString()} chars`,
-    `Billing:      branch(${billing.branch.callCount} calls): ${formatTokenUsageInline(billing.branch)}`,
-    ...(billing.abandoned.callCount > 0
-      ? [
-          `              abandoned(${billing.abandoned.callCount} calls): ${formatTokenUsageInline(billing.abandoned)}`,
-        ]
-      : []),
-    ...(billing.sidecars.callCount > 0
-      ? [
-          `              sidecars(${billing.sidecars.callCount} calls): ${formatTokenUsageInline(billing.sidecars)}`,
-        ]
-      : []),
-    `              sessionTotal: ${formatTokenUsageInline(billing.sessionTotal)}`,
-    "",
-  ];
-
-  for (const turn of report.turns) {
-    const m = turn.metrics;
-    const steerClause =
-      m.steerCount > 0
-        ? `, steer=${m.steerChars.toLocaleString()} (${m.steerCount})`
-        : "";
-    lines.push(
-      `#${turn.index + 1} ${turn.turnId} [${turn.status}] zone=${turn.zone} (${turn.retentionReason})`,
-      `   chars: user=${m.userChars.toLocaleString()}${steerClause}, reasoning=${m.reasoningSummaryChars.toLocaleString()}, commentary=${m.commentaryChars.toLocaleString()}, tools=${m.toolPayloadChars.toLocaleString()} (${m.toolCallCount} calls), final=${m.finalAnswerChars.toLocaleString()} -> outbound=${turn.outboundChars.toLocaleString()} | opaqueSig=${m.opaqueSignatureChars.toLocaleString()}`,
-    );
-    if (turn.usage) {
-      const calls = turn.usage.interactions.length;
-      const windowIn = turn.usage.interactions.at(-1)?.inputTokens ?? 0;
-      lines.push(
-        `   usage: calls=${calls}, peakWindowIn=${windowIn.toLocaleString()} | ${formatTokenUsageInline(turn.usage.totals)}`,
-      );
+  const abortOnSignal = () => {
+    if (abortRequested) {
+      streamAbort.abort();
+      return;
     }
-    if (turn.mechanicalToolStubs.length > 0) {
-      for (const stub of turn.mechanicalToolStubs) {
-        lines.push(`   tool:  ${stub}`);
+    abortRequested = true;
+    abortPromise = client
+      .requestJson("POST", `/api/bots/${encodeURIComponent(botId)}/interrupt`, {
+        kind: "abort_turn",
+        reason: "cli_sigint",
+      })
+      .catch(() => undefined);
+    forceAbortTimer = setTimeout(() => {
+      streamAbort.abort();
+    }, 3_000);
+    forceAbortTimer.unref();
+  };
+
+  process.on("SIGINT", abortOnSignal);
+  process.on("SIGTERM", abortOnSignal);
+
+  let terminalStatus: string | undefined;
+  let sawStreamError = false;
+  try {
+    for await (const frame of client.streamSse("POST", route, {
+      body,
+      signal: streamAbort.signal,
+    })) {
+      if (frame.event === "turn_started") {
+        const meta = JSON.parse(frame.data) as {
+          botId: string;
+          epochId: string;
+          turnId: string;
+        };
+        process.stderr.write(
+          `[bot ${meta.botId} epoch ${meta.epochId} turn ${meta.turnId}]\n`,
+        );
+        continue;
+      }
+      if (frame.event === "turn_event") {
+        const event = JSON.parse(frame.data) as NormalizedEvent;
+        renderEvent(event, consoleWriter);
+        if (event.kind === "terminal") {
+          terminalStatus = event.status;
+        } else if (event.kind === "error") {
+          sawStreamError = true;
+        }
       }
     }
-    if (turn.digest) {
-      const digUsage = turn.digestUsage
-        ? ` [sidecar: ${turn.digestUsage.totalTokens.toLocaleString()} tok]`
-        : "";
-      lines.push(`   digest${digUsage}: ${turn.digest.replace(/\s+/g, " ")}`);
+    if (abortPromise) {
+      await abortPromise;
     }
+  } catch (error) {
+    if (!abortRequested) {
+      throw error;
+    }
+  } finally {
+    if (forceAbortTimer) {
+      clearTimeout(forceAbortTimer);
+    }
+    process.removeListener("SIGINT", abortOnSignal);
+    process.removeListener("SIGTERM", abortOnSignal);
   }
 
-  return `${lines.join("\n")}\n`;
-}
-
-function takeFlag(argv: string[], flag: string): boolean {
-  const idx = argv.indexOf(flag);
-  if (idx === -1) return false;
-  argv.splice(idx, 1);
-  return true;
-}
-
-function takeOption(argv: string[], flag: string): string | undefined {
-  const idx = argv.indexOf(flag);
-  if (idx === -1) return undefined;
-  const value = argv[idx + 1];
-  if (!value || value.startsWith("--")) {
-    throw new Error(`${flag} requires a value`);
-  }
-  argv.splice(idx, 2);
-  return value;
-}
-
-async function render(
-  stream: AsyncIterable<Parameters<typeof renderEvent>[0]>,
-) {
-  for await (const event of stream) {
-    renderEvent(event, consoleWriter);
+  if (sawStreamError || terminalStatus === "failed") {
+    process.exitCode = 1;
   }
 }
 
 async function main(argv: string[]): Promise<void> {
   const [command, ...rest] = argv;
-  if (command === undefined || command === "help" || command === "--help") {
+  if (!command || command === "help" || command === "--help" || command === "-h") {
     process.stdout.write(USAGE);
     return;
   }
 
   const args = [...rest];
   const config = loadConfig();
+
   if (command === "config") {
-    process.stdout.write(
-      `${JSON.stringify(printableConfig(config), null, 2)}\n`,
+    assertNoUnknownFlags(args);
+    process.stdout.write(`${JSON.stringify(printableConfig(config), null, 2)}\n`);
+    return;
+  }
+
+  if (command === "migrate") {
+    const asJson = takeFlag(args, "--json");
+    assertNoUnknownFlags(args);
+    const live = await readDiscoveredDaemon(config);
+    if (live) {
+      throw new Error(
+        `Stop the running daemon (${live.baseUrl}) with 'mas-chat daemon stop' before migrating.`,
+      );
+    }
+    const result = await migrateV3ToV4(config.dataDirectory, {
+      defaultBotMaxToolRounds: config.daemon.botMaxToolRounds,
+    });
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Migration (${result.alreadyV4 ? "already-v4" : "applied"}): bots=${result.createdBotIds.join(",") || "none"}, epochs=${result.migratedEpochs}, turns=${result.migratedTurns}\n`,
+      );
+    }
+    return;
+  }
+
+  if (command === "daemon") {
+    const sub = args.shift() ?? "status";
+    const asJson = takeFlag(args, "--json");
+
+    if (sub === "start") {
+      const foreground = takeFlag(args, "--foreground");
+      assertNoUnknownFlags(args);
+      if (foreground) {
+        const fg = spawn(
+          process.execPath,
+          ["--use-env-proxy", DAEMON_ENTRY_PATH],
+          { stdio: "inherit", env: process.env },
+        );
+        await new Promise<void>((resolve, reject) => {
+          fg.once("error", reject);
+          fg.once("exit", (code) => {
+            process.exitCode = code ?? 0;
+            resolve();
+          });
+        });
+        return;
+      }
+      const endpoint = await startDetachedDaemon(config);
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(endpoint, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Daemon running at ${endpoint.baseUrl} (pid=${String(endpoint.pid ?? "unknown")})\n`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "stop") {
+      assertNoUnknownFlags(args);
+      const discovered = await readDiscoveredDaemon(config);
+      if (!discovered) {
+        process.stdout.write("Daemon is not running.\n");
+        return;
+      }
+      const client = await connectDaemonClient(config, { autoStart: false });
+      await client.requestJson("POST", "/api/shutdown", {});
+      for (let i = 0; i < 40; i++) {
+        if (!(await readDiscoveredDaemon(config))) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      process.stdout.write("Daemon stopped.\n");
+      return;
+    }
+
+    if (sub === "status") {
+      assertNoUnknownFlags(args);
+      const discovered = await readDiscoveredDaemon(config);
+      if (!discovered) {
+        if (asJson) {
+          process.stdout.write(`${JSON.stringify({ running: false }, null, 2)}\n`);
+        } else {
+          process.stdout.write("Daemon is not running.\n");
+        }
+        return;
+      }
+      const client = await connectDaemonClient(config, { autoStart: false });
+      const status = await client.requestJson("GET", "/api/status");
+      if (asJson) {
+        process.stdout.write(
+          `${JSON.stringify({ running: true, baseUrl: discovered.baseUrl, ...status }, null, 2)}\n`,
+        );
+      } else {
+        const bots = (status.bots as unknown[]) ?? [];
+        const jobs = (status.jobs as unknown[]) ?? [];
+        process.stdout.write(
+          `Daemon: ${discovered.baseUrl} (pid=${String(status.pid)}, boardRev=${String(status.boardRevision)}, bots=${bots.length}, jobs=${jobs.length}, dailyWorkerUsd=$${Number(status.dailyBackgroundCostUsd ?? 0).toFixed(4)})\n`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "reconcile") {
+      const strategy =
+        takeEnumOption(args, "--strategy", ["attach_or_cancel", "cancel_all"] as const) ??
+        "attach_or_cancel";
+      assertNoUnknownFlags(args);
+      const client = await connectDaemonClient(config);
+      const res = await client.requestJson("POST", "/api/reconcile", {
+        strategy,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    throw new Error(`Unknown daemon subcommand '${sub}'`);
+  }
+
+  const noAutoStart = takeFlag(args, "--no-autostart");
+  const client = await connectDaemonClient(config, {
+    autoStart: !noAutoStart,
+  });
+
+  if (command === "bot") {
+    const sub = args.shift();
+    const asJson = takeFlag(args, "--json");
+
+    if (sub === "list") {
+      assertNoUnknownFlags(args);
+      const res = await client.requestJson("GET", "/api/bots");
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res.bots, null, 2)}\n`);
+      } else {
+        for (const b of (res.bots as Array<Record<string, unknown>>) ?? []) {
+          const binding = b.binding as { model: string; provider: string };
+          process.stdout.write(
+            `${String(b.botId)}  ${binding.provider}/${binding.model}  status=${String(b.status)}  epoch=${String(b.activeEpochId ?? "none")}\n`,
+          );
+        }
+      }
+      return;
+    }
+
+    if (sub === "ensure" || sub === "add") {
+      const backend = takeOption(args, "--backend");
+      const model = takeOption(args, "--model");
+      const workerBackend = takeOption(args, "--worker-backend");
+      const workerModel = takeOption(args, "--worker-model");
+      const displayName = takeOption(args, "--name");
+      assertNoUnknownFlags(args);
+      const botId = requireText(args.slice(0, 1), "bot-id");
+      const res = await client.requestJson("POST", "/api/bots", {
+        botId,
+        ...(backend ? { backend: parseBackend(backend) } : {}),
+        ...(model ? { model } : {}),
+        ...(workerBackend ? { workerBackend: parseBackend(workerBackend) } : {}),
+        ...(workerModel ? { workerModel } : {}),
+        ...(displayName ? { displayName } : {}),
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res.bot, null, 2)}\n`);
+      } else {
+        const bot = res.bot as { activeEpochId?: string; botId: string };
+        process.stdout.write(
+          `Bot '${bot.botId}' ready (epoch=${bot.activeEpochId ?? "none"})\n`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "show") {
+      assertNoUnknownFlags(args);
+      const botId = requireText(args.slice(0, 1), "bot-id");
+      const res = await client.requestJson(
+        "GET",
+        `/api/bots/${encodeURIComponent(botId)}`,
+      );
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "rollover") {
+      assertNoUnknownFlags(args);
+      const botId = requireText(args.slice(0, 1), "bot-id");
+      const res = await client.requestJson(
+        "POST",
+        `/api/bots/${encodeURIComponent(botId)}/rollover`,
+        {},
+      );
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res.epoch, null, 2)}\n`);
+      } else {
+        const ep = res.epoch as { epochId: string; seq: number };
+        process.stdout.write(
+          `Rolled over '${botId}' to epoch ${ep.epochId} (seq=${ep.seq})\n`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "signals") {
+      const status = takeEnumOption(
+        args,
+        "--status",
+        ["pending", "staged", "consumed"] as const,
+      );
+      assertNoUnknownFlags(args);
+      const botId = requireText(args.slice(0, 1), "bot-id");
+      const query = status ? `?status=${encodeURIComponent(status)}` : "";
+      const res = await client.requestJson(
+        "GET",
+        `/api/bots/${encodeURIComponent(botId)}/signals${query}`,
+      );
+      process.stdout.write(`${JSON.stringify(asJson ? res.signals : res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "promote") {
+      assertNoUnknownFlags(args);
+      const rawId = requireText(args.slice(0, 1), "signal-id");
+      const signalId = Number(rawId);
+      if (!Number.isSafeInteger(signalId) || signalId < 1) {
+        throw new Error(`signal-id must be a positive integer, received '${rawId}'`);
+      }
+      const res = await client.requestJson(
+        "POST",
+        `/api/signals/${signalId}/promote`,
+        {},
+      );
+      process.stdout.write(`${JSON.stringify(res.signal, null, 2)}\n`);
+      return;
+    }
+
+    throw new Error(`Unknown bot subcommand '${String(sub)}'`);
+  }
+
+  if (command === "say") {
+    const backend = takeOption(args, "--backend");
+    const model = takeOption(args, "--model");
+    const botId = args.shift();
+    if (!botId) throw new Error("bot-id is required");
+    const prompt = requireText(args, "prompt");
+    await consumeBotTurnSse(
+      client,
+      botId,
+      `/api/bots/${encodeURIComponent(botId)}/say`,
+      {
+        prompt,
+        ...(backend ? { backend: parseBackend(backend) } : {}),
+        ...(model ? { model } : {}),
+      },
     );
     return;
   }
 
-  const store = new SessionStore(config.dataDirectory);
-  const { backends, service } = sessionService(store, config);
+  if (command === "steer") {
+    const mode =
+      takeEnumOption(
+        args,
+        "--mode",
+        ["steer", "preempt", "preempt_step", "coalesce", "abort"] as const,
+      ) ?? "steer";
+    const botId = args.shift();
+    if (!botId) throw new Error("bot-id is required");
 
-  // Read-only diagnostic/query commands run concurrently via SQLite WAL without stealing the write lease.
-  if (READ_ONLY_COMMANDS.has(command)) {
-    try {
-      const asJson = takeFlag(args, "--json");
-      if (command === "sessions") {
-        const includeArchived = takeFlag(args, "--archived");
-        const rawProvider = takeOption(args, "--provider");
-        const items = await service.querySessions({
-          includeArchived,
-          ...(rawProvider === undefined
-            ? {}
-            : { provider: parseBackend(rawProvider) }),
-        });
-        if (asJson) {
-          process.stdout.write(`${JSON.stringify(items, null, 2)}\n`);
-        } else {
-          for (const item of items) {
-            const tag = item.archived ? "[archived] " : "";
-            const label = item.title ?? item.preview ?? "(untitled)";
-            process.stdout.write(
-              `${item.sessionId}  ${item.binding.provider}/${item.binding.model}  ${item.status}  ${item.updatedAt}  ${tag}${label}\n`,
-            );
-          }
-        }
-        return;
-      }
-
-      if (command === "search") {
-        const includeArchived = takeFlag(args, "--archived");
-        const sessionId = takeOption(args, "--session");
-        const query = requireText(args, "query");
-        const hits = await service.searchTurns(query, {
-          includeArchived,
-          ...(sessionId === undefined ? {} : { sessionId }),
-        });
-        if (asJson) {
-          process.stdout.write(`${JSON.stringify(hits, null, 2)}\n`);
-        } else {
-          for (const hit of hits) {
-            const snippet = (hit.userText || hit.assistantText)
-              .replace(/\s+/g, " ")
-              .slice(0, 96);
-            process.stdout.write(
-              `${hit.sessionId}  turn=${hit.turnId}  [${hit.binding.provider}]  ${hit.title ?? ""}\n  ${snippet}\n`,
-            );
-          }
-        }
-        return;
-      }
-
-      if (command === "inspect") {
-        const headTurnId = takeOption(args, "--head");
-        const rawTrigger = takeOption(args, "--fold-trigger");
-        let foldOverride: { foldTriggerChars: number | null } | undefined;
-        if (rawTrigger !== undefined) {
-          if (["off", "none", "0", "false"].includes(rawTrigger.toLowerCase())) {
-            foldOverride = { foldTriggerChars: null };
-          } else {
-            const parsed = Number(rawTrigger);
-            if (!Number.isSafeInteger(parsed) || parsed < 1) {
-              throw new Error("--fold-trigger must be a positive integer or 'off'");
-            }
-            foldOverride = { foldTriggerChars: parsed };
-          }
-        }
-        const sessionId = requireText(args.slice(0, 1), "session-id");
-        const report = await service.inspectContext(sessionId, {
-          ...(headTurnId === undefined ? {} : { headTurnId }),
-          ...foldOverride,
-        });
-        process.stdout.write(
-          asJson
-            ? `${JSON.stringify(report, null, 2)}\n`
-            : formatContextInspectionReport(report),
-        );
-        return;
-      }
-    } finally {
-      backends.close();
-      store.close();
-    }
-  }
-
-  const releaseLease = await acquireDataDirectoryLease(
-    config.dataDirectory,
-    () => store.ensureFormat(),
-  );
-  let activeSessionId: string | undefined;
-  const stop = () => {
-    if (activeSessionId)
-      void service.cancel(activeSessionId).catch(() => {
-        process.stderr.write("Could not stop the current turn cleanly.\n");
-      });
-  };
-  process.once("SIGINT", stop);
-  process.once("SIGTERM", stop);
-
-  try {
-    await service.reconcileInterruptedSessions();
-    if (command === "new") {
-      let provider;
-      if (args[0] === "--backend") {
-        if (!args[1]) throw new Error("--backend requires openai or gemini");
-        provider = parseBackend(args.splice(0, 2)[1]!);
-      }
-      const prompt = requireText(args, "prompt");
-      const sessionId = await service.createSession(
-        sessionBinding(config, provider),
+    if (mode === "abort") {
+      const res = await client.requestJson(
+        "POST",
+        `/api/bots/${encodeURIComponent(botId)}/interrupt`,
+        { kind: "abort_turn" },
       );
-      activeSessionId = sessionId;
-      process.stderr.write(`[session ${sessionId}]\n`);
-      await render(await service.continueSession(sessionId, prompt));
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return;
     }
 
-    if (command === "continue") {
-      const [sessionId, ...promptParts] = args;
-      if (sessionId === undefined) {
-        throw new Error("session-id is required");
-      }
-      const prompt = requireText(promptParts, "prompt");
-      activeSessionId = sessionId;
-      await render(await service.continueSession(sessionId, prompt));
+    const text = requireText(args, "steer text");
+    if (mode === "steer") {
+      const res = await client.requestJson(
+        "POST",
+        `/api/bots/${encodeURIComponent(botId)}/steer`,
+        { text },
+      );
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return;
     }
-
-    if (["retry", "edit", "fork"].includes(command)) {
-      const [sessionId, turnId, ...parts] = args;
-      if (!sessionId || !turnId)
-        throw new Error("session-id and turn-id are required");
-      activeSessionId = sessionId;
-      if (command === "retry")
-        await render(await service.retryTurn(sessionId, turnId));
-      else if (command === "edit")
-        await render(
-          await service.editTurn(
-            sessionId,
-            turnId,
-            requireText(parts, "prompt"),
-          ),
-        );
-      else {
-        const fork = await service.forkTurn(
-          sessionId,
-          turnId,
-          requireText(parts, "prompt"),
-        );
-        activeSessionId = fork.sessionId;
-        process.stderr.write(`[session ${fork.sessionId}]\n`);
-        await render(fork.events);
-      }
+    if (mode === "preempt" || mode === "preempt_step") {
+      const res = await client.requestJson(
+        "POST",
+        `/api/bots/${encodeURIComponent(botId)}/interrupt`,
+        { kind: "preempt_step", steerPrompt: text },
+      );
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
       return;
     }
-
-    if (command === "attach") {
-      const sessionId = requireText(args.slice(0, 1), "session-id");
-      activeSessionId = sessionId;
-      await render(await service.attach(sessionId));
-      return;
-    }
-
-    if (command === "cancel") {
-      const sessionId = requireText(args.slice(0, 1), "session-id");
-      renderEvent(await service.cancel(sessionId), consoleWriter);
-      return;
-    }
-
-    throw new Error(`Unknown command: ${command}\n\n${USAGE}`);
-  } finally {
-    process.removeListener("SIGINT", stop);
-    process.removeListener("SIGTERM", stop);
-    backends.close();
-    store.close();
-    await releaseLease();
+    const res = await client.requestJson(
+      "POST",
+      `/api/bots/${encodeURIComponent(botId)}/interrupt`,
+      { kind: "coalesce", mergedPrompt: text },
+    );
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return;
   }
+
+  if (command === "review") {
+    const questionOpt = takeOption(args, "--question");
+    const refs = takeAllOptions(args, "--ref");
+    const groupId = takeOption(args, "--group");
+    const reviewerBotId = args.shift();
+    if (!reviewerBotId) throw new Error("reviewer-bot-id is required");
+    const question = questionOpt ?? requireText(args, "question");
+    await consumeBotTurnSse(
+      client,
+      reviewerBotId,
+      `/api/bots/${encodeURIComponent(reviewerBotId)}/review`,
+      {
+        question,
+        refs,
+        ...(groupId ? { groupId } : {}),
+      },
+    );
+    return;
+  }
+
+  if (command === "job") {
+    const sub = args.shift();
+    const asJson = takeFlag(args, "--json");
+
+    if (sub === "spawn") {
+      const ownerBotId = takeOption(args, "--bot");
+      const backend = takeOption(args, "--backend");
+      const model = takeOption(args, "--model");
+      const refs = takeAllOptions(args, "--ref");
+      const rubricRefs = takeAllOptions(args, "--rubric");
+      const deliveryPolicy = takeEnumOption(
+        args,
+        "--policy",
+        ["notify", "stage_silent"] as const,
+      );
+      const visibility = takeEnumOption(
+        args,
+        "--visibility",
+        ["standard", "isolated"] as const,
+      );
+      const groupId = takeOption(args, "--group");
+      const wait = takeFlag(args, "--wait");
+      const objective = requireText(args, "objective");
+      const res = await client.requestJson("POST", "/api/jobs", {
+        objective,
+        refs,
+        rubricRefs,
+        wait,
+        ...(ownerBotId ? { ownerBotId } : {}),
+        ...(backend ? { backend: parseBackend(backend) } : {}),
+        ...(model ? { model } : {}),
+        ...(deliveryPolicy ? { deliveryPolicy } : {}),
+        ...(visibility ? { visibility } : {}),
+        ...(groupId ? { groupId } : {}),
+      });
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res.job, null, 2)}\n`);
+      } else {
+        const job = res.job as {
+          deliverableSummary?: string;
+          jobId: string;
+          status: string;
+        };
+        process.stdout.write(
+          `Job ${job.jobId} [${job.status}]${job.deliverableSummary ? ` — ${job.deliverableSummary}` : ""}\n`,
+        );
+      }
+      return;
+    }
+
+    if (sub === "list") {
+      const status = takeEnumOption(
+        args,
+        "--status",
+        ["queued", "running", "blocked", "completed", "failed", "cancelled"] as const,
+      );
+      const ownerBotId = takeOption(args, "--bot");
+      assertNoUnknownFlags(args);
+      const params = new URLSearchParams();
+      if (status) params.set("status", status);
+      if (ownerBotId) params.set("ownerBotId", ownerBotId);
+      const qs = params.toString() ? `?${params.toString()}` : "";
+      const res = await client.requestJson("GET", `/api/jobs${qs}`);
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res.jobs, null, 2)}\n`);
+      } else {
+        for (const j of (res.jobs as Array<Record<string, unknown>>) ?? []) {
+          process.stdout.write(
+            `${String(j.jobId)}  [${String(j.status)}]  owner=${String(j.ownerBotId ?? "-")}  ${String(j.deliverableSummary ?? "")}\n`,
+          );
+        }
+      }
+      return;
+    }
+
+    if (sub === "show") {
+      const wait = takeFlag(args, "--wait");
+      assertNoUnknownFlags(args);
+      const jobId = requireText(args.slice(0, 1), "job-id");
+      const res = await client.requestJson(
+        "GET",
+        `/api/jobs/${encodeURIComponent(jobId)}${wait ? "?wait=1" : ""}`,
+      );
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "steer") {
+      const mode =
+        takeEnumOption(args, "--mode", ["steer", "preempt_step"] as const) ??
+        "steer";
+      const jobId = args.shift();
+      if (!jobId) throw new Error("job-id is required");
+      const message = requireText(args, "message");
+      const res = await client.requestJson(
+        "POST",
+        `/api/jobs/${encodeURIComponent(jobId)}/steer`,
+        { message, mode },
+      );
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "cancel") {
+      assertNoUnknownFlags(args);
+      const jobId = requireText(args.slice(0, 1), "job-id");
+      const res = await client.requestJson(
+        "POST",
+        `/api/jobs/${encodeURIComponent(jobId)}/cancel`,
+        {},
+      );
+      process.stdout.write(`${JSON.stringify(asJson ? res.job : res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "disposition") {
+      assertNoUnknownFlags(args);
+      const jobId = args.shift();
+      const disposition = args.shift();
+      if (
+        !jobId ||
+        (disposition !== "adopted" &&
+          disposition !== "dismissed" &&
+          disposition !== "archived")
+      ) {
+        throw new Error(
+          "job-id and disposition (adopted|dismissed|archived) are required",
+        );
+      }
+      const res = await client.requestJson(
+        "POST",
+        `/api/jobs/${encodeURIComponent(jobId)}/disposition`,
+        { disposition },
+      );
+      process.stdout.write(`${JSON.stringify(asJson ? res.job : res, null, 2)}\n`);
+      return;
+    }
+
+    throw new Error(`Unknown job subcommand '${String(sub)}'`);
+  }
+
+  if (command === "board") {
+    const sub = args.shift() ?? "show";
+    const asJson = takeFlag(args, "--json");
+
+    if (sub === "show") {
+      assertNoUnknownFlags(args);
+      const res = await client.requestJson("GET", "/api/board");
+      const board = res.board as { content: string; revision: number };
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(board, null, 2)}\n`);
+      } else {
+        process.stdout.write(`[BOARD.md rev=${board.revision}]\n${board.content}`);
+        if (!board.content.endsWith("\n")) process.stdout.write("\n");
+      }
+      return;
+    }
+
+    if (sub === "patch") {
+      const section = takeOption(args, "--section");
+      const sectionContent = takeOption(args, "--content");
+      const deleteSection = takeOption(args, "--delete");
+      const fullContent = takeOption(args, "--full");
+      const baseRevision = takeNonNegativeIntOption(args, "--base-rev");
+      assertNoUnknownFlags(args);
+      const res = await client.requestJson("POST", "/api/board/patch", {
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+        ...(section ? { section } : {}),
+        ...(sectionContent !== undefined ? { sectionContent } : {}),
+        ...(deleteSection ? { deleteSection } : {}),
+        ...(fullContent !== undefined ? { content: fullContent } : {}),
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "archive") {
+      const section = takeOption(args, "--section");
+      if (!section) throw new Error("--section is required for board archive");
+      const summaryNote = takeOption(args, "--summary");
+      const baseRevision = takeNonNegativeIntOption(args, "--base-rev");
+      assertNoUnknownFlags(args);
+      const res = await client.requestJson("POST", "/api/board/archive", {
+        section,
+        ...(summaryNote ? { summaryNote } : {}),
+        ...(baseRevision !== undefined ? { baseRevision } : {}),
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    throw new Error(`Unknown board subcommand '${sub}'`);
+  }
+
+  if (command === "memory") {
+    const sub = args.shift() ?? "index";
+    const asJson = takeFlag(args, "--json");
+
+    if (sub === "index") {
+      assertNoUnknownFlags(args);
+      const res = await client.requestJson("GET", "/api/memory/index");
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "read") {
+      const startLine = takePositiveIntOption(args, "--start");
+      const endLine = takePositiveIntOption(args, "--end");
+      assertNoUnknownFlags(args);
+      const relPath = requireText(args.slice(0, 1), "path");
+      const params = new URLSearchParams({ path: relPath });
+      if (startLine !== undefined) params.set("startLine", String(startLine));
+      if (endLine !== undefined) params.set("endLine", String(endLine));
+      const res = await client.requestJson(
+        "GET",
+        `/api/memory/read?${params.toString()}`,
+      );
+      if (asJson) {
+        process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${String(res.content ?? "")}\n`);
+      }
+      return;
+    }
+
+    if (sub === "search") {
+      const scope =
+        takeEnumOption(args, "--scope", ["all", "memory", "transcripts"] as const) ??
+        "all";
+      const query = requireText(args, "query");
+      const res = await client.requestJson("POST", "/api/memory/search", {
+        queries: [query],
+        scope,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "note") {
+      const category =
+        takeEnumOption(
+          args,
+          "--category",
+          ["user", "feedback", "project", "reference"] as const,
+        ) ?? "project";
+      const slug = takeOption(args, "--slug") ?? "cli-note";
+      const content = requireText(args, "note content");
+      const res = await client.requestJson("POST", "/api/memory/note", {
+        category,
+        slug,
+        content,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    if (sub === "write") {
+      const relPath = args.shift();
+      if (!relPath) throw new Error("memory path is required");
+      const content = requireText(args, "content");
+      const res = await client.requestJson("POST", "/api/memory/write", {
+        path: relPath,
+        content,
+      });
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      return;
+    }
+
+    throw new Error(`Unknown memory subcommand '${sub}'`);
+  }
+
+  if (command === "dream") {
+    const asJson = takeFlag(args, "--json");
+    const force = takeFlag(args, "--force");
+    const backend = takeOption(args, "--backend");
+    const model = takeOption(args, "--model");
+    assertNoUnknownFlags(args);
+    const res = await client.requestJson("POST", "/api/dream", {
+      force,
+      ...(backend ? { backend: parseBackend(backend) } : {}),
+      ...(model ? { model } : {}),
+    });
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `Dream ${String(res.dreamId)} completed (snapshot=${String(res.snapshotId)}, modified=${((res.modifiedFiles as string[]) ?? []).join(",") || "none"}, removedInbox=${((res.removedInboxNotes as string[]) ?? []).length})\n`,
+      );
+    }
+    return;
+  }
+
+  if (command === "recall") {
+    const asJson = takeFlag(args, "--json");
+    const offset = takeNonNegativeIntOption(args, "--offset");
+    const limit = takePositiveIntOption(args, "--limit");
+    assertNoUnknownFlags(args);
+    const ref = requireText(args.slice(0, 1), "entity-ref");
+    const res = await client.requestJson("POST", "/api/recall", {
+      ref,
+      ...(offset !== undefined ? { offset } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${String(res.content ?? "")}\n`);
+    }
+    return;
+  }
+
+  if (command === "inspect") {
+    const asJson = takeFlag(args, "--json");
+    const head = takeOption(args, "--head");
+    const foldTrigger = takeOption(args, "--fold-trigger");
+    assertNoUnknownFlags(args);
+    const target = requireText(args.slice(0, 1), "target-id");
+    const params = new URLSearchParams();
+    if (head) params.set("head", head);
+    if (foldTrigger) params.set("foldTrigger", foldTrigger);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    const res = await client.requestJson(
+      "GET",
+      `/api/inspect/${encodeURIComponent(target)}${qs}`,
+    );
+    const report = res.report as unknown as SessionContextInspection;
+    process.stdout.write(
+      asJson
+        ? `${JSON.stringify(report, null, 2)}\n`
+        : formatContextInspectionReport(report),
+    );
+    return;
+  }
+
+  if (command === "search") {
+    const asJson = takeFlag(args, "--json");
+    const sessionId = takeOption(args, "--session");
+    const query = requireText(args, "query");
+    const params = new URLSearchParams({ q: query });
+    if (sessionId) params.set("sessionId", sessionId);
+    const res = await client.requestJson(
+      "GET",
+      `/api/search?${params.toString()}`,
+    );
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res.hits, null, 2)}\n`);
+    } else {
+      for (const hit of (res.hits as Array<Record<string, unknown>>) ?? []) {
+        const snippet = String(hit.userText || hit.assistantText || "")
+          .replace(/\s+/g, " ")
+          .slice(0, 96);
+        process.stdout.write(
+          `${String(hit.sessionId)}  turn=${String(hit.turnId)}  ${snippet}\n`,
+        );
+      }
+    }
+    return;
+  }
+
+  if (command === "events") {
+    const afterSeq = takeNonNegativeIntOption(args, "--after") ?? 0;
+    const botId = takeOption(args, "--bot");
+    const jobId = takeOption(args, "--job");
+    const limit = takePositiveIntOption(args, "--limit") ?? Infinity;
+    assertNoUnknownFlags(args);
+    const params = new URLSearchParams({ afterSeq: String(afterSeq) });
+    if (botId) params.set("botId", botId);
+    if (jobId) params.set("jobId", jobId);
+
+    let count = 0;
+    for await (const frame of client.streamSse(
+      "GET",
+      `/api/events?${params.toString()}`,
+    )) {
+      process.stdout.write(`${frame.data}\n`);
+      count += 1;
+      if (count >= limit) break;
+    }
+    return;
+  }
+
+  throw new Error(`Unknown command '${command}'\n\n${USAGE}`);
 }
 
 main(process.argv.slice(2)).catch((error: unknown) => {

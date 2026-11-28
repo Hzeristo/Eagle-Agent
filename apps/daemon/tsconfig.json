@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "tsBuildInfoFile": "dist/.tsbuildinfo"
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "references": [
+    { "path": "../../packages/protocol" },
+    { "path": "../../packages/config" },
+    { "path": "../../packages/memory" },
+    { "path": "../../packages/storage" },
+    { "path": "../../packages/daemon-core" }
+  ]
+}

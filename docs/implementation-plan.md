@@ -116,13 +116,37 @@
 
 ---
 
+### 2.2d Slice 4 SWE 审阅与实现期技术债清单（Category A — 已在封板前全部清零）
+
+对 Slice 4 初版代码按分层纯度、单写者互斥安全、入口严格校验、CQS 写前校验与反上帝文件准则走查抓出的 6 组实现期缺陷，均已在提交前原地清零并补齐回归测试：
+
+- [x] **S4-A1 [P0 · Layer 0 纯度违背 + 并发流乱码] 移除 `sse.ts` 模块顶层可变 `TextDecoder`**
+  - **落地**：在 `parseSseStream()` 每次调用内部独立实例化 `new TextDecoder()` 并剥离首包 UTF-8 BOM，新增并发双流按 2 字节撕裂中文/Emoji UTF-8 序列的单元测试，杜绝跨流多字节状态串扰。
+
+- [x] **S4-A2 [P0 · 休眠唤醒脑裂双写防护] 修复 `daemon.lock` 存活进程误判过期与非原子抢锁**
+  - **落地**：`inspectExistingLock` 对 `isProcessAlive(pid) === true` 的锁无条件保留（绝不因系统合盖休眠导致 `mtime` 超过 15 秒而强拆活跃单写者锁），`SleepWakeMonitor` 唤醒时立即 `lease.touch()` 刷新心跳，陈旧死锁回收改用原子 `rename` + `ownerToken` 复核。
+
+- [x] **S4-A3 [P1 · 本地回环安全门禁 + 错误码映射] 补齐 DNS Rebinding `Host` 校验与存储异常映射**
+  - **落地**：新增 `verifyLoopbackHost(req.headers.host)` 拦截非回环主机名（`403`）；`safeDecodePathParam` 捕获畸形百分号编码转 `400`；`statusForDaemonError` 完整映射 `InvalidSessionIdError -> 400` 与 `SessionStateError -> 404/409`。
+
+- [x] **S4-A4 [P1 · 入口枚举强校验 + 写前校验 + 零冗余流缓冲] 消除静默吞错与空消息脏写**
+  - **落地**：全路由统一使用 `optionalEnum` / `requireEnum` 拒绝非法枚举值（修正 CLI `--status pending|staged|consumed`）；`POST /api/bots/:id/say` 先校验非空 `prompt` 与合法 `botId` 再触发自动建 Bot；`promoteStagedSignal` 仅允许从 `staged` 晋升（重复晋升返 `409`）；`driveBotTurnStream` 移除 JSON 模式无用流增量数组驻留。
+
+- [x] **S4-A5 [P2 · 薄客户端健壮性] 修复死地址 `MAS_CHAT_DAEMON_URL` 轮询阻塞、非 JSON 包装与 `SIGINT` 收口**
+  - **落地**：`startDetachedDaemon` 直接轮询新写入的 `daemon.json` 端点；`readResponseJson` 将截断/非 JSON 响应包装为 `DaemonClientError`；CLI 提取 `takeNonNegativeIntOption` / `takePositiveIntOption` / `takeEnumOption` / `assertNoUnknownFlags`；`consumeBotTurnSse` 增加 `AbortController` 兜底断开保障。
+
+- [x] **S4-A6 [P2 · 反上帝文件 SRP 拆分] 拆解守护进程与薄客户端单文件膨胀**
+  - **落地**：`apps/daemon/src/` 拆分为 `server.ts`、`turn-stream.ts`、`routes.ts`、`http-utils.ts`、`lease.ts`、`sleep-monitor.ts`；`apps/cli/src/` 拆分为 `index.ts`、`args.ts`、`format.ts`、`daemon-client.ts`。
+
+---
+
 ### 2.3 跨切片架构过渡接缝登记表（Category B — 职责明确归属 Slice 2–5，当前严禁越界硬改）
 
 以下“表面不对称之处”均系 v3 单会话架构向 v4 常驻多 Bot 守护进程演进的**受控过渡接缝**，有明确的下游切片回收计划：
 
 | 编号 | 当前过渡形态 | 为何不在 Slice 1 强改 | 计划回收切片与验收判据 |
 | --- | --- | --- | --- |
-| **B1** | ✅ **已在 `daemon-core` 回收（Slice 3）**：在线运行统一走 `TurnExecution.interrupt`，冷启动扫尾由 `KernelWatchdog` 专调 `cancelOrphaned`；仅保留隔离的 `packages/application` 支撑尚未切流的 v3 `apps/cli` 与 `apps/web` | `apps/cli`（Slice 4）与 `apps/web`（Slice 5）分阶段切向 `apps/daemon` | **Slice 5**：`apps/web` 切换至 `apps/daemon` 后物理删除 `packages/application` 与 `RunBackend.cancel` |
+| **B1** | ✅ **已在 `daemon-core` & `apps/cli` 回收（Slice 3–4）**：`apps/cli` 已切换为无本地锁薄客户端，仅保留隔离的 `packages/application` 支撑尚未切流的 v3 `apps/web` | `apps/web`（Slice 5）分阶段切向 `apps/daemon` | **Slice 5**：`apps/web` 切换至 `apps/daemon` 后物理删除 `packages/application` 与 `RunBackend.cancel` |
 | **B2** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 注入 `DEFAULT_BOT_MAX_TOOL_ROUNDS = 6`，`WorkerPoolScheduler` 注入 `DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24` | — | **已完成（Slice 3）** |
 | **B3** | ✅ **已在 Slice 3 回收**：`worker` 与 `recall` `ToolPack` 已在 `@mas-chat/daemon-core` 正式实现并挂载至 `BackendRegistry` | — | **已完成（Slice 3）** |
 | **B4** | ✅ **已在 Slice 3 回收**：`BotSupervisor` 与 `WorkerPoolScheduler` 在触发 Gear 1 `coalesce` / Gear 3 `preempt_step` 时自动写入 `state.sqlite` `friction_events` | — | **已完成（Slice 3）** |
@@ -157,8 +181,8 @@
 | `InboxIndexEntry.sourceTurnRef` | `memory/src/{frontmatter,memory-store}.ts` | `memory.note` (`sourceSessionId` + `sourceTurnId` 组装 `turn:` 指针) | `memory.index`、`memory.search` 一跳 `relatedRefs` 与 `DreamRunner` 简报 | 🟢 **Live** |
 | `formatInlineAndSpill` & `assertEntityRef` & `ToolActivityDescriptor.{jobId, refs, spilledChars}` | `protocol/src/{entities,tool-specs}.ts` | `WorkerPoolScheduler` 交付封包器与 `createRecallToolPack` | `apps/web/src/process-format.ts` 与常驻 Bot `<trigger_batch>` 注入 | 🟢 **Live（Slice 3 合龙）** |
 | `ToolCapabilityScope`: `"worker_control" \| "graph_recall"` | `protocol/src/tool-host.ts` | `@mas-chat/daemon-core`（`worker` / `recall` `ToolPack`） | 常驻 Bot（派单/纠偏）与无面具 Worker（受限链式召回） | 🟢 **Live（Slice 3 合龙）** |
-| `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events?afterSeq=` SSE 流 | 🟡 **Reserved → Slice 4 合龙** |
-| `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/cli` 与 `apps/web`（静默卡片提升、采纳/驳回摩擦打点、跨模型一键无偏盲审） | 🟡 **Reserved → Slice 4 / Slice 5 合龙** |
+| `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events`（支持 `Last-Event-ID` & `?afterSeq=`） | 🟢 **Live（Slice 4 合龙）** |
+| `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/daemon` & `apps/cli`（`bot signals/promote`、`job disposition`、`review` 跨模无偏二审；Slice 5 接入 `apps/web`） | 🟢 **Live（Slice 4 合龙）** |
 | `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 6 按需挂载）** |
 | `ToolCapabilityScope`: `"sandbox_artifact"` | `protocol/src/tool-host.ts` | `@mas-chat/sandbox-compute`（Tier-2 受控工作台 + 只读 `PtcHostBridge`） | 常驻 Bot / Worker（Compute-to-Data，`artifact:` 召回与动态血缘已在 Slice 3.5 就绪） | 🟡 **Reserved → Slice 6 合龙** |
 | 远期非代码工具槽：`local_vault_ro` / `academic_api` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 6 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 6 按需启用）** |
@@ -186,8 +210,8 @@
 - **准出门禁**：回收 §2.3 接缝 B1–B4 & B6，§2.4 Slice 3 预留字段全部翻转 `Live`；v3→v4 迁移回放测试、Worker 越权 `recall` 拦截测试、预算熔断与孤儿恢复测试全绿。
 
 ### Slice 4 — `apps/daemon` 常驻守护进程与无锁薄客户端 `apps/cli`
-- [ ] 新建 `apps/daemon`：`127.0.0.1` 单实例守护进程（端口锁/鉴权令牌、HTTP `POST` 控制面、单连接多路复用 SSE `Last-Event-ID` 断点续传、系统休眠唤醒自愈）。
-- [ ] 重写 `apps/cli` 为零本地存储锁薄客户端（`daemon` / `bot` / `say` / `steer` / `job` / `board` / `memory` / `dream` / `inspect`）。
+- [x] 新建 `apps/daemon`：`127.0.0.1` 单实例守护进程（`daemon.lock` 独占租约、`daemon.json` 鉴权令牌与同源校验、HTTP `POST` 控制面、单连接多路复用 SSE `Last-Event-ID` 断点续传、`SleepWakeMonitor` 系统休眠唤醒漂移自愈、拒绝对未标记 v3 目录静默覆写）。
+- [x] 重写 `apps/cli` 为零本地存储锁薄客户端（`daemon` / `bot` / `say` / `steer` / `review` / `job` / `board` / `memory` / `dream` / `recall` / `inspect` / `search` / `events` / `migrate` / `config`）并升级 v4 烟测脚本。
 - **准出门禁**：跨进程 SSE 断线重连无丢包无重放重复测试、CLI 全子命令端到端集成测试全绿。
 
 ### Slice 5 — `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台
@@ -200,5 +224,5 @@
 - [ ] 新建零厂商 SDK 依赖包 `packages/sandbox-compute`（Layer 1），挂载至 `ToolCapabilityScope = "sandbox_artifact"`。
 - [ ] 落地双底座零外网单文件隔离执行器：Python 3（`-I -B` + PEP 578 `sys.addaudithook` 拦截一切 `socket.*` / `subprocess.*` / 越界 `open`，macOS/Linux 叠加 `sandbox-exec` / `bwrap` 禁网囚笼，净空 `env`）与 Node.js 24 `worker_threads` + `SharedArrayBuffer`/`Atomics.wait` 跨平台零外部安装依赖同步执行器。
 - [ ] 落地宿主侧 `PtcHostBridge`：严格遵循 CQS，**仅向脚本暴露当前角色受权的 `mutability === "read_only"` 工具**（物理屏蔽 `board.patch`、`memory.note`、`worker.spawn` 等一切状态变更工具）；内置单脚本跨桥调用配额、外网请求配额、挂钟超时与 `stepController.signal` 毫秒级抢占联动，实时广播带 `parentCallId` 的 `KernelEventBus` 子进度事件。
-- [ ] 补齐 Worker **Run-Minted `EntityRef` 动态授权闭包**（当轮新抓取的 `doc:*` 与产出的 `artifact:*` 自动并入本轮 `allowedRefs`，预存私人 `mem:*` 零泄露）、`<MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>` 落盘与 `recall` `artifact:` 分支解析，并更新 `prompts/topics/reading-craft.md` 固化「代码定位验算 vs 连续顺读语境」认识论护栏。
+- [ ] 打通工作台持久化目录 `<MAS_CHAT_DATA_DIR>/workspaces/<epochId|jobId>/`（同 Epoch/Job 跨步复用、`reset` 显式净空）与持久产物导出 `<MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>`（复用 Slice 3.5 已就绪的 Run-Minted `EntityRef` 动态授权闭包与 `recall` `artifact:` 分支），并更新 `prompts/topics/reading-craft.md` 固化「代码定位验算 vs 连续顺读语境」认识论护栏。
 - **准出门禁**：沙盒越界打开宿主机文件/联网连接拦截单测、脚本尝试调用 `state_mutating` 工具拒绝单测、跨桥调用配额熔断与 Gear 3 `preempt_step` 瞬间杀进程单测全绿；§2.4 `sandbox_artifact` 与 `artifact:` 翻转为 `🟢 Live`。

@@ -1489,16 +1489,26 @@ export class StateStore {
 
   promoteStagedSignal(signalId: number): SignalRecord {
     const db = this.#writableDb();
-    db.prepare(
-      "UPDATE signals SET status = 'pending', delivery_policy = 'notify' WHERE signal_id = ? AND status = 'staged'",
-    ).run(signalId);
     const row = db
       .prepare("SELECT * FROM signals WHERE signal_id = ?")
       .get(signalId) as Record<string, unknown> | undefined;
     if (!row) {
       throw new SessionStateError(`Unknown signal '${signalId}'`);
     }
-    return mapSignalRow(row);
+    const existing = mapSignalRow(row);
+    if (existing.status !== "staged") {
+      throw new SessionStateError(
+        `Signal '${signalId}' cannot be promoted from status '${existing.status}' (expected 'staged')`,
+      );
+    }
+    db.prepare(
+      "UPDATE signals SET status = 'pending', delivery_policy = 'notify' WHERE signal_id = ? AND status = 'staged'",
+    ).run(signalId);
+    return {
+      ...existing,
+      status: "pending",
+      deliveryPolicy: "notify",
+    };
   }
 
   addSubscriptions(

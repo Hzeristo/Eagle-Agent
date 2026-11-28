@@ -9,7 +9,7 @@
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–3），虚线节点为计划新增包（Slice 4 `apps/daemon`、Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+实线节点为当前已落地包（Slice 1–4），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
 
 ```mermaid
 flowchart TB
@@ -36,14 +36,14 @@ flowchart TB
   end
 
   subgraph L4["Layer 4 — 应用编排与常驻微内核（零厂商 SDK）"]
-    APP["@mas-chat/application (Quarantined v3 CLI/Web Bridge — deletes in Slice 5)"]
+    APP["@mas-chat/application (Quarantined v3 Web Bridge — deletes in Slice 5)"]
     CORE["@mas-chat/daemon-core (DaemonKernel / BotSupervisor / WorkerPool / recall / DreamRunner)"]
   end
 
   subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
-    DAEMON["apps/daemon [Slice 4] (127.0.0.1 Single-Writer HTTP + Multiplexed SSE)"]
-    WEB["@mas-chat/web (Desktop 3-Pane Workbench)"]
-    CLI["@mas-chat/cli (Lock-Free Thin CLI Client)"]
+    DAEMON["@mas-chat/daemon (127.0.0.1 Single-Writer HTTP + Multiplexed SSE)"]
+    WEB["@mas-chat/web (Desktop 3-Pane Workbench — switches to Daemon in Slice 5)"]
+    CLI["@mas-chat/cli (Lock-Free Thin HTTP/SSE Client)"]
   end
 
   WEBTOOLS --> PROTO
@@ -71,20 +71,23 @@ flowchart TB
   CORE -.-> SANDBOX
   CORE --> BACKENDS
 
-  CLI --> APP
-  CLI --> BACKENDS
   CLI --> CFG
+  CLI --> PROTO
   CLI --> STORE
+  CLI --> CORE
   WEB --> APP
   WEB --> BACKENDS
   WEB --> CFG
   WEB --> STORE
 
-  DAEMON -.-> CORE
-  WEB -.->|"Slice 4-5 HTTP/SSE"| DAEMON
-  CLI -.->|"Slice 4 HTTP/SSE"| DAEMON
+  DAEMON --> CORE
+  DAEMON --> CFG
+  DAEMON --> MEM
+  DAEMON --> PROTO
+  DAEMON --> STORE
+  WEB -.->|"Slice 5 HTTP/SSE"| DAEMON
+  CLI -.->|"HTTP/SSE (daemon.json)"| DAEMON
 
-  style DAEMON stroke-dasharray: 5 5
   style SANDBOX stroke-dasharray: 5 5
 ```
 

@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（完成 Slice 3 封板与对 LLM 透明的工具中台 `ToolOperationSpec` / `.pyi`·`.d.ts` 桩编译器 / `doc:`·`artifact:` 动态血缘闭环升级；定型 Slice 6 Tier-2 受控工作台与只读 PTC 边界）
+最近更新：2026-11-27（完成 Slice 4 `apps/daemon` 单写者守护进程与无锁薄客户端 `apps/cli` 封板；完成对 LLM 透明的工具中台与 Tier-2 受控工作台架构对齐）
+
+### 2026-11-27：Slice 4 本地单写者守护进程（`apps/daemon`）与无锁薄客户端（`apps/cli`）封板
+
+完成本地常驻进程外壳与命令行交互入口换代，打通从多进程 CLI 并发调用到单写者 `state.sqlite` 内核的全链路闭环：
+
+- **`127.0.0.1` 单实例常驻守护进程（`@mas-chat/daemon`）**：强制绑定本地回环地址，启动阶段先经 `inspectDataDirectoryVersion` 阻断对历史 Schema v3 目录的静默覆写（引导显式执行 `mas-chat migrate`），再通过 `daemon.lock` 获取单实例排他租约并原子发布权限 `0600` 的 `daemon.json`（含随机 256-bit Bearer Token，请求侧采用 SHA-256 恒定时间比对并拦截非回环 `Origin` 头防浏览器跨站重绑定攻击）；内置零 Token `SleepWakeMonitor` 墙钟漂移巡检器，在系统合盖休眠唤醒后自动触发 `KernelWatchdog.reconcileOrphans("attach_or_cancel")` 续接远端在途后台任务；`POST /api/bots/:id/say` 在服务端独立持有流排空协程，确保客户端意外断线绝不截断或污染在途轮次。
+- **单连接多路复用 SSE 与 `Last-Event-ID` 无损断点续传**：`GET /api/events` 对齐 W3C `Last-Event-ID` 请求头与 `?afterSeq=` 参数，结合 `KernelEventBus` 环形缓冲与连接内单调 `lastSentSeq` 去重守卫，确保断线重连零漏包、零重复投递。
+- **彻底斩断本地存储锁依赖的薄客户端（`@mas-chat/cli`）**：移除 `@mas-chat/application` 与 `@mas-chat/backends` 依赖，改用原生 `node:http` 直连回环守护进程（天然免疫 `--use-env-proxy` 全局代理劫持与连接池残留挂起），完整覆盖 `daemon`、`bot`（含 `signals` / `promote`）、`say`（支持 `SIGINT` 转发 Gear 4 `abort_turn`）、`steer`（Gear 1～4）、`review`（跨模无偏二审）、`job`（含 `disposition` 摩擦打点）、`board`、`memory`、`dream`、`recall`、`inspect`、`search`、`events`、`migrate` 与 `config`，并将双端在线烟测脚本（`api-smoke` / `gemini-smoke`）同步切换至 v4 `DaemonKernel`。
 
 ### 2026-11-27：对 LLM 透明的工具中台（LLM-Transparent Tool Hub）、动态血缘闭环与 Tier-2 受控工作台对齐
 

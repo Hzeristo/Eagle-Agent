@@ -25,6 +25,8 @@ export {
 export { DEFAULT_FOLD_TRIGGER_CHARS } from "@mas-chat/protocol";
 
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+export const DEFAULT_DAEMON_HOST = "127.0.0.1";
+export const DEFAULT_DAEMON_PORT = 8787;
 export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
 export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
 export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
@@ -35,6 +37,7 @@ export const DEFAULT_EPOCH_CEILING_CHARS = 240_000;
 export const DEFAULT_WORKER_UNCACHED_TOKEN_LIMIT = 400_000;
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 
 export type AutoDreamMode = "manual" | "auto" | "off";
 
@@ -44,7 +47,9 @@ export interface DaemonRuntimeConfig {
   readonly dailyWorkerBudgetUsd: number | null;
   readonly epochCeilingChars: number;
   readonly epochIdleRolloverMs: number;
+  readonly host: string;
   readonly maxConcurrentWorkers: number;
+  readonly port: number;
   readonly workerMaxToolRounds: number;
   readonly workerUncachedTokenLimit: number;
 }
@@ -217,6 +222,33 @@ function optionalIntegerValue(
     throw new ConfigError(`${name} must be an integer from 1 to ${max}`);
   }
   return value;
+}
+
+function portValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: number,
+): number {
+  const raw = values[name]?.trim();
+  const value = raw === undefined || raw === "" ? fallback : Number(raw);
+  if (!Number.isSafeInteger(value) || value < 0 || value > 65_535) {
+    throw new ConfigError(`${name} must be an integer port from 0 to 65535`);
+  }
+  return value;
+}
+
+function loopbackHostValue(
+  values: Record<string, string>,
+  name: string,
+  fallback: string,
+): string {
+  const host = stringValue(values, name, fallback).toLowerCase();
+  if (!LOOPBACK_HOSTS.has(host)) {
+    throw new ConfigError(
+      `${name} must be a loopback address (127.0.0.1, ::1, or localhost)`,
+    );
+  }
+  return host;
 }
 
 function dailyBudgetUsdValue(values: Record<string, string>): number | null {
@@ -486,6 +518,12 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     (message) => new ConfigError(message),
   );
   const daemon: DaemonRuntimeConfig = {
+    host: loopbackHostValue(
+      values,
+      "MAS_CHAT_DAEMON_HOST",
+      DEFAULT_DAEMON_HOST,
+    ),
+    port: portValue(values, "MAS_CHAT_DAEMON_PORT", DEFAULT_DAEMON_PORT),
     autoDream: enumValue(
       values,
       "MAS_CHAT_AUTO_DREAM",

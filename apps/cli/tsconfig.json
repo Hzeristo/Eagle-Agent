@@ -9,20 +9,9 @@
     "src/**/*.ts"
   ],
   "references": [
-    {
-      "path": "../../packages/config"
-    },
-    {
-      "path": "../../packages/application"
-    },
-    {
-      "path": "../../packages/protocol"
-    },
-    {
-      "path": "../../packages/storage"
-    },
-    {
-      "path": "../../packages/backends"
-    }
+    { "path": "../../packages/protocol" },
+    { "path": "../../packages/config" },
+    { "path": "../../packages/storage" },
+    { "path": "../../packages/daemon-core" }
   ]
 }

@@ -344,6 +344,8 @@ describe("peer backend configuration", () => {
     const dir = await cwd();
     const defaults = loadConfig({ cwd: dir, env: {} });
     expect(defaults.daemon).toEqual({
+      host: "127.0.0.1",
+      port: 8787,
       autoDream: "manual",
       botMaxToolRounds: DEFAULT_BOT_MAX_TOOL_ROUNDS,
       workerMaxToolRounds: DEFAULT_WORKER_MAX_TOOL_ROUNDS,
@@ -357,6 +359,8 @@ describe("peer backend configuration", () => {
     const custom = loadConfig({
       cwd: dir,
       env: {
+        MAS_CHAT_DAEMON_HOST: "localhost",
+        MAS_CHAT_DAEMON_PORT: "0",
         MAS_CHAT_AUTO_DREAM: "auto",
         MAS_CHAT_BOT_MAX_TOOL_ROUNDS: "8",
         MAS_CHAT_WORKER_MAX_TOOL_ROUNDS: "30",
@@ -368,6 +372,8 @@ describe("peer backend configuration", () => {
       },
     });
     expect(custom.daemon).toEqual({
+      host: "localhost",
+      port: 0,
       autoDream: "auto",
       botMaxToolRounds: 8,
       workerMaxToolRounds: 30,
@@ -380,6 +386,9 @@ describe("peer backend configuration", () => {
     expect(publicConfig(custom).daemon).toEqual(custom.daemon);
     expect(() =>
       loadConfig({ cwd: dir, env: { MAS_CHAT_DAILY_WORKER_BUDGET_USD: "-1" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, env: { MAS_CHAT_DAEMON_HOST: "0.0.0.0" } }),
     ).toThrow(ConfigError);
   });
 });
