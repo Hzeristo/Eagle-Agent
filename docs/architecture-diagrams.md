@@ -207,27 +207,35 @@ sequenceDiagram
 
 ---
 
-## 4. Schema v4.1 常驻多 Bot 内核、无面具 Worker、近存计算 PTC 与扁平记忆数据流（Slice 1–6 终态）
+## 4. Schema v4.2 同心三环架构：微内核（Ring 0）、受控算力舱（Ring 1）与原生系统服务环（Ring 2）
 
-展示为什么本系统严禁 Bot-to-Bot 私聊工具（防阿谀奉承回音壁）、如何冻结 Epoch 顶层指令保住 Token 0 前缀缓存命中率、以及 `Inline & Spill` 与只读 `Programmatic Tool Calling` 如何将循环过滤留在本地进程侧并隔离重度工具噪声：
+展示系统如何在坚守「严禁裸宿主机 Shell、严禁 Bot-to-Bot 私聊回音壁、严禁明文凭据入上下文」的前提下，将自研认知微内核（Ring 0）、零外网近存算力舱（Ring 1）与桌面 OS 原生系统服务借力及带外审批闸门（Ring 2）有机分层闭合：
 
 ```mermaid
 flowchart LR
-  subgraph Inputs["输入与外部信号源"]
-    USER["User (Web Workbench / CLI)"]
-    ADAPTER["TriggerSourceAdapter [Live] (Sensor / Cron / File / Webhook)"]
+  subgraph Inputs["输入与感知源"]
+    USER["User (Web Workbench / Thin CLI)"]
+    ADAPTER["TriggerSourceAdapter [Live] (FSEvents / Sensor / Cron)"]
   end
 
-  subgraph Kernel["@mas-chat/daemon-core + state.sqlite [Live]"]
+  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live]"]
     ROUTER["TriggerBatcher & SubscriptionRouter"]
     BOT_A["Resident Bot A (e.g. gpt-6-astra, maxToolRounds=6)"]
     BOT_B["Resident Bot B (e.g. gemini-4-argon, maxToolRounds=6)"]
     WPOOL["WorkerPoolScheduler (Zero-Persona, depth=1, maxToolRounds=24)"]
-    PTC["Near-Memory Sandbox & Read-Only PtcHostBridge [Slice 6]"]
     DREAM["Manual DreamRunner (Cascade Invalidation & Consolidation)"]
   end
 
-  subgraph Sandbox["MAS_CHAT_DATA_DIR 受管沙箱状态层"]
+  subgraph Ring1["Ring 1 — @mas-chat/sandbox-compute 受控算力舱 [Slice 6]"]
+    PTC["Tier-2 Workbench (node --permission | python3 + sandbox-exec + taskpolicy -b) + Read-Only PtcHostBridge"]
+  end
+
+  subgraph Ring2["Ring 2 — OS-as-a-Service 原生桥与带外审批环 [Post-Slice 6 扩展]"]
+    OS_RO["Read-Only OS Adapters (Spotlight mdfind / textutil / Vision OCR / RO-SQLite / vm_stat)"]
+    APPROVAL["ApprovalGate Ticket + Out-of-Band OS Auth (Touch ID / SecurityAgent / Polkit / UAC)"]
+  end
+
+  subgraph Sandbox["MAS_CHAT_DATA_DIR 受管状态层"]
     BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge) [Live]"]
     MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Live]"]
     TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Live]"]
@@ -245,10 +253,13 @@ flowchart LR
   ROUTER -->|"trigger_batch Envelope"| BOT_A
 
   BOT_A -->|"worker.spawn(JobBrief: refs + rubricRefs)"| WPOOL
-  WPOOL -->|"Capability-Locked recall(refs U rubricRefs) + web-tools"| TOPICS
-  BOT_A -.->|"eval_compute (Read-Only PTC)"| PTC
-  WPOOL -.->|"eval_compute (Zero-Net Compute-to-Data)"| PTC
-  PTC -.->|"Read-Only LocalToolHost IPC & Emit artifact:"| ARTIFACTS
+  WPOOL -->|"Capability-Locked recall(refs U rubricRefs U runMinted) + web-tools"| TOPICS
+  BOT_A -.->|"workbench_exec (Read-Only PTC)"| PTC
+  WPOOL -.->|"workbench_exec (Zero-Net Compute-to-Data)"| PTC
+  PTC -.->|"executeSdkOperation(read_only) & Emit artifact:"| ARTIFACTS
+  PTC -.->|"Read-Only Telemetry & Vault Queries"| OS_RO
+  BOT_A -.->|"mutability == approval_required (Top-Level ONLY)"| APPROVAL
+  USER -.->|"Out-of-Band Biometric / UI Approve"| APPROVAL
   WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
   WPOOL -->|"Persist Full Trace & Deliverable"| SQLITE
 
@@ -264,6 +275,8 @@ flowchart LR
   DREAM -->|"Snapshot Backup + Neutral Router Gate"| TOPICS
 
   style PTC stroke-dasharray: 5 5
+  style OS_RO stroke-dasharray: 5 5
+  style APPROVAL stroke-dasharray: 5 5
 ```
 
 ---

@@ -11,10 +11,11 @@
 | --- | --- | --- | --- | --- |
 | **Slice 1** | Runtime Infra 换代（`TurnStateMachine` / `TurnExecution` / `ToolPack` / Gear 1–4 抢占 / `<steer_update>` 折叠保真）与提示词体系切换 | 🟢 **已清债验收封板** | 29 test files / 276 tests 通过，`build` & `typecheck` 零错误 | 无（6 项实现期技术债已全部清零） |
 | **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已清债验收封板** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
-| **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）与 `@mas-chat/daemon-core`（`BotSupervisor` / `WorkerPoolScheduler` / `recall` / `DreamRunner`） | 🟢 **已清债验收封板** | 33 test files / 296 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
-| **Slice 4** | `apps/daemon`（`127.0.0.1` 单实例守护进程 + 多路复用 SSE）与无锁薄客户端 `apps/cli` | ⚪ 待启动 | — | 依赖 Slice 3 封板 |
-| **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台 | ⚪ 待启动 | — | 依赖 Slice 4 封板 |
-| **Slice 6** | `@mas-chat/sandbox-compute`（零外网近存计算小沙盒、只读受限 `PtcHostBridge` 与 `artifact:` 产物闭环） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `artifact:` 槽位 |
+| **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）、`@mas-chat/daemon-core` 与 Slice 3.5 单真源透明工具中台（`.pyi`/`.d.ts` 桩编译） | 🟢 **已清债验收封板** | 34 test files / 300 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
+| **Slice 4** | `apps/daemon`（`127.0.0.1` 零信任单实例守护进程 + 多路复用 SSE + 休眠自愈）与无锁薄客户端 `apps/cli` | 🟢 **已清债验收封板** | 37 test files / 307 tests 通过，`build` & `typecheck` 零错误 | 无（6 组 Slice 4 审阅技术债已全部清零） |
+| **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、全仓生产文件 `<= 500` 行拆分与 CI 棘轮门禁，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟡 **执行中** | — | Slice 5 启动前置质量门禁 |
+| **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源会话承载并正式删除旧 `packages/application`） | ⚪ 待启动 | — | 依赖 Slice 4.5 封板 |
+| **Slice 6** | `@mas-chat/sandbox-compute`（Ring 1 近存受控算力舱：`node --permission` + Python PEP 578/`sandbox-exec`/`taskpolicy -b` + 只读 `PtcHostBridge`） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `workspaces/` |
 
 ---
 
@@ -220,9 +221,19 @@
 - [ ] 右栏 `BOARD.md` 实时编辑器 + `<live_state>` 看板、Worker 任务台（直投 / 实时流偷看 / 空中纠偏）、Memory & Dream 审阅面板、按 Bot/Worker/Sidecar 分账的立体计费面板。
 - **准出门禁**：前后端全链路交互测试与构建产物零警告验收。
 
-### Slice 6 — `@mas-chat/sandbox-compute` 近存计算小沙盒与只读受限 `Programmatic Tool Calling`
-- [ ] 新建零厂商 SDK 依赖包 `packages/sandbox-compute`（Layer 1），挂载至 `ToolCapabilityScope = "sandbox_artifact"`。
-- [ ] 落地双底座零外网单文件隔离执行器：Python 3（`-I -B` + PEP 578 `sys.addaudithook` 拦截一切 `socket.*` / `subprocess.*` / 越界 `open`，macOS/Linux 叠加 `sandbox-exec` / `bwrap` 禁网囚笼，净空 `env`）与 Node.js 24 `worker_threads` + `SharedArrayBuffer`/`Atomics.wait` 跨平台零外部安装依赖同步执行器。
-- [ ] 落地宿主侧 `PtcHostBridge`：严格遵循 CQS，**仅向脚本暴露当前角色受权的 `mutability === "read_only"` 工具**（物理屏蔽 `board.patch`、`memory.note`、`worker.spawn` 等一切状态变更工具）；内置单脚本跨桥调用配额、外网请求配额、挂钟超时与 `stepController.signal` 毫秒级抢占联动，实时广播带 `parentCallId` 的 `KernelEventBus` 子进度事件。
+### Slice 6 — `@mas-chat/sandbox-compute` Ring 1 近存受控算力舱与只读受限 `Programmatic Tool Calling`
+- [ ] 新建零厂商 SDK 依赖包 `packages/sandbox-compute`（Layer 1），挂载至 `ToolCapabilityScope = "sandbox_artifact"`，将底层执行器抽象为可插拔 `ComputeRunner` 端口（预留远期 `MicroVmRunner` 升级缝）。
+- [ ] 落地借力 OS 与运行时原生隔离原语的双底座零外网执行器：① **Node.js 24 原生权限沙盒底座**（`node --permission --allow-fs-read=<workspace> --allow-fs-write=<workspace> --max-old-space-size=256`，跨 macOS / Linux / Windows 三端 C++ 层一致禁网、禁子进程、锁路径）；② **Python 3 科学/文本底座**（`python3 -I -B` + PEP 578 `sys.addaudithook` 拦截 `socket.*` / `subprocess.*` / 越界 `open`，macOS 叠加系统内置 `/usr/bin/sandbox-exec` 禁网锁路径与 `/usr/sbin/taskpolicy -b` 能效核后台钳制，Linux 叠加 `bwrap --unshare-net` 与进程组清理，Windows 绑定 Job Object，净空 `env`）。
+- [ ] 落地宿主侧 `PtcHostBridge`：严格遵循 CQS，复用 `toolHost.executeSdkOperation` **仅向脚本暴露当前角色受权的 `mutability === "read_only"` 工具**（物理屏蔽 `board_patch`、`memory_note`、`worker_spawn` 及未来 `approval_required` 等一切变更动作）；内置单脚本跨桥调用配额、外网请求配额、`stdout`/`stderr` 硬字节上限、挂钟超时与 `stepController.signal` 毫秒级抢占联动，实时广播带 `parentCallId` 的 `KernelEventBus` 子进度事件。
 - [ ] 打通工作台持久化目录 `<MAS_CHAT_DATA_DIR>/workspaces/<epochId|jobId>/`（同 Epoch/Job 跨步复用、`reset` 显式净空）与持久产物导出 `<MAS_CHAT_DATA_DIR>/artifacts/<owner>/<file>`（复用 Slice 3.5 已就绪的 Run-Minted `EntityRef` 动态授权闭包与 `recall` `artifact:` 分支），并更新 `prompts/topics/reading-craft.md` 固化「代码定位验算 vs 连续顺读语境」认识论护栏。
-- **准出门禁**：沙盒越界打开宿主机文件/联网连接拦截单测、脚本尝试调用 `state_mutating` 工具拒绝单测、跨桥调用配额熔断与 Gear 3 `preempt_step` 瞬间杀进程单测全绿；§2.4 `sandbox_artifact` 与 `artifact:` 翻转为 `🟢 Live`。
+- **准出门禁**：沙盒越界打开宿主机文件/联网连接拦截单测、脚本尝试调用非 `read_only` 工具拒绝单测、跨桥调用配额熔断与 Gear 3 `preempt_step` 瞬间杀进程树零僵尸残留单测全绿；§2.4 `sandbox_artifact` 翻转为 `🟢 Live`。
+
+---
+
+## 4. Post-Slice 6 扩展阶梯：Ring 2 原生系统服务借力（Personal Agent → Desktop Super Agent）
+
+待 Slice 5 与 Slice 6 完成 Ring 0–1 核心封板后，系统在不改动微内核与协议表结构的前提下，可按需挂载 [daemon-architecture-design.md](./daemon-architecture-design.md) §5 定义的 Ring 2 原生系统服务适配器（严守 `execFile(..., { shell: false })` 零拼接、敏感路径硬黑名单与零明文密码入上下文铁律）：
+
+1. **无感常驻与秘钥底座增强**：活跃后台任务绑定系统防闲置休眠锁（macOS `caffeinate -i -w <pid>` / Windows `SetThreadExecutionState` / Linux `systemd-inhibit`），配置层可选接入系统钥匙串（Keychain / DPAPI / `secret-tool`）读取 API Key，并提供 `launchd` / `systemd --user` 按需自启模板。
+2. **`local_vault_ro`（`vault:` 本地文献与知识仓工具包）**：借力 macOS `mdfind`（Spotlight 毫秒级全文索引）、`textutil`、Apple `Vision` 本地神经引擎 OCR 及 `node:sqlite` 只读模式直连 Zotero/Apple Books 等本地知识库。
+3. **`host_telemetry` 与 `ApprovalGate` 带外审批通道**：将只读宿主机健康探针（`vm_stat` / `sysctl` 等固定 `argv` JSON 化）并入 `read_only` PTC 诊断流；对高危宿主机/外部写动作激活第四档 `mutability: "approval_required"`（仅限顶层调用 -> 守护进程挂起 `ApprovalTicket` -> Web 审批卡与系统级 Touch ID / `SecurityAgent` 带外确认执行）。

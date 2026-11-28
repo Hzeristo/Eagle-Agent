@@ -3,7 +3,15 @@
 状态：Accepted
 
 日期：2026-09-20
-最近更新：2026-11-27（完成 Slice 4 `apps/daemon` 单写者守护进程与无锁薄客户端 `apps/cli` 封板；完成对 LLM 透明的工具中台与 Tier-2 受控工作台架构对齐）
+最近更新：2026-11-27（确立 v4.2 同心三环架构与桌面操作系统原生借力准则；完成 Slice 4 `apps/daemon` 与薄客户端 `apps/cli` 封板）
+
+### 2026-11-27：确立同心三环架构（Ring 0–2）、操作系统原生借力准则（OS-as-a-Service）与四级可变性门禁（v4.2）
+
+针对桌面常驻智能体从 Personal Agent 向未来 Super Agent 演进过程中「纯封闭 JS 造轮子负担过重 vs 裸开宿主机 `bash` 安全崩盘」的结构性矛盾，重建总体架构规范（见 [daemon-architecture-design.md](./daemon-architecture-design.md) v4.2），明确区分**「禁止无约束裸 Shell 与自动篡改代码仓库」**和**「以强类型无拼接适配器借力宿主机原生系统服务」**：
+
+- **同心三环（Three Concentric Rings）分层定界**：① **Ring 0（跨平台零依赖认知与事件微内核，Slices 1–5）**：双原生流式引擎、8 态 `TurnStateMachine`（Gear 1–4）、单写者 `node:sqlite` 微秒级总线、四层扁平记忆 + `Dream`、`BOARD.md` 三路合并、主从分权、透明工具中台及零信任守护进程，100% 构建于 Node.js 24 内置能力之上确保三端逐字节一致；② **Ring 1（近存受控算力舱，Slice 6 `@mas-chat/sandbox-compute`）**：将底层执行器抽象为可插拔 `ComputeRunner`，优先借力 **Node.js 24 原生 `node --permission` C++ 权限沙盒**（跨三端一致硬禁网络/子进程/原生插件并锁死工作目录与堆上限）及 **Python `-I -B` + PEP 578 + macOS `/usr/bin/sandbox-exec` + `/usr/sbin/taskpolicy -b` 能效核后台钳制**（Linux `bwrap` / Windows Job Objects），预留远期 `Virtualization.framework` / KVM `MicroVmRunner` 升级缝；③ **Ring 2（受控宿主机系统服务桥与带外审批环，Post-Slice 6 按需插件）**：覆盖系统钥匙串（Keychain/DPAPI/`secret-tool`）秘钥托管、`caffeinate -i` 活跃长任务防闲置断网、`launchd`/`systemd --user` 按需唤醒、借力 `mdfind`（Spotlight）+ `textutil` + Apple `Vision` OCR + 只读 SQLite 直连 Zotero 的 `vault:` 文献仓、内核 `FSEvents` 零轮询感知源，以及带外系统级鉴权审批闸门。
+- **工具中台升级为四级可变性门禁（贯通 PTC 与带外审批）**：在既有 `read_only` / `append_only` / `state_mutating` 之上为 Ring 2 确立第四档 `approval_required`（强制 `exposure: "top_level"`，物理禁止进入 PTC 循环）。复合系统场景下，只读宿主机/文献探针（`read_only`）可在沙盒脚本内安全聚合计算而不污染上下文，高危或不可逆动作（`approval_required`）则在守护进程顶层拦截挂起为 `ApprovalTicket`，交由 Web 审批卡与操作系统原生安全代理（macOS Touch ID / `SecurityAgent`、Polkit、UAC）带外确认执行，确保密码与凭据永不接触 Node 进程或大模型上下文。
+- **系统服务桥接四条刚性红线**：一切 OS 原语调用强制使用 `execFile(bin, fixedArgv, { shell: false })` 零字符串拼接、硬编码封禁 `~/.ssh`/`~/.aws`/钥匙串/浏览器目录等敏感路径、凭据零落盘、且通过 DIP 接口隔离确保 Ring 0 单测 100% 离线确定可跑。
 
 ### 2026-11-27：Slice 4 本地单写者守护进程（`apps/daemon`）与无锁薄客户端（`apps/cli`）封板
 
