@@ -1,9 +1,10 @@
-import type {
-  BackendProvider,
-  EntityRef,
-  JsonObject,
-  NormalizedEvent,
-  TurnExecution,
+import {
+  exhaustiveTuple,
+  type BackendProvider,
+  type EntityRef,
+  type JsonObject,
+  type NormalizedEvent,
+  type TurnExecution,
 } from "@mas-chat/protocol";
 import type {
   SignalKind,
@@ -32,42 +33,57 @@ export interface TriggerSourceAdapter {
   ): () => void | Promise<void>;
 }
 
+export type KernelEventKind =
+  | "bot_turn_event"
+  | "worker_turn_event"
+  | "signal_enqueued"
+  | "job_lifecycle"
+  | "board_updated"
+  | "epoch_rolled_over"
+  | "dream_completed";
+
+export const KERNEL_EVENT_KINDS = exhaustiveTuple<KernelEventKind>()([
+  "bot_turn_event",
+  "worker_turn_event",
+  "signal_enqueued",
+  "job_lifecycle",
+  "board_updated",
+  "epoch_rolled_over",
+  "dream_completed",
+]);
+
 export interface KernelStreamEvent {
   readonly at: string;
   readonly botId?: string;
   readonly epochId?: string;
   readonly jobId?: string;
-  readonly kind:
-    | "bot_turn_event"
-    | "worker_turn_event"
-    | "signal_enqueued"
-    | "job_lifecycle"
-    | "board_updated"
-    | "epoch_rolled_over"
-    | "dream_completed";
+  readonly kind: KernelEventKind;
   readonly payload: JsonObject | NormalizedEvent;
   readonly seq: number;
 }
 
 /**
- * In-memory replayable multiplexed event ring for Slice 4 `GET /api/events?afterSeq=...` SSE
- * and real-time workbench subscribers.
+ * In-memory replayable multiplexed event ring backed by a fixed-capacity circular array
+ * (`O(1)` publish without `Array.shift()`).
  */
 export class KernelEventBus {
   readonly #maxRetained: number;
   readonly #now: () => Date;
-  readonly #ring: KernelStreamEvent[] = [];
+  readonly #ring: Array<KernelStreamEvent | undefined>;
   readonly #listeners = new Set<(event: KernelStreamEvent) => void>();
+  #head = 0;
+  #count = 0;
   #seq = 0;
 
   constructor(options?: number | { maxRetained?: number; now?: () => Date }) {
-    if (typeof options === "number") {
-      this.#maxRetained = options;
-      this.#now = () => new Date();
-    } else {
-      this.#maxRetained = options?.maxRetained ?? 2_000;
-      this.#now = options?.now ?? (() => new Date());
-    }
+    const rawCap =
+      typeof options === "number" ? options : (options?.maxRetained ?? 2_000);
+    this.#maxRetained = Math.max(1, Math.trunc(rawCap));
+    this.#now =
+      typeof options === "number"
+        ? () => new Date()
+        : (options?.now ?? (() => new Date()));
+    this.#ring = new Array<KernelStreamEvent | undefined>(this.#maxRetained);
   }
 
   get latestSeq(): number {
@@ -82,18 +98,30 @@ export class KernelEventBus {
       seq: ++this.#seq,
       at: event.at ?? this.#now().toISOString(),
     };
-    this.#ring.push(stamped);
-    if (this.#ring.length > this.#maxRetained) {
-      this.#ring.shift();
+    if (this.#count < this.#maxRetained) {
+      const writeIdx = (this.#head + this.#count) % this.#maxRetained;
+      this.#ring[writeIdx] = stamped;
+      this.#count += 1;
+    } else {
+      this.#ring[this.#head] = stamped;
+      this.#head = (this.#head + 1) % this.#maxRetained;
     }
-    for (const listener of this.#listeners) {
+
+    for (const listener of [...this.#listeners]) {
       listener(stamped);
     }
     return stamped;
   }
 
   replayAfter(afterSeq: number): KernelStreamEvent[] {
-    return this.#ring.filter((ev) => ev.seq > afterSeq);
+    const out: KernelStreamEvent[] = [];
+    for (let i = 0; i < this.#count; i += 1) {
+      const ev = this.#ring[(this.#head + i) % this.#maxRetained];
+      if (ev && ev.seq > afterSeq) {
+        out.push(ev);
+      }
+    }
+    return out;
   }
 
   subscribe(

@@ -4,12 +4,25 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "@mas-chat/config";
-import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
+import {
+  composeLocalToolHost,
+  isCodedDomainError,
+  type JsonObject,
+  type NormalizedEvent,
+} from "@mas-chat/protocol";
 import { createOpenAIBackend } from "@mas-chat/runtime-openai";
 import { createGeminiBackend } from "@mas-chat/runtime-gemini";
 import { StateStore } from "@mas-chat/storage";
 import { createWebToolPack } from "@mas-chat/web-tools";
-import { DaemonKernel, DaemonKernelError } from "./index.js";
+import {
+  createRecallToolPack,
+  createWorkerToolPack,
+  DAEMON_KERNEL_ERROR_CODES,
+  DaemonKernel,
+  DaemonKernelError,
+  KERNEL_EVENT_KINDS,
+  KernelEventBus,
+} from "./index.js";
 
 const tempDirs: string[] = [];
 const activeKernels: DaemonKernel[] = [];
@@ -456,7 +469,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     await drainEvents(t1.events);
 
     await kernel.workerPool.waitForAllSettled();
-    const jobs = kernel.stateStore.listJobs();
+    const jobs = kernel.stateStore.listJobs({ limit: 20 });
     expect(jobs).toHaveLength(1);
     expect(jobs[0]!.status).toBe("completed");
     expect(jobs[0]!.deliverableSpilledChars).toBeGreaterThan(0);
@@ -1368,5 +1381,643 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     const jobNeighbors = kernel.stateStore.getOneHopRelatedRefs("job:job-mint-1");
     expect(jobNeighbors.some((r) => r.startsWith("doc:"))).toBe(true);
     expect(jobNeighbors).toContain("artifact:job-mint-1/summary.csv");
+  });
+
+  it("self-classifies all DaemonKernelError codes via CodedDomainError and bounds KernelEventBus as an O(1) circular ring", () => {
+    const expectedCategories: Record<
+      (typeof DAEMON_KERNEL_ERROR_CODES)[number],
+      string
+    > = {
+      unknown_bot: "not_found",
+      unknown_job: "not_found",
+      unknown_epoch: "not_found",
+      ref_not_authorized: "forbidden",
+      bot_busy: "conflict",
+      job_not_active: "conflict",
+      dream_locked: "conflict",
+      daily_budget_exceeded: "rate_limited",
+      invalid_brief: "bad_request",
+      invalid_arguments: "bad_request",
+      dream_disabled: "bad_request",
+    };
+
+    for (const code of DAEMON_KERNEL_ERROR_CODES) {
+      const err = new DaemonKernelError(code, `test ${code}`);
+      expect(isCodedDomainError(err)).toBe(true);
+      expect(err.domainCategory).toBe(expectedCategories[code]);
+    }
+
+    expect(KERNEL_EVENT_KINDS).toHaveLength(7);
+    const bus = new KernelEventBus({ maxRetained: 3 });
+    for (let i = 1; i <= 5; i += 1) {
+      bus.publish({ kind: "board_updated", payload: { step: i } });
+    }
+    expect(bus.latestSeq).toBe(5);
+    expect(bus.replayAfter(0).map((e) => e.seq)).toEqual([3, 4, 5]);
+    expect(bus.replayAfter(3).map((e) => e.seq)).toEqual([4, 5]);
+  });
+
+  it("drains BotSupervisor.say() eagerly when .events is unconsumed (P0-5), guards PreparedBotTurn preflight (P1-8), and rolls over idle binding changes", async () => {
+    const { config } = await makeWorkspace({
+      GEMINI_API_KEY: "",
+    });
+    let callSeq = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create() {
+                const id = `resp_unconsumed_${++callSeq}`;
+                const events = openAITextEvents(id, `回答 #${callSeq}`);
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    const bot = await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    const firstEpochId = bot.activeEpochId!;
+
+    // Call `say()` WITHOUT ever iterating `.events` -> background pump MUST still seal `turns.jsonl` and clear `bot_busy`!
+    const unconsumed = await kernel.botSupervisor.say("astra", "unconsumed");
+    expect(unconsumed.epochId).toBe(firstEpochId);
+
+    await vi.waitFor(() => {
+      expect(kernel.botSupervisor.isBotRunning("astra")).toBe(false);
+    });
+    expect(kernel.stateStore.getEpoch(firstEpochId)?.turnCount).toBe(1);
+
+    // Subsequent `say("astra", "second")` MUST succeed cleanly without `bot_busy`!
+    const second = await kernel.botSupervisor.say("astra", "second");
+    const secondEvents = await drainEvents(second.events);
+    expect(secondEvents.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "completed",
+    });
+    expect(kernel.stateStore.getEpoch(firstEpochId)?.turnCount).toBe(2);
+
+    // Idle `ensureBot` with changed binding rolls over active epoch to a fresh epoch!
+    const rebound = await kernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: {
+        provider: "gemini",
+        api: "interactions",
+        model: "gemini-4-argon",
+      },
+    });
+    expect(rebound.activeEpochId).not.toBe(firstEpochId);
+    expect(kernel.stateStore.getEpoch(firstEpochId)?.status).toBe("rolled_over");
+
+    // `PreparedBotTurn` preflight checks missing GEMINI_API_KEY BEFORE draining pending signals!
+    kernel.triggerBatcher.enqueueBotSignal({
+      source: "worker",
+      kind: "worker_deliverable",
+      targetBotId: "astra",
+      deliveryPolicy: "notify",
+      ref: "job:keep-pending",
+      payload: { message: "must not be lost on preflight failure" },
+    });
+    await expect(
+      kernel.botSupervisor.say("astra", "will fail credential check"),
+    ).rejects.toThrow();
+    const pendingAfterFailedPreflight = kernel.stateStore.listSignals({
+      targetKind: "bot",
+      targetId: "astra",
+      status: "pending",
+    });
+    expect(pendingAfterFailedPreflight).toHaveLength(1);
+  });
+
+  it("distinguishes paginated recall offsets without false watchdog kills while stopping 4x identical recall loops (P0-1)", async () => {
+    const { config } = await makeWorkspace();
+    let reqIdx = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_wd_${++reqIdx}`;
+                const inputStr = JSON.stringify(req.input);
+
+                // Case 1: Worker paginates 5 distinct `offset` slices (`0, 200, 400, 600, 800`)!
+                if (inputStr.includes("分页顺读任务")) {
+                  const offsets = [0, 200, 400, 600, 800];
+                  const doneCount = offsets.filter((off) =>
+                    inputStr.includes(`"call_id":"page_${off}"`),
+                  ).length;
+                  if (doneCount < offsets.length) {
+                    const nextOff = offsets[doneCount]!;
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: `page_${nextOff}`,
+                        name: "recall",
+                        args: {
+                          ref: "doc:long-doc",
+                          offset: nextOff,
+                          limit: 200,
+                        },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  const events = openAITextEvents(
+                    id,
+                    "已完成全部 5 段分页顺读核查。",
+                  );
+                  return (async function* () {
+                    for (const ev of events) yield ev;
+                  })();
+                }
+
+                // Case 2: Worker repeats exact same `recall({ ref: "board#focus" })` 4 times!
+                const events = openAIFunctionCallEvents(id, [
+                  {
+                    callId: `dup_${reqIdx}`,
+                    name: "recall",
+                    args: { ref: "board#focus" },
+                  },
+                ]);
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    await kernel.snapshotStore.save({
+      document_id: "long-doc",
+      source: "baka_tsuki",
+      source_url: "https://example.com/long",
+      final_url: "https://example.com/long",
+      fetched_at: "2026-11-28T00:00:00.000Z",
+      content_type: "text/plain",
+      source_bytes: 2_048,
+      sha256: "longhash",
+      title: "Long Document",
+      headings: [],
+      links: [],
+      lines: Array.from({ length: 60 }, (_, idx) => ({
+        text: `Line ${idx + 1}: ${"content ".repeat(6)}`,
+      })),
+    });
+    await kernel.boardStore.patch({
+      author: "user",
+      section: "Focus",
+      sectionContent: "- 聚焦核查条目",
+    });
+
+    // ① 5 paginated `recall` calls with distinct offsets complete with 0 false kills!
+    const paginatedJob = await kernel.workerPool.dispatchJob({
+      objective: "分页顺读任务",
+      refs: ["doc:long-doc"],
+    });
+    const settledPaginated = await kernel.workerPool.waitForJob(
+      paginatedJob.jobId,
+    );
+    expect(settledPaginated.status).toBe("completed");
+    expect(settledPaginated.deliverableSummary).toContain("5 段分页顺读");
+
+    // ② 4 identical `recall({ ref: "board#focus" })` calls are deterministically stopped by watchdog!
+    const loopingJob = await kernel.workerPool.dispatchJob({
+      objective: "重复读取同一锚点",
+      refs: ["board#focus"],
+    });
+    const settledLooping = await kernel.workerPool.waitForJob(loopingJob.jobId);
+    expect(settledLooping.status).toBe("cancelled");
+  });
+
+  it("closes the Worker inspectRun cancellation gap (P0-4), validates recall/worker schemas with validateReturns=true, and fails closed on #bad anchors", async () => {
+    const { config } = await makeWorkspace();
+    let backendStartCount = 0;
+
+    const kernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create() {
+                backendStartCount += 1;
+                const events = openAITextEvents("resp_z", "done");
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    // Pause `journalStore.inspectRun` for `gap-job-1` to force `cancelJob` into the pre-`backend.start` window!
+    const origInspect = kernel.journalStore.inspectRun.bind(kernel.journalStore);
+    let enteredInspect!: () => void;
+    const enteredInspectPromise = new Promise<void>((r) => {
+      enteredInspect = r;
+    });
+    let releaseInspect!: () => void;
+    const releaseInspectPromise = new Promise<void>((r) => {
+      releaseInspect = r;
+    });
+    const inspectSpy = vi
+      .spyOn(kernel.journalStore, "inspectRun")
+      .mockImplementation(async (runId: string) => {
+        if (runId === "gap-job-1") {
+          enteredInspect();
+          await releaseInspectPromise;
+        }
+        return origInspect(runId);
+      });
+
+    const dispatched = await kernel.workerPool.dispatchJob({
+      jobId: "gap-job-1",
+      objective: "测试 inspectRun 期间零盲窗取消",
+      refs: [],
+    });
+    expect(dispatched.jobId).toBe("gap-job-1");
+    await enteredInspectPromise;
+
+    const cancelPromise = kernel.workerPool.cancelJob("gap-job-1");
+    releaseInspect();
+    const cancelled = await cancelPromise;
+    inspectSpy.mockRestore();
+
+    expect(cancelled.status).toBe("cancelled");
+    expect(backendStartCount).toBe(0);
+
+    // Validate `recall` and `worker` tool packs under `validateReturns: true` + fail-closed `#bad` anchors!
+    await kernel.snapshotStore.save({
+      document_id: "snapvalid",
+      source: "baka_tsuki",
+      source_url: "https://example.com/v",
+      final_url: "https://example.com/v",
+      fetched_at: "2026-11-28T00:00:00.000Z",
+      content_type: "text/plain",
+      source_bytes: 64,
+      sha256: "vhash",
+      title: "Valid Doc",
+      headings: [],
+      links: [],
+      lines: [{ text: "Alpha" }, { text: "Beta" }],
+    });
+    const artDir = path.join(config.dataDirectory, "artifacts", "owner-1");
+    await mkdir(artDir, { recursive: true });
+    await writeFile(path.join(artDir, "out.txt"), "Row1\nRow2\n", "utf8");
+
+    const strictHost = composeLocalToolHost(
+      [
+        createRecallToolPack({
+          dataDirectory: config.dataDirectory,
+          stateStore: kernel.stateStore,
+          journalStore: kernel.journalStore,
+          memoryStore: kernel.memoryStore,
+          boardStore: kernel.boardStore,
+          snapshotStore: kernel.snapshotStore,
+        }),
+        createWorkerToolPack(kernel.workerPool, kernel.stateStore),
+      ],
+      { validateReturns: true },
+    );
+
+    const okDoc = await strictHost.execute(
+      "recall",
+      { ref: "doc:snapvalid#L1-L2" },
+      "inv-1",
+    );
+    expect(okDoc.ok).toBe(true);
+
+    const badDocAnchor = await strictHost.execute(
+      "recall",
+      { ref: "doc:snapvalid#bad" },
+      "inv-2",
+    );
+    expect(badDocAnchor).toMatchObject({ ok: false });
+
+    const badArtifactAnchor = await strictHost.execute(
+      "recall",
+      { ref: "artifact:owner-1/out.txt#L5-L2" },
+      "inv-3",
+    );
+    expect(badArtifactAnchor).toMatchObject({ ok: false });
+
+    const spawned = await strictHost.execute(
+      "worker",
+      { action: "spawn", objective: "验证返回契约" },
+      "inv-4",
+    );
+    expect(spawned.ok).toBe(true);
+    await kernel.workerPool.waitForJob(String(spawned.job_id));
+
+    const singleStatus = await strictHost.execute(
+      "worker",
+      { action: "status", job_id: String(spawned.job_id) },
+      "inv-5",
+    );
+    expect(singleStatus.ok).toBe(true);
+
+    const listStatus = await strictHost.execute(
+      "worker",
+      { action: "status" },
+      "inv-6",
+    );
+    expect(listStatus.ok).toBe(true);
+
+    // Idempotent `recordDeliverableDisposition` only records friction once!
+    const beforeDispFriction = kernel.stateStore
+      .listUnconsumedFrictionEvents()
+      .filter((f) => f.kind === "deliverable_disposition").length;
+    kernel.workerPool.recordDeliverableDisposition(
+      String(spawned.job_id),
+      "adopted",
+    );
+    kernel.workerPool.recordDeliverableDisposition(
+      String(spawned.job_id),
+      "adopted",
+    );
+    const afterDispFriction = kernel.stateStore
+      .listUnconsumedFrictionEvents()
+      .filter((f) => f.kind === "deliverable_disposition").length;
+    expect(afterDispFriction - beforeDispFriction).toBe(1);
+  });
+
+  it("slices CJK board archives by UTF-8 bytes, consumes only <=200 prompted friction events, and protects concurrent inbox notes on Dream rollback (P0-3)", async () => {
+    const clock = () => new Date("2026-11-28T06:00:00.000Z");
+    const { config } = await makeWorkspace();
+    const dreamPrompts: string[] = [];
+    let failDreamWithConcurrentInbox = false;
+    let concurrentRemoveAttemptResult = "";
+    let callCounter = 0;
+
+    const kernel = new DaemonKernel(config, {
+      now: clock,
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                const id = `resp_p03_${++callCounter}`;
+                const inputStr = JSON.stringify(req.input);
+                const userTexts = extractUserTexts(req.input);
+                dreamPrompts.push(userTexts);
+
+                if (failDreamWithConcurrentInbox) {
+                  if (!inputStr.includes("function_call_output")) {
+                    // Concurrent note arrives AFTER Dream took its pre-write snapshot!
+                    const liveNote = await kernel.memoryStore.appendInboxNote({
+                      category: "project",
+                      slug: "concurrent-live-note",
+                      content: "Dream 运行期间并发写入的新鲜笔记，严禁被回滚抹除。",
+                      now: clock(),
+                    });
+                    const preNoteMatch = /- (inbox\/[^\s[]*pre-existing[^\s[]*\.md)/.exec(
+                      userTexts,
+                    );
+                    expect(preNoteMatch).not.toBeNull();
+                    const events = openAIFunctionCallEvents(id, [
+                      {
+                        callId: "rm_concurrent",
+                        name: "remove_inbox_note",
+                        args: { path: liveNote.path },
+                      },
+                      {
+                        callId: "rm_pre",
+                        name: "remove_inbox_note",
+                        args: { path: preNoteMatch![1]! },
+                      },
+                      {
+                        callId: "mut_user",
+                        name: "write_memory_file",
+                        args: {
+                          path: "user.md",
+                          content: "# Corrupted Mid-Dream\n- temporary\n",
+                        },
+                      },
+                    ]);
+                    return (async function* () {
+                      for (const ev of events) yield ev;
+                    })();
+                  }
+                  concurrentRemoveAttemptResult = inputStr;
+                  throw new Error("Simulated mid-Dream crash");
+                }
+
+                const events = openAITextEvents(id, "Dream pass ok.");
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(kernel);
+    await kernel.initialize();
+
+    // 1. Archive CJK Section 1 + record 230 non-recall_hit friction events!
+    await kernel.boardStore.patch({
+      author: "astra",
+      section: "雪原第一考证",
+      sectionContent: "- 冬马和纱在斯特拉斯堡机场的台词逐字比对完成。",
+    });
+    await kernel.boardStore.archiveSection({
+      section: "雪原第一考证",
+      author: "astra",
+      now: clock(),
+    });
+
+    for (let i = 1; i <= 230; i += 1) {
+      kernel.stateStore.recordFrictionEvent({
+        kind: "step_preempted",
+        actorId: "astra",
+        detail: { idx: i },
+      });
+    }
+
+    const dream1 = await kernel.dreamRunner.runDream({
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    // Exactly 200 prompted events consumed; overflow 30 remain unconsumed!
+    expect(dream1.consumedFrictionCount).toBe(200);
+    expect(kernel.stateStore.listUnconsumedFrictionEvents(500)).toHaveLength(30);
+    expect(dreamPrompts[0]).toContain("雪原第一考证");
+
+    // 2. Append CJK Section 2 to the SAME monthly archive file (`2026-11.md`) -> UTF-8 byte tail must capture Section 2!
+    await kernel.boardStore.patch({
+      author: "astra",
+      section: "春希视角盲区补考",
+      sectionContent: "- 北原春希独白与实际行动的时间线错位核实。",
+    });
+    await kernel.boardStore.archiveSection({
+      section: "春希视角盲区补考",
+      author: "astra",
+      now: clock(),
+    });
+
+    const dream2 = await kernel.dreamRunner.runDream({
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    expect(dream2.consumedFrictionCount).toBe(30);
+    expect(kernel.stateStore.listUnconsumedFrictionEvents(500)).toHaveLength(0);
+    expect(dreamPrompts[1]).toContain("春希视角盲区补考");
+
+    // 3. Pre-existing inbox note + concurrent inbox note during failed Dream run:
+    const baselineUserMd = (await kernel.memoryStore.readSpan("user.md")).content;
+    const preNote = await kernel.memoryStore.appendInboxNote({
+      category: "feedback",
+      slug: "pre-existing-note",
+      content: "快照前已存在的待整合笔记。",
+      now: clock(),
+    });
+
+    failDreamWithConcurrentInbox = true;
+    await expect(
+      kernel.dreamRunner.runDream({
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      }),
+    ).rejects.toThrow("Simulated mid-Dream crash");
+
+    expect(concurrentRemoveAttemptResult).toContain("inbox_note_not_in_snapshot");
+    expect((await kernel.memoryStore.readSpan("user.md")).content).toBe(
+      baselineUserMd,
+    );
+    const inboxPathsAfterRollback = (
+      await kernel.memoryStore.inspectIndex()
+    ).inbox.map((n) => n.path);
+    expect(inboxPathsAfterRollback).toContain(preNote.path);
+    expect(
+      inboxPathsAfterRollback.some((p) => p.includes("concurrent-live-note")),
+    ).toBe(true);
+  });
+
+  it("reconciles leftover inflight.json with null activeTurnId, sweeps orphaned job subscriptions, and resumes queued jobs on initialize()", async () => {
+    const { config } = await makeWorkspace();
+
+    // Kernel 1 stages a queued job + an epoch with leftover `inflight.json` whose `activeTurnId` was cleared in SQLite
+    const seedKernel = new DaemonKernel(config);
+    await seedKernel.initialize();
+    const bot = await seedKernel.botSupervisor.ensureBot({
+      botId: "astra",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    });
+    const epochId = bot.activeEpochId!;
+    await seedKernel.journalStore.beginTurn(
+      epochId,
+      "dangling-fg-turn",
+      [{ role: "user", content: "dangling" }],
+      {
+        model: "gpt-6-astra",
+        stream: true,
+        store: false,
+        background: false,
+        tools: [],
+      },
+    );
+    seedKernel.stateStore.updateEpoch(epochId, { activeTurnId: null });
+
+    // Seed a queued job on disk + SQLite without pumping it yet, plus an orphaned job subscription
+    const queuedDir = seedKernel.journalStore.jobDirectory("queued-on-boot");
+    await mkdir(queuedDir, { recursive: true });
+    await seedKernel.journalStore.createRunJournal(
+      "queued-on-boot",
+      { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      { directory: queuedDir },
+    );
+    seedKernel.stateStore.createJob({
+      jobId: "queued-on-boot",
+      binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+      brief: { objective: "启动后自动恢复执行队列任务", refs: [] },
+      seenBoardRev: 0,
+    });
+    seedKernel.stateStore.addSubscriptions("job", "ghost-job", ["board#focus"]);
+    await seedKernel.close();
+
+    // Kernel 2 boots on the same directory -> reconciles dangling inflight.json, sweeps ghost-job subscription, AND executes `queued-on-boot`!
+    const bootedKernel = new DaemonKernel(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create() {
+                const events = openAITextEvents(
+                  "resp_resumed",
+                  "重启后自动消费队列完成。",
+                );
+                return (async function* () {
+                  for (const ev of events) yield ev;
+                })();
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeKernels.push(bootedKernel);
+
+    const summary = await bootedKernel.initialize();
+    expect(summary.failedUnrecoverableRuns).toContain(epochId);
+    expect(
+      bootedKernel.stateStore.listSubscribersForScope("board#focus"),
+    ).toEqual([]);
+
+    const resumed = await bootedKernel.workerPool.waitForJob("queued-on-boot");
+    expect(resumed.status).toBe("completed");
+    expect(resumed.deliverableSummary).toContain("重启后自动消费队列完成");
   });
 });

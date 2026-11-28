@@ -6,16 +6,20 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   composeLocalToolHost,
   formatToolMechanicalStub,
+  isCodedDomainError,
 } from "@mas-chat/protocol";
+import { mergeBoardThreeWay } from "./board-merge.js";
 import {
   BoardStore,
   createBoardToolPack,
   createMemoryToolPack,
+  extractRelatedEntityRefs,
   MAX_BOARD_LINES,
+  MEMORY_ERROR_CODES,
   MemorySandboxError,
   MemoryStore,
-  mergeBoardThreeWay,
   validateNeutralMemoryIndex,
+  type BoardRevisionState,
 } from "./index.js";
 import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
 
@@ -219,8 +223,16 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       ].join("\n"),
     );
 
-    // Snapshot BEFORE adding notes or mutating files
-    const { snapshotId } = await store.createSnapshot("pre-dream-test");
+    // Snapshot BEFORE mutating topics or adding live concurrent inbox notes
+    const preSnap = await store.createSnapshot("pre-dream-test");
+    expect(preSnap.inboxFiles).toEqual([]);
+    const { snapshotId } = preSnap;
+
+    // Simulate an uncommitted topic created after the snapshot (will be removed on rollback)
+    await store.writeManagedFile(
+      "topics/uncommitted-dream.md",
+      '---\nkind: "topic"\nsummary: "Transient dream topic"\nupdatedAt: "2026-11-27"\n---\n# Transient\n',
+    );
 
     // Live ToolPack test: note collision disambiguation + panorama search + mechanical stub formatting
     const host = composeLocalToolHost([createMemoryToolPack(store)], {
@@ -356,10 +368,10 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       ref: "mem:topics/reading-craft.md",
     });
 
-    // Snapshot rollback restores exact pre-note state
+    // Diff-aware snapshot rollback removes post-snapshot Dream topics while preserving concurrent new inbox notes!
     await store.restoreSnapshot(snapshotId);
     const restoredOverview = await store.inspectIndex();
-    expect(restoredOverview.inbox).toHaveLength(0);
+    expect(restoredOverview.inbox).toHaveLength(2);
     expect(
       restoredOverview.topics.map((t) => t.path).sort(),
     ).toEqual(["topics/reading-craft.md", "topics/wa2-coda.md"]);
@@ -725,5 +737,392 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
       headRevision: 35,
       conflicts: [expect.objectContaining({ slug: "_evicted_base" })],
     });
+  });
+
+  it("classifies all MemorySandboxError codes via CodedDomainError and strips dead snap: entity refs", () => {
+    const categories = new Map(
+      MEMORY_ERROR_CODES.map((code) => {
+        const err = new MemorySandboxError(code, `test ${code}`);
+        expect(isCodedDomainError(err)).toBe(true);
+        return [code, err.domainCategory] as const;
+      }),
+    );
+
+    expect(categories.get("board_conflict")).toBe("conflict");
+    expect(categories.get("already_exists")).toBe("conflict");
+    expect(categories.get("not_found")).toBe("not_found");
+    expect(categories.get("capability_denied")).toBe("forbidden");
+    expect(categories.get("forbidden_target")).toBe("forbidden");
+    expect(categories.get("path_escape")).toBe("forbidden");
+    expect(categories.get("invalid_arguments")).toBe("bad_request");
+    expect(categories.get("capacity_exceeded")).toBe("bad_request");
+
+    // Dead `snap:` prefix is ignored while valid EntityRefs are extracted
+    const refs = extractRelatedEntityRefs(
+      "See snap:legacy-123, doc:3907#L1-L5, and board#focus.",
+    );
+    expect(refs).toEqual(["doc:3907#L1-L5", "board#focus"]);
+  });
+
+  it("enforces fail-closed boundary decoding, strict readSpan line ranges, and 100% ToolOperationSpec schema contracts (validateReturns: true)", async () => {
+    const dataDir = await makeTempDir();
+    const store = new MemoryStore({
+      dataDirectory: dataDir,
+      seedReadingCraftPath: SEED_CRAFT_PATH,
+      transcriptSearch: async (queries) => [
+        {
+          source: "transcript",
+          ref: "turn:astra/t-1",
+          sessionId: "astra",
+          turnId: "t-1",
+          title: "Contract test",
+          excerpt: `Matched ${queries.join(",")}`,
+          matchedQueries: queries,
+          updatedAt: "2026-11-28T00:00:00.000Z",
+        },
+      ],
+    });
+    const board = new BoardStore({ dataDirectory: dataDir });
+    await store.initialize();
+    await board.initialize();
+
+    // 1. Strict readSpan line-range validation (P1-4)
+    await expect(
+      store.readSpan("user.md", { startLine: 0 }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(
+      store.readSpan("user.md", { endLine: 0 }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(
+      store.readSpan("user.md", { startLine: 10, endLine: 5 }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(
+      store.readSpan("user.md", { startLine: 999 }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    // 2. Non-empty content checks on writeManagedFile & appendInboxNote + strict scope enum in search
+    await expect(store.writeManagedFile("user.md", "")).rejects.toMatchObject({
+      code: "invalid_arguments",
+    });
+    await expect(
+      store.writeManagedFile("user.md", "   \n  "),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(
+      store.appendInboxNote({
+        category: "user",
+        slug: "empty-check",
+        content: "   ",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    await expect(
+      store.search(["test"], { scope: "bogus" as "all" }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    // 3. Strict baseRevision integer check ("3" NEVER coerced to undefined) & exclusiveMode on board.patch
+    await expect(
+      board.patch({
+        baseRevision: "3" as unknown as number,
+        section: "Focus",
+        sectionContent: "- bad rev",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    await expect(
+      board.patch({
+        content: "# Working Board\n\n## A\n- x\n",
+        section: "A",
+        sectionContent: "- y",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    await expect(
+      board.patch({
+        section: "A",
+        deleteSection: "B",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    await expect(
+      board.patch({
+        deleteSection: "A",
+        sectionContent: "- orphan body",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
+
+    // Direct ToolPack boundary checks (bypassing ToolHub gate) also reject string base_revision & bad scope!
+    const rawBoardPack = createBoardToolPack(board);
+    const badRevRes = await rawBoardPack.execute(
+      "board",
+      {
+        action: "patch",
+        base_revision: "3",
+        section: "Focus",
+        section_content: "- must reject",
+      },
+      { actor: "bot", invocationId: "r-1", sessionId: "s", turnId: "t" },
+    );
+    expect(badRevRes).toMatchObject({
+      ok: false,
+      error: { code: "invalid_arguments" },
+    });
+
+    const rawMemPack = createMemoryToolPack(store);
+    const badScopeRes = await rawMemPack.execute(
+      "memory",
+      { action: "search", queries: ["test"], scope: "unknown" },
+      { actor: "bot", invocationId: "r-2", sessionId: "s", turnId: "t" },
+    );
+    expect(badScopeRes).toMatchObject({
+      ok: false,
+      error: { code: "invalid_arguments" },
+    });
+
+    // 4. Full ToolHub contract test with validateReturns: true across ALL memory & board operations!
+    const host = composeLocalToolHost(
+      [createMemoryToolPack(store), createBoardToolPack(board)],
+      { actor: "bot", actorId: "astra", validateReturns: true },
+    );
+
+    const noteRes = await host.execute(
+      "memory",
+      {
+        action: "note",
+        category: "project",
+        slug: "contract-note",
+        content: "Schema return validation check for memory_note.",
+      },
+      "c-note",
+      undefined,
+      { sessionId: "astra", turnId: "t-1" },
+    );
+    expect(noteRes.ok).toBe(true);
+
+    const indexRes = await host.execute("memory", { action: "index" }, "c-idx");
+    expect(indexRes.ok).toBe(true);
+
+    const readRes = await host.execute(
+      "memory",
+      {
+        action: "read",
+        path: "topics/reading-craft.md",
+        start_line: 1,
+        end_line: 5,
+      },
+      "c-read",
+    );
+    expect(readRes.ok).toBe(true);
+
+    const searchRes = await host.execute(
+      "memory",
+      {
+        action: "search",
+        queries: ["Schema"],
+        scope: "all",
+      },
+      "c-search",
+    );
+    expect(searchRes.ok).toBe(true);
+
+    // Also validate SDK read-only operations under validateReturns: true
+    expect(
+      (await host.executeSdkOperation("memory_index", {}, "sdk-idx")).ok,
+    ).toBe(true);
+    expect(
+      (
+        await host.executeSdkOperation(
+          "memory_read",
+          { path: "user.md", start_line: 1, end_line: 2 },
+          "sdk-read",
+        )
+      ).ok,
+    ).toBe(true);
+    expect(
+      (
+        await host.executeSdkOperation(
+          "memory_search",
+          { queries: ["Schema"], scope: "memory" },
+          "sdk-search",
+        )
+      ).ok,
+    ).toBe(true);
+
+    const bRead = await host.execute("board", { action: "read" }, "c-b-read");
+    expect(bRead.ok).toBe(true);
+    expect(
+      (await host.executeSdkOperation("board_read", {}, "sdk-b-read")).ok,
+    ).toBe(true);
+
+    const bPatch = await host.execute(
+      "board",
+      {
+        action: "patch",
+        base_revision: 0,
+        section: "Contract Section",
+        section_content: "- Verified under validateReturns: true",
+      },
+      "c-b-patch",
+    );
+    expect(bPatch.ok).toBe(true);
+
+    const bArchive = await host.execute(
+      "board",
+      {
+        action: "archive",
+        base_revision: 1,
+        section: "Contract Section",
+        summary_note: "Done",
+      },
+      "c-b-archive",
+    );
+    expect(bArchive.ok).toBe(true);
+  });
+
+  it("resolves 120-line BOARD.md self-deadlock (P1-8) and keeps disk & revisionBackend consistent on failure", async () => {
+    const dataDir = await makeTempDir();
+    let persistedState: BoardRevisionState | undefined;
+    let failNextBackendWrite = false;
+
+    const board = new BoardStore({
+      dataDirectory: dataDir,
+      revisionBackend: {
+        readState: () => persistedState,
+        writeState: (next) => {
+          if (failNextBackendWrite) {
+            failNextBackendWrite = false;
+            throw new Error("Simulated CAS conflict in revisionBackend");
+          }
+          persistedState = next;
+        },
+      },
+    });
+    await board.initialize();
+
+    // Build an external manual edit of exactly 135 lines across two sections (65 + 65 + 5 framing lines = 135 lines)
+    const secALines = Array.from({ length: 65 }, (_, i) => `- active item ${i + 1}`);
+    const secBLines = Array.from({ length: 65 }, (_, i) => `- done item ${i + 1}`);
+    const manual135 = [
+      "# Working Board",
+      "",
+      "## Active Work",
+      ...secALines,
+      "",
+      "## Completed Log",
+      ...secBLines,
+      "",
+    ].join("\n");
+    const boardPath = path.join(dataDir, "board", "BOARD.md");
+    await writeFile(boardPath, manual135, "utf8");
+
+    // 1. read() succeeds cleanly on 135-line BOARD.md!
+    const snap135 = await board.read();
+    expect(snap135.lineCount).toBe(135);
+    expect(snap135.revision).toBe(1);
+
+    // 2. patch() adding lines rejects with capacity_exceeded before writing!
+    await expect(
+      board.patch({
+        section: "Extra",
+        sectionContent: "- more lines",
+      }),
+    ).rejects.toMatchObject({
+      code: "capacity_exceeded",
+      domainCategory: "bad_request",
+    });
+    expect((await board.read()).lineCount).toBe(135);
+
+    // 3. archiveSection() shrinking the 135-line board <= 120 lines succeeds cleanly!
+    const archived = await board.archiveSection({
+      section: "Completed Log",
+      summaryNote: "Shrunk board back below 120 lines",
+    });
+    expect(archived.ok).toBe(true);
+    const afterShrink = await board.read();
+    expect(afterShrink.lineCount).toBeLessThanOrEqual(MAX_BOARD_LINES);
+    expect(afterShrink.sections.map((s) => s.slug)).toEqual(["active-work"]);
+
+    // 4. If revisionBackend.writeState fails mid-patch, BOARD.md on disk rolls back to match revisionBackend!
+    const diskBeforeFail = await readFile(boardPath, "utf8");
+    failNextBackendWrite = true;
+    await expect(
+      board.patch({
+        section: "Should Rollback",
+        sectionContent: "- transient",
+      }),
+    ).rejects.toThrow("Simulated CAS conflict");
+    expect(await readFile(boardPath, "utf8")).toBe(diskBeforeFail);
+    expect((await board.read()).revision).toBe(persistedState?.currentRevision);
+  });
+
+  it("performs diff-aware non-destructive snapshot rollback (P0-3d), preserving concurrent post-snapshot inbox notes", async () => {
+    const dataDir = await makeTempDir();
+    const store = new MemoryStore({ dataDirectory: dataDir });
+    await store.initialize();
+
+    await store.writeManagedFile(
+      "user.md",
+      "# User Profile\n\n- Baseline preference before Dream.\n",
+    );
+    await store.writeManagedFile(
+      "topics/existing-topic.md",
+      '---\nkind: "topic"\nsummary: "Pre-existing topic"\nupdatedAt: "2026-11-28"\n---\n# Existing\nBaseline body.\n',
+    );
+    const preExistingNote = await store.appendInboxNote({
+      category: "feedback",
+      slug: "pre-dream-note",
+      content: "Pre-existing inbox note captured in snapshot.",
+      now: new Date("2026-11-28T01:00:00.000Z"),
+    });
+
+    // Sync FTS5 index before snapshot so rollback also exercises open-DB resync
+    await store.syncIndex();
+
+    const snap = await store.createSnapshot("dream-p0-3d");
+    expect(snap.inboxFiles).toEqual([preExistingNote.path]);
+
+    // Simulate an in-flight Dream run mutating user.md, creating a new topic, and removing the pre-existing note...
+    await store.writeManagedFile(
+      "user.md",
+      "# User Profile\n\n- Corrupted mid-Dream rewrite that will abort!\n",
+    );
+    await store.writeManagedFile(
+      "topics/aborted-dream-topic.md",
+      '---\nkind: "topic"\nsummary: "Created during aborted Dream"\nupdatedAt: "2026-11-28"\n---\n# AbortedTopic\n',
+    );
+    await store.removeInboxNote(preExistingNote.path);
+
+    // ...WHILE a foreground resident bot concurrently appends a brand-new live inbox note!
+    const concurrentLiveNote = await store.appendInboxNote({
+      category: "user",
+      slug: "concurrent-live-note",
+      content: "Concurrent live user note appended while Dream was running!",
+      now: new Date("2026-11-28T01:05:00.000Z"),
+    });
+
+    // Dream aborts -> restoreSnapshot!
+    await store.restoreSnapshot(snap.snapshotId);
+
+    // 1. Pre-existing user.md & topics restored; post-snapshot topic removed!
+    const userAfter = await store.readSpan("user.md");
+    expect(String(userAfter.content)).toContain("Baseline preference before Dream.");
+    expect(String(userAfter.content)).not.toContain("Corrupted mid-Dream");
+
+    const indexAfter = await store.inspectIndex();
+    expect(indexAfter.topics.map((t) => t.path)).toEqual([
+      "topics/existing-topic.md",
+    ]);
+
+    // 2. Pre-existing deleted inbox note is RESTORED, AND concurrent post-snapshot inbox note is PRESERVED!
+    expect(indexAfter.inbox.map((n) => n.path).sort()).toEqual(
+      [preExistingNote.path, concurrentLiveNote.path].sort(),
+    );
+
+    // 3. FTS5 index reflects both preserved concurrent note and removed aborted topic!
+    expect(
+      (await store.search(["Concurrent live user note"], { scope: "memory" }))
+        .memoryHits,
+    ).toHaveLength(1);
+    expect(
+      (await store.search(["AbortedTopic"], { scope: "memory" })).memoryHits,
+    ).toHaveLength(0);
   });
 });

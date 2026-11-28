@@ -5,6 +5,7 @@ import type {
   JsonObject,
   LocalToolHost,
   ToolCapabilityScope,
+  ToolInvocationHook,
   ToolPack,
 } from "@mas-chat/protocol";
 import {
@@ -12,7 +13,10 @@ import {
   type BackendFactories,
   type BackendRequestObservers,
 } from "@mas-chat/backends";
-import { SEED_READING_CRAFT_TOPIC_PATH, type AppConfig } from "@mas-chat/config";
+import {
+  SEED_READING_CRAFT_TOPIC_PATH,
+  type AppConfig,
+} from "@mas-chat/config";
 import {
   BoardStore,
   createTranscriptSearchPort,
@@ -37,7 +41,10 @@ import {
   TriggerBatcher,
   type KernelStreamEvent,
 } from "./trigger-bus.js";
-import { KernelWatchdog, type OrphanReconciliationSummary } from "./watchdog.js";
+import {
+  KernelWatchdog,
+  type OrphanReconciliationSummary,
+} from "./watchdog.js";
 import { createWorkerToolPack, WorkerPoolScheduler } from "./worker-pool.js";
 
 const DEFAULT_BOT_CAPABILITIES: readonly ToolCapabilityScope[] = [
@@ -47,6 +54,15 @@ const DEFAULT_BOT_CAPABILITIES: readonly ToolCapabilityScope[] = [
   "worker_control",
   "graph_recall",
 ];
+
+function chainToolHooks(
+  first?: ToolInvocationHook,
+  second?: ToolInvocationHook,
+): ToolInvocationHook | undefined {
+  if (!first) return second;
+  if (!second) return first;
+  return (attempt) => first(attempt) ?? second(attempt);
+}
 
 export interface DaemonKernelOptions {
   readonly backends?: BackendFactories;
@@ -68,7 +84,7 @@ export interface KernelInspectionSnapshot {
 
 /**
  * Single-writer event-driven Multi-Bot & Background Worker Kernel (`@mas-chat/daemon-core`, Layer 4).
- * Zero HTTP/CLI/React dependencies; embeds cleanly in tests and powers Slice 4 `apps/daemon`.
+ * Zero HTTP/CLI/React dependencies; embeds cleanly in tests and powers `apps/daemon`.
  */
 export class DaemonKernel {
   readonly config: AppConfig;
@@ -110,13 +126,11 @@ export class DaemonKernel {
       stateStore: this.stateStore,
       now: this.#now,
       onTurnCommitted: (ev) => {
-        if (!ev.record.usage) return;
-        const role = ev.kind === "epoch" ? "bot" : "worker";
-        const ownerId = ev.kind === "epoch" ? (ev.botId ?? ev.runId) : ev.runId;
+        if (!ev.record.usage || !this.stateStore.isOpen) return;
         const usage = ev.record.usage.totals;
         this.stateStore.recordUsage({
-          role,
-          ownerId,
+          role: ev.kind === "epoch" ? "bot" : "worker",
+          ownerId: ev.kind === "epoch" ? (ev.botId ?? ev.runId) : ev.runId,
           turnId: ev.record.turnId,
           provider: ev.provider,
           model: ev.model,
@@ -140,7 +154,6 @@ export class DaemonKernel {
       this.journalStore.searchTurns(query, filter),
     );
 
-    // Wire `MemoryStore.onRecallHit` -> `state.sqlite` `friction_events(kind='recall_hit')`!
     this.memoryStore = new MemoryStore({
       dataDirectory: config.dataDirectory,
       seedReadingCraftPath: SEED_READING_CRAFT_TOPIC_PATH,
@@ -151,21 +164,15 @@ export class DaemonKernel {
           kind: "recall_hit",
           actorId: hit.actor,
           targetRef: hit.ref as EntityRef,
-          detail: {
-            path: hit.path,
-            memoryKind: hit.kind,
-          },
+          detail: { path: hit.path, memoryKind: hit.kind },
         });
       },
     });
 
-    // Wire `BoardStore` -> `state.sqlite` `board_state`/`board_revisions` + fast-path `board#<slug>` routing + mid-turn `<board_delta>` + user override friction!
     this.boardStore = new BoardStore({
       dataDirectory: config.dataDirectory,
       revisionBackend: this.stateStore.createBoardRevisionBackend(),
-      onMutation: (mutation) => {
-        this.#handleBoardMutation(mutation);
-      },
+      onMutation: (mutation) => this.#handleBoardMutation(mutation),
     });
 
     const recallPack = createRecallToolPack({
@@ -193,10 +200,7 @@ export class DaemonKernel {
       options.backends,
       options.observers,
       dynamicPacks,
-      {
-        memoryStore: this.memoryStore,
-        boardStore: this.boardStore,
-      },
+      { memoryStore: this.memoryStore, boardStore: this.boardStore },
     );
 
     this.workerPool = new WorkerPoolScheduler({
@@ -217,22 +221,25 @@ export class DaemonKernel {
         allowedCapabilities,
         allowedRefs,
         onMintRef,
-      }) =>
-        this.backends.createToolHostForRole({
+        onToolInvocationAttempt,
+      }) => {
+        const mergedHook = chainToolHooks(
+          options.observers?.onToolInvocationAttempt,
+          onToolInvocationAttempt,
+        );
+        return this.backends.createToolHostForRole({
           provider,
           actor: "worker",
           actorId: jobId,
           allowedCapabilities,
           allowedRefs,
           ...(onMintRef ? { onMintRef } : {}),
-        }),
+          ...(mergedHook ? { onToolInvocationAttempt: mergedHook } : {}),
+        });
+      },
     });
 
-    const workerControlPack = createWorkerToolPack(
-      this.workerPool,
-      this.stateStore,
-    );
-    dynamicPacks.push(workerControlPack);
+    dynamicPacks.push(createWorkerToolPack(this.workerPool, this.stateStore));
 
     this.botSupervisor = new BotSupervisor({
       config,
@@ -259,7 +266,6 @@ export class DaemonKernel {
         this.backends.generateTurnDigest(provider, slice),
     });
 
-    // Wire `TriggerBatcher.onBotWake` -> mid-turn `STEP_BOUNDARY` `<trigger_batch>` delivery!
     this.triggerBatcher.onBotWake((botId) => {
       this.botSupervisor.tryDeliverPendingTriggersMidTurn(botId);
     });
@@ -285,15 +291,15 @@ export class DaemonKernel {
         failedUnrecoverableRuns: [],
       };
     }
-
     await this.stateStore.initialize();
     await Promise.all([
       this.memoryStore.initialize(),
       this.boardStore.initialize(),
     ]);
-
     this.#initialized = true;
-    return this.reconcileOrphans();
+    const summary = await this.reconcileOrphans();
+    this.workerPool.resumeQueuedJobs();
+    return summary;
   }
 
   async reconcileOrphans(
@@ -304,13 +310,14 @@ export class DaemonKernel {
       isBotRunning: (botId) => this.botSupervisor.isBotRunning(botId),
       isJobRunning: (jobId) => this.workerPool.isJobRunning(jobId),
       resolveBackend: (binding) => this.backends.get(binding),
-      reattachEpoch: async (botId, epochId, snapshot) => {
-        await this.botSupervisor.reattachAndDrainOrphanedEpoch(
+      reattachEpoch: (botId, epochId, snapshot) =>
+        this.botSupervisor.reattachAndDrainOrphanedEpoch(
           botId,
           epochId,
           snapshot,
-        );
-      },
+        ),
+      reattachJob: (jobId, snapshot) =>
+        this.workerPool.reattachOrphanedJob(jobId, snapshot),
     });
   }
 
@@ -319,7 +326,7 @@ export class DaemonKernel {
     return {
       boardRevision: this.stateStore.getCurrentBoardRevision(),
       bots: this.stateStore.listBots(),
-      jobs: this.stateStore.listJobs(),
+      jobs: this.stateStore.listJobs({ limit: 100 }),
       dailyBackgroundCostUsd: this.stateStore.getDailyBackgroundCostUsd(dayUtc),
       usageByRole: this.stateStore.summarizeUsageByRole(),
       latestEventSeq: this.eventBus.latestSeq,
@@ -345,12 +352,7 @@ export class DaemonKernel {
         ...(input.offset === undefined ? {} : { offset: input.offset }),
         ...(input.limit === undefined ? {} : { limit: input.limit }),
       },
-      {
-        actor: "bot",
-        invocationId: "kernel-recall",
-        sessionId: "",
-        turnId: "",
-      },
+      { actor: "bot", invocationId: "kernel-recall", sessionId: "", turnId: "" },
     );
   }
 
@@ -358,6 +360,7 @@ export class DaemonKernel {
     await Promise.allSettled([
       this.botSupervisor.close(),
       this.workerPool.close(),
+      this.dreamRunner.close(),
       this.triggerBatcher.close(),
     ]);
     while (this.#pendingKernelTasks.size > 0) {
@@ -374,9 +377,7 @@ export class DaemonKernel {
   #trackKernelTask(promise: Promise<unknown>): void {
     const tracked = promise
       .then(() => undefined)
-      .finally(() => {
-        this.#pendingKernelTasks.delete(tracked);
-      });
+      .finally(() => this.#pendingKernelTasks.delete(tracked));
     this.#pendingKernelTasks.add(tracked);
   }
 
@@ -394,7 +395,6 @@ export class DaemonKernel {
       },
     });
 
-    // Record human overrides (`author === "user"` or `"external"`) into `friction_events`!
     if (mutation.author === "user" || mutation.author === "external") {
       const primaryRef: EntityRef | undefined = mutation.changedSections[0]
         ? (`board#${mutation.changedSections[0]}` as EntityRef)
@@ -412,33 +412,31 @@ export class DaemonKernel {
       });
     }
 
-    if (mutation.delta) {
-      // 1. Mid-turn `STEP_BOUNDARY` `<board_delta>` injection into any currently running Resident Bot!
-      for (const bot of this.stateStore.listBots()) {
-        if (this.botSupervisor.isBotRunning(bot.botId)) {
-          this.botSupervisor.tryDeliverBoardDeltaMidTurn(
-            bot.botId,
-            mutation.toRevision,
-            mutation.delta,
-          );
-        }
-      }
+    if (!mutation.delta) return;
 
-      // 2. Fast-path route section updates directly to subscribed Workers (`board#<slug>`)!
-      for (const slug of mutation.changedSections) {
-        const scopeKey = `board#${slug}`;
-        this.#trackKernelTask(
-          this.router.routeScopeEvent(
-            {
-              scopeKey,
-              source: "board",
-              message: mutation.delta,
-              ref: scopeKey as EntityRef,
-            },
-            (botId) => this.triggerBatcher.notifyBotWake(botId),
-          ),
+    for (const bot of this.stateStore.listBots()) {
+      if (this.botSupervisor.isBotRunning(bot.botId)) {
+        this.botSupervisor.tryDeliverBoardDeltaMidTurn(
+          bot.botId,
+          mutation.toRevision,
+          mutation.delta,
         );
       }
+    }
+
+    for (const slug of mutation.changedSections) {
+      const scopeKey = `board#${slug}`;
+      this.#trackKernelTask(
+        this.router.routeScopeEvent(
+          {
+            scopeKey,
+            source: "board",
+            message: mutation.delta,
+            ref: scopeKey as EntityRef,
+          },
+          (botId) => this.triggerBatcher.notifyBotWake(botId),
+        ),
+      );
     }
   }
 }

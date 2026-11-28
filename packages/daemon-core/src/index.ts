@@ -1,7 +1,13 @@
 export {
+  DAEMON_KERNEL_ERROR_CODES,
   DaemonKernelError,
   type DaemonKernelErrorCode,
 } from "./errors.js";
+export {
+  KeyedMutex,
+  sameSessionBinding,
+  TurnStreamTap,
+} from "./keyed-mutex.js";
 export {
   estimateUsageCostUsd,
   type ModelRateCard,
@@ -13,12 +19,14 @@ export {
   type LiveStateViewerContext,
 } from "./live-state.js";
 export {
+  KERNEL_EVENT_KINDS,
   KernelEventBus,
   SubscriptionRouter,
   TriggerBatcher,
   type ActiveExecutionBinding,
   type ExternalTriggerCandidate,
   type FastPathRouteOutcome,
+  type KernelEventKind,
   type KernelStreamEvent,
   type TriggerSourceAdapter,
 } from "./trigger-bus.js";
@@ -49,6 +57,7 @@ export {
   type NeutralReviewRequest,
   type RegisterBotInput,
 } from "./bot-supervisor.js";
+export { readUtf8ByteTail } from "./dream-harvest.js";
 export {
   DreamRunner,
   type DreamRunnerDependencies,

@@ -61,6 +61,7 @@ export async function verifyDataDirectoryFormat(
     if (format.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
       throw new SessionStateError(
         "Unsupported data format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        "migration_required",
       );
     }
     return "ready";
@@ -79,6 +80,7 @@ export async function verifyDataDirectoryFormat(
     if (entries.some((entry) => entry.isDirectory())) {
       throw new SessionStateError(
         "Unmarked data directory; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        "migration_required",
       );
     }
   }

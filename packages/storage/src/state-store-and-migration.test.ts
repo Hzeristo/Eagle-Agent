@@ -43,7 +43,9 @@ describe("Schema v4 StateStore, CQS zero-side-effect reads, and lossless v3 -> v
 
     expect(stateStore.listBots()).toEqual([]);
     expect(stateStore.listEpochs()).toEqual([]);
-    expect(stateStore.listJobs()).toEqual([]);
+    expect(stateStore.listJobs({ limit: 20 })).toEqual([]);
+    expect(stateStore.listAllJobsForExport()).toEqual([]);
+    expect(stateStore.findEpochIdForTurn("astra", "t-1")).toBeUndefined();
     expect(stateStore.readBoardRevisionState()).toBeUndefined();
     expect(boardBackend.readState()).toBeUndefined();
     expect(stateStore.listSignals({})).toEqual([]);
@@ -392,7 +394,7 @@ describe("Schema v4 StateStore, CQS zero-side-effect reads, and lossless v3 -> v
       items: [],
     });
     expect(store.listEpochs()).toEqual([]);
-    expect(store.listJobs()).toEqual([]);
+    expect(store.listJobs({ limit: 20 })).toEqual([]);
     unregister();
   });
 });

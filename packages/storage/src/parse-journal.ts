@@ -113,21 +113,29 @@ export function parseJournal(
     if (!isJsonObject(value) || value.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
       throw new SessionStateError(
         "Unsupported journal format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        "migration_required",
       );
     }
     if (typeof value.sessionId !== "string" || typeof value.at !== "string") {
-      throw new SessionStateError("Invalid persisted record header");
+      throw new SessionStateError(
+        "Invalid persisted record header",
+        "corrupt_state",
+      );
     }
     sessionId ??= value.sessionId;
     if (value.sessionId !== sessionId) {
       throw new SessionStateError(
         `Journal for ${sessionId} contains record for ${value.sessionId}`,
+        "corrupt_state",
       );
     }
 
     if (value.kind === "session.created") {
       if (records.length !== 0) {
-        throw new SessionStateError("Duplicate session creation record");
+        throw new SessionStateError(
+          "Duplicate session creation record",
+          "corrupt_state",
+        );
       }
       const binding = value.binding;
       if (
@@ -139,7 +147,10 @@ export function parseJournal(
           (binding.provider === "gemini" && binding.api === "interactions")
         )
       ) {
-        throw new SessionStateError("Invalid persisted session binding");
+        throw new SessionStateError(
+          "Invalid persisted session binding",
+          "corrupt_state",
+        );
       }
       provider = binding.provider;
       records.push(value as unknown as JournalRecord);
@@ -147,7 +158,10 @@ export function parseJournal(
     }
 
     if (records.length === 0 || provider === undefined) {
-      throw new SessionStateError(`Session ${sessionId} has no creation record`);
+      throw new SessionStateError(
+        `Session ${sessionId} has no creation record`,
+        "corrupt_state",
+      );
     }
 
     if (value.kind === "session.titled") {
@@ -158,7 +172,10 @@ export function parseJournal(
         (value.source !== "auto" && value.source !== "user") ||
         (value.usage !== undefined && !isValidTokenUsage(value.usage))
       ) {
-        throw new SessionStateError("Invalid persisted session title");
+        throw new SessionStateError(
+          "Invalid persisted session title",
+          "corrupt_state",
+        );
       }
       records.push(value as unknown as JournalRecord);
       continue;
@@ -166,18 +183,28 @@ export function parseJournal(
 
     if (value.kind === "turn.committed") {
       if (typeof value.turnId !== "string" || !value.turnId) {
-        throw new SessionStateError("Invalid persisted turn ID");
+        throw new SessionStateError(
+          "Invalid persisted turn ID",
+          "corrupt_state",
+        );
       }
       if (turnIds.has(value.turnId)) {
-        throw new SessionStateError(`Turn ${value.turnId} has duplicate commit`);
+        throw new SessionStateError(
+          `Turn ${value.turnId} has duplicate commit`,
+          "corrupt_state",
+        );
       }
       if (!isValidLineage(value.lineage, turnIds)) {
         throw new SessionStateError(
           `Turn ${value.turnId} references an unknown parent`,
+          "corrupt_state",
         );
       }
       if (!isValidRunConfig(value.configuration, provider, turnIds)) {
-        throw new SessionStateError("Invalid persisted request configuration");
+        throw new SessionStateError(
+          "Invalid persisted request configuration",
+          "corrupt_state",
+        );
       }
       if (
         typeof value.startedAt !== "string" ||
@@ -191,7 +218,10 @@ export function parseJournal(
         (value.error !== undefined && !isJsonObject(value.error)) ||
         (value.aborted !== undefined && value.aborted !== true)
       ) {
-        throw new SessionStateError("Invalid persisted committed turn");
+        throw new SessionStateError(
+          "Invalid persisted committed turn",
+          "corrupt_state",
+        );
       }
       turnIds.add(value.turnId);
       records.push(value as unknown as JournalRecord);
@@ -207,7 +237,10 @@ export function parseJournal(
         value.digest.length > 4000 ||
         (value.usage !== undefined && !isValidTokenUsage(value.usage))
       ) {
-        throw new SessionStateError("Invalid persisted turn digest");
+        throw new SessionStateError(
+          "Invalid persisted turn digest",
+          "corrupt_state",
+        );
       }
       records.push(value as unknown as JournalRecord);
       continue;
@@ -215,12 +248,14 @@ export function parseJournal(
 
     throw new SessionStateError(
       `Unknown journal record kind ${String(value.kind)}`,
+      "corrupt_state",
     );
   }
 
   if (records.length === 0) {
     throw new SessionStateError(
       `Session ${sessionId ?? "journal"} has no creation record`,
+      "corrupt_state",
     );
   }
   return records;
@@ -252,18 +287,21 @@ export function parseInflight(
   if (!isJsonObject(value) || value.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
     throw new SessionStateError(
       "Unsupported inflight format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+      "migration_required",
     );
   }
   if (value.sessionId !== expectedSessionId) {
     throw new SessionStateError(
       `Inflight checkpoint for ${expectedSessionId} contains ${String(value.sessionId)}`,
+      "corrupt_state",
     );
   }
   if (typeof value.turnId !== "string" || !value.turnId) {
-    throw new SessionStateError("Invalid persisted inflight turn ID");
+    throw new SessionStateError(
+      "Invalid persisted inflight turn ID",
+      "corrupt_state",
+    );
   }
-  // If a crash occurred right after turns.jsonl append and before unlinking inflight.json,
-  // the sealed turns.jsonl record wins.
   if (committedTurnIds.has(value.turnId)) {
     return undefined;
   }
@@ -271,10 +309,14 @@ export function parseInflight(
   if (!isValidLineage(value.lineage, committedTurnIds)) {
     throw new SessionStateError(
       `Inflight turn ${value.turnId} references an unknown parent`,
+      "corrupt_state",
     );
   }
   if (!isValidRunConfig(value.configuration, provider, committedTurnIds)) {
-    throw new SessionStateError("Invalid persisted request configuration");
+    throw new SessionStateError(
+      "Invalid persisted request configuration",
+      "corrupt_state",
+    );
   }
   if (
     typeof value.startedAt !== "string" ||
@@ -299,7 +341,10 @@ export function parseInflight(
           (slot) => slot === null || isValidTokenUsage(slot),
         )))
   ) {
-    throw new SessionStateError("Invalid persisted inflight turn state");
+    throw new SessionStateError(
+      "Invalid persisted inflight turn state",
+      "corrupt_state",
+    );
   }
 
   return value as unknown as InflightTurnSnapshot;

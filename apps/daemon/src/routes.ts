@@ -467,7 +467,15 @@ async function handleJobRoutes(
       "status",
     );
     const ownerBotId = url.searchParams.get("ownerBotId")?.trim() || undefined;
+    const rawLimit = optionalPositiveInt(
+      url.searchParams.get("limit"),
+      "limit",
+    );
+    if (rawLimit !== undefined && rawLimit > 500) {
+      throw new BadRequestError("limit must be <= 500");
+    }
     const jobs = kernel.stateStore.listJobs({
+      limit: rawLimit ?? 100,
       ...(status ? { status } : {}),
       ...(ownerBotId ? { ownerBotId } : {}),
     });

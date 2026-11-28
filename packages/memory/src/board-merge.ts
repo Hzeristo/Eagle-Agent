@@ -47,6 +47,10 @@ export function slugifyBoardHeading(heading: string): string {
   return cleaned || "section";
 }
 
+/**
+ * Write-side capacity gatekeeper enforced strictly on `BoardStore.patch()` candidates
+ * (`<= 120` lines AND `<= 8 KB`), never on `read()` or `archiveSection()`.
+ */
 export function validateBoardCapacity(raw: string): {
   byteLength: number;
   lineCount: number;
@@ -75,7 +79,7 @@ export function validateBoardCapacity(raw: string): {
 
 /**
  * Parses `BOARD.md` into a top-level preamble (before first `## `) and ordered `## <Heading>` sections.
- * When `options.lenient` is true (read-only inspection of hand-edited files), duplicate slugs are
+ * When `options.lenient` is true (inspection of hand-edited files), duplicate slugs are
  * disambiguated rather than throwing.
  */
 export function parseBoardMarkdown(
@@ -262,8 +266,9 @@ function formatSectionSnapshot(sec: BoardSection | undefined): string | null {
 }
 
 /**
- * AST-level deterministic 3-way merger accepting pre-parsed board documents directly
- * so callers never re-parse or serialize-then-reparse Markdown strings.
+ * Pure AST-level deterministic 3-way merger accepting pre-parsed board documents directly.
+ * Does NOT enforce capacity limits (capacity is checked strictly on `BoardStore.patch` candidates
+ * so `archiveSection` can shrink oversized hand-edited boards without self-deadlock).
  */
 export function mergeParsedBoardThreeWay(
   baseDoc: ParsedBoardDocument,
@@ -272,7 +277,6 @@ export function mergeParsedBoardThreeWay(
 ): BoardThreeWayMergeResult {
   if (sameParsedBoard(candDoc, headDoc)) {
     const content = serializeBoardDocument(headDoc);
-    validateBoardCapacity(content);
     return {
       ok: true,
       merged: false,
@@ -284,7 +288,6 @@ export function mergeParsedBoardThreeWay(
 
   if (sameParsedBoard(baseDoc, headDoc)) {
     const content = serializeBoardDocument(candDoc);
-    validateBoardCapacity(content);
     return {
       ok: true,
       merged: false,
@@ -404,7 +407,6 @@ export function mergeParsedBoardThreeWay(
     sections: mergedSections,
   };
   const serialized = serializeBoardDocument(finalDoc);
-  validateBoardCapacity(serialized);
 
   return {
     ok: true,
@@ -427,59 +429,4 @@ export function mergeBoardThreeWay(
       : parseBoardMarkdown(baseRaw);
   const candDoc = parseBoardMarkdown(candidateRaw);
   return mergeParsedBoardThreeWay(baseDoc, headDoc, candDoc);
-}
-
-export function buildBoardDeltaFromDocs(
-  fromDoc: ParsedBoardDocument,
-  toDoc: ParsedBoardDocument,
-  fromRev: number,
-  toRev: number,
-): string | null {
-  if (fromRev >= toRev) return null;
-
-  const fromMap = new Map(fromDoc.sections.map((s) => [s.slug, s]));
-  const toMap = new Map(toDoc.sections.map((s) => [s.slug, s]));
-
-  const deltaBlocks: string[] = [];
-  if (fromDoc.preamble !== toDoc.preamble && toDoc.preamble) {
-    deltaBlocks.push(toDoc.preamble);
-  }
-
-  for (const sec of toDoc.sections) {
-    const prev = fromMap.get(sec.slug);
-    if (!prev || prev.body !== sec.body || prev.heading !== sec.heading) {
-      deltaBlocks.push(
-        sec.body
-          ? `## ${sec.heading} [${sec.ref}]\n${sec.body}`
-          : `## ${sec.heading} [${sec.ref}]`,
-      );
-    }
-  }
-
-  for (const prev of fromDoc.sections) {
-    if (!toMap.has(prev.slug)) {
-      deltaBlocks.push(
-        `[archived/removed section: ## ${prev.heading} (${prev.ref})]`,
-      );
-    }
-  }
-
-  if (deltaBlocks.length === 0) return null;
-
-  return `<board_delta rev="${fromRev}->${toRev}">\n${deltaBlocks.join("\n\n")}\n</board_delta>`;
-}
-
-export function buildBoardDelta(
-  fromRaw: string,
-  toRaw: string,
-  fromRev: number,
-  toRev: number,
-): string | null {
-  if (fromRev >= toRev) return null;
-  return buildBoardDeltaFromDocs(
-    parseBoardMarkdown(fromRaw, { lenient: true }),
-    parseBoardMarkdown(toRaw, { lenient: true }),
-    fromRev,
-    toRev,
-  );
 }

@@ -1,13 +1,22 @@
-import type {
-  BackendProvider,
-  JsonObject,
-  NormalizedEvent,
-  RunBackend,
-  SessionBinding,
-  StoredSessionSnapshot,
-  TurnExecution,
+import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
+import path from "node:path";
+import {
+  isErrnoCode,
+  type BackendProvider,
+  type RunBackend,
+  type SessionBinding,
+  type StoredSessionSnapshot,
+  type ToolInvocationAttempt,
+  type ToolInvocationHook,
+  type ToolInvocationHookResult,
+  type TurnExecution,
 } from "@mas-chat/protocol";
-import type { RunJournalStore, StateStore } from "@mas-chat/storage";
+import type {
+  RunJournalStore,
+  StateStore,
+  WorkerJobRecord,
+} from "@mas-chat/storage";
 import { steerTextItems } from "./live-state.js";
 
 export interface OrphanReconciliationSummary {
@@ -33,27 +42,35 @@ export interface ReconcileOrphansOptions {
 }
 
 interface LoopState {
-  lastSignature: string;
+  lastFingerprint: string;
+  readonly seenCallIds: Set<string>;
   streak: number;
   warned: boolean;
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
+function hashToolFingerprint(toolName: string, canonicalArgs: string): string {
+  return createHash("sha256")
+    .update(toolName, "utf8")
+    .update("\0", "utf8")
+    .update(canonicalArgs, "utf8")
+    .digest("hex");
+}
+
+async function hasInflightOnDisk(directory: string): Promise<boolean> {
+  try {
+    const info = await stat(path.join(directory, "inflight.json"));
+    return info.isFile();
+  } catch (error) {
+    if (isErrnoCode(error, "ENOENT")) return false;
+    throw error;
   }
-  if (Array.isArray(value)) {
-    return `[${value.map(canonicalJson).join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
 }
 
 /**
  * Zero-LLM-token deterministic control loop (`docs/daemon-architecture-design.md` §3.4.4):
- * 1. Cold-start & wake-from-sleep orphan turn reconciliation (`attach` or `cancelOrphaned`);
- * 2. Identical tool-call streak loop detection (`streak >= 3` injects steer warning, `>= 4` aborts).
+ * 1. Cold-start & wake-from-sleep orphan turn reconciliation (`attach`, `cancelOrphaned`,
+ *    leftover `inflight.json` cleanup even when `activeTurnId === null`, and orphaned subscription sweep);
+ * 2. Provider-independent `ToolHub` pre-execution canonical fingerprint loop breaker (`P0-1`).
  */
 export class KernelWatchdog {
   readonly #stateStore: StateStore;
@@ -79,14 +96,28 @@ export class KernelWatchdog {
     const cancelledBackgroundRuns: string[] = [];
     const failedUnrecoverableRuns: string[] = [];
 
-    // 1. Reconcile orphaned Resident Bot epochs
+    // 1. Reconcile orphaned Resident Bot epochs (including leftover inflight.json with activeTurnId == NULL)
     for (const epoch of this.#stateStore.listEpochs()) {
-      if (!epoch.activeTurnId) continue;
       if (options.isBotRunning(epoch.botId)) continue;
+      const epochDir = this.#journalStore.epochDirectory(
+        epoch.botId,
+        epoch.epochId,
+      );
+      const hasInflight =
+        epoch.activeTurnId !== undefined || (await hasInflightOnDisk(epochDir));
+      if (!hasInflight) continue;
 
-      const snapshot = await this.#journalStore.inspectRun(epoch.epochId);
-      if (!snapshot.inflight) {
-        this.#stateStore.updateEpoch(epoch.epochId, { activeTurnId: null });
+      let snapshot: StoredSessionSnapshot | undefined;
+      try {
+        snapshot = await this.#journalStore.inspectRun(epoch.epochId);
+      } catch {
+        snapshot = undefined;
+      }
+
+      if (!snapshot?.inflight) {
+        if (epoch.activeTurnId !== undefined) {
+          this.#stateStore.updateEpoch(epoch.epochId, { activeTurnId: null });
+        }
         this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
         continue;
       }
@@ -97,6 +128,7 @@ export class KernelWatchdog {
       const backend = options.resolveBackend(epoch.binding);
 
       if (
+        epoch.status === "active" &&
         isAttachableBg &&
         strategy === "attach_or_cancel" &&
         options.reattachEpoch &&
@@ -114,7 +146,7 @@ export class KernelWatchdog {
           cancelledBackgroundRuns.push(epoch.epochId);
           continue;
         } catch {
-          // Fall through to failTurnIfActive if remote orphan cancel cannot reach server.
+          // Fall through to local failTurnIfActive if remote orphan cancel fails.
         }
       }
 
@@ -130,11 +162,15 @@ export class KernelWatchdog {
       failedUnrecoverableRuns.push(epoch.epochId);
     }
 
-    // 2. Reconcile orphaned Background Worker jobs
-    for (const job of this.#stateStore.listJobs()) {
+    // 2. Reconcile orphaned Background Worker jobs (CAS state transitions + leftover inflight.json)
+    for (const job of this.#stateStore.listAllJobsForExport()) {
+      if (options.isJobRunning(job.jobId)) continue;
+      const jobDir = this.#journalStore.jobDirectory(job.jobId);
       const isOrphanCandidate =
-        job.status === "running" || job.activeTurnId !== undefined;
-      if (!isOrphanCandidate || options.isJobRunning(job.jobId)) continue;
+        job.status === "running" ||
+        job.activeTurnId !== undefined ||
+        (await hasInflightOnDisk(jobDir));
+      if (!isOrphanCandidate) continue;
 
       let snapshot: StoredSessionSnapshot | undefined;
       try {
@@ -144,11 +180,10 @@ export class KernelWatchdog {
       }
 
       if (!snapshot?.inflight) {
-        this.#stateStore.updateJob(job.jobId, {
-          status: "failed",
-          activeTurnId: null,
-          completedAt: this.#now().toISOString(),
-        });
+        this.#settleOrphanedJobFailed(
+          job,
+          "Orphaned worker job had no inflight checkpoint",
+        );
         failedUnrecoverableRuns.push(job.jobId);
         continue;
       }
@@ -159,6 +194,7 @@ export class KernelWatchdog {
       const backend = options.resolveBackend(job.binding);
 
       if (
+        (job.status === "running" || job.status === "queued") &&
         isAttachableBg &&
         strategy === "attach_or_cancel" &&
         options.reattachJob &&
@@ -172,11 +208,7 @@ export class KernelWatchdog {
       if (isAttachableBg && backend.cancelOrphaned) {
         try {
           await backend.cancelOrphaned(snapshot);
-          this.#stateStore.updateJob(job.jobId, {
-            status: "cancelled",
-            activeTurnId: null,
-            completedAt: this.#now().toISOString(),
-          });
+          this.#settleOrphanedJobCancelled(job);
           cancelledBackgroundRuns.push(job.jobId);
           continue;
         } catch {
@@ -192,12 +224,15 @@ export class KernelWatchdog {
           message: "Orphaned worker job reconciled on daemon startup",
         },
       );
-      this.#stateStore.updateJob(job.jobId, {
-        status: "failed",
-        activeTurnId: null,
-        completedAt: this.#now().toISOString(),
-      });
+      this.#settleOrphanedJobFailed(
+        job,
+        "Orphaned worker job reconciled on daemon startup",
+      );
       failedUnrecoverableRuns.push(job.jobId);
+    }
+
+    if (this.#stateStore.isOpen) {
+      this.#stateStore.sweepOrphanedJobSubscriptions();
     }
 
     return {
@@ -208,58 +243,121 @@ export class KernelWatchdog {
   }
 
   /**
-   * Monitors both top-level `function_call` and PTC/workbench `local.tool.subcall` events
-   * (`toolType === "function_call"`) on a live Worker run and breaks identical-argument loops (`streak >= 3`).
+   * Creates a provider-neutral `ToolInvocationHook` bound to a live Worker run:
+   * hashes `(attempt.toolName, attempt.canonicalArgs)`, deduplicates identical `callId` retries,
+   * steers a warning at `streak === 3`, and aborts the looping turn at `streak >= 4`.
    */
-  async observeWorkerEvent(
+  createToolInvocationHook(options: {
+    readonly getExecution: () => TurnExecution | undefined;
+    readonly provider: BackendProvider;
+    readonly runId: string;
+  }): ToolInvocationHook {
+    return (attempt: ToolInvocationAttempt): ToolInvocationHookResult =>
+      this.recordToolInvocationAttempt(
+        options.runId,
+        options.provider,
+        attempt,
+        options.getExecution(),
+      );
+  }
+
+  recordToolInvocationAttempt(
     runId: string,
     provider: BackendProvider,
-    event: NormalizedEvent,
-    execution: TurnExecution,
-  ): Promise<"ok" | "warned" | "aborted_loop"> {
-    if (event.kind !== "tool" || event.toolType !== "function_call") {
-      return "ok";
-    }
-
-    const sigObj: JsonObject = {
-      name: event.name ?? "",
-      descriptor: (event.descriptor ?? {}) as unknown as JsonObject,
-    };
-    const signature = canonicalJson(sigObj);
-    const prev = this.#loopStates.get(runId);
-
-    if (!prev || prev.lastSignature !== signature) {
-      this.#loopStates.set(runId, {
-        lastSignature: signature,
-        streak: 1,
+    attempt: Pick<ToolInvocationAttempt, "callId" | "canonicalArgs" | "toolName">,
+    execution?: TurnExecution,
+  ): ToolInvocationHookResult {
+    const fingerprint = hashToolFingerprint(
+      attempt.toolName,
+      attempt.canonicalArgs,
+    );
+    let state = this.#loopStates.get(runId);
+    if (!state) {
+      state = {
+        lastFingerprint: fingerprint,
+        seenCallIds: new Set<string>(),
+        streak: 0,
         warned: false,
-      });
-      return "ok";
+      };
+      this.#loopStates.set(runId, state);
     }
 
-    prev.streak += 1;
-    if (prev.streak === 3 && !prev.warned) {
-      prev.warned = true;
-      const warning = steerTextItems(
-        `Watchdog loop guard: tool '${event.name ?? "tool"}' was called 3 consecutive times with identical parameters. Do not repeat this call; synthesize from existing evidence or report [BLOCKED: <reason>].`,
-        provider,
-      );
-      execution.steer(warning);
-      return "warned";
+    if (attempt.callId && state.seenCallIds.has(attempt.callId)) {
+      return undefined;
+    }
+    if (attempt.callId) {
+      state.seenCallIds.add(attempt.callId);
     }
 
-    if (prev.streak >= 4) {
-      void execution.interrupt({
-        kind: "abort_turn",
-        reason: "watchdog_identical_tool_loop",
-      });
-      return "aborted_loop";
+    if (state.lastFingerprint !== fingerprint) {
+      state.lastFingerprint = fingerprint;
+      state.streak = 1;
+      state.warned = false;
+      return undefined;
     }
 
-    return "ok";
+    state.streak += 1;
+    if (state.streak === 3 && !state.warned) {
+      state.warned = true;
+      if (execution) {
+        const warning = steerTextItems(
+          `Watchdog loop guard: tool '${attempt.toolName}' was called 3 consecutive times with identical parameters. Do not repeat this call; synthesize from existing evidence or report [BLOCKED: <reason>].`,
+          provider,
+        );
+        execution.steer(warning);
+      }
+      return undefined;
+    }
+
+    if (state.streak >= 4) {
+      if (execution) {
+        void execution.interrupt({
+          kind: "abort_turn",
+          reason: "watchdog_identical_tool_loop",
+        });
+      }
+      return {
+        blocked: true,
+        code: "watchdog_identical_tool_loop",
+        message: `Watchdog aborted turn after ${state.streak} consecutive identical calls to '${attempt.toolName}'`,
+      };
+    }
+
+    return undefined;
   }
 
   clearRun(runId: string): void {
     this.#loopStates.delete(runId);
+  }
+
+  #settleOrphanedJobCancelled(job: WorkerJobRecord): void {
+    const completedAt = this.#now().toISOString();
+    const latest = this.#stateStore.getJob(job.jobId) ?? job;
+    if (latest.status === "queued" || latest.status === "running") {
+      this.#stateStore.cancelActiveJob(job.jobId, { completedAt });
+    } else if (latest.activeTurnId !== undefined) {
+      this.#stateStore.updateJob(job.jobId, { activeTurnId: null });
+    }
+  }
+
+  #settleOrphanedJobFailed(job: WorkerJobRecord, reason: string): void {
+    const completedAt = this.#now().toISOString();
+    let latest = this.#stateStore.getJob(job.jobId) ?? job;
+    if (latest.status === "queued") {
+      latest = this.#stateStore.transitionJobQueuedToRunning(job.jobId, {
+        startedAt: completedAt,
+      });
+    }
+    if (latest.status === "running") {
+      this.#stateStore.settleRunningJob(job.jobId, {
+        status: "failed",
+        activeTurnId: null,
+        blockedReason: reason,
+        error: { code: "orphan_reconciled", message: reason },
+        completedAt,
+      });
+    } else if (latest.activeTurnId !== undefined) {
+      this.#stateStore.updateJob(job.jobId, { activeTurnId: null });
+    }
   }
 }

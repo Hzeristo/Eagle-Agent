@@ -1,6 +1,9 @@
 export {
+  MEMORY_ERROR_CODES,
+  MEMORY_SEARCH_SCOPES,
   MemorySandboxError,
   type MemoryErrorCode,
+  type MemorySearchScope,
 } from "./errors.js";
 
 export {
@@ -13,6 +16,7 @@ export {
   writeTextAtomically,
   writeTextExclusiveNew,
   type ManagedMemoryLayer,
+  type MemorySnapshotMetadata,
   type ResolvedMemoryTarget,
 } from "./sandbox-fs.js";
 
@@ -58,12 +62,11 @@ export {
   type TranscriptSearchPort,
 } from "./memory-store.js";
 
+export { buildBoardDeltaFromDocs } from "./board-delta.js";
+
 export {
-  buildBoardDelta,
-  buildBoardDeltaFromDocs,
   MAX_BOARD_BYTES,
   MAX_BOARD_LINES,
-  mergeBoardThreeWay,
   mergeParsedBoardThreeWay,
   parseBoardMarkdown,
   serializeBoardDocument,
@@ -88,11 +91,16 @@ export {
   type BoardStoreOptions,
 } from "./board-store.js";
 
+export { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
+
+export {
+  createMemoryToolPack,
+  memoryToolDefinition,
+  memoryToolOperations,
+} from "./memory-tool-pack.js";
+
 export {
   boardToolDefinition,
   boardToolOperations,
   createBoardToolPack,
-  createMemoryToolPack,
-  memoryToolDefinition,
-  memoryToolOperations,
-} from "./tool-packs.js";
+} from "./board-tool-pack.js";

@@ -6,6 +6,7 @@ import {
 import type {
   EpochCarryoverTurn,
   StateStore,
+  WorkerJobRecord,
   WorkerVisibility,
 } from "@mas-chat/storage";
 
@@ -36,8 +37,37 @@ export interface LiveStateViewerContext {
   readonly viewerVisibility?: WorkerVisibility;
 }
 
+function queryVisibleJobsForViewer(
+  stateStore: StateStore,
+  viewer?: LiveStateViewerContext,
+): WorkerJobRecord[] {
+  if (viewer?.viewerKind === "worker") {
+    const selfJob = stateStore.getJob(viewer.viewerId);
+    return selfJob ? [selfJob] : [];
+  }
+
+  const activeJobs = stateStore.listJobs({
+    statuses: ["queued", "running"],
+    limit: 24,
+  });
+  const recentTerminal = stateStore
+    .listJobs({
+      statuses: ["blocked", "completed", "incomplete"],
+      limit: 24,
+    })
+    .filter((job) => job.disposition === "pending");
+
+  const byId = new Map<string, WorkerJobRecord>();
+  for (const job of activeJobs) byId.set(job.jobId, job);
+  for (const job of recentTerminal) byId.set(job.jobId, job);
+
+  return [...byId.values()]
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .slice(-12);
+}
+
 /**
- * Pure CQS `<live_state>` snapshot builder (`10 µs` SQLite read, zero disk writes).
+ * Pure CQS `<live_state>` snapshot builder (`10 µs` bounded SQLite reads, zero disk writes).
  * Enforces double-blind `visibility === "isolated"` rules so blind verification Workers
  * never observe sibling jobs or unrelated state.
  */
@@ -50,7 +80,7 @@ export function buildLiveStateXml(
   }
 
   const bots = stateStore.listBots();
-  const jobs = stateStore.listJobs();
+  const visibleJobs = queryVisibleJobsForViewer(stateStore, viewer);
   const lines: string[] = ["<live_state>"];
 
   if (bots.length > 0) {
@@ -62,17 +92,6 @@ export function buildLiveStateXml(
     }
     lines.push("  </bots>");
   }
-
-  const visibleJobs = jobs
-    .filter((job) => {
-      if (viewer?.viewerKind === "worker") {
-        return job.jobId === viewer.viewerId;
-      }
-      // Foreground bots see active/queued jobs and recent non-dismissed outcomes.
-      if (job.status === "queued" || job.status === "running") return true;
-      return job.disposition === "pending";
-    })
-    .slice(-12);
 
   if (visibleJobs.length > 0) {
     lines.push("  <jobs>");

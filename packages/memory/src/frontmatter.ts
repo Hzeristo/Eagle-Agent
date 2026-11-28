@@ -107,7 +107,7 @@ export function extractMarkdownHeadings(markdownBody: string): string[] {
 
 const WIKI_TOPIC_LINK_RE = /\[\[topics\/([A-Za-z0-9._-]+?)(?:\.md)?(?:[#|][^\]]*)?\]\]/g;
 const INLINE_ENTITY_REF_RE =
-  /(?:^|[^\p{L}\p{N}_])((?:mem|doc|turn|epoch|job|group|board|archive|snap|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
+  /(?:^|[^\p{L}\p{N}_])((?:mem|doc|turn|epoch|job|group|board|archive|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
 const TRAILING_PUNCTUATION_RE = /[.,;:!?)，。；：！？、）》」』】]+$/u;
 
 /**

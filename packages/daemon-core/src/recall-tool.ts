@@ -1,51 +1,26 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import {
-  analyzeTurn,
-  buildMechanicalToolStubsFromParts,
   formatInlineAndSpill,
   isErrnoCode,
   parseEntityRef,
-  resolveTurns,
-  type BackendProvider,
-  type EntityRef,
   type LocalToolDefinition,
   type ParsedEntityRef,
-  type ResolvedTurn,
-  type TokenUsage,
   type ToolInvocationContext,
   type ToolPack,
 } from "@mas-chat/protocol";
+import type { BoardStore, MemoryStore } from "@mas-chat/memory";
+import type { RunJournalStore, StateStore } from "@mas-chat/storage";
+import type { SnapshotStore } from "@mas-chat/web-tools";
 import { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
 import {
-  resolveContainedSandboxPath,
-  type BoardStore,
-  type MemoryStore,
-} from "@mas-chat/memory";
-import type { RunJournalStore, StateStore, WorkerJobStatus } from "@mas-chat/storage";
-import type { SnapshotStore } from "@mas-chat/web-tools";
+  isWorkerRefAuthorized,
+  resolveRecallEntity,
+  resolveRecallRoots,
+  type DeliverableArtifact,
+} from "./recall-resolvers.js";
+
+export type { DeliverableArtifact };
 
 export const DEFAULT_RECALL_INLINE_BUDGET_CHARS = 2_400;
-
-export interface DeliverableArtifact {
-  readonly blockedReason?: string;
-  readonly citedRefs: readonly EntityRef[];
-  readonly completedAt: string;
-  readonly content: string;
-  readonly groupId?: string;
-  readonly jobId: string;
-  readonly model: string;
-  readonly ownerBotId?: string;
-  readonly provider: BackendProvider;
-  readonly ref: EntityRef;
-  readonly status: Extract<
-    WorkerJobStatus,
-    "completed" | "blocked" | "incomplete" | "cancelled" | "failed"
-  >;
-  readonly summary: string;
-  readonly usage?: TokenUsage;
-  readonly visibility: "standard" | "isolated";
-}
 
 export interface RecallToolPackDependencies {
   readonly boardStore: BoardStore;
@@ -68,16 +43,20 @@ export const recallToolDefinition: LocalToolDefinition = {
     properties: {
       ref: {
         type: "string",
+        minLength: 1,
         description:
           "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
       },
       offset: {
         type: "integer",
+        minimum: 0,
         description:
           "Optional character offset from a prior spilled recall cursor (default 0).",
       },
       limit: {
         type: "integer",
+        minimum: 1,
+        maximum: 12_000,
         description:
           "Optional character budget for this slice (default 2400, max 12000).",
       },
@@ -86,17 +65,18 @@ export const recallToolDefinition: LocalToolDefinition = {
   },
   returns: {
     type: "object",
+    additionalProperties: false,
     properties: {
       ok: { type: "boolean" },
       ref: { type: "string" },
       summary: { type: "string" },
       content: { type: "string" },
       inline_text: { type: "string" },
-      offset: { type: "integer" },
-      total_chars: { type: "integer" },
-      spilled_chars: { type: "integer" },
+      offset: { type: "integer", minimum: 0 },
+      total_chars: { type: "integer", minimum: 0 },
+      spilled_chars: { type: "integer", minimum: 0 },
       has_more: { type: "boolean" },
-      next_offset: { type: "integer" },
+      next_offset: { type: "integer", minimum: 0 },
       related_refs: { type: "array", items: { type: "string" } },
     },
     required: [
@@ -113,92 +93,58 @@ export const recallToolDefinition: LocalToolDefinition = {
   },
 };
 
-function parseLineAnchor(
-  anchor: string | undefined,
-): { endLine?: number; startLine?: number } | undefined {
-  if (!anchor) return undefined;
-  const match = /^L(\d+)(?:-L?(\d+))?$/i.exec(anchor.trim());
-  if (!match) return undefined;
-  const startLine = Number(match[1]);
-  const endLine = match[2] ? Number(match[2]) : startLine;
-  if (!Number.isSafeInteger(startLine) || startLine < 1) return undefined;
-  return {
-    startLine,
-    endLine: Math.max(startLine, endLine),
-  };
-}
-
-function isWorkerRefAuthorized(
-  parsed: ParsedEntityRef,
-  allowedRefs: ReadonlySet<string> | undefined,
-): boolean {
-  if (!allowedRefs || allowedRefs.size === 0) return false;
-  if (allowedRefs.has(parsed.raw)) return true;
-
-  // Line-span sub-anchors (`doc:xyz#L10-L50`, `mem:topics/foo.md#L1-L40`, `artifact:job-1/out.csv#L1-L20`)
-  // are authorized when their base EntityRef is in `JobBrief.refs ∪ rubricRefs ∪ runMintedRefs`.
-  if (
-    parsed.anchor &&
-    (parsed.namespace === "doc" ||
-      parsed.namespace === "mem" ||
-      parsed.namespace === "artifact") &&
-    parseLineAnchor(parsed.anchor) !== undefined
-  ) {
-    const baseRef = `${parsed.namespace}:${parsed.target}`;
-    return allowedRefs.has(baseRef);
-  }
-  return false;
-}
-
-function formatDehydratedTurnForRecall(
-  turn: ResolvedTurn,
-  provider: BackendProvider,
-): { content: string; summary: string } {
-  const anatomy = analyzeTurn(turn, provider);
-  const stubs = buildMechanicalToolStubsFromParts(anatomy.parts);
-  const steers = anatomy.parts
-    .filter((p) => p.kind === "steer")
-    .map((p) => `[Steer]: ${p.text}`);
-  const finalText = anatomy.finalAnswers.map((a) => a.text).join("\n\n");
-
-  const sections: string[] = [
-    `Turn ${turn.turnId} [${turn.status}] (${turn.at})`,
-    `User:\n${anatomy.userInput.text}`,
-  ];
-  if (steers.length > 0) {
-    sections.push(steers.join("\n"));
-  }
-  if (stubs.length > 0) {
-    sections.push(`Tool Trace:\n${stubs.map((s) => `- ${s}`).join("\n")}`);
-  }
-  if (turn.digest) {
-    sections.push(`Digest:\n${turn.digest}`);
-  }
-  if (finalText) {
-    sections.push(`Assistant:\n${finalText}`);
-  }
-  return {
-    summary: `Turn ${turn.turnId} (${turn.status})`,
-    content: sections.join("\n\n"),
-  };
-}
-
 export function createRecallToolPack(
   deps: RecallToolPackDependencies,
 ): ToolPack {
-  const archiveRoot = path.resolve(deps.dataDirectory, "board", "archive");
-  const artifactsRoot = path.resolve(deps.dataDirectory, "artifacts");
-  const jobsRoot = path.resolve(deps.dataDirectory, "jobs");
+  const roots = resolveRecallRoots(deps);
 
   return {
     name: "recall",
     definitions: [recallToolDefinition],
     specs: { recall: DAEMON_TOOL_SPECS.recall },
     async execute(_name, args, context: ToolInvocationContext) {
-      const rawRef = typeof args.ref === "string" ? args.ref : "";
+      if (typeof args.ref !== "string" || args.ref.trim().length === 0) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_ref",
+            message: "ref must be a non-empty string",
+          },
+        };
+      }
+      if (
+        args.offset !== undefined &&
+        (typeof args.offset !== "number" ||
+          !Number.isSafeInteger(args.offset) ||
+          args.offset < 0)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_arguments",
+            message: "offset must be a non-negative integer",
+          },
+        };
+      }
+      if (
+        args.limit !== undefined &&
+        (typeof args.limit !== "number" ||
+          !Number.isSafeInteger(args.limit) ||
+          args.limit < 1 ||
+          args.limit > 12_000)
+      ) {
+        return {
+          ok: false,
+          error: {
+            code: "invalid_arguments",
+            message: "limit must be an integer between 1 and 12000",
+          },
+        };
+      }
+
       let parsed: ParsedEntityRef;
       try {
-        parsed = parseEntityRef(rawRef);
+        parsed = parseEntityRef(args.ref);
       } catch (error) {
         return {
           ok: false,
@@ -222,254 +168,23 @@ export function createRecallToolPack(
         };
       }
 
-      const offset =
-        typeof args.offset === "number" && Number.isFinite(args.offset)
-          ? Math.max(0, Math.trunc(args.offset))
-          : 0;
+      const offset = args.offset ?? 0;
       const limit =
-        typeof args.limit === "number" && Number.isFinite(args.limit)
-          ? Math.min(12_000, Math.max(128, Math.trunc(args.limit)))
+        args.limit !== undefined
+          ? Math.min(12_000, Math.max(128, args.limit))
           : DEFAULT_RECALL_INLINE_BUDGET_CHARS;
 
       try {
-        let resolvedContent = "";
-        let resolvedSummary: string | undefined;
-        let canonicalGraphRef: EntityRef = parsed.raw;
-
-        switch (parsed.namespace) {
-          case "mem": {
-            const lineSpan = parseLineAnchor(parsed.anchor);
-            const allowedRefSet = context.allowedRefs
-              ? new Set(
-                  [...context.allowedRefs].map((r) => r as EntityRef),
-                )
-              : undefined;
-            const span = await deps.memoryStore.readSpan(parsed.target, {
-              ...(lineSpan?.startLine !== undefined
-                ? { startLine: lineSpan.startLine }
-                : {}),
-              ...(lineSpan?.endLine !== undefined
-                ? { endLine: lineSpan.endLine }
-                : {}),
-              ...(context.actor === "worker"
-                ? {
-                    actor: "worker" as const,
-                    ...(allowedRefSet ? { allowedRefs: allowedRefSet } : {}),
-                  }
-                : {}),
-            });
-            canonicalGraphRef = `mem:${parsed.target}`;
-            resolvedSummary = `Memory ${String(span.path ?? parsed.target)} (lines ${String(span.start_line ?? 1)}-${String(span.end_line ?? 1)} of ${String(span.line_count ?? 1)})`;
-            resolvedContent = typeof span.content === "string" ? span.content : "";
-            break;
-          }
-
-          case "board": {
-            const board = await deps.boardStore.read();
-            const sec = board.sections.find((s) => s.slug === parsed.anchor);
-            if (!sec) {
-              return {
-                ok: false,
-                error: {
-                  code: "not_found",
-                  message: `Section '${parsed.anchor}' not found on BOARD.md`,
-                },
-              };
-            }
-            resolvedSummary = `BOARD.md ## ${sec.heading} (rev ${board.revision})`;
-            resolvedContent = `## ${sec.heading}\n${sec.body}`.trim();
-            break;
-          }
-
-          case "archive": {
-            const archiveFile = await resolveContainedSandboxPath(archiveRoot, [
-              `${parsed.target}.md`,
-            ]);
-            const rawArchive = await readFile(archiveFile, "utf8");
-            if (parsed.anchor) {
-              const marker = `{#${parsed.anchor}}`;
-              const blocks = rawArchive.split(/\n---\n/);
-              const matched = blocks.find((b) => b.includes(marker));
-              if (!matched) {
-                return {
-                  ok: false,
-                  error: {
-                    code: "not_found",
-                    message: `Archived section '${parsed.anchor}' not found in archive:${parsed.target}`,
-                  },
-                };
-              }
-              resolvedContent = matched.trim();
-              resolvedSummary = `Archived board section ${parsed.raw}`;
-            } else {
-              resolvedContent = rawArchive.trim();
-              resolvedSummary = `Archived board log ${parsed.target}`;
-            }
-            break;
-          }
-
-          case "job": {
-            const jobRow = deps.stateStore.getJob(parsed.target);
-            if (
-              context.actor === "worker" &&
-              jobRow?.visibility === "isolated" &&
-              context.actorId !== parsed.target
-            ) {
-              return {
-                ok: false,
-                error: {
-                  code: "ref_not_authorized",
-                  message: `Isolated double-blind job '${parsed.target}' cannot be inspected by peer worker '${context.actorId ?? ""}'`,
-                },
-              };
-            }
-            const delivPath = await resolveContainedSandboxPath(jobsRoot, [
-              parsed.target,
-              "deliverable.json",
-            ]);
-            const deliv = JSON.parse(
-              await readFile(delivPath, "utf8"),
-            ) as DeliverableArtifact;
-            resolvedSummary = deliv.summary;
-            resolvedContent = deliv.content;
-            break;
-          }
-
-          case "doc": {
-            const cached = await deps.snapshotStore.tryLoad(parsed.target);
-            if (!cached) {
-              return {
-                ok: false,
-                error: {
-                  code: "not_found",
-                  message: `Cached document snapshot '${parsed.target}' not found in web-documents`,
-                },
-              };
-            }
-            canonicalGraphRef = `doc:${parsed.target}`;
-            const span = parseLineAnchor(parsed.anchor);
-            const startIdx = span?.startLine ? Math.max(0, span.startLine - 1) : 0;
-            const endIdx = span?.endLine
-              ? Math.min(cached.lines.length, span.endLine)
-              : cached.lines.length;
-            const sliceLines = cached.lines
-              .slice(startIdx, endIdx)
-              .map((line, idx) => `${startIdx + idx + 1}: ${line.text}`);
-            resolvedSummary = `${cached.title} (${cached.source_url}, lines ${startIdx + 1}-${endIdx} of ${cached.lines.length})`;
-            resolvedContent = sliceLines.join("\n");
-            break;
-          }
-
-          case "artifact": {
-            const segments = parsed.target
-              .split("/")
-              .filter((s) => s.length > 0);
-            const artifactPath = await resolveContainedSandboxPath(
-              artifactsRoot,
-              segments,
-            );
-            const rawArtifact = await readFile(artifactPath, "utf8");
-            canonicalGraphRef = `artifact:${parsed.target}`;
-            const allLines = rawArtifact.split(/\r?\n/);
-            const span = parseLineAnchor(parsed.anchor);
-            if (span) {
-              const startIdx = span.startLine
-                ? Math.max(0, span.startLine - 1)
-                : 0;
-              const endIdx = span.endLine
-                ? Math.min(allLines.length, span.endLine)
-                : allLines.length;
-              resolvedContent = allLines
-                .slice(startIdx, endIdx)
-                .map((line, idx) => `${startIdx + idx + 1}: ${line}`)
-                .join("\n");
-              resolvedSummary = `Artifact ${parsed.target} (lines ${startIdx + 1}-${endIdx} of ${allLines.length})`;
-            } else {
-              resolvedContent = rawArtifact;
-              resolvedSummary = `Artifact ${parsed.target} (${allLines.length} lines)`;
-            }
-            break;
-          }
-
-          case "turn": {
-            const slash = parsed.target.indexOf("/");
-            const botId = parsed.target.slice(0, slash);
-            const turnId = parsed.target.slice(slash + 1);
-            const epochs = deps.stateStore.listEpochs(botId);
-            let foundTurn: ResolvedTurn | undefined;
-            let foundProvider: BackendProvider = "openai";
-            for (const ep of [...epochs].reverse()) {
-              try {
-                const records = await deps.journalStore.readJournal(ep.epochId);
-                const turns = resolveTurns(records);
-                const hit = turns.find((t) => t.turnId === turnId);
-                if (hit) {
-                  foundTurn = hit;
-                  foundProvider = ep.binding.provider;
-                  break;
-                }
-              } catch (error) {
-                if (!isErrnoCode(error, "ENOENT")) throw error;
-              }
-            }
-            if (!foundTurn) {
-              return {
-                ok: false,
-                error: {
-                  code: "not_found",
-                  message: `Turn '${turnId}' not found across epochs of bot '${botId}'`,
-                },
-              };
-            }
-            const formatted = formatDehydratedTurnForRecall(
-              foundTurn,
-              foundProvider,
-            );
-            resolvedSummary = formatted.summary;
-            resolvedContent = formatted.content;
-            break;
-          }
-
-          case "epoch": {
-            const epoch = deps.stateStore.getEpoch(parsed.target);
-            if (!epoch) {
-              return {
-                ok: false,
-                error: {
-                  code: "not_found",
-                  message: `Epoch '${parsed.target}' not found`,
-                },
-              };
-            }
-            const records = await deps.journalStore.readJournal(epoch.epochId);
-            const turns = resolveTurns(records);
-            resolvedSummary = `Epoch ${epoch.epochId} (bot=${epoch.botId}, seq=${epoch.seq}, ${turns.length} turns)`;
-            resolvedContent = turns
-              .map(
-                (t) =>
-                  formatDehydratedTurnForRecall(t, epoch.binding.provider)
-                    .content,
-              )
-              .join("\n\n---\n\n");
-            break;
-          }
-
-          default: {
-            return {
-              ok: false,
-              error: {
-                code: "unsupported_namespace",
-                message: `EntityRef namespace '${parsed.namespace}' is a reserved extension slot without a mounted connector`,
-              },
-            };
-          }
+        const resolved = await resolveRecallEntity(roots, parsed, context);
+        if (!resolved.ok) {
+          return { ok: false, error: resolved.error };
         }
 
         if (parsed.namespace !== "mem" && deps.stateStore.isOpen) {
           deps.stateStore.recordFrictionEvent({
             kind: "recall_hit",
             ...(context.actorId ? { actorId: context.actorId } : {}),
-            targetRef: canonicalGraphRef,
+            targetRef: resolved.canonicalGraphRef,
             detail: {
               actor: context.actor,
               namespace: parsed.namespace,
@@ -480,7 +195,7 @@ export function createRecallToolPack(
         }
 
         const rawNeighbors = deps.stateStore.getOneHopRelatedRefs(
-          canonicalGraphRef,
+          resolved.canonicalGraphRef,
         );
         const visibleNeighbors =
           context.actor === "worker"
@@ -489,8 +204,8 @@ export function createRecallToolPack(
 
         const envelope = formatInlineAndSpill({
           ref: parsed.raw,
-          content: resolvedContent,
-          ...(resolvedSummary ? { summary: resolvedSummary } : {}),
+          content: resolved.content,
+          ...(resolved.summary ? { summary: resolved.summary } : {}),
           relatedRefs: visibleNeighbors,
           offset,
           inlineBudgetChars: limit,

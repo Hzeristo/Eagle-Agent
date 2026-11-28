@@ -1,39 +1,35 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, open, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import {
-  analyzeTurn,
-  buildMechanicalToolStubsFromParts,
   composeLocalToolHost,
   isErrnoCode,
   resolveTurns,
-  type LocalToolDefinition,
   type RunBackend,
   type SessionBinding,
   type TokenUsage,
-  type ToolPack,
+  type TurnExecution,
 } from "@mas-chat/protocol";
 import type { AppConfig } from "@mas-chat/config";
+import { writeTextAtomically, type MemoryStore } from "@mas-chat/memory";
 import {
-  resolveContainedSandboxPath,
-  writeTextAtomically,
-  type MemoryStore,
-} from "@mas-chat/memory";
-import type {
-  FrictionEventRecord,
-  RunJournalStore,
-  StateStore,
+  acquirePidSafeFileLock,
+  PidSafeFileLockError,
+  type PidSafeFileLockHandle,
+  type RunJournalStore,
+  type StateStore,
 } from "@mas-chat/storage";
+import {
+  buildDreamBriefPacket,
+  createDreamMaintenanceToolPack,
+  DREAM_SYSTEM_INSTRUCTIONS,
+  harvestBoardArchives,
+  harvestEpochTurnsSinceCursor,
+  type DreamCursorState,
+} from "./dream-harvest.js";
 import { DaemonKernelError } from "./errors.js";
 import { estimateUsageCostUsd, type ModelRateCard } from "./pricing.js";
 import type { KernelEventBus } from "./trigger-bus.js";
-
-interface DreamCursorState {
-  readonly auditedArchiveFiles?: Readonly<Record<string, number>>;
-  readonly auditedEpochTurns: Readonly<Record<string, string>>;
-  readonly lastDreamAt: string;
-  readonly lastDreamId: string;
-}
 
 export interface DreamRunOutcome {
   readonly consumedFrictionCount: number;
@@ -56,201 +52,25 @@ export interface DreamRunnerDependencies {
   readonly stateStore: StateStore;
 }
 
-const DREAM_SYSTEM_INSTRUCTIONS = `You are the offline Memory Consolidation & Cascading State Adjudication engine (Dream).
-Consolidate recent dehydrated conversation turns, inbox notes, archived working-board sections, and human interaction friction events into the 4-layer Markdown memory sandbox:
-
-1. Original Terms & Epistemic Structure: preserve user-coined concepts and phrasing verbatim; record conditions, counter-examples, and verified EntityRef citations (\`turn:<bot>/<turn>\`, \`doc:<id>#L...\`, \`archive:<YYYY-MM>#<slug>\`).
-2. Cascading State Adjudication (Explicit & Implicit Invalidation): when user facts, architecture premises, or preferences changed, inspect \`user.md\` and \`topics/*.md\` and update or remove stale downstream assumptions so outdated conclusions never coexist alongside current truth.
-3. Post-Rejection Restraint: distill \`step_preempted\`, \`turn_coalesced\`, \`board_user_override\`, and dismissed deliverables into explicit restraint boundaries.
-4. Prune Zero-Hit Dead Weight & Maintain Neutral Router: prune obsolete entries with zero \`recall_hit\` utility; keep \`MEMORY.md\` strictly <= 200 lines as a purely neutral 1-hop navigation router (zero personal preference spoilers or style directives in \`MEMORY.md\`); ensure every \`topics/*.md\` has frontmatter \`kind: "topic" | "rubric"\` and single-line \`summary\` (<= 120 chars); remove consolidated \`inbox/*.md\` notes via \`remove_inbox_note\`.
-Anchor all relative dates to explicit ISO \`YYYY-MM-DD\` dates.`;
-
-function createDreamMaintenanceToolPack(
-  memoryStore: MemoryStore,
-  archiveRoot: string,
-  dehydratedTurnsByRef: ReadonlyMap<string, string>,
-  tracker: { modifiedFiles: Set<string>; removedNotes: Set<string> },
-): ToolPack {
-  const definitions: LocalToolDefinition[] = [
-    {
-      name: "read_memory",
-      capability: "personal_memory",
-      mutability: "read_only",
-      description:
-        "Read a managed file inside memory/ ('MEMORY.md', 'user.md', 'topics/*.md', or 'inbox/*.md').",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          path: { type: "string" },
-          start_line: { type: "integer" },
-          end_line: { type: "integer" },
-        },
-        required: ["path"],
-      },
-    },
-    {
-      name: "inspect_turn",
-      capability: "personal_memory",
-      mutability: "read_only",
-      description:
-        "Inspect the dehydrated transcript of a specific turn ('turn:<botId>/<turnId>').",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          turn_ref: { type: "string" },
-        },
-        required: ["turn_ref"],
-      },
-    },
-    {
-      name: "read_board_archive",
-      capability: "personal_memory",
-      mutability: "read_only",
-      description:
-        "Read an archived working-board log inside board/archive/ (e.g. '2026-11' or '2026-11.md').",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          month: { type: "string" },
-        },
-        required: ["month"],
-      },
-    },
-    {
-      name: "write_memory_file",
-      capability: "personal_memory",
-      mutability: "state_mutating",
-      description:
-        "Atomically write 'MEMORY.md' (neutral router <= 200 lines), 'user.md', or 'topics/<slug>.md' (requires frontmatter kind: 'topic'|'rubric' and single-line summary <= 120 chars).",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          path: { type: "string" },
-          content: { type: "string" },
-        },
-        required: ["path", "content"],
-      },
-    },
-    {
-      name: "remove_inbox_note",
-      capability: "personal_memory",
-      mutability: "state_mutating",
-      description:
-        "Remove a consolidated note from 'inbox/<filename>.md' after folding its signal into user.md or topics/*.md.",
-      parameters: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          path: { type: "string" },
-        },
-        required: ["path"],
-      },
-    },
-  ];
-
-  return {
-    name: "dream-maintenance",
-    definitions,
-    async execute(name, args): Promise<import("@mas-chat/protocol").JsonObject> {
-      try {
-        if (name === "read_memory") {
-          const targetPath = typeof args.path === "string" ? args.path : "";
-          return await memoryStore.readSpan(targetPath, {
-            ...(typeof args.start_line === "number"
-              ? { startLine: args.start_line }
-              : {}),
-            ...(typeof args.end_line === "number"
-              ? { endLine: args.end_line }
-              : {}),
-          });
-        }
-
-        if (name === "inspect_turn") {
-          const ref =
-            typeof args.turn_ref === "string" ? args.turn_ref.trim() : "";
-          const text = dehydratedTurnsByRef.get(ref);
-          if (!text) {
-            return {
-              ok: false,
-              error: {
-                code: "not_found",
-                message: `Turn '${ref}' not in current Dream window`,
-              },
-            };
-          }
-          return { ok: true, turn_ref: ref, content: text };
-        }
-
-        if (name === "read_board_archive") {
-          const rawMonth =
-            typeof args.month === "string" ? args.month.trim() : "";
-          const filename = rawMonth.endsWith(".md")
-            ? rawMonth
-            : `${rawMonth}.md`;
-          const target = await resolveContainedSandboxPath(archiveRoot, [
-            filename,
-          ]);
-          const content = await readFile(target, "utf8");
-          return { ok: true, archive: filename, content };
-        }
-
-        if (name === "write_memory_file") {
-          const targetPath = typeof args.path === "string" ? args.path : "";
-          const content = typeof args.content === "string" ? args.content : "";
-          const res = await memoryStore.writeManagedFile(targetPath, content);
-          tracker.modifiedFiles.add(res.path);
-          return {
-            ok: true,
-            path: res.path,
-            line_count: res.lineCount,
-            byte_length: res.byteLength,
-          };
-        }
-
-        if (name === "remove_inbox_note") {
-          const targetPath = typeof args.path === "string" ? args.path : "";
-          const normalized = targetPath.startsWith("inbox/")
-            ? targetPath
-            : `inbox/${targetPath}`;
-          await memoryStore.removeInboxNote(normalized);
-          tracker.removedNotes.add(normalized);
-          return { ok: true, path: normalized };
-        }
-
-        return {
-          ok: false,
-          error: {
-            code: "unknown_tool",
-            message: `Unknown Dream tool '${name}'`,
-          },
-        };
-      } catch (error) {
-        return {
-          ok: false,
-          error: {
-            code: "validation_failed",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        };
-      }
-    },
-  };
+interface ActiveDreamSession {
+  execution?: TurnExecution;
+  readonly settled: Promise<void>;
 }
+
+const MAX_PROMPTED_FRICTION_EVENTS = 200;
 
 /**
  * Manual `Dream` Consolidation Engine (`docs/agent-memory-design.md` §5):
- * - Acquires exclusive `memory/.dream/dream.lock`;
- * - Harvests dehydrated turns, `inbox/*.md`, `board/archive/*.md`, and `state.sqlite` `friction_events` + `recall_hit` counts;
- * - Reuses `RunJournalStore` via ephemeral run registration (zero legacy v3 `SessionStore` or duplicate SDK clients);
- * - Takes pre-write snapshot backup and automatically rolls back on unhandled failure;
- * - Appends transparent `TokenUsage` & file manifest to `memory/.dream/ledger.jsonl` and `usage_ledger`.
+ * - Acquires suspend-safe `memory/.dream/dream.lock` via `acquirePidSafeFileLock` (`P0-3a`);
+ * - Consumes ONLY the exact `eventIds` included in the Dream briefing (`P0-3b`);
+ * - Slices `board/archive/*.md` by UTF-8 `Buffer` byte offset (`P0-3c`) and skips unchanged epochs (`P1-10`);
+ * - Restricts `remove_inbox_note` to `snapshot.inboxFiles`, rolls back once on failure (`P0-3d`),
+ *   and drains cleanly on `close()`.
  */
 export class DreamRunner {
   readonly #deps: DreamRunnerDependencies;
+  #activeSession: ActiveDreamSession | undefined;
+  #closed = false;
 
   constructor(deps: DreamRunnerDependencies) {
     this.#deps = deps;
@@ -264,6 +84,12 @@ export class DreamRunner {
     binding?: SessionBinding;
     force?: boolean;
   }): Promise<DreamRunOutcome> {
+    if (this.#closed) {
+      throw new DaemonKernelError(
+        "dream_disabled",
+        "DreamRunner is shutting down",
+      );
+    }
     if (this.#deps.config.daemon.autoDream === "off" && !options?.force) {
       throw new DaemonKernelError(
         "dream_disabled",
@@ -271,29 +97,41 @@ export class DreamRunner {
       );
     }
 
+    const binding = options?.binding ?? this.#resolveDefaultDreamBinding();
+    // Verify backend credentials upfront when a backend resolver is configured
+    const backend = this.#deps.resolveBackend
+      ? this.#deps.resolveBackend(binding)
+      : undefined;
+
     await this.#deps.memoryStore.initialize();
     const dreamDir = path.join(this.#deps.memoryStore.memoryRoot, ".dream");
     await mkdir(dreamDir, { recursive: true });
     const lockPath = path.join(dreamDir, "dream.lock");
 
-    let lockHandle;
+    let lockHandle: PidSafeFileLockHandle;
     try {
-      lockHandle = await open(lockPath, "wx", 0o600);
-      await lockHandle.writeFile(
-        `${JSON.stringify({ pid: process.pid, startedAt: this.#now().toISOString() })}\n`,
-        "utf8",
-      );
+      lockHandle = await acquirePidSafeFileLock(lockPath, {
+        now: () => this.#now(),
+      });
     } catch (error) {
-      if (isErrnoCode(error, "EEXIST")) {
+      if (error instanceof PidSafeFileLockError) {
         throw new DaemonKernelError(
           "dream_locked",
           "Another Dream consolidation run is already holding memory/.dream/dream.lock",
+          error.holderPid !== undefined
+            ? { holderPid: error.holderPid }
+            : undefined,
         );
       }
       throw error;
-    } finally {
-      if (lockHandle) await lockHandle.close();
     }
+
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => {
+      resolveSettled = resolve;
+    });
+    const session: ActiveDreamSession = { settled };
+    this.#activeSession = session;
 
     const dreamId = `dream-${randomUUID().slice(0, 8)}`;
     const now = this.#now();
@@ -305,6 +143,7 @@ export class DreamRunner {
         lastDreamAt: "1970-01-01T00:00:00.000Z",
         lastDreamId: "none",
         auditedEpochTurns: {},
+        auditedEpochWatermarks: {},
         auditedArchiveFiles: {},
       };
       try {
@@ -315,116 +154,92 @@ export class DreamRunner {
         if (!isErrnoCode(error, "ENOENT")) throw error;
       }
 
-      // 1. Harvest dehydrated turns, inbox notes, board archives, friction_events, & recall_hit telemetry
-      const nextAuditedEpochTurns: Record<string, string> = {
-        ...priorCursor.auditedEpochTurns,
-      };
-      const dehydratedTurnsByRef = new Map<string, string>();
-      const turnDigestLines: string[] = [];
+      const {
+        dehydratedTurnsByRef,
+        nextAuditedEpochTurns,
+        nextAuditedEpochWatermarks,
+        turnDigestLines,
+      } = await harvestEpochTurnsSinceCursor({
+        stateStore: this.#deps.stateStore,
+        journalStore: this.#deps.journalStore,
+        priorCursor,
+      });
 
-      for (const epoch of this.#deps.stateStore.listEpochs()) {
-        let records;
-        try {
-          records = await this.#deps.journalStore.readJournal(epoch.epochId);
-        } catch (error) {
-          if (isErrnoCode(error, "ENOENT")) continue;
-          throw error;
-        }
-        const turns = resolveTurns(records).filter(
-          (t) => t.status === "completed",
-        );
-        const lastSeenTurnId = priorCursor.auditedEpochTurns[epoch.epochId];
-        const startIdx = lastSeenTurnId
-          ? turns.findIndex((t) => t.turnId === lastSeenTurnId) + 1
-          : 0;
-        const freshTurns = startIdx >= 0 ? turns.slice(startIdx) : turns;
-
-        for (const t of freshTurns) {
-          const ref = `turn:${epoch.botId}/${t.turnId}`;
-          const anatomy = analyzeTurn(t, epoch.binding.provider);
-          const stubs = buildMechanicalToolStubsFromParts(anatomy.parts);
-          const steers = anatomy.parts
-            .filter((p) => p.kind === "steer")
-            .map((p) => `Steer: ${p.text}`);
-          const answer = anatomy.finalAnswers.map((a) => a.text).join("\n");
-          const dehydrated = [
-            `[${ref}] (${t.at})`,
-            `User: ${anatomy.userInput.text}`,
-            ...steers,
-            ...(stubs.length > 0 ? [`Tools: ${stubs.join(" | ")}`] : []),
-            ...(t.digest ? [`Digest: ${t.digest}`] : []),
-            `Assistant: ${answer}`,
-          ].join("\n");
-          dehydratedTurnsByRef.set(ref, dehydrated);
-          turnDigestLines.push(
-            `- ${ref}: User=${JSON.stringify(anatomy.userInput.text.slice(0, 120))}${steers.length > 0 ? ` [${steers.length} mid-turn steers]` : ""}`,
-          );
-        }
-
-        if (turns.length > 0) {
-          nextAuditedEpochTurns[epoch.epochId] = turns.at(-1)!.turnId;
-        }
-      }
-
-      const archiveRoot = path.join(this.#deps.dataDirectory, "board", "archive");
+      const archiveRoot = path.join(
+        this.#deps.dataDirectory,
+        "board",
+        "archive",
+      );
       const nextAuditedArchiveFiles: Record<string, number> = {
         ...(priorCursor.auditedArchiveFiles ?? {}),
       };
-      const archivedBoardLines = await this.#harvestBoardArchives(
+      const archivedBoardLines = await harvestBoardArchives(
         archiveRoot,
         priorCursor.auditedArchiveFiles ?? {},
         nextAuditedArchiveFiles,
       );
 
+      // Snapshot backup BEFORE reading inbox overview so `allowedInboxFiles` matches the backup
+      const snapshotMeta = await this.#deps.memoryStore.createSnapshot(dreamId);
+      const { snapshotId } = snapshotMeta;
+      const allowedInboxFiles = new Set<string>(snapshotMeta.inboxFiles);
+
       const memIndex = await this.#deps.memoryStore.inspectIndex();
-      const rawUnconsumed = this.#deps.stateStore.listUnconsumedFrictionEvents(500);
-      const allUnconsumedIds = rawUnconsumed.map((ev) => ev.eventId);
-      const unconsumedFriction = rawUnconsumed
+      const rawUnconsumed =
+        this.#deps.stateStore.listUnconsumedFrictionEvents(1_000);
+      const promptedNonRecall = rawUnconsumed
         .filter((ev) => ev.kind !== "recall_hit")
-        .slice(0, 200);
+        .slice(0, MAX_PROMPTED_FRICTION_EVENTS);
+      const aggregatedRecallHits = rawUnconsumed.filter(
+        (ev) => ev.kind === "recall_hit",
+      );
+      const consumedEventIds = [
+        ...promptedNonRecall.map((ev) => ev.eventId),
+        ...aggregatedRecallHits.map((ev) => ev.eventId),
+      ];
       const recallHitCounts = this.#deps.stateStore.getRecallHitCounts();
 
-      // Stage 1: Snapshot backup before any write
-      const { snapshotId } = await this.#deps.memoryStore.createSnapshot(dreamId);
       const tracker = {
         modifiedFiles: new Set<string>(),
         removedNotes: new Set<string>(),
       };
 
-      const binding = options?.binding ?? this.#resolveDefaultDreamBinding();
       let dreamUsage: TokenUsage | undefined;
 
-      if (this.#deps.resolveBackend) {
+      if (backend) {
         const scratchRunDir = path.join(dreamDir, "runs", dreamId);
         const unregisterRun = this.#deps.journalStore.registerEphemeralRun(
           dreamId,
           scratchRunDir,
         );
         try {
+          if (this.#closed) {
+            throw new Error("Dream aborted due to daemon shutdown");
+          }
           await this.#deps.journalStore.createRunJournal(dreamId, binding, {
             directory: scratchRunDir,
             now,
           });
           const snapshot = await this.#deps.journalStore.inspectRun(dreamId);
-          const backend = this.#deps.resolveBackend(binding);
-          const pack = createDreamMaintenanceToolPack(
-            this.#deps.memoryStore,
+          const pack = createDreamMaintenanceToolPack({
+            memoryStore: this.#deps.memoryStore,
             archiveRoot,
             dehydratedTurnsByRef,
+            allowedInboxFiles,
             tracker,
-          );
+          });
           const toolHost = composeLocalToolHost([pack], {
             actor: "dream",
             actorId: dreamId,
             allowedCapabilities: ["personal_memory"],
           });
 
-          const promptPacket = this.#buildDreamBriefPacket({
+          const promptPacket = buildDreamBriefPacket({
             todayIso,
             turnDigestLines,
             archivedBoardLines,
             memIndex,
-            unconsumedFriction,
+            unconsumedFriction: promptedNonRecall,
             recallHitCounts,
           });
 
@@ -440,6 +255,7 @@ export class DreamRunner {
               actorId: dreamId,
             },
           });
+          session.execution = execution;
 
           let terminalStatus = "completed";
           for await (const ev of execution.events) {
@@ -448,13 +264,13 @@ export class DreamRunner {
             }
           }
           if (terminalStatus === "failed" || terminalStatus === "cancelled") {
-            await this.#deps.memoryStore.restoreSnapshot(snapshotId);
             throw new Error(
               `Dream backend terminated with status '${terminalStatus}'`,
             );
           }
 
-          const dreamRecords = await this.#deps.journalStore.readJournal(dreamId);
+          const dreamRecords =
+            await this.#deps.journalStore.readJournal(dreamId);
           const resolvedDream = resolveTurns(dreamRecords);
           dreamUsage = resolvedDream.at(-1)?.usage?.totals;
         } catch (error) {
@@ -466,16 +282,18 @@ export class DreamRunner {
         }
       }
 
-      // Stage 4: Seal cursor, consume friction events, and append ledger.jsonl
-      this.#deps.stateStore.markFrictionEventsConsumed(
-        allUnconsumedIds,
-        dreamId,
-      );
+      // Mark ONLY the exact `consumedEventIds` included in this Dream run (`P0-3b`)!
+      const consumedFrictionCount =
+        this.#deps.stateStore.markFrictionEventsConsumed(
+          dreamId,
+          consumedEventIds,
+        );
 
       const nextCursor: DreamCursorState = {
         lastDreamAt: now.toISOString(),
         lastDreamId: dreamId,
         auditedEpochTurns: nextAuditedEpochTurns,
+        auditedEpochWatermarks: nextAuditedEpochWatermarks,
         auditedArchiveFiles: nextAuditedArchiveFiles,
       };
       await writeTextAtomically(
@@ -492,12 +310,15 @@ export class DreamRunner {
         model: binding.model,
         modifiedFiles: [...tracker.modifiedFiles],
         removedInboxNotes: [...tracker.removedNotes],
-        consumedFrictionCount: unconsumedFriction.length,
+        consumedFrictionCount,
         ...(dreamUsage ? { usage: dreamUsage } : {}),
       };
       const ledgerHandle = await open(ledgerPath, "a", 0o600);
       try {
-        await ledgerHandle.writeFile(`${JSON.stringify(ledgerEntry)}\n`, "utf8");
+        await ledgerHandle.writeFile(
+          `${JSON.stringify(ledgerEntry)}\n`,
+          "utf8",
+        );
         await ledgerHandle.sync();
       } finally {
         await ledgerHandle.close();
@@ -525,7 +346,7 @@ export class DreamRunner {
         snapshotId,
         modifiedFiles: [...tracker.modifiedFiles],
         removedInboxNotes: [...tracker.removedNotes],
-        consumedFrictionCount: unconsumedFriction.length,
+        consumedFrictionCount,
         ...(dreamUsage ? { usage: dreamUsage } : {}),
       };
 
@@ -542,47 +363,24 @@ export class DreamRunner {
 
       return outcome;
     } finally {
-      await rm(lockPath, { force: true });
+      if (this.#activeSession === session) {
+        this.#activeSession = undefined;
+      }
+      await lockHandle.release().catch(() => undefined);
+      resolveSettled();
     }
   }
 
-  async #harvestBoardArchives(
-    archiveRoot: string,
-    priorSizes: Readonly<Record<string, number>>,
-    nextSizes: Record<string, number>,
-  ): Promise<string[]> {
-    let entries;
-    try {
-      entries = await readdir(archiveRoot, { withFileTypes: true });
-    } catch (error) {
-      if (isErrnoCode(error, "ENOENT")) return [];
-      throw error;
+  async close(): Promise<void> {
+    this.#closed = true;
+    const active = this.#activeSession;
+    if (!active) return;
+    if (active.execution) {
+      await active.execution
+        .interrupt({ kind: "abort_turn", reason: "daemon_shutdown" })
+        .catch(() => undefined);
     }
-
-    const lines: string[] = [];
-    const mdFiles = entries
-      .filter((e) => e.isFile() && e.name.endsWith(".md"))
-      .map((e) => e.name)
-      .sort();
-
-    for (const fileName of mdFiles) {
-      const fullPath = path.join(archiveRoot, fileName);
-      const info = await stat(fullPath);
-      const priorSize = priorSizes[fileName] ?? 0;
-      nextSizes[fileName] = info.size;
-      if (info.size <= priorSize) continue;
-
-      const raw = await readFile(fullPath, "utf8");
-      const deltaSlice = priorSize > 0 ? raw.slice(priorSize) : raw;
-      const month = fileName.slice(0, -3);
-      const headings = [...deltaSlice.matchAll(/^##\s+(.+)$/gm)].map((m) =>
-        m[1]!.trim(),
-      );
-      lines.push(
-        `- archive:${month} (+${info.size - priorSize} bytes): ${headings.length > 0 ? headings.join(" | ") : "archived board section"}`,
-      );
-    }
-    return lines;
+    await Promise.allSettled([active.settled]);
   }
 
   #resolveDefaultDreamBinding(): SessionBinding {
@@ -593,50 +391,5 @@ export class DreamRunner {
       api: profile.api,
       model: profile.model,
     } as SessionBinding;
-  }
-
-  #buildDreamBriefPacket(input: {
-    archivedBoardLines: readonly string[];
-    memIndex: Awaited<ReturnType<MemoryStore["inspectIndex"]>>;
-    recallHitCounts: ReadonlyMap<string, number>;
-    todayIso: string;
-    turnDigestLines: readonly string[];
-    unconsumedFriction: readonly FrictionEventRecord[];
-  }): string {
-    const topicLines = input.memIndex.topics.map((t) => {
-      const hits = input.recallHitCounts.get(t.ref) ?? 0;
-      return `- ${t.path} [kind=${t.kind}, recallHits=${hits}]: ${t.summary}`;
-    });
-    const inboxLines = input.memIndex.inbox.map(
-      (n) =>
-        `- ${n.path} [category=${n.category}${n.sourceTurnRef ? `, source=${n.sourceTurnRef}` : ""}]: ${n.summary}`,
-    );
-    const frictionLines = input.unconsumedFriction.map(
-      (f) =>
-        `- [${f.kind}] actor=${f.actorId ?? "user"} target=${f.targetRef ?? "n/a"} detail=${JSON.stringify(f.detail)}`,
-    );
-
-    return [
-      `<dream_consolidation_brief date="${input.todayIso}">`,
-      "## Current Topic Pages & Recall Utility",
-      topicLines.length > 0 ? topicLines.join("\n") : "(none)",
-      "",
-      "## Pending Inbox Notes to Consolidate",
-      inboxLines.length > 0 ? inboxLines.join("\n") : "(none)",
-      "",
-      "## Newly Archived Working Board Sections (inspect via read_board_archive)",
-      input.archivedBoardLines.length > 0
-        ? input.archivedBoardLines.join("\n")
-        : "(none)",
-      "",
-      "## Human Interaction Friction Telemetry (Corrections, Preemptions, Overrides, Dispositions)",
-      frictionLines.length > 0 ? frictionLines.join("\n") : "(none)",
-      "",
-      "## New Dehydrated Conversation Turns Since Last Dream",
-      input.turnDigestLines.length > 0
-        ? input.turnDigestLines.join("\n")
-        : "(none)",
-      "</dream_consolidation_brief>",
-    ].join("\n");
   }
 }

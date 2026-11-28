@@ -1,5 +1,12 @@
 export * from "./errors.js";
 export {
+  acquirePidSafeFileLock,
+  isProcessAlive,
+  PidSafeFileLockError,
+  type PidSafeFileLockHandle,
+  type PidSafeFileLockOptions,
+} from "./file-lock.js";
+export {
   assertSafeId,
   SAFE_ID,
   writeJsonAtomically,
@@ -11,10 +18,16 @@ export {
 } from "./parse-journal.js";
 export { SessionStore } from "./session-store.js";
 export {
+  BOT_SEAT_STATUSES,
+  DELIVERABLE_DISPOSITIONS,
   ensureV4DataDirectoryFormat,
+  EPOCH_STATUSES,
   inspectDataDirectoryVersion,
   SCHEMA_VERSION_V4,
+  SIGNAL_STATUSES,
   StateStore,
+  TERMINAL_DELIVERABLE_DISPOSITIONS,
+  WORKER_JOB_STATUSES,
   type BoardSqlRevisionEntry,
   type BoardSqlRevisionState,
   type BotRecord,
@@ -27,10 +40,13 @@ export {
   type EpochRecord,
   type EpochRolloverReason,
   type EpochStatus,
+  type ExportJobsFilter,
   type FrictionEventKind,
   type FrictionEventRecord,
   type JobBrief,
   type JobRecord,
+  type ListJobsOptions,
+  type SettleRunningJobPatch,
   type SignalKind,
   type SignalRecord,
   type SignalSource,
@@ -38,10 +54,14 @@ export {
   type SignalTargetKind,
   type SubscriberKind,
   type SubscriptionRecord,
+  type TerminalDeliverableDisposition,
+  type TerminalWorkerJobStatus,
   type TriggerDeliveryPolicy,
+  type UpdateJobMetadataPatch,
   type UsageLedgerEntry,
   type UsageLedgerRole,
   type UsageRoleRollup,
+  type WorkerJobRecord,
   type WorkerJobStatus,
   type WorkerVisibility,
 } from "./state-store.js";
