@@ -1,12 +1,7 @@
 import type http from "node:http";
 import { toErrorRecord, type NormalizedEvent } from "@mas-chat/protocol";
-import {
-  openSseStream,
-  sendDaemonError,
-  sendJson,
-  wantsEventStream,
-  writeSseFrame,
-} from "./http-utils.js";
+import { sendDaemonError, sendJson, wantsEventStream } from "./http-utils.js";
+import { createBoundedSseSink } from "./sse-sink.js";
 
 export interface StartedBotTurnStream {
   readonly botId: string;
@@ -17,9 +12,9 @@ export interface StartedBotTurnStream {
 
 /**
  * Drains a live Bot turn (`say` / `review`) inside `activeTurnDrains` so an HTTP client
- * disconnecting mid-turn never aborts or corrupts the committed prefix, while streaming
- * SSE frames (or returning a terminal JSON summary when `?stream=0`) with zero unbounded
- * delta array retention in V8 heap.
+ * disconnecting or getting evicted for slow consumption never aborts or corrupts the
+ * committed prefix, while streaming bounded SSE frames (or returning a terminal JSON
+ * summary when `?stream=0`) with `O(1)` heap residency.
  */
 export function driveBotTurnStream(
   req: http.IncomingMessage,
@@ -27,11 +22,13 @@ export function driveBotTurnStream(
   url: URL,
   activeTurnDrains: Set<Promise<void>>,
   started: StartedBotTurnStream,
+  sseCleanups?: Set<() => void>,
 ): Promise<void> {
   const streamMode = wantsEventStream(req, url);
-  let clientConnected = true;
   let liveForward: ((ev: NormalizedEvent) => void) | undefined;
-  let preAttachEvents: NormalizedEvent[] | undefined = streamMode ? [] : undefined;
+  let preAttachEvents: NormalizedEvent[] | undefined = streamMode
+    ? []
+    : undefined;
   let terminalStatus = "completed";
   let streamError: unknown;
   let assistantText = "";
@@ -83,47 +80,59 @@ export function driveBotTurnStream(
     });
   }
 
-  openSseStream(res, {
-    "X-Mas-Bot-Id": started.botId,
-    "X-Mas-Epoch-Id": started.epochId,
-    "X-Mas-Turn-Id": started.turnId,
-  });
-  writeSseFrame(res, {
-    event: "turn_started",
-    data: {
-      botId: started.botId,
-      epochId: started.epochId,
-      turnId: started.turnId,
-    },
-  });
-
-  const onDisconnect = () => {
-    clientConnected = false;
-  };
-  res.on("close", onDisconnect);
-
-  if (preAttachEvents) {
-    for (const past of preAttachEvents) {
-      if (clientConnected) {
-        writeSseFrame(res, { event: "turn_event", data: past });
-      }
-    }
-    preAttachEvents = undefined;
-  }
-
-  liveForward = (ev: NormalizedEvent) => {
-    if (clientConnected) {
-      writeSseFrame(res, { event: "turn_event", data: ev });
-    }
-  };
-
   return new Promise<void>((resolve) => {
-    const finishHttp = () => {
+    let resolved = false;
+    const resolveOnce = () => {
+      if (resolved) return;
+      resolved = true;
       liveForward = undefined;
-      res.off("close", onDisconnect);
-      if (clientConnected && !res.destroyed && !res.writableEnded) {
+      preAttachEvents = undefined;
+      resolve();
+    };
+
+    const sink = createBoundedSseSink({
+      req,
+      res,
+      ...(sseCleanups ? { sseCleanups } : {}),
+      extraHeaders: {
+        "X-Mas-Bot-Id": started.botId,
+        "X-Mas-Epoch-Id": started.epochId,
+        "X-Mas-Turn-Id": started.turnId,
+      },
+      onClose: () => {
+        resolveOnce();
+      },
+    });
+
+    sink.writeFrame({
+      event: "turn_started",
+      data: {
+        botId: started.botId,
+        epochId: started.epochId,
+        turnId: started.turnId,
+      },
+    });
+
+    if (preAttachEvents) {
+      for (const past of preAttachEvents) {
+        if (sink.isClosed) break;
+        sink.writeFrame({ event: "turn_event", data: past });
+      }
+      preAttachEvents = undefined;
+    }
+
+    if (!sink.isClosed) {
+      liveForward = (ev: NormalizedEvent) => {
+        if (!sink.isClosed) {
+          sink.writeFrame({ event: "turn_event", data: ev });
+        }
+      };
+    }
+
+    void trackedDrain.then(() => {
+      if (!sink.isClosed) {
         if (streamError) {
-          writeSseFrame(res, {
+          sink.writeFrame({
             event: "turn_event",
             data: {
               kind: "error",
@@ -132,11 +141,9 @@ export function driveBotTurnStream(
             },
           });
         }
-        res.end();
+        sink.close();
       }
-      resolve();
-    };
-    res.once("close", finishHttp);
-    void trackedDrain.then(finishHttp);
+      resolveOnce();
+    });
   });
 }

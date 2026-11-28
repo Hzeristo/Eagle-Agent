@@ -20,7 +20,6 @@
   "devDependencies": {
     "@mas-chat/runtime-openai": "workspace:*",
     "@mas-chat/storage": "workspace:*",
-    "@types/proper-lockfile": "^4.1.4",
-    "openai": "^7.20.0"
+    "@types/proper-lockfile": "^4.1.4"
   }
 }

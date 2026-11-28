@@ -33,7 +33,7 @@ export class DaemonClientError extends Error {
   }
 }
 
-const DAEMON_ENTRY_PATH = fileURLToPath(
+export const DAEMON_ENTRY_PATH = fileURLToPath(
   new URL("../../daemon/dist/index.js", import.meta.url),
 );
 
@@ -96,15 +96,34 @@ async function readResponseJson(res: http.IncomingMessage): Promise<JsonObject> 
   return isJsonObject(parsed) ? parsed : { value: parsed as never };
 }
 
-export async function probeDaemonPing(baseUrl: string): Promise<boolean> {
+export async function probeDaemonPing(
+  baseUrl: string,
+  token: string,
+  expectedDataDirectory?: string,
+): Promise<boolean> {
+  const cleanToken = token.trim();
+  if (!cleanToken) return false;
   try {
     const res = await httpRequestRaw({
       method: "GET",
       url: new URL("/api/ping", baseUrl),
+      headers: {
+        Authorization: `Bearer ${cleanToken}`,
+      },
       timeoutMs: 1_500,
     });
     const body = await readResponseJson(res);
-    return res.statusCode === 200 && body.ok === true;
+    if (res.statusCode !== 200 || body.ok !== true) {
+      return false;
+    }
+    if (
+      expectedDataDirectory !== undefined &&
+      typeof body.dataDirectory === "string" &&
+      path.resolve(body.dataDirectory) !== path.resolve(expectedDataDirectory)
+    ) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -123,7 +142,9 @@ async function readDaemonEndpointFromMetaFile(
     ) {
       return undefined;
     }
-    if (!(await probeDaemonPing(raw.baseUrl))) {
+    if (
+      !(await probeDaemonPing(raw.baseUrl, raw.token, config.dataDirectory))
+    ) {
       return undefined;
     }
     return {
@@ -147,7 +168,10 @@ export async function readDiscoveredDaemon(
   const envUrl = env.MAS_CHAT_DAEMON_URL?.trim();
   const envToken = env.MAS_CHAT_DAEMON_TOKEN?.trim();
   if (envUrl && envToken) {
-    if (await probeDaemonPing(envUrl)) {
+    const expectedDir = env.MAS_CHAT_DATA_DIR?.trim()
+      ? config.dataDirectory
+      : undefined;
+    if (await probeDaemonPing(envUrl, envToken, expectedDir)) {
       return { baseUrl: envUrl.replace(/\/+$/, ""), token: envToken };
     }
     return undefined;
@@ -165,7 +189,6 @@ export async function startDetachedDaemon(
   const childEnv: NodeJS.ProcessEnv = {
     ...env,
     MAS_CHAT_DATA_DIR: config.dataDirectory,
-    // Use ephemeral OS port when auto-starting unless user explicitly pinned MAS_CHAT_DAEMON_PORT
     ...(env.MAS_CHAT_DAEMON_PORT?.trim()
       ? {}
       : { MAS_CHAT_DAEMON_PORT: "0" }),
@@ -181,28 +204,27 @@ export async function startDetachedDaemon(
       cwd: path.dirname(config.envFilePath),
       env: childEnv,
       detached: true,
+      windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
     },
   );
 
-  child.stderr?.on("data", (chunk: Buffer) => {
+  const onStderrData = (chunk: Buffer) => {
     if (startupStderr.length < 2_048) {
       startupStderr += chunk.toString("utf8");
     }
-  });
-  child.once("exit", (code) => {
+  };
+  const onEarlyExit = (code: number | null) => {
     earlyExitCode = code ?? 1;
-  });
+  };
+  child.stderr?.on("data", onStderrData);
+  child.once("exit", onEarlyExit);
 
   const deadline = Date.now() + 8_000;
   try {
     while (Date.now() < deadline) {
-      // Poll the freshly published `daemon.json` directly so a stale `MAS_CHAT_DAEMON_URL`
-      // in caller `env` never masks a newly spawned ephemeral-port daemon.
       const ready = await readDaemonEndpointFromMetaFile(config);
       if (ready) {
-        child.stderr?.destroy();
-        child.unref();
         return ready;
       }
       if (earlyExitCode !== null) {
@@ -217,7 +239,10 @@ export async function startDetachedDaemon(
       startupStderr.trim() || "Timed out waiting for mas-chat daemon readiness",
     );
   } finally {
-    child.stderr?.destroy();
+    child.stderr?.off("data", onStderrData);
+    child.off("exit", onEarlyExit);
+    child.stderr?.resume();
+    (child.stderr as { unref?: () => void } | null)?.unref?.();
     child.unref();
   }
 }

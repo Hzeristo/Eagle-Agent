@@ -13,7 +13,7 @@
 | **Slice 2** | `@mas-chat/memory`（四层单层扁平记忆沙箱、`kind: "rubric"`、广度题要检索、`BOARD.md` 小节级三路合并、`memory`/`board` `ToolPack`） | 🟢 **已清债验收封板** | 31 test files / 285 tests 通过，`build` & `typecheck` 零错误 | 无（6 项 Slice 2 审阅技术债已全部清零） |
 | **Slice 3** | `@mas-chat/storage` Schema v4（`state.sqlite`）、`@mas-chat/daemon-core` 与 Slice 3.5 单真源透明工具中台（`.pyi`/`.d.ts` 桩编译） | 🟢 **已清债验收封板** | 34 test files / 300 tests 通过，`build` & `typecheck` 零错误 | 无（回收 B1–B4 & B6，8 项 Slice 3 审阅技术债已全部清零） |
 | **Slice 4** | `apps/daemon`（`127.0.0.1` 零信任单实例守护进程 + 多路复用 SSE + 休眠自愈）与无锁薄客户端 `apps/cli` | 🟢 **已清债验收封板** | 37 test files / 307 tests 通过，`build` & `typecheck` 零错误 | 无（6 组 Slice 4 审阅技术债已全部清零） |
-| **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、全仓生产文件 `<= 500` 行拆分与 CI 棘轮门禁，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟡 **执行中** | — | Slice 5 启动前置质量门禁 |
+| **Slice 4.5** | 全仓构造性整固（Fix-by-Construction：7 大编译期/运行期原语、全仓生产文件 `<= 500` 行拆分与 CI 棘轮门禁，详见 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md)） | 🟢 **已清债验收封板** | Pillar 1–7（Batch A–C）全绿，4 道 CI 架构棘轮锁死，`build` & `typecheck` 零错误 | 无（Slice 5 启动前置质量门禁已全部清零） |
 | **Slice 5** | `apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源会话承载并正式删除旧 `packages/application`） | ⚪ 待启动 | — | 依赖 Slice 4.5 封板 |
 | **Slice 6** | `@mas-chat/sandbox-compute`（Ring 1 近存受控算力舱：`node --permission` + Python PEP 578/`sandbox-exec`/`taskpolicy -b` + 只读 `PtcHostBridge`） | ⚪ 待启动 | — | 依赖 Slice 5 封板；合龙 `sandbox_artifact` 与 `workspaces/` |
 
@@ -141,6 +141,20 @@
 
 ---
 
+### 2.2e Slice 4.5 构造性整固（Fix-by-Construction）清债台账
+
+按 [slice-4.5-arch-remediation-plan.md](./slice-4.5-arch-remediation-plan.md) 在启动 Slice 5 前对全仓实施 Batch A → B → C 构造性整固，落地 7 大编译期/运行期原语与 CI 架构适应度棘轮：
+
+- [x] **Pillar 1 · 自携带语义分类的领域错误协议（`CodedDomainError` + `assertNever`）**：`@mas-chat/protocol` 定义 9 类 `DomainErrorCategory`、`CodedDomainError` 与 `isCodedDomainError`；Layer 0–4 全领域异常类在构造器内以 `assertNever` 穷尽绑定 `domainCategory`，`apps/daemon` 的 `statusForDaemonError` 收敛为零跨层 `instanceof` 耦合的穷尽 `switch`。
+- [x] **Pillar 2 · 双向完备元组 + 单一严闭解码器 + `ToolHub` 单真源闸门 + 自封口 CLI**：`exhaustiveTuple<U>()` 编译期双向锁死协议枚举元组；`createBoundaryDecoders` 统一 HTTP / Store / 内核严闭边界解码（Parse, Don't Coerce）；`composeLocalToolHost` 单咽喉执行 `ToolOperationSpec` 入参/返回 Schema 守门并硬拦顶层直调 `sdk_only` 工具；CLI 落地自封口 `runWithCliArgs` 杜绝漏检未知 `--flag`。
+- [x] **Pillar 3 · `SAVEPOINT` 可重入事务 + 具名 CAS 转移仓储 + `Prepared*` 两阶段提交**：`SqliteKernelDb.runInTransaction` 原生支持嵌套 `SAVEPOINT`，`migrateV3ToV4` 末步原子写入 `format.json (v4)`；移除任意状态覆写，全面切换为 `WHERE status IN (...)` 具名 CAS 转移方法；`prepareBotTurn` / `prepareJobDispatch` 先完成纯校验与密钥解析再落盘副作用，`BoardStore` 实施宽读严写解除超限手工编辑自锁。
+- [x] **Pillar 4 · `KeyedMutex` + 主动后台泵 RAII 句柄 + 唯一休眠安全锁 `acquirePidSafeFileLock`**：`BotSupervisor` 以 `KeyedMutex<BotId>` 串行化单 Bot 操作并同步启动后台流泵（断连绝不卡死 `bot_busy`）；`WorkerPoolScheduler` 同步登记活跃槽闭合取消盲窗，`DaemonKernel.close()` 严格保序收尾；`MemoryStore` 采用差集快照回滚保留并发新增 `inbox/*.md`；`acquirePidSafeFileLock` 统一合盖休眠保活与原子 `rename` 死锁回收。
+- [x] **Pillar 5 · 里程碑惰性 `O(1)` 归约 + `ToolHub` 标准指纹看门狗 + 有界 `SseSink` + 强制有界查询**：`GeminiAssembler` 仅在里程碑物化输出消除逐增量 `O(N²)` 克隆；重复调用熔断看门狗下沉至 `ToolHub` 执行口对 `(toolName, canonicalJsonStringify(rawArgs))` 计次并稳定配对 `:sub:n` 序号；SSE 全链路收敛至有界 `createBoundedSseSink`（慢客户端防爆）与 W3C `parseSseStream`；`listJobs({ limit })` 强制有界查询，`DreamRunner` 采用 `Buffer` 字节尾切片。
+- [x] **Pillar 6 · 首行单咽喉回环零信任门卫（`enforceLoopbackZeroTrust`）**：`apps/daemon` 在请求入口首行统一净化校验回环 `Host`/`Origin` 与恒定时间 Bearer Token（含 `/api/ping` 探活与 `dataDirectory` 核验），为 Slice 5 同源桌面工作台铺平通道。
+- [x] **Pillar 7 · Layer 0 业务零耦合归位 + 4 道 CI 架构适应度棘轮**：6 个业务 `ProtocolToolSpec` 归位各自 `ToolPack`，补齐 IPv6 NAT64/6to4/Teredo SSRF 段与 `#anchor` 守门；全仓 `tsconfig.json` 排除测试产物污染，拆分全部超标模块，并由 `architecture-dag.test.ts` 自动强锁全依赖字段/静态导入单向 DAG、厂商 SDK 隔离、Layer 0 零工具名硬编码与生产文件 `MAX_PROD_FILE_LINES = 500` 硬上限棘轮。
+
+---
+
 ### 2.3 跨切片架构过渡接缝登记表（Category B — 职责明确归属 Slice 2–5，当前严禁越界硬改）
 
 以下“表面不对称之处”均系 v3 单会话架构向 v4 常驻多 Bot 守护进程演进的**受控过渡接缝**，有明确的下游切片回收计划：
@@ -173,7 +187,8 @@
 | `LocalToolHost.specs` & `customSpecs` | `protocol/src/{tool-host,tool-specs}.ts` | 各 `ToolPack.specs` | `formatToolMechanicalStub` / `buildMechanicalToolStubsFromParts` | 🟢 **Live** |
 | `SEED_READING_CRAFT_TOPIC_PATH` | `config/src/prompt-file.ts` | `@mas-chat/config` 路径解析 | `@mas-chat/memory` `MemoryStore.initialize`（由 `DaemonKernel` / `createBackendRegistry` 注入） | 🟢 **Live** |
 | `ToolCapabilityScope`: `"personal_memory" \| "working_board"` | `protocol/src/tool-host.ts` | `@mas-chat/memory`（`memory` / `board` `ToolPack`） | `DaemonKernel` / `createBackendRegistry`（Bot 开启，Worker 剥离） | 🟢 **Live** |
-| `EntityRef` 命名空间：`mem:` / `board#` / `archive:` / `turn:` / `epoch:` / `job:` / `group:` / `doc:` / `artifact:` | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` / `BotSupervisor` / `WorkerPoolScheduler` / `web-tools` | `createRecallToolPack`（含 `artifact:` 行段切片）、`StateStore.entity_edges` 与 `memory.search` 全景卡片 | 🟢 **Live（Slice 3.5 全图合龙）** |
+| `CodedDomainError` / `DomainErrorCategory` / `BoundaryDecoders` (`createBoundaryDecoders` & `exhaustiveTuple`) | `protocol/src/{domain-errors,boundary}.ts` | Layer 0–4 全领域异常类与严闭边界解码器 | `apps/daemon` 穷尽 `statusForDaemonError`、`StateStore` / `MemoryStore` / `DaemonKernel` 入参守门 | 🟢 **Live — Slice 4.5** |
+| `EntityRef` 命名空间：`mem:` / `board#` / `archive:` / `turn:` / `epoch:` / `job:` / `group:` / `doc:` / `artifact:` | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` / `BotSupervisor` / `WorkerPoolScheduler` / `web-tools`（注：`artifact:` 文件生产写入方在 Slice 6 `@mas-chat/sandbox-compute` 落地） | `createRecallToolPack`（含 `artifact:` 行段切片读取器已 Live）、`StateStore.entity_edges` 与 `memory.search` 全景卡片 | 🟢 **Live（`artifact:` 召回读取器已 Live；文件生产方 → Slice 6 合龙）** |
 | `MemoryStore.buildEpochMemorySnapshot` & `BoardStore.buildEpochBoardSnapshot` | `memory/src/{memory-store,board-store}.ts` | `@mas-chat/memory` | `BotSupervisor.say` 在新开 Epoch 首轮组装并逐字节冻结 `epochs.frozen_instructions` | 🟢 **Live（Slice 3 合龙）** |
 | `BoardStore.computeDeltaSince(seenRevision)` | `memory/src/board-store.ts` | `@mas-chat/memory` | `BotSupervisor.say` 与 `DaemonKernel.#handleBoardMutation` 注入 `<board_delta>` | 🟢 **Live（Slice 3 合龙）** |
 | `MemoryStoreOptions.onRecallHit` | `memory/src/memory-store.ts` | `MemoryStore.readSpan` 触发遥测回调 | `DaemonKernel` 写入 `state.sqlite` `friction_events(kind='recall_hit')`，由 `DreamRunner` 统计 | 🟢 **Live（Slice 3 合龙）** |
@@ -185,7 +200,8 @@
 | `DaemonKernel.{inspectStatus, subscribeEvents}` & `KernelEventBus.replayAfter` | `daemon-core/src/{kernel,trigger-bus}.ts` | `DaemonKernel` 单写者状态与事件环 | `apps/daemon` HTTP `GET /api/status` 与 `GET /api/events`（支持 `Last-Event-ID` & `?afterSeq=`） | 🟢 **Live（Slice 4 合龙）** |
 | `StateStore.{listSignals, promoteStagedSignal}`、`WorkerPoolScheduler.recordDeliverableDisposition`、`BotSupervisor.sayNeutralReview` | `storage/src/state-store.ts` & `daemon-core/src/{worker-pool,bot-supervisor}.ts` | `@mas-chat/storage` & `@mas-chat/daemon-core` | `apps/daemon` & `apps/cli`（`bot signals/promote`、`job disposition`、`review` 跨模无偏二审；Slice 5 接入 `apps/web`） | 🟢 **Live（Slice 4 合龙）** |
 | `TriggerBatcher.{registerAdapter, pollAdapter}` & `TriggerSourceAdapter` | `daemon-core/src/trigger-bus.ts` | 外部感知源适配器 | `TriggerBatcher` 去重批处理入队 | 🔵 **Extension Slot（Post-Slice 6 按需挂载）** |
-| `ToolCapabilityScope`: `"sandbox_artifact"` | `protocol/src/tool-host.ts` | `@mas-chat/sandbox-compute`（Tier-2 受控工作台 + 只读 `PtcHostBridge`） | 常驻 Bot / Worker（Compute-to-Data，`artifact:` 召回与动态血缘已在 Slice 3.5 就绪） | 🟡 **Reserved → Slice 6 合龙** |
+| `renderCompactToolSdkBlock` / `formatPtcFailureResult` | `protocol/src/tool-stub-compiler.ts` | `LocalToolHost.sdkOperations` & `@mas-chat/sandbox-compute` `PtcHostBridge` | Slice 6 工作台系统提示 `<tool_hub_sdk>` 注入与 `PtcRunFailure` 结构化错误结果封装 | 🟡 **Reserved → Slice 6 合龙** |
+| `ToolCapabilityScope`: `"sandbox_artifact"` | `protocol/src/tool-host.ts` | `@mas-chat/sandbox-compute`（Tier-2 受控工作台 + 只读 `PtcHostBridge`） | 常驻 Bot / Worker（Compute-to-Data，`artifact:` 召回读取器与动态血缘已在 Slice 3.5 就绪） | 🟡 **Reserved → Slice 6 合龙** |
 | 远期非代码工具槽：`local_vault_ro` / `academic_api` / `state_kg` / `skill_bank`（对应 `vault:` / `ext:` / `kg:` / `skill:`） | `protocol/src/{tool-host,entities}.ts` | Slice 6 之后的独立受管 `ToolPack` | `composeLocalToolHost` & `recall`（无需改动内核表结构） | 🔵 **Extension Slot（Post-Slice 6 按需启用）** |
 
 ---

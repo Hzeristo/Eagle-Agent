@@ -1,7 +1,16 @@
 #!/usr/bin/env node
 
 import { loadConfig } from "@mas-chat/config";
+import { isErrnoCode } from "@mas-chat/protocol";
 import { startDaemonServer } from "./server.js";
+
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (error) => {
+    if (!isErrnoCode(error, "EPIPE")) {
+      throw error;
+    }
+  });
+}
 
 async function main(): Promise<void> {
   const config = loadConfig();

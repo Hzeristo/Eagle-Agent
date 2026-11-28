@@ -1,0 +1,162 @@
+import { parseBackend, publicConfig } from "@mas-chat/config";
+import {
+  KERNEL_EVENT_KINDS,
+  type KernelEventKind,
+  type KernelStreamEvent,
+} from "@mas-chat/daemon-core";
+import { TOOL_ACTOR_KINDS } from "@mas-chat/protocol";
+import { BadRequestError, readJsonBody, sendJson } from "../http-utils.js";
+import {
+  bodyDecoders,
+  parseSafeIntText,
+  queryOptEnum,
+  queryOptNonEmptyString,
+  queryOptSafeInt,
+  RECONCILE_STRATEGIES,
+  STUB_LANGUAGES,
+  type SubRouteHandler,
+} from "../route-decoders.js";
+import { createBoundedSseSink } from "../sse-sink.js";
+
+export const handleSystemRoutes: SubRouteHandler = async (
+  deps,
+  req,
+  res,
+  method,
+  pathname,
+  url,
+) => {
+  const { config, kernel, sseCleanups, startedAt } = deps;
+
+  if (method === "GET" && pathname === "/api/status") {
+    const prompt = config.readPrompt();
+    const workerPrompt = config.readWorkerPrompt();
+    sendJson(res, 200, {
+      ok: true,
+      pid: process.pid,
+      startedAt,
+      dataDirectory: config.dataDirectory,
+      promptVersion: prompt.version,
+      workerPromptVersion: workerPrompt.version,
+      config: publicConfig(config),
+      ...kernel.inspectStatus(),
+    });
+    return true;
+  }
+
+  if (method === "GET" && pathname === "/api/events") {
+    const lastEventIdHeader = req.headers["last-event-id"];
+    let afterSeq: number;
+    if (lastEventIdHeader !== undefined) {
+      if (
+        typeof lastEventIdHeader !== "string" ||
+        lastEventIdHeader.trim() === ""
+      ) {
+        throw new BadRequestError(
+          "Last-Event-ID header must be a non-negative integer",
+        );
+      }
+      afterSeq = parseSafeIntText(lastEventIdHeader, "Last-Event-ID", {
+        min: 0,
+      });
+    } else {
+      afterSeq = queryOptSafeInt(url, "afterSeq", { min: 0 }) ?? 0;
+    }
+
+    const filterBotId = queryOptNonEmptyString(url, "botId");
+    const filterJobId = queryOptNonEmptyString(url, "jobId");
+    const filterKindsRaw = queryOptNonEmptyString(url, "kinds");
+    const filterKinds: ReadonlySet<KernelEventKind> | undefined = filterKindsRaw
+      ? new Set(
+          filterKindsRaw.split(",").map((part) => {
+            const trimmed = part.trim();
+            return bodyDecoders.reqEnum(
+              trimmed,
+              "kinds[]",
+              KERNEL_EVENT_KINDS,
+            );
+          }),
+        )
+      : undefined;
+
+    let unsubscribe: (() => void) | undefined;
+    const sink = createBoundedSseSink({
+      req,
+      res,
+      sseCleanups,
+      onClose: () => {
+        unsubscribe?.();
+      },
+    });
+
+    let lastSentSeq = afterSeq;
+    const matchesFilter = (ev: KernelStreamEvent): boolean => {
+      if (filterBotId && ev.botId !== filterBotId) return false;
+      if (filterJobId && ev.jobId !== filterJobId) return false;
+      if (filterKinds && !filterKinds.has(ev.kind)) return false;
+      return true;
+    };
+
+    const listener = (ev: KernelStreamEvent) => {
+      if (sink.isClosed || ev.seq <= lastSentSeq) return;
+      lastSentSeq = ev.seq;
+      if (!matchesFilter(ev)) return;
+      sink.writeFrame({
+        id: ev.seq,
+        event: ev.kind,
+        data: ev,
+      });
+    };
+
+    unsubscribe = kernel.subscribeEvents(listener, afterSeq);
+    if (sink.isClosed) {
+      unsubscribe();
+    }
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/reconcile") {
+    const body = await readJsonBody(req);
+    const strategy =
+      bodyDecoders.optEnum(body.strategy, "strategy", RECONCILE_STRATEGIES) ??
+      "attach_or_cancel";
+    const summary = await kernel.reconcileOrphans(strategy);
+    sendJson(res, 200, { ok: true, ...summary });
+    return true;
+  }
+
+  if (method === "POST" && pathname === "/api/shutdown") {
+    sendJson(res, 200, { ok: true, shuttingDown: true });
+    setImmediate(() => {
+      deps.onShutdownRequested?.();
+      void deps.closeServer();
+    });
+    return true;
+  }
+
+  if (method === "GET" && pathname === "/api/tools/catalog") {
+    const rawProvider = queryOptNonEmptyString(url, "provider");
+    const provider = parseBackend(
+      rawProvider ?? config.selectedBackend ?? "openai",
+    );
+    const actor = queryOptEnum(url, "actor", TOOL_ACTOR_KINDS) ?? "bot";
+    const stubsLang = queryOptEnum(url, "stubs", STUB_LANGUAGES);
+    const catalog = kernel.backends.describeToolCatalogForRole({
+      provider,
+      actor,
+    });
+    const stubs = stubsLang
+      ? kernel.backends.compileSdkStubsForRole({ provider, actor }, stubsLang)
+      : undefined;
+    sendJson(res, 200, {
+      ok: true,
+      provider,
+      actor,
+      ...catalog,
+      ...(stubs === undefined ? {} : { stubs }),
+    });
+    return true;
+  }
+
+  return false;
+};

@@ -2,11 +2,10 @@ import http from "node:http";
 import type { AppConfig } from "@mas-chat/config";
 import { DaemonKernel, type DaemonKernelOptions } from "@mas-chat/daemon-core";
 import {
+  assertLoopbackBindHost,
+  enforceLoopbackZeroTrust,
   sendDaemonError,
   sendJson,
-  verifyBearerToken,
-  verifyLoopbackHost,
-  verifyLoopbackOrigin,
 } from "./http-utils.js";
 import {
   acquireDaemonLease,
@@ -35,11 +34,13 @@ export async function startDaemonServer(
   config: AppConfig,
   options: StartDaemonServerOptions = {},
 ): Promise<DaemonServerHandle> {
-  const host = options.host ?? config.daemon.host;
+  const host = assertLoopbackBindHost(options.host ?? config.daemon.host);
   const requestedPort = options.port ?? config.daemon.port;
   const startedAt = (options.now ? options.now() : new Date()).toISOString();
 
-  const tokenOverride = (options.token ?? process.env.MAS_CHAT_DAEMON_TOKEN)?.trim();
+  const tokenOverride = (
+    options.token ?? process.env.MAS_CHAT_DAEMON_TOKEN
+  )?.trim();
   const lease = await acquireDaemonLease({
     dataDirectory: config.dataDirectory,
     ...(tokenOverride ? { tokenOverride } : {}),
@@ -110,20 +111,18 @@ export async function startDaemonServer(
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    verifyLoopbackHost(req.headers.host);
-    verifyLoopbackOrigin(req.headers.origin);
-    const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
+    const url = enforceLoopbackZeroTrust(req, lease.token);
 
     if ((req.method ?? "GET") === "GET" && url.pathname === "/api/ping") {
       sendJson(res, 200, {
         ok: true,
         pid: process.pid,
         startedAt,
+        dataDirectory: config.dataDirectory,
       });
       return;
     }
 
-    verifyBearerToken(req.headers.authorization, lease.token);
     await dispatchRoute(req, res, url);
   }
 

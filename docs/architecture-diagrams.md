@@ -78,6 +78,7 @@ flowchart TB
   WEB --> APP
   WEB --> BACKENDS
   WEB --> CFG
+  WEB --> PROTO
   WEB --> STORE
 
   DAEMON --> CORE
@@ -215,7 +216,7 @@ sequenceDiagram
 flowchart LR
   subgraph Inputs["输入与感知源"]
     USER["User (Web Workbench / Thin CLI)"]
-    ADAPTER["TriggerSourceAdapter [Live] (FSEvents / Sensor / Cron)"]
+    ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron)"]
   end
 
   subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live]"]

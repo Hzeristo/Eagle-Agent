@@ -7,16 +7,19 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "@mas-chat/config";
+import { DaemonKernelError } from "@mas-chat/daemon-core";
 import { parseSseStream, type JsonObject } from "@mas-chat/protocol";
 import { createGeminiBackend } from "@mas-chat/runtime-gemini";
 import { createOpenAIBackend } from "@mas-chat/runtime-openai";
 import { SessionStore } from "@mas-chat/storage";
+import { statusForDaemonError } from "./http-utils.js";
 import {
   DAEMON_LOCK_FILE,
   DaemonLeaseError,
   type DaemonEndpointMetadata,
 } from "./lease.js";
 import { startDaemonServer, type DaemonServerHandle } from "./server.js";
+import { createBoundedSseSink } from "./sse-sink.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(
@@ -207,6 +210,13 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     expect(migJson.createdBotIds).toEqual(["astra"]);
     expect(migJson.migratedEpochs).toBe(1);
 
+    // Non-loopback bind host MUST be rejected at entry before acquiring lease or listening!
+    await expect(
+      startDaemonServer(config, { host: "0.0.0.0" }),
+    ).rejects.toMatchObject({
+      name: "ForbiddenOriginError",
+    });
+
     // Now daemon starts cleanly on the migrated v4 directory!
     const daemon = await startDaemonServer(config);
     activeDaemons.push(daemon);
@@ -224,9 +234,24 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
       code: "daemon_already_running",
     });
 
-    // Unauthenticated /api/ping works, while /api/status rejects missing/wrong token (401), evil Origin (403), and DNS-rebinding Host (403)
-    const pingRes = await fetch(`${daemon.endpoint.baseUrl}/api/ping`);
-    expect(pingRes.status).toBe(200);
+    // Line-1 enforceLoopbackZeroTrust: /api/ping without Bearer returns 401, with Bearer returns 200 + dataDirectory!
+    const unauthPingRes = await fetch(`${daemon.endpoint.baseUrl}/api/ping`);
+    expect(unauthPingRes.status).toBe(401);
+
+    const authPingRes = await fetch(`${daemon.endpoint.baseUrl}/api/ping`, {
+      headers: { Authorization: `Bearer ${daemon.endpoint.token}` },
+    });
+    expect(authPingRes.status).toBe(200);
+    const pingJson = (await authPingRes.json()) as {
+      dataDirectory: string;
+      ok: boolean;
+      pid: number;
+    };
+    expect(pingJson).toMatchObject({
+      ok: true,
+      pid: process.pid,
+      dataDirectory: config.dataDirectory,
+    });
 
     const noAuthRes = await fetch(`${daemon.endpoint.baseUrl}/api/status`);
     expect(noAuthRes.status).toBe(401);
@@ -264,7 +289,27 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     });
     expect(rebindStatus).toBe(403);
 
-    // Malformed URI, unsafe IDs, invalid enums, and empty `say` prompts fail cleanly with 4xx without mutating SQLite!
+    const credentialHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        `${daemon.endpoint.baseUrl}/api/ping`,
+        {
+          method: "GET",
+          headers: {
+            Host: `user:pass@127.0.0.1:${daemon.endpoint.port}`,
+            Authorization: `Bearer ${daemon.endpoint.token}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.once("error", reject);
+      req.end();
+    });
+    expect(credentialHostStatus).toBe(403);
+
+    // Malformed URI, unsafe IDs, invalid enums, invalid ?stream=, oversized payloads, and empty `say` prompts fail cleanly!
     const authHeaders = {
       Authorization: `Bearer ${daemon.endpoint.token}`,
       "Content-Type": "application/json",
@@ -292,6 +337,27 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
       { headers: authHeaders },
     );
     expect(badEnumSignalsRes.status).toBe(400);
+
+    const badStreamParamRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/bots/ghost-bot/say?stream=invalid`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: "有效提问" }),
+      },
+    );
+    expect(badStreamParamRes.status).toBe(400);
+    expect(daemon.kernel.stateStore.getBot("ghost-bot")).toBeUndefined();
+
+    const oversizedBodyRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/board/patch`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ content: "x".repeat(270 * 1024) }),
+      },
+    );
+    expect(oversizedBodyRes.status).toBe(413);
 
     const emptySayRes = await fetch(
       `${daemon.endpoint.baseUrl}/api/bots/ghost-bot/say?stream=0`,
@@ -679,5 +745,238 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
       env: { ...process.env, ...fresh.env },
     });
     expect(stopOut.stdout).toContain("Daemon stopped.");
+  });
+
+  it("enforces CodedDomainError status mapping, `{ model }` without `{ backend }`, strict array/boolean boundary decoding, and slow-SSE eviction", async () => {
+    const { config } = await makeWorkspace();
+    const observedModels: string[] = [];
+    let reqCounter = 0;
+
+    const daemon = await startDaemonServer(config, {
+      backends: {
+        openai: (oaCfg, deps) =>
+          createOpenAIBackend(oaCfg, {
+            ...deps,
+            transport: {
+              async create(req) {
+                observedModels.push(String(req.model));
+                return openAITextStream(`resp_p45_${++reqCounter}`, "OK");
+              },
+              async resume() {
+                throw new Error("unused");
+              },
+              async cancel(responseId) {
+                return { id: responseId, status: "cancelled", output: [] };
+              },
+            },
+          }),
+        gemini: createGeminiBackend,
+      },
+    });
+    activeDaemons.push(daemon);
+
+    const authHeaders = {
+      Authorization: `Bearer ${daemon.endpoint.token}`,
+      "Content-Type": "application/json",
+    };
+
+    // 1. Direct CodedDomainError HTTP status classification (`ref_not_authorized -> 403`, `unknown_epoch -> 404`)
+    expect(
+      statusForDaemonError(
+        new DaemonKernelError("ref_not_authorized", "Forbidden entity ref"),
+      ),
+    ).toBe(403);
+    expect(
+      statusForDaemonError(
+        new DaemonKernelError("unknown_epoch", "Epoch does not exist"),
+      ),
+    ).toBe(404);
+
+    // 2. `{ model }` provided WITHOUT `{ backend }` applies `model` across bots, jobs, and dream (`P1-6`)
+    const botRes = await fetch(`${daemon.endpoint.baseUrl}/api/bots`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ botId: "model-only-bot", model: "gpt-6-custom-bot" }),
+    });
+    expect(botRes.status).toBe(200);
+    const botPayload = (await botRes.json()) as {
+      bot: { binding: { model: string; provider: string } };
+    };
+    expect(botPayload.bot.binding).toEqual({
+      provider: "openai",
+      api: "responses",
+      model: "gpt-6-custom-bot",
+    });
+
+    const jobRes = await fetch(`${daemon.endpoint.baseUrl}/api/jobs`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        objective: "验证无 backend 的自定义 worker 模型",
+        model: "gpt-6-custom-worker",
+        wait: true,
+      }),
+    });
+    expect(jobRes.status).toBe(200);
+    const jobPayload = (await jobRes.json()) as {
+      job: { binding: { model: string; provider: string }; status: string };
+    };
+    expect(jobPayload.job.binding.model).toBe("gpt-6-custom-worker");
+    expect(observedModels).toContain("gpt-6-custom-worker");
+
+    const dreamRes = await fetch(`${daemon.endpoint.baseUrl}/api/dream`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ model: "gpt-6-custom-dream", force: true }),
+    });
+    expect(dreamRes.status).toBe(200);
+    expect(observedModels).toContain("gpt-6-custom-dream");
+
+    // 3. Strict BoundaryDecoders: non-string array elements in `refs` / `queries` and non-boolean `wait`/`force` return 400!
+    const badRefsJobRes = await fetch(`${daemon.endpoint.baseUrl}/api/jobs`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        objective: "非法 refs 元素类型",
+        refs: ["board#focus", 123],
+      }),
+    });
+    expect(badRefsJobRes.status).toBe(400);
+
+    const badWaitJobRes = await fetch(`${daemon.endpoint.baseUrl}/api/jobs`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        objective: "非法 wait 布尔类型",
+        wait: "yes",
+      }),
+    });
+    expect(badWaitJobRes.status).toBe(400);
+
+    const badQueriesRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/memory/search`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ queries: [42] }),
+      },
+    );
+    expect(badQueriesRes.status).toBe(400);
+
+    const badEventKindsRes = await fetch(
+      `${daemon.endpoint.baseUrl}/api/events?kinds=unknown_kind`,
+      { headers: authHeaders },
+    );
+    expect(badEventKindsRes.status).toBe(400);
+
+    // 4. `board_conflict` returns 409 on both `/api/board/patch` and `/api/board/archive`!
+    const p1 = await fetch(`${daemon.endpoint.baseUrl}/api/board/patch`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ section: "Roadmap", sectionContent: "- v1" }),
+    });
+    expect(p1.status).toBe(200);
+    const rev1 = ((await p1.json()) as { revision: number }).revision;
+
+    const p2 = await fetch(`${daemon.endpoint.baseUrl}/api/board/patch`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        baseRevision: rev1,
+        section: "Roadmap",
+        sectionContent: "- v2-head",
+      }),
+    });
+    expect(p2.status).toBe(200);
+
+    const stalePatch = await fetch(
+      `${daemon.endpoint.baseUrl}/api/board/patch`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          baseRevision: rev1,
+          section: "Roadmap",
+          sectionContent: "- v2-conflicting",
+        }),
+      },
+    );
+    expect(stalePatch.status).toBe(409);
+
+    const staleArchive = await fetch(
+      `${daemon.endpoint.baseUrl}/api/board/archive`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          baseRevision: rev1,
+          section: "Roadmap",
+        }),
+      },
+    );
+    expect(staleArchive.status).toBe(409);
+
+    // 5. `/api/recall` maps `not_found` / missing epoch/turn -> 404 and invalid ref -> 400
+    const missingEpochRecall = await fetch(
+      `${daemon.endpoint.baseUrl}/api/recall`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ ref: "epoch:missing-epoch-999" }),
+      },
+    );
+    expect(missingEpochRecall.status).toBe(404);
+
+    const badRefRecall = await fetch(`${daemon.endpoint.baseUrl}/api/recall`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ ref: "not-a-valid-ref" }),
+    });
+    expect(badRefRecall.status).toBe(400);
+
+    // 6. `createBoundedSseSink` evicts slow consumers exceeding `maxBufferedBytes`
+    let closeReason: string | undefined;
+    let destroyed = false;
+    const fakeRes = {
+      headersSent: false,
+      destroyed: false,
+      writableEnded: false,
+      writableLength: 0,
+      writeHead() {
+        this.headersSent = true;
+      },
+      flushHeaders() {},
+      write(chunk: string) {
+        this.writableLength += Buffer.byteLength(chunk);
+        return false;
+      },
+      end() {
+        this.writableEnded = true;
+      },
+      destroy() {
+        this.destroyed = true;
+        destroyed = true;
+      },
+      once() {},
+      off() {},
+    } as unknown as http.ServerResponse;
+
+    const sink = createBoundedSseSink({
+      res: fakeRes,
+      keepaliveMs: 0,
+      maxBufferedBytes: 64,
+      onClose: (reason) => {
+        closeReason = reason;
+      },
+    });
+    expect(
+      sink.writeFrame({
+        event: "bot_turn_event",
+        data: { payload: "x".repeat(128) },
+      }),
+    ).toBe(false);
+    expect(sink.isClosed).toBe(true);
+    expect(destroyed).toBe(true);
+    expect(closeReason).toBe("evicted");
   });
 });

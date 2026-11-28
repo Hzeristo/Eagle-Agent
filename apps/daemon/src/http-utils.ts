@@ -1,44 +1,73 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
-import { ConfigError } from "@mas-chat/config";
-import { DaemonKernelError } from "@mas-chat/daemon-core";
-import { MemorySandboxError } from "@mas-chat/memory";
 import {
+  assertNever,
+  isCodedDomainError,
   isJsonObject,
-  RunInterruptedError,
   toErrorRecord,
+  type CodedDomainError,
+  type DomainErrorCategory,
   type JsonObject,
 } from "@mas-chat/protocol";
-import { InvalidSessionIdError, SessionStateError } from "@mas-chat/storage";
 
-const MAX_BODY_BYTES = 256 * 1024;
-const ALLOWED_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+export const MAX_BODY_BYTES = 256 * 1024;
 
-export class BadRequestError extends Error {
+export const ALLOWED_LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
+  "127.0.0.1",
+  "localhost",
+  "[::1]",
+  "::1",
+]);
+
+export class BadRequestError extends Error implements CodedDomainError {
+  readonly code = "bad_request" as const;
+  readonly domainCategory: DomainErrorCategory = "bad_request";
+
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = "BadRequestError";
   }
 }
 
-export class UnauthorizedError extends Error {
+export class UnauthorizedError extends Error implements CodedDomainError {
+  readonly code = "unauthorized" as const;
+  readonly domainCategory: DomainErrorCategory = "unauthorized";
+
   constructor(message = "Missing or invalid daemon bearer token") {
     super(message);
     this.name = "UnauthorizedError";
   }
 }
 
-export class ForbiddenOriginError extends Error {
-  constructor(message = "Cross-origin or non-loopback requests to local daemon are forbidden") {
+export class ForbiddenOriginError extends Error implements CodedDomainError {
+  readonly code = "forbidden" as const;
+  readonly domainCategory: DomainErrorCategory = "forbidden";
+
+  constructor(
+    message = "Cross-origin or non-loopback requests to local daemon are forbidden",
+  ) {
     super(message);
     this.name = "ForbiddenOriginError";
   }
 }
 
-export class NotFoundError extends Error {
+export class NotFoundError extends Error implements CodedDomainError {
+  readonly code = "not_found" as const;
+  readonly domainCategory: DomainErrorCategory = "not_found";
+
   constructor(message: string) {
     super(message);
     this.name = "NotFoundError";
+  }
+}
+
+export class PayloadTooLargeError extends Error implements CodedDomainError {
+  readonly code = "payload_too_large" as const;
+  readonly domainCategory: DomainErrorCategory = "payload_too_large";
+
+  constructor(message = "Request body exceeds 256 KiB limit") {
+    super(message);
+    this.name = "PayloadTooLargeError";
   }
 }
 
@@ -46,11 +75,21 @@ function sha256Digest(value: string): Buffer {
   return createHash("sha256").update(value, "utf8").digest();
 }
 
+export function assertLoopbackBindHost(host: string): string {
+  const trimmed = host.trim();
+  if (!trimmed || !ALLOWED_LOOPBACK_HOSTS.has(trimmed.toLowerCase())) {
+    throw new ForbiddenOriginError(
+      `Non-loopback daemon bind host '${host}' is forbidden`,
+    );
+  }
+  return trimmed === "[::1]" ? "::1" : trimmed;
+}
+
 export function verifyBearerToken(
   authorizationHeader: string | undefined,
   expectedToken: string,
 ): void {
-  if (!authorizationHeader) {
+  if (!authorizationHeader || !expectedToken) {
     throw new UnauthorizedError();
   }
   const match = /^Bearer\s+(\S+)$/i.exec(authorizationHeader.trim());
@@ -65,38 +104,88 @@ export function verifyBearerToken(
 }
 
 /**
- * Blocks DNS-rebinding attacks (`evil.rebind.example:8787` -> `127.0.0.1`) by requiring
- * every HTTP request's `Host` header to name an explicit loopback hostname.
+ * Blocks DNS-rebinding (`evil.rebind.example:8787` -> `127.0.0.1`) and Host header
+ * credential/path smuggling by parsing `http://${trimmed}` and returning the sanitized URL.
  */
-export function verifyLoopbackHost(hostHeader: string | undefined): void {
+export function verifyLoopbackHost(hostHeader: string | undefined): URL {
   const trimmed = hostHeader?.trim();
   if (!trimmed) {
     throw new ForbiddenOriginError("Missing Host header on local daemon request");
   }
-  let parsed: URL;
+  if (/[@/\\?#\s]/.test(trimmed)) {
+    throw new ForbiddenOriginError("Malformed Host header on local daemon request");
+  }
+  const normalized = trimmed.toLowerCase() === "::1" ? "[::1]" : trimmed;
+  let parsedHost: URL;
   try {
-    parsed = new URL(`http://${trimmed}`);
+    parsedHost = new URL(`http://${normalized}`);
   } catch {
     throw new ForbiddenOriginError("Malformed Host header on local daemon request");
   }
-  if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (
+    parsedHost.username !== "" ||
+    parsedHost.password !== "" ||
+    parsedHost.pathname !== "/" ||
+    parsedHost.search !== "" ||
+    parsedHost.hash !== "" ||
+    !ALLOWED_LOOPBACK_HOSTS.has(parsedHost.hostname.toLowerCase())
+  ) {
     throw new ForbiddenOriginError(
-      `Non-loopback Host header '${parsed.hostname}' is forbidden`,
+      `Non-loopback Host header '${parsedHost.hostname}' is forbidden`,
     );
   }
+  return parsedHost;
 }
 
 export function verifyLoopbackOrigin(originHeader: string | undefined): void {
-  if (!originHeader) return;
+  if (originHeader === undefined) return;
+  const trimmed = originHeader.trim();
+  if (!trimmed) {
+    throw new ForbiddenOriginError();
+  }
   let parsed: URL;
   try {
-    parsed = new URL(originHeader);
+    parsed = new URL(trimmed);
   } catch {
     throw new ForbiddenOriginError();
   }
-  if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    !ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+  ) {
     throw new ForbiddenOriginError();
   }
+}
+
+/**
+ * Line-1 non-bypassable loopback zero-trust perimeter for every local daemon HTTP request
+ * (including `/api/ping`): validates `Host`, `Origin`, constant-time Bearer token, and
+ * returns a sanitized origin-form `URL`.
+ */
+export function enforceLoopbackZeroTrust(
+  req: http.IncomingMessage,
+  expectedToken: string,
+): URL {
+  const parsedHost = verifyLoopbackHost(req.headers.host);
+  verifyLoopbackOrigin(req.headers.origin);
+  verifyBearerToken(req.headers.authorization, expectedToken);
+
+  const rawTarget = req.url ?? "/";
+  if (!rawTarget.startsWith("/") || rawTarget.startsWith("//")) {
+    throw new BadRequestError("Request target must be an origin-form path");
+  }
+  let url: URL;
+  try {
+    url = new URL(rawTarget, `http://${parsedHost.host}`);
+  } catch (error) {
+    throw new BadRequestError("Malformed request URL", { cause: error });
+  }
+  if (url.host !== parsedHost.host) {
+    throw new BadRequestError("Request target must be an origin-form path");
+  }
+  return url;
 }
 
 export function safeDecodePathParam(raw: string, label = "path parameter"): string {
@@ -107,60 +196,6 @@ export function safeDecodePathParam(raw: string, label = "path parameter"): stri
       cause: error,
     });
   }
-}
-
-export function optionalNonNegativeInt(
-  raw: unknown,
-  field: string,
-): number | undefined {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  let n: number;
-  if (typeof raw === "number") {
-    n = raw;
-  } else if (typeof raw === "string" && raw.trim() !== "") {
-    n = Number(raw.trim());
-  } else {
-    throw new BadRequestError(`${field} must be a non-negative integer`);
-  }
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw new BadRequestError(`${field} must be a non-negative integer`);
-  }
-  return n;
-}
-
-export function optionalPositiveInt(
-  raw: unknown,
-  field: string,
-): number | undefined {
-  const n = optionalNonNegativeInt(raw, field);
-  if (n !== undefined && n < 1) {
-    throw new BadRequestError(`${field} must be a positive integer`);
-  }
-  return n;
-}
-
-export function optionalEnum<const T extends readonly string[]>(
-  raw: unknown,
-  allowed: T,
-  field: string,
-): T[number] | undefined {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw !== "string" || !allowed.includes(raw)) {
-    throw new BadRequestError(`${field} must be one of: ${allowed.join(", ")}`);
-  }
-  return raw as T[number];
-}
-
-export function requireEnum<const T extends readonly string[]>(
-  raw: unknown,
-  allowed: T,
-  field: string,
-): T[number] {
-  const value = optionalEnum(raw, allowed, field);
-  if (value === undefined) {
-    throw new BadRequestError(`${field} must be one of: ${allowed.join(", ")}`);
-  }
-  return value;
 }
 
 export function sendJson(
@@ -188,43 +223,29 @@ export function sendDaemonError(
 }
 
 export function statusForDaemonError(error: unknown): number {
-  if (error instanceof UnauthorizedError) return 401;
-  if (error instanceof ForbiddenOriginError) return 403;
-  if (error instanceof NotFoundError) return 404;
-  if (
-    error instanceof BadRequestError ||
-    error instanceof ConfigError ||
-    error instanceof InvalidSessionIdError
-  ) {
-    return 400;
+  if (!isCodedDomainError(error)) return 500;
+  switch (error.domainCategory) {
+    case "bad_request":
+      return 400;
+    case "unauthorized":
+      return 401;
+    case "forbidden":
+      return 403;
+    case "not_found":
+      return 404;
+    case "conflict":
+      return 409;
+    case "payload_too_large":
+      return 413;
+    case "unprocessable":
+      return 422;
+    case "rate_limited":
+      return 429;
+    case "upstream_failure":
+      return 502;
+    default:
+      return assertNever(error.domainCategory);
   }
-  if (error instanceof SessionStateError) {
-    return /^Unknown\b/i.test(error.message) ? 404 : 409;
-  }
-  if (error instanceof DaemonKernelError) {
-    switch (error.code) {
-      case "unknown_bot":
-      case "unknown_job":
-        return 404;
-      case "bot_busy":
-      case "job_not_active":
-      case "dream_locked":
-        return 409;
-      case "daily_budget_exceeded":
-        return 429;
-      case "dream_disabled":
-      case "invalid_arguments":
-      case "invalid_brief":
-        return 400;
-    }
-  }
-  if (error instanceof MemorySandboxError) {
-    return error.code === "not_found" ? 404 : 400;
-  }
-  if (error instanceof RunInterruptedError) {
-    return 409;
-  }
-  return 500;
 }
 
 export async function readJsonBody(
@@ -232,7 +253,7 @@ export async function readJsonBody(
 ): Promise<JsonObject> {
   const declaredLength = Number(req.headers["content-length"] ?? 0);
   if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
-    throw new BadRequestError("Request body exceeds 256 KB limit");
+    throw new PayloadTooLargeError();
   }
 
   const chunks: Buffer[] = [];
@@ -241,7 +262,7 @@ export async function readJsonBody(
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
     if (total > MAX_BODY_BYTES) {
-      throw new BadRequestError("Request body exceeds 256 KB limit");
+      throw new PayloadTooLargeError();
     }
     chunks.push(buf);
   }
@@ -267,43 +288,16 @@ export function wantsEventStream(
   req: http.IncomingMessage,
   url: URL,
 ): boolean {
-  const queryStream = url.searchParams.get("stream");
-  if (queryStream === "1" || queryStream === "true") return true;
-  if (queryStream === "0" || queryStream === "false") return false;
+  if (url.searchParams.has("stream")) {
+    const all = url.searchParams.getAll("stream");
+    if (all.length > 1) {
+      throw new BadRequestError("Duplicate query parameter 'stream'");
+    }
+    const raw = all[0]!;
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
+    throw new BadRequestError("stream must be one of: 1, true, 0, false");
+  }
   const accept = req.headers.accept ?? "";
   return accept.includes("text/event-stream");
-}
-
-export function openSseStream(
-  res: http.ServerResponse,
-  extraHeaders: Record<string, string> = {},
-): void {
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache, no-store",
-    Connection: "keep-alive",
-    "X-Accel-Buffering": "no",
-    ...extraHeaders,
-  });
-  res.flushHeaders();
-}
-
-export function writeSseFrame(
-  res: http.ServerResponse,
-  frame: {
-    readonly data: unknown;
-    readonly event?: string;
-    readonly id?: number | string;
-  },
-): void {
-  if (res.destroyed || res.writableEnded) return;
-  const lines: string[] = [];
-  if (frame.id !== undefined) {
-    lines.push(`id: ${String(frame.id)}`);
-  }
-  if (frame.event) {
-    lines.push(`event: ${frame.event}`);
-  }
-  lines.push(`data: ${JSON.stringify(frame.data)}`);
-  res.write(`${lines.join("\n")}\n\n`);
 }
