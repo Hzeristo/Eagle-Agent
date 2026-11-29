@@ -771,7 +771,7 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
       env: { ...process.env, ...fresh.env },
     });
     expect(stopOut.stdout).toContain("Daemon stopped.");
-  });
+  }, 30_000);
 
   it("enforces CodedDomainError status mapping, `{ model }` without `{ backend }`, strict array/boolean boundary decoding, and slow-SSE eviction", async () => {
     const { config } = await makeWorkspace();

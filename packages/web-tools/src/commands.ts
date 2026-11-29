@@ -1,7 +1,12 @@
-import type {
-  JsonObject,
-  LocalToolDefinition,
-  ToolOperationSpec,
+import * as Schema from "effect/Schema";
+import {
+  createSchemaDecoders,
+  defineTool,
+  defineToolOperation,
+  toToolJsonSchema,
+  type JsonObject,
+  type LocalToolDefinition,
+  type ToolOperationSpec,
 } from "@mas-chat/protocol";
 import { normalizeBakaTsukiPage } from "./baka-tsuki-api.js";
 import { assertPublicHttpUrl, WebToolError } from "./network.js";
@@ -58,254 +63,216 @@ export type BakaTsukiCommand =
 
 export type Command = ReadWebCommand | BakaTsukiCommand;
 
-const schema = (properties: JsonObject, required: string[]): JsonObject => ({
-  type: "object",
-  properties,
-  required,
-  additionalProperties: false,
-});
-
-const sharedReadProperties: JsonObject = {
-  view: {
-    type: "string",
-    enum: ["content", "links", "headings"],
-    description:
-      "What to inspect: 'content' (default body/script lines), 'links' (single page, or filtered across pages with queries), or 'headings' (single page without queries).",
-  },
-  queries: {
-    type: "array",
-    items: { type: "string" },
-    description:
-      "1 to 10 case-insensitive literal strings to search across targets and locate matching line numbers. Omit to read 1 target sequentially in full context.",
-  },
-  start_line: {
-    type: "integer",
-    description:
-      "1-based start line (or link/heading index) for a single target (default 1; starting at 1 also returns any heading outline or translation notes). Omit when searching multiple targets.",
-  },
-  end_line: {
-    type: "integer",
-    description:
-      "1-based inclusive end line (or link/heading index) for a single target. Omit to read up to the single-call readout limit, or when searching multiple targets.",
-  },
-  context_lines: {
-    type: "integer",
-    description:
-      "Surrounding lines before and after each content match (0-20, default 2; only used with queries on view='content').",
-  },
-  refresh: {
-    type: "boolean",
-    description:
-      "Re-download from the origin server instead of reusing the local cache (default false).",
-  },
+const sharedReadFields = {
+  view: Schema.optionalKey(
+    Schema.Literals(["content", "links", "headings"]).annotate({
+      description:
+        "What to inspect: 'content' (default body/script lines), 'links' (single page, or filtered across pages with queries), or 'headings' (single page without queries).",
+    }),
+  ),
+  queries: Schema.optionalKey(
+    Schema.Array(Schema.String).annotate({
+      description:
+        "1 to 10 case-insensitive literal strings to search across targets and locate matching line numbers. Omit to read 1 target sequentially in full context.",
+    }),
+  ),
+  start_line: Schema.optionalKey(
+    Schema.Int.annotate({
+      description:
+        "1-based start line (or link/heading index) for a single target (default 1; starting at 1 also returns any heading outline or translation notes). Omit when searching multiple targets.",
+    }),
+  ),
+  end_line: Schema.optionalKey(
+    Schema.Int.annotate({
+      description:
+        "1-based inclusive end line (or link/heading index) for a single target. Omit to read up to the single-call readout limit, or when searching multiple targets.",
+    }),
+  ),
+  context_lines: Schema.optionalKey(
+    Schema.Int.annotate({
+      description:
+        "Surrounding lines before and after each content match (0-20, default 2; only used with queries on view='content').",
+    }),
+  ),
+  refresh: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "Re-download from the origin server instead of reusing the local cache (default false).",
+    }),
+  ),
 };
 
-const linkEntrySchema: JsonObject = schema(
-  {
-    index: { type: "integer" },
-    text: { type: "string" },
-    url: { type: "string" },
-    page: { type: "string" },
-    line: { type: "integer" },
-  },
-  ["index", "text", "url"],
-);
+const LinkEntrySchema = Schema.Struct({
+  index: Schema.Int,
+  text: Schema.String,
+  url: Schema.String,
+  page: Schema.optionalKey(Schema.String),
+  line: Schema.optionalKey(Schema.Int),
+});
 
-const outlineHeadingSchema: JsonObject = schema(
-  {
-    level: { type: "integer" },
-    line: { type: "integer" },
-    text: { type: "string" },
-  },
-  ["level", "line", "text"],
-);
+const OutlineHeadingSchema = Schema.Struct({
+  level: Schema.Int,
+  line: Schema.Int,
+  text: Schema.String,
+});
 
-const indexedHeadingSchema: JsonObject = schema(
-  {
-    index: { type: "integer" },
-    level: { type: "integer" },
-    line: { type: "integer" },
-    text: { type: "string" },
-  },
-  ["index", "level", "line", "text"],
-);
+const IndexedHeadingSchema = Schema.Struct({
+  index: Schema.Int,
+  level: Schema.Int,
+  line: Schema.Int,
+  text: Schema.String,
+});
 
-export const webReadResultSchema: JsonObject = schema(
-  {
-    ok: { type: "boolean" },
-    document: schema(
-      {
-        ref: { type: "string" },
-        url: { type: "string" },
-        title: { type: "string" },
-        page: { type: "string" },
-        line_count: { type: "integer" },
-        link_count: { type: "integer" },
-        heading_count: { type: "integer" },
-        notes: { type: "array", items: { type: "string" } },
-        headings: { type: "array", items: outlineHeadingSchema },
-        headings_truncated: { type: "boolean" },
-      },
-      ["ref", "url", "line_count"],
-    ),
-    start_line: { type: "integer" },
-    end_line: { type: "integer" },
-    has_more: { type: "boolean" },
-    next_line: { type: "integer" },
-    next_target: { type: "string" },
-    continuation: { type: "string" },
-    content: { type: "string" },
-    links: { type: "array", items: linkEntrySchema },
-    headings: { type: "array", items: indexedHeadingSchema },
-    scanned_count: { type: "integer" },
-    results: {
-      type: "array",
-      items: schema(
-        {
-          target: { type: "string" },
-          ref: { type: "string" },
-          line_count: { type: "integer" },
-          matches: {
-            type: "array",
-            items: schema(
-              {
-                match_lines: { type: "array", items: { type: "integer" } },
-                content: { type: "string" },
-              },
-              ["match_lines", "content"],
-            ),
-          },
-          links: { type: "array", items: linkEntrySchema },
-          more_in_document: { type: "boolean" },
-          next_line_in_document: { type: "integer" },
-        },
-        ["target", "ref"],
-      ),
-    },
-    errors: {
-      type: "array",
-      items: schema(
-        {
-          target: { type: "string" },
-          error: schema(
-            {
-              code: { type: "string" },
-              message: { type: "string" },
-            },
-            ["code", "message"],
+const WebReadResultEffectSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  document: Schema.optionalKey(
+    Schema.Struct({
+      ref: Schema.String,
+      url: Schema.String,
+      title: Schema.optionalKey(Schema.String),
+      page: Schema.optionalKey(Schema.String),
+      line_count: Schema.Int,
+      link_count: Schema.optionalKey(Schema.Int),
+      heading_count: Schema.optionalKey(Schema.Int),
+      notes: Schema.optionalKey(Schema.Array(Schema.String)),
+      headings: Schema.optionalKey(Schema.Array(OutlineHeadingSchema)),
+      headings_truncated: Schema.optionalKey(Schema.Boolean),
+    }),
+  ),
+  start_line: Schema.optionalKey(Schema.Int),
+  end_line: Schema.optionalKey(Schema.Int),
+  has_more: Schema.Boolean,
+  next_line: Schema.optionalKey(Schema.Int),
+  next_target: Schema.optionalKey(Schema.String),
+  continuation: Schema.optionalKey(Schema.String),
+  content: Schema.optionalKey(Schema.String),
+  links: Schema.optionalKey(Schema.Array(LinkEntrySchema)),
+  headings: Schema.optionalKey(Schema.Array(IndexedHeadingSchema)),
+  scanned_count: Schema.optionalKey(Schema.Int),
+  results: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        target: Schema.String,
+        ref: Schema.String,
+        line_count: Schema.optionalKey(Schema.Int),
+        matches: Schema.optionalKey(
+          Schema.Array(
+            Schema.Struct({
+              match_lines: Schema.Array(Schema.Int),
+              content: Schema.String,
+            }),
           ),
-        },
-        ["target", "error"],
-      ),
-    },
-  },
-  ["ok", "has_more"],
+        ),
+        links: Schema.optionalKey(Schema.Array(LinkEntrySchema)),
+        more_in_document: Schema.optionalKey(Schema.Boolean),
+        next_line_in_document: Schema.optionalKey(Schema.Int),
+      }),
+    ),
+  ),
+  errors: Schema.optionalKey(
+    Schema.Array(
+      Schema.Struct({
+        target: Schema.String,
+        error: Schema.Struct({
+          code: Schema.String,
+          message: Schema.String,
+        }),
+      }),
+    ),
+  ),
+});
+
+const BakaTsukiSearchResultEffectSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  results: Schema.Array(
+    Schema.Struct({
+      page: Schema.String,
+      url: Schema.String,
+      snippet: Schema.optionalKey(Schema.String),
+    }),
+  ),
+});
+
+const BakaTsukiIndexResultEffectSchema = Schema.Struct({
+  ok: Schema.Boolean,
+  page: Schema.String,
+  url: Schema.String,
+  sections: Schema.Array(
+    Schema.Struct({
+      level: Schema.Int,
+      number: Schema.String,
+      title: Schema.String,
+      anchor: Schema.optionalKey(Schema.String),
+    }),
+  ),
+  linked_pages: Schema.Array(Schema.String),
+  subpages: Schema.Array(Schema.String),
+  has_more: Schema.Boolean,
+  continuation: Schema.optionalKey(Schema.String),
+});
+
+export const webReadResultSchema: JsonObject = toToolJsonSchema(
+  WebReadResultEffectSchema,
+);
+export const bakaTsukiSearchResultSchema: JsonObject = toToolJsonSchema(
+  BakaTsukiSearchResultEffectSchema,
+);
+export const bakaTsukiIndexResultSchema: JsonObject = toToolJsonSchema(
+  BakaTsukiIndexResultEffectSchema,
 );
 
-export const bakaTsukiSearchResultSchema: JsonObject = schema(
-  {
-    ok: { type: "boolean" },
-    results: {
-      type: "array",
-      items: schema(
-        {
-          page: { type: "string" },
-          url: { type: "string" },
-          snippet: { type: "string" },
-        },
-        ["page", "url"],
-      ),
-    },
-  },
-  ["ok", "results"],
-);
+const ReadWebParamsSchema = Schema.Struct({
+  urls: Schema.Array(Schema.String).annotate({
+    description:
+      "1 public HTTP(S) URL for sequential reading, or 1 to 16 URLs when searching with queries.",
+  }),
+  ...sharedReadFields,
+});
 
-export const bakaTsukiIndexResultSchema: JsonObject = schema(
-  {
-    ok: { type: "boolean" },
-    page: { type: "string" },
-    url: { type: "string" },
-    sections: {
-      type: "array",
-      items: schema(
-        {
-          level: { type: "integer" },
-          number: { type: "string" },
-          title: { type: "string" },
-          anchor: { type: "string" },
-        },
-        ["level", "number", "title"],
-      ),
-    },
-    linked_pages: { type: "array", items: { type: "string" } },
-    subpages: { type: "array", items: { type: "string" } },
-    has_more: { type: "boolean" },
-    continuation: { type: "string" },
-  },
-  ["ok", "page", "url", "sections", "linked_pages", "subpages", "has_more"],
-);
-
-export const readWebToolDefinition: WebToolDefinition = {
+export const readWebToolDefinition: WebToolDefinition = defineTool({
   name: "read_web",
   capability: "public_web",
   mutability: "read_only",
   description:
     "Read or search public static HTML and plain-text webpages (for www.baka-tsuki.org pages, use baka_tsuki instead). Pass 1 URL in 'urls' without 'queries' to read continuous numbered lines ('1: ...\\n2: ...' in content; starting at line 1 includes the page's heading outline and portable document.ref 'doc:<id>'), or set view='links'/'headings' to inspect page structure. Pass 1 to 16 URLs with 'queries' to search literal phrases across pages and locate line numbers before reading a section sequentially. Pages are cached locally; when has_more is true, follow 'continuation'.",
-  parameters: schema(
-    {
-      urls: {
-        type: "array",
-        items: { type: "string" },
-        description:
-          "1 public HTTP(S) URL for sequential reading, or 1 to 16 URLs when searching with queries.",
-      },
-      ...sharedReadProperties,
-    },
-    ["urls"],
-  ),
-  returns: webReadResultSchema,
-};
+  parameters: ReadWebParamsSchema,
+  returns: WebReadResultEffectSchema,
+}) as WebToolDefinition;
 
-export const bakaTsukiToolDefinition: WebToolDefinition = {
+export const bakaTsukiToolDefinition: WebToolDefinition = defineTool({
   name: "baka_tsuki",
   capability: "public_web",
   mutability: "read_only",
   description:
     "Read and search light novels and visual-novel scripts on Baka-Tsuki (www.baka-tsuki.org), such as Hyouka or White Album 2 (where route scripts live at subpages like 'White Album 2/Script/3907', full scene charts at 'White Album 2/ScriptChart', and side novels like 'White Album 2:雪が解け、そして雪が降るまで'). How to use: (1) Call action='index' on a work's main page or chart page to list its sections, linked pages, and subpage titles instead of guessing page names; use action='search' only to find work or page TITLES (it never searches dialogue or body text). (2) Call action='read' with 1 to 24 pages in 'pages' plus 'queries' to scan chapters/scripts and locate line numbers (note: bilingual JP/EN script tables keep only the original Japanese columns, so query scripts in Japanese). (3) For close reading, call action='read' on 1 page WITHOUT 'queries' (with optional start_line/end_line) to read continuous numbered lines ('1: ...\\n2: ...' in content; document.ref provides the portable 'doc:<id>' EntityRef)—on script pages, line numbers (1..line_count) match the script's own line numbers directly, and any pre-script translation notes appear in document.notes on line 1. Pages are cached locally; when has_more is true, follow 'continuation'.",
-  parameters: schema(
-    {
-      action: {
-        type: "string",
-        enum: ["search", "index", "read"],
-        description:
-          "'search' (title lookup only) requires query; 'index' (TOC & subpage list) requires page; 'read' (sequential reading or text search) requires pages.",
-      },
-      query: {
-        type: "string",
+  parameters: Schema.Struct({
+    action: Schema.Literals(["search", "index", "read"]).annotate({
+      description:
+        "'search' (title lookup only) requires query; 'index' (TOC & subpage list) requires page; 'read' (sequential reading or text search) requires pages.",
+    }),
+    query: Schema.optionalKey(
+      Schema.String.annotate({
         description:
           "Work or page title to look up for action='search' (e.g. 'White Album 2' or 'Hyouka'). Never pass dialogue lines here.",
-      },
-      page: {
-        type: "string",
+      }),
+    ),
+    page: Schema.optionalKey(
+      Schema.String.annotate({
         description:
           "Baka-Tsuki page title or URL for action='index' (e.g. 'White Album 2' or 'White Album 2/ScriptChart').",
-      },
-      pages: {
-        type: "array",
-        items: { type: "string" },
+      }),
+    ),
+    pages: Schema.optionalKey(
+      Schema.Array(Schema.String).annotate({
         description:
           "1 Baka-Tsuki page title/URL for sequential reading (e.g. ['White Album 2/Script/3907']), or 1 to 24 pages when searching with queries.",
-      },
-      ...sharedReadProperties,
-    },
-    ["action"],
-  ),
-  returns: {
-    type: "object",
-    properties: { ok: { type: "boolean" } },
-    required: ["ok"],
-  },
-};
+      }),
+    ),
+    ...sharedReadFields,
+  }),
+  returns: Schema.Struct({ ok: Schema.Boolean }),
+  strictReturns: false,
+}) as WebToolDefinition;
 
 export function resolveWebToolDefinitions(
   selection: WebToolSelection = {},
@@ -326,21 +293,23 @@ export function resolveWebToolOperations(
   const ops: ToolOperationSpec[] = [];
 
   if (general) {
-    ops.push({
-      id: "read_web",
-      toolName: "read_web",
-      capability: "public_web",
-      mutability: "read_only",
-      summary:
-        "Read or search 1-16 public HTTP(S) webpages as numbered lines and return portable doc:<id> refs.",
-      parameters: readWebToolDefinition.parameters,
-      returns: webReadResultSchema,
-    });
+    ops.push(
+      defineToolOperation({
+        id: "read_web",
+        toolName: "read_web",
+        capability: "public_web",
+        mutability: "read_only",
+        summary:
+          "Read or search 1-16 public HTTP(S) webpages as numbered lines and return portable doc:<id> refs.",
+        parameters: ReadWebParamsSchema,
+        returns: WebReadResultEffectSchema,
+      }),
+    );
   }
 
   if (bakaTsuki) {
     ops.push(
-      {
+      defineToolOperation({
         id: "baka_tsuki_search",
         toolName: "baka_tsuki",
         action: "search",
@@ -348,18 +317,14 @@ export function resolveWebToolOperations(
         mutability: "read_only",
         summary:
           "Search Baka-Tsuki work or page titles (title lookup only, never dialogue text).",
-        parameters: schema(
-          {
-            query: {
-              type: "string",
-              description: "Work or page title to look up.",
-            },
-          },
-          ["query"],
-        ),
-        returns: bakaTsukiSearchResultSchema,
-      },
-      {
+        parameters: Schema.Struct({
+          query: Schema.String.annotate({
+            description: "Work or page title to look up.",
+          }),
+        }),
+        returns: BakaTsukiSearchResultEffectSchema,
+      }),
+      defineToolOperation({
         id: "baka_tsuki_index",
         toolName: "baka_tsuki",
         action: "index",
@@ -367,18 +332,14 @@ export function resolveWebToolOperations(
         mutability: "read_only",
         summary:
           "List sections, linked pages, and subpages of a Baka-Tsuki work or chart page.",
-        parameters: schema(
-          {
-            page: {
-              type: "string",
-              description: "Baka-Tsuki page title or URL.",
-            },
-          },
-          ["page"],
-        ),
-        returns: bakaTsukiIndexResultSchema,
-      },
-      {
+        parameters: Schema.Struct({
+          page: Schema.String.annotate({
+            description: "Baka-Tsuki page title or URL.",
+          }),
+        }),
+        returns: BakaTsukiIndexResultEffectSchema,
+      }),
+      defineToolOperation({
         id: "baka_tsuki_read",
         toolName: "baka_tsuki",
         action: "read",
@@ -386,52 +347,24 @@ export function resolveWebToolOperations(
         mutability: "read_only",
         summary:
           "Read or search 1-24 Baka-Tsuki novel/script pages as numbered lines and return portable doc:<id> refs.",
-        parameters: schema(
-          {
-            pages: {
-              type: "array",
-              items: { type: "string" },
-              description:
-                "1 Baka-Tsuki page title/URL for sequential reading, or 1-24 pages with queries.",
-            },
-            ...sharedReadProperties,
-          },
-          ["pages"],
-        ),
-        returns: webReadResultSchema,
-      },
+        parameters: Schema.Struct({
+          pages: Schema.Array(Schema.String).annotate({
+            description:
+              "1 Baka-Tsuki page title/URL for sequential reading, or 1-24 pages with queries.",
+          }),
+          ...sharedReadFields,
+        }),
+        returns: WebReadResultEffectSchema,
+      }),
     );
   }
 
   return ops;
 }
 
-function parseIntArg(
-  value: unknown,
-  message: string,
-  options: { min: number; max?: number; fallback?: number },
-): number {
-  const candidate = value === undefined ? options.fallback : value;
-  if (
-    typeof candidate !== "number" ||
-    !Number.isSafeInteger(candidate) ||
-    candidate < options.min ||
-    (options.max !== undefined && candidate > options.max)
-  ) {
-    throw new WebToolError("arguments", message);
-  }
-  return candidate;
-}
-
-function parseBoolArg(
-  value: unknown,
-  message: string,
-  fallback: boolean,
-): boolean {
-  if (value === undefined) return fallback;
-  if (typeof value !== "boolean") throw new WebToolError("arguments", message);
-  return value;
-}
+const webDecoders = createSchemaDecoders((msg) => {
+  throw new WebToolError("arguments", msg);
+});
 
 function parseQueries(value: unknown): [string, ...string[]] {
   if (
@@ -463,13 +396,9 @@ function parseReadFacetOptions(
     );
   }
 
-  const view = value.view ?? "content";
-  if (view !== "content" && view !== "links" && view !== "headings") {
-    throw new WebToolError(
-      "arguments",
-      "view must be 'content', 'links', or 'headings'",
-    );
-  }
+  const view =
+    webDecoders.optEnum(value.view, "view", ["content", "links", "headings"]) ??
+    "content";
 
   if (
     targetCount > 1 &&
@@ -481,24 +410,12 @@ function parseReadFacetOptions(
     );
   }
 
-  const start = parseIntArg(
-    value.start_line,
-    "start_line must be a positive integer",
-    { min: 1, fallback: 1 },
-  );
-  const end =
-    value.end_line === undefined
-      ? undefined
-      : parseIntArg(
-          value.end_line,
-          "end_line must be an integer greater than or equal to start_line",
-          { min: start },
-        );
-  const refresh = parseBoolArg(
-    value.refresh,
-    "refresh must be a boolean",
-    false,
-  );
+  const start =
+    webDecoders.optSafeInt(value.start_line, "start_line", { min: 1 }) ?? 1;
+  const end = webDecoders.optSafeInt(value.end_line, "end_line", {
+    min: start,
+  });
+  const refresh = webDecoders.optBoolean(value.refresh, "refresh") ?? false;
 
   if (view === "headings") {
     if (
@@ -554,11 +471,11 @@ function parseReadFacetOptions(
 
   if (value.queries !== undefined) {
     const queries = parseQueries(value.queries);
-    const contextLines = parseIntArg(
-      value.context_lines,
-      `context_lines must be an integer from 0 to ${MAX_CONTEXT_LINES}`,
-      { min: 0, max: MAX_CONTEXT_LINES, fallback: DEFAULT_CONTEXT_LINES },
-    );
+    const contextLines =
+      webDecoders.optSafeInt(value.context_lines, "context_lines", {
+        min: 0,
+        max: MAX_CONTEXT_LINES,
+      }) ?? DEFAULT_CONTEXT_LINES;
     return {
       view,
       queries,
@@ -649,10 +566,7 @@ function parseBakaTsukiCommand(value: JsonObject): BakaTsukiCommand {
   if (action === "search") {
     assertNoReadOptions(value, "search");
     if (value.page !== undefined || value.pages !== undefined) {
-      throw new WebToolError(
-        "arguments",
-        "action='search' only accepts query",
-      );
+      throw new WebToolError("arguments", "action='search' only accepts query");
     }
     const query = typeof value.query === "string" ? value.query.trim() : "";
     if (!query || query.length > 200) {

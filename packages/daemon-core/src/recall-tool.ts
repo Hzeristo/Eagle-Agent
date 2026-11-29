@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import * as Schema from "effect/Schema";
 import {
   analyzeTurn,
   buildMechanicalToolStubsFromParts,
+  defineTool,
   EntityRefError,
   formatInlineAndSpill,
   isCodedDomainError,
@@ -109,67 +111,49 @@ type ResolvedRecallTarget =
     }
   | { readonly error: JsonObject; readonly ok: false };
 
-export const recallToolDefinition: LocalToolDefinition = {
+const RecallNonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+
+export const recallToolDefinition: LocalToolDefinition = defineTool({
   name: "recall",
   capability: "graph_recall",
   mutability: "read_only",
   description:
     "Chain-of-recall reader for portable EntityRefs (`job:<id>`, `turn:<bot>/<turn>`, `epoch:<id>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<owner>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
-  parameters: {
-    type: "object",
-    additionalProperties: false,
-    properties: {
-      ref: {
-        type: "string",
-        minLength: 1,
-        description:
-          "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
-      },
-      offset: {
-        type: "integer",
-        minimum: 0,
+  parameters: Schema.Struct({
+    ref: Schema.NonEmptyString.annotate({
+      description:
+        "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
+    }),
+    offset: Schema.optionalKey(
+      RecallNonNegInt.annotate({
         description:
           "Optional character offset from a prior spilled recall cursor (default 0).",
-      },
-      limit: {
-        type: "integer",
-        minimum: 1,
-        maximum: 12_000,
+      }),
+    ),
+    limit: Schema.optionalKey(
+      Schema.Int.check(
+        Schema.isGreaterThanOrEqualTo(1),
+        Schema.isLessThanOrEqualTo(12_000),
+      ).annotate({
         description:
           "Optional character budget for this slice (default 2400, max 12000).",
-      },
-    },
-    required: ["ref"],
-  },
-  returns: {
-    type: "object",
-    additionalProperties: false,
-    properties: {
-      ok: { type: "boolean" },
-      ref: { type: "string" },
-      summary: { type: "string" },
-      content: { type: "string" },
-      inline_text: { type: "string" },
-      offset: { type: "integer", minimum: 0 },
-      total_chars: { type: "integer", minimum: 0 },
-      spilled_chars: { type: "integer", minimum: 0 },
-      has_more: { type: "boolean" },
-      next_offset: { type: "integer", minimum: 0 },
-      related_refs: { type: "array", items: { type: "string" } },
-    },
-    required: [
-      "ok",
-      "ref",
-      "content",
-      "inline_text",
-      "offset",
-      "total_chars",
-      "spilled_chars",
-      "has_more",
-      "related_refs",
-    ],
-  },
-};
+      }),
+    ),
+  }),
+  returns: Schema.Struct({
+    ok: Schema.Boolean,
+    ref: Schema.String,
+    summary: Schema.optionalKey(Schema.String),
+    content: Schema.String,
+    inline_text: Schema.String,
+    offset: RecallNonNegInt,
+    total_chars: RecallNonNegInt,
+    spilled_chars: RecallNonNegInt,
+    has_more: Schema.Boolean,
+    next_offset: Schema.optionalKey(RecallNonNegInt),
+    related_refs: Schema.Array(Schema.String),
+  }),
+});
 
 function tryParseStrictAnchor(anchor: string): ParsedLineAnchor | undefined {
   try {

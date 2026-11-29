@@ -24,7 +24,7 @@ import {
   type TurnRunStore,
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
-import { SessionStateError } from "./errors.js";
+import { SessionStateError } from "./state-types.js";
 import { appendAndSync, assertSafeId, isErrorCode } from "./fs-atomic.js";
 import { JournalTurnEngine } from "./journal-turn-engine.js";
 import {

@@ -1,9 +1,13 @@
+import { Effect } from "effect";
+import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vitest";
 import {
   compilePythonToolStubs,
   compileTypeScriptToolStubs,
   composeLocalToolHost,
   createTurnExecutionController,
+  defineTool,
+  defineToolOperation,
   executeSandboxedToolBatches,
   formatPtcFailureResult,
   partitionToolCallsByMutability,
@@ -21,55 +25,41 @@ import {
 
 function buildMockMultiActionPacks(): readonly ToolPack[] {
   const memoryOps: readonly ToolOperationSpec[] = [
-    {
+    defineToolOperation({
       id: "memory_read",
       toolName: "memory",
       action: "read",
       capability: "personal_memory",
       mutability: "read_only",
       summary: "Read numbered lines from personal memory.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: { type: "string" },
-          start_line: { type: "integer" },
-        },
-        required: ["path"],
-      },
-      returns: {
-        type: "object",
-        properties: {
-          ok: { type: "boolean" },
-          content: { type: "string" },
-        },
-        required: ["ok", "content"],
-      },
-    },
-    {
+      parameters: Schema.Struct({
+        path: Schema.String,
+        start_line: Schema.optionalKey(Schema.Int),
+      }),
+      returns: Schema.Struct({
+        ok: Schema.Boolean,
+        content: Schema.String,
+      }),
+    }),
+    defineToolOperation({
       id: "memory_search",
       toolName: "memory",
       action: "search",
       capability: "personal_memory",
       mutability: "read_only",
       summary: "Search personal memory topics.",
-      parameters: {
-        type: "object",
-        properties: {
-          queries: { type: "array", items: { type: "string" } },
-          scope: { type: "string", enum: ["memory", "transcripts", "all"] },
-        },
-        required: ["queries"],
-      },
-      returns: {
-        type: "object",
-        properties: {
-          ok: { type: "boolean" },
-          hits: { type: "array", items: { type: "string" } },
-        },
-        required: ["ok", "hits"],
-      },
-    },
-    {
+      parameters: Schema.Struct({
+        queries: Schema.Array(Schema.String),
+        scope: Schema.optionalKey(
+          Schema.Literals(["memory", "transcripts", "all"]),
+        ),
+      }),
+      returns: Schema.Struct({
+        ok: Schema.Boolean,
+        hits: Schema.Array(Schema.String),
+      }),
+    }),
+    defineToolOperation({
       id: "memory_note",
       toolName: "memory",
       action: "note",
@@ -77,29 +67,37 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
       mutability: "append_only",
       exposure: "top_level",
       summary: "Append an inbox note.",
-      parameters: {
-        type: "object",
-        properties: { slug: { type: "string" }, content: { type: "string" } },
-        required: ["slug", "content"],
-      },
-      returns: {
-        type: "object",
-        properties: { ok: { type: "boolean" }, ref: { type: "string" } },
-        required: ["ok", "ref"],
-      },
-    },
+      parameters: Schema.Struct({
+        slug: Schema.String,
+        content: Schema.String,
+      }),
+      returns: Schema.Struct({
+        ok: Schema.Boolean,
+        ref: Schema.String,
+      }),
+    }),
   ];
 
   const memoryPack: ToolPack = {
     name: "memory",
     definitions: [
-      {
+      defineTool({
         name: "memory",
         capability: "personal_memory",
         mutability: "append_only",
         description: "Multiplexed memory tool.",
-        parameters: { type: "object", required: ["action"] },
-      },
+        parameters: Schema.Struct({
+          action: Schema.Literals(["read", "search", "note"]),
+          path: Schema.optionalKey(Schema.String),
+          start_line: Schema.optionalKey(Schema.Int),
+          queries: Schema.optionalKey(Schema.Array(Schema.String)),
+          scope: Schema.optionalKey(
+            Schema.Literals(["memory", "transcripts", "all"]),
+          ),
+          slug: Schema.optionalKey(Schema.String),
+          content: Schema.optionalKey(Schema.String),
+        }),
+      }),
     ],
     operations: memoryOps,
     async execute(_name, args, context) {
@@ -119,38 +117,33 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
   const bakaPack: ToolPack = {
     name: "baka",
     definitions: [
-      {
+      defineTool({
         name: "baka_tsuki",
         capability: "public_web",
         mutability: "read_only",
         description: "Baka-Tsuki reader.",
-        parameters: { type: "object", required: ["action"] },
-      },
+        parameters: Schema.Struct({
+          action: Schema.Literal("read"),
+          pages: Schema.Array(Schema.String),
+        }),
+      }),
     ],
     operations: [
-      {
+      defineToolOperation({
         id: "baka_tsuki_read",
         toolName: "baka_tsuki",
         action: "read",
         capability: "public_web",
         mutability: "read_only",
         summary: "Read Baka-Tsuki pages and mint doc refs.",
-        parameters: {
-          type: "object",
-          properties: {
-            pages: { type: "array", items: { type: "string" } },
-          },
-          required: ["pages"],
-        },
-        returns: {
-          type: "object",
-          properties: {
-            ok: { type: "boolean" },
-            ref: { type: "string" },
-          },
-          required: ["ok", "ref"],
-        },
-      },
+        parameters: Schema.Struct({
+          pages: Schema.Array(Schema.String),
+        }),
+        returns: Schema.Struct({
+          ok: Schema.Boolean,
+          ref: Schema.String,
+        }),
+      }),
     ],
     async execute(_name, _args, context) {
       const minted: EntityRef = "doc:0123456789abcdef";
@@ -321,17 +314,15 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     const workbenchPack: ToolPack = {
       name: "workbench",
       definitions: [
-        {
+        defineTool({
           name: "workbench_exec",
           capability: "sandbox_artifact",
           mutability: "read_only",
           description: "Execute script in controlled workbench.",
-          parameters: {
-            type: "object",
-            properties: { code: { type: "string" } },
-            required: ["code"],
-          },
-        },
+          parameters: Schema.Struct({
+            code: Schema.String,
+          }),
+        }),
       ],
       async execute(_name, _args, context, signal) {
         context.emitProgress?.({
@@ -405,47 +396,49 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     const { execution } = createTurnExecutionController(
       machine,
       undefined,
-      async (controller) => {
-        machine.turnStarted("turn-1", 0);
-        machine.enterLocalTools();
-        batchOutcome = await executeSandboxedToolBatches({
-          budgetExceeded: false,
-          calls: [
-            {
-              callId: "call-wb-1",
-              name: "workbench_exec",
-              rawArgs: '{"code":"print(42)"}',
-            },
-          ],
-          ctx: controller,
-          interactionIndex: 0,
-          sessionId: "s1",
-          store: mockStore,
-          toolContext: { actor: "worker", actorId: "job-1" },
-          toolHost: host,
-          toolResults: new Map<string, NativeItem>(),
-          turnId: "turn-1",
-          getCallId: (c) => c.callId,
-          getToolName: (c) => c.name,
-          parseArguments: (c) => ({
-            ok: true,
-            args: JSON.parse(c.rawArgs) as JsonObject,
-          }),
-          buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
-          buildOutputItem: (c, result) =>
-            ({
-              type: "function_call_output",
-              call_id: c.callId,
-              output: result,
-            }) as unknown as NativeItem,
-          onEventIndex: () => undefined,
-          onCancelTurn: async () => undefined,
-          onCallerAborted: async () => "terminated",
-        });
-        machine.enterStepBoundary();
-        controller.resolvePreemptedStep(0);
-        machine.markTerminal("completed");
-      },
+      (controller) =>
+        Effect.gen(function* () {
+          machine.turnStarted("turn-1", 0);
+          machine.enterLocalTools();
+          batchOutcome = yield* executeSandboxedToolBatches({
+            budgetExceeded: false,
+            calls: [
+              {
+                callId: "call-wb-1",
+                name: "workbench_exec",
+                rawArgs: '{"code":"print(42)"}',
+              },
+            ],
+            ctx: controller,
+            interactionIndex: 0,
+            sessionId: "s1",
+            store: mockStore,
+            toolContext: { actor: "worker", actorId: "job-1" },
+            toolHost: host,
+            toolResults: new Map<string, NativeItem>(),
+            turnId: "turn-1",
+            getCallId: (c) => c.callId,
+            getToolName: (c) => c.name,
+            parseArguments: (c) => ({
+              ok: true,
+              args: JSON.parse(c.rawArgs) as JsonObject,
+            }),
+            buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
+            buildOutputItem: (c, result) =>
+              ({
+                type: "function_call_output",
+                call_id: c.callId,
+                output: result,
+              }) as unknown as NativeItem,
+            onEventIndex: () => undefined,
+            onCancelTurn: () => Effect.void,
+            onCallerAborted: () => Effect.void,
+          });
+          machine.enterStepBoundary();
+          controller.resolvePreemptedStep(0);
+          machine.markTerminal("completed");
+        }),
+      Effect.runPromise,
     );
 
     const collectedEvents: NormalizedEvent[] = [];
@@ -527,40 +520,34 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     });
   });
 
-  it("enforces single-source-of-truth JSON Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
+  it("enforces single-source-of-truth Effect.Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
     const attempts: string[] = [];
     const strictPack: ToolPack = {
       name: "strict",
       definitions: [
-        {
+        defineTool({
           name: "search_docs",
           capability: "public_web",
           mutability: "read_only",
           description: "Strict search tool.",
-          parameters: {
-            type: "object",
-            additionalProperties: false,
-            required: ["queries"],
-            properties: {
-              queries: {
-                type: "array",
-                items: { type: "string", minLength: 1 },
-                minItems: 1,
-                maxItems: 3,
-              },
-              limit: { type: "integer", minimum: 1, maximum: 50 },
-              mode: { type: "string", enum: ["fast", "deep"] },
-            },
-          },
-          returns: {
-            type: "object",
-            required: ["ok", "count"],
-            properties: {
-              ok: { type: "boolean" },
-              count: { type: "integer" },
-            },
-          },
-        },
+          parameters: Schema.Struct({
+            queries: Schema.Array(Schema.NonEmptyString).check(
+              Schema.isMinLength(1),
+              Schema.isMaxLength(3),
+            ),
+            limit: Schema.optionalKey(
+              Schema.Int.check(
+                Schema.isGreaterThanOrEqualTo(1),
+                Schema.isLessThanOrEqualTo(50),
+              ),
+            ),
+            mode: Schema.optionalKey(Schema.Literals(["fast", "deep"])),
+          }),
+          returns: Schema.Struct({
+            ok: Schema.Boolean,
+            count: Schema.Int,
+          }),
+        }),
       ],
       async execute(_name, args) {
         if (args.mode === "deep") {
@@ -649,25 +636,22 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     const throwingPack: ToolPack = {
       name: "throwing",
       definitions: [
-        {
+        defineTool({
           name: "boom_read",
           capability: "public_web",
           mutability: "read_only",
           description: "Throws inside SDK.",
-          parameters: {
-            type: "object",
-            additionalProperties: false,
-            properties: { id: { type: "string" } },
-            required: ["id"],
-          },
-        },
-        {
+          parameters: Schema.Struct({
+            id: Schema.String,
+          }),
+        }),
+        defineTool({
           name: "orchestrator",
           capability: "sandbox_artifact",
           mutability: "read_only",
           description: "Runs two subcalls.",
-          parameters: { type: "object" },
-        },
+          parameters: Schema.Struct({}),
+        }),
       ],
       async execute(name, args, context) {
         if (name === "boom_read") {
@@ -721,32 +705,34 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     const { execution } = createTurnExecutionController(
       machine,
       undefined,
-      async (controller) => {
-        machine.turnStarted("t-sub", 0);
-        machine.enterLocalTools();
-        await executeSandboxedToolBatches({
-          budgetExceeded: false,
-          calls: [{ callId: "parent-1", name: "orchestrator" }],
-          ctx: controller,
-          interactionIndex: 0,
-          sessionId: "s",
-          store: mockStore,
-          toolContext: undefined,
-          toolHost: subHost,
-          toolResults: new Map(),
-          turnId: "t-sub",
-          getCallId: (c) => c.callId,
-          getToolName: (c) => c.name,
-          parseArguments: () => ({ ok: true, args: {} }),
-          buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
-          buildOutputItem: (c, res) =>
-            ({ type: "function_call_output", call_id: c.callId, output: res }) as unknown as NativeItem,
-          onEventIndex: () => undefined,
-          onCancelTurn: async () => undefined,
-          onCallerAborted: async () => "terminated",
-        });
-        machine.markTerminal("completed");
-      },
+      (controller) =>
+        Effect.gen(function* () {
+          machine.turnStarted("t-sub", 0);
+          machine.enterLocalTools();
+          yield* executeSandboxedToolBatches({
+            budgetExceeded: false,
+            calls: [{ callId: "parent-1", name: "orchestrator" }],
+            ctx: controller,
+            interactionIndex: 0,
+            sessionId: "s",
+            store: mockStore,
+            toolContext: undefined,
+            toolHost: subHost,
+            toolResults: new Map(),
+            turnId: "t-sub",
+            getCallId: (c) => c.callId,
+            getToolName: (c) => c.name,
+            parseArguments: () => ({ ok: true, args: {} }),
+            buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
+            buildOutputItem: (c, res) =>
+              ({ type: "function_call_output", call_id: c.callId, output: res }) as unknown as NativeItem,
+            onEventIndex: () => undefined,
+            onCancelTurn: () => Effect.void,
+            onCallerAborted: () => Effect.void,
+          });
+          machine.markTerminal("completed");
+        }),
+      Effect.runPromise,
     );
 
     const events: NormalizedEvent[] = [];

@@ -1,7 +1,9 @@
+import { Effect } from "effect";
 import {
   compilePythonToolStubs,
   compileTypeScriptToolStubs,
   composeLocalToolHost,
+  tryPromiseEffect,
   type BackendProvider,
   type ComposeLocalToolHostOptions,
   type JsonObject,
@@ -127,6 +129,32 @@ export type RoleToolHubHost = ToolHubHost & {
   readonly specs: Readonly<Record<string, ProtocolToolSpec>>;
 };
 
+export interface BackendRegistry {
+  readonly boardStore: BoardStore;
+  close(): void;
+  compileSdkStubsForRole(
+    options: RoleToolHostOptions,
+    language?: "python" | "typescript",
+  ): string;
+  createToolHostForRole(options: RoleToolHostOptions): RoleToolHubHost | undefined;
+  describeToolCatalogForRole(options: RoleToolHostOptions): ToolHubCatalogSnapshot;
+  generateTitle(
+    provider: BackendProvider,
+    slice: SessionTitlePromptSlice,
+    signal?: AbortSignal,
+  ): Promise<SidecarGeneratorReturn>;
+  generateTurnDigest(
+    provider: BackendProvider,
+    slice: TurnDigestPromptSlice,
+    signal?: AbortSignal,
+  ): Promise<SidecarGeneratorReturn>;
+  get(binding: SessionBinding): RunBackend;
+  inspectOpenAIModels(): ReturnType<typeof inspectOpenAIModels>;
+  readonly memoryStore: MemoryStore;
+  resetConnections(): Promise<void>;
+  resetConnectionsEffect(): Effect.Effect<void>;
+}
+
 const DEFAULT_WORKER_CAPABILITIES: readonly ToolCapabilityScope[] = [
   "public_web",
   "graph_recall",
@@ -172,7 +200,7 @@ export function createBackendRegistry(
   observers: BackendRequestObservers = {},
   extraToolPacks: readonly ToolPack[] = [],
   stores?: BackendRegistryStores,
-) {
+): BackendRegistry {
   const profiles = config.providers;
   const cached = new Map<string, RunBackend>();
   const webPacks = new Map<string, ToolPack>();
@@ -197,10 +225,8 @@ export function createBackendRegistry(
 
   let openai: (OpenAIConfig & { apiKey: string }) | undefined;
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
-  let openaiTitler: TitleGeneratorFn | undefined;
-  let geminiTitler: TitleGeneratorFn | undefined;
-  let openaiDigester: DigestGeneratorFn | undefined;
-  let geminiDigester: DigestGeneratorFn | undefined;
+  const titlers: Partial<Record<BackendProvider, TitleGeneratorFn>> = {};
+  const digesters: Partial<Record<BackendProvider, DigestGeneratorFn>> = {};
 
   function resolveWebPack(provider: BackendProvider): ToolPack | undefined {
     const webCfg = profiles[provider].localWebTools;
@@ -262,14 +288,70 @@ export function createBackendRegistry(
     };
   }
 
+  function runSidecar<TSlice>(
+    provider: BackendProvider,
+    cache: Partial<
+      Record<
+        BackendProvider,
+        (slice: TSlice, signal?: AbortSignal) => Promise<SidecarGeneratorReturn>
+      >
+    >,
+    builders: Record<
+      BackendProvider,
+      (cfg: {
+        apiKey: string;
+        baseURL: string;
+        model: string;
+      }) => (
+        slice: TSlice,
+        signal?: AbortSignal,
+      ) => Promise<SidecarGeneratorReturn>
+    >,
+    slice: TSlice,
+    signal?: AbortSignal,
+  ): Promise<SidecarGeneratorReturn> {
+    const profile = profiles[provider];
+    if (!profile.titleModel || profile.apiKeySource === "missing") {
+      return Promise.resolve(undefined);
+    }
+    cache[provider] ??= builders[provider]({
+      apiKey: requireApiKey(profile),
+      baseURL: profile.baseURL,
+      model: profile.titleModel,
+    });
+    return cache[provider]!(slice, signal);
+  }
+
+  const resetConnectionsEffect = (): Effect.Effect<void> =>
+    Effect.forEach(
+      cached.values(),
+      (backend) =>
+        tryPromiseEffect(() => Promise.resolve(backend.resetConnections?.())).pipe(
+          Effect.catch(() => Effect.void),
+        ),
+      { concurrency: "unbounded", discard: true },
+    );
+
   return {
     boardStore,
     memoryStore,
+    resetConnectionsEffect,
 
     close(): void {
+      for (const backend of cached.values()) {
+        void backend.resetConnections?.();
+      }
       if (ownsMemoryStore) {
         memoryStore.close();
       }
+    },
+
+    async resetConnections(): Promise<void> {
+      await Promise.allSettled(
+        [...cached.values()].map((backend) =>
+          Promise.resolve(backend.resetConnections?.()),
+        ),
+      );
     },
 
     compileSdkStubsForRole(
@@ -306,18 +388,18 @@ export function createBackendRegistry(
       ]);
       const existing = cached.get(key);
       if (existing) return existing;
+      const toolHost = composeForRole({
+        provider: binding.provider,
+        actor: "bot",
+      });
       let backend: RunBackend;
       if (binding.provider === "openai") {
         openai ??= {
           ...profiles.openai,
           apiKey: requireApiKey(profiles.openai),
         };
-        const toolHost = composeForRole({ provider: "openai", actor: "bot" });
         backend = implementations.openai(
-          {
-            ...stripWebToolsProfile(openai),
-            model: binding.model,
-          },
+          { ...stripWebToolsProfile(openai), model: binding.model },
           {
             store,
             ...(toolHost ? { toolHost } : {}),
@@ -334,12 +416,8 @@ export function createBackendRegistry(
           ...profiles.gemini,
           apiKey: requireApiKey(profiles.gemini),
         };
-        const toolHost = composeForRole({ provider: "gemini", actor: "bot" });
         backend = implementations.gemini(
-          {
-            ...stripWebToolsProfile(gemini),
-            model: binding.model,
-          },
+          { ...stripWebToolsProfile(gemini), model: binding.model },
           {
             store,
             ...(toolHost ? { toolHost } : {}),
@@ -356,73 +434,41 @@ export function createBackendRegistry(
       return backend;
     },
 
-    async generateTitle(
+    generateTitle(
       provider: BackendProvider,
-      slice: { assistantText: string; userText: string },
+      slice: SessionTitlePromptSlice,
       signal?: AbortSignal,
     ): Promise<SidecarGeneratorReturn> {
-      if (provider === "openai") {
-        const profile = profiles.openai;
-        if (!profile.titleModel || profile.apiKeySource === "missing") {
-          return undefined;
-        }
-        const build = implementations.openaiTitle ?? createOpenAITitleGenerator;
-        openaiTitler ??= build({
-          apiKey: requireApiKey(profile),
-          baseURL: profile.baseURL,
-          model: profile.titleModel,
-        });
-        return openaiTitler(slice, signal);
-      }
-
-      const profile = profiles.gemini;
-      if (!profile.titleModel || profile.apiKeySource === "missing") {
-        return undefined;
-      }
-      const build = implementations.geminiTitle ?? createGeminiTitleGenerator;
-      geminiTitler ??= build({
-        apiKey: requireApiKey(profile),
-        baseURL: profile.baseURL,
-        model: profile.titleModel,
-      });
-      return geminiTitler(slice, signal);
+      return runSidecar(
+        provider,
+        titlers,
+        {
+          openai: implementations.openaiTitle ?? createOpenAITitleGenerator,
+          gemini: implementations.geminiTitle ?? createGeminiTitleGenerator,
+        },
+        slice,
+        signal,
+      );
     },
 
-    async generateTurnDigest(
+    generateTurnDigest(
       provider: BackendProvider,
       slice: TurnDigestPromptSlice,
       signal?: AbortSignal,
     ): Promise<SidecarGeneratorReturn> {
-      if (provider === "openai") {
-        const profile = profiles.openai;
-        if (!profile.titleModel || profile.apiKeySource === "missing") {
-          return undefined;
-        }
-        const build =
-          implementations.openaiDigest ?? createOpenAIDigestGenerator;
-        openaiDigester ??= build({
-          apiKey: requireApiKey(profile),
-          baseURL: profile.baseURL,
-          model: profile.titleModel,
-        });
-        return openaiDigester(slice, signal);
-      }
-
-      const profile = profiles.gemini;
-      if (!profile.titleModel || profile.apiKeySource === "missing") {
-        return undefined;
-      }
-      const build =
-        implementations.geminiDigest ?? createGeminiDigestGenerator;
-      geminiDigester ??= build({
-        apiKey: requireApiKey(profile),
-        baseURL: profile.baseURL,
-        model: profile.titleModel,
-      });
-      return geminiDigester(slice, signal);
+      return runSidecar(
+        provider,
+        digesters,
+        {
+          openai: implementations.openaiDigest ?? createOpenAIDigestGenerator,
+          gemini: implementations.geminiDigest ?? createGeminiDigestGenerator,
+        },
+        slice,
+        signal,
+      );
     },
 
-    async inspectOpenAIModels() {
+    inspectOpenAIModels() {
       openai ??= {
         ...profiles.openai,
         apiKey: requireApiKey(profiles.openai),

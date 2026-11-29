@@ -1,3 +1,4 @@
+import * as Data from "effect/Data";
 import type { CodedDomainError, DomainErrorCategory } from "./domain-errors.js";
 
 export interface ParsedSseFrame {
@@ -12,13 +13,20 @@ export interface ParseSseStreamOptions {
   readonly maxFrameBytes?: number;
 }
 
-export class SseStreamError extends Error implements CodedDomainError {
-  readonly code = "sse_frame_too_large" as const;
-  readonly domainCategory: DomainErrorCategory = "payload_too_large";
-
+export class SseStreamError
+  extends Data.TaggedError("SseStreamError")<{
+    readonly code: "sse_frame_too_large";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message: string) {
-    super(message);
-    this.name = "SseStreamError";
+    super({
+      code: "sse_frame_too_large",
+      domainCategory: "payload_too_large",
+      message,
+    });
   }
 }
 

@@ -40,7 +40,7 @@ import {
   type SignalRecord,
   type StateStore,
 } from "@mas-chat/storage";
-import { DaemonKernelError } from "./errors.js";
+import { DaemonKernelError } from "./effect-kernel.js";
 import { KeyedMutex, sameSessionBinding, TurnStreamTap } from "./keyed-mutex.js";
 import {
   assembleFrozenEpochInstructions,

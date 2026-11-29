@@ -1,3 +1,4 @@
+import { Cause, Deferred, Effect, Exit, Scope } from "effect";
 import { ConsumerDetachedError } from "./domain-errors.js";
 import type {
   InterruptOutcome,
@@ -17,6 +18,105 @@ import type {
 
 export { ConsumerDetachedError };
 
+export type EffectRunner = <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
+
+export interface ManagedAbortSignal {
+  readonly abort: () => Effect.Effect<void>;
+  readonly release: () => Effect.Effect<void>;
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Pure `Effect` `Scope`-backed `AbortSignal` (`zero new AbortController()`).
+ * `abort()` synchronously aborts `signal`; `release()` closes `Scope` cleanly with `aborted === false`.
+ */
+export const makeManagedAbortSignal: Effect.Effect<ManagedAbortSignal> =
+  Effect.gen(function* () {
+    const scope = yield* Scope.make();
+    const ready = yield* Deferred.make<AbortSignal>();
+    let finishCleanly: (() => void) | undefined;
+    yield* Scope.provide(scope)(
+      Effect.forkScoped(
+        Effect.callback<void>((resume, signal) => {
+          finishCleanly = () => resume(Effect.void);
+          Deferred.doneUnsafe(ready, Exit.succeed(signal));
+        }),
+        { startImmediately: true },
+      ),
+    );
+    const signal = yield* Deferred.await(ready);
+    return {
+      signal,
+      abort: (): Effect.Effect<void> => Scope.close(scope, Exit.void),
+      release: (): Effect.Effect<void> =>
+        Effect.suspend(() => {
+          finishCleanly?.();
+          return Scope.close(scope, Exit.void);
+        }),
+    };
+  });
+
+export function awaitAbortSignal(
+  signal: AbortSignal,
+): Effect.Effect<never, unknown> {
+  return Effect.callback<never, unknown>((resume) => {
+    if (signal.aborted) {
+      resume(Effect.fail(signal.reason));
+      return;
+    }
+    const onAbort = (): void => resume(Effect.fail(signal.reason));
+    signal.addEventListener("abort", onAbort, { once: true });
+    return Effect.sync(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
+export function tryPromiseEffect<A>(
+  fn: () => PromiseLike<A>,
+): Effect.Effect<A, unknown> {
+  return Effect.tryPromise({ try: fn, catch: (error) => error });
+}
+
+export function trySyncEffect<A>(fn: () => A): Effect.Effect<A, unknown> {
+  return Effect.try({ try: fn, catch: (error) => error });
+}
+
+export function sleepWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Effect.Effect<void, unknown> {
+  return signal
+    ? Effect.raceFirst(Effect.sleep(ms), awaitAbortSignal(signal))
+    : Effect.sleep(ms);
+}
+
+export function forEachStream<T>(
+  stream: AsyncIterable<T>,
+  onItem: (item: T) => Effect.Effect<"continue" | "stop", unknown>,
+  shouldCloseOnStop: () => boolean = () => true,
+): Effect.Effect<void, unknown> {
+  return Effect.gen(function* () {
+    const iterator = stream[Symbol.asyncIterator]();
+    let closeIterator = true;
+    try {
+      while (true) {
+        const next = yield* tryPromiseEffect(() => iterator.next());
+        if (next.done) {
+          closeIterator = false;
+          return;
+        }
+        if ((yield* onItem(next.value)) === "stop") {
+          closeIterator = shouldCloseOnStop();
+          return;
+        }
+      }
+    } finally {
+      if (closeIterator && iterator.return) {
+        void Promise.resolve(iterator.return()).catch(() => undefined);
+      }
+    }
+  });
+}
+
 export interface TurnExecution
   extends AsyncGenerator<NormalizedEvent, void, undefined> {
   readonly events: AsyncIterable<NormalizedEvent>;
@@ -27,32 +127,34 @@ export interface TurnExecution
 }
 
 /**
- * Interrupt-aware rendezvous event channel connecting a runtime turn driver loop
- * to `TurnExecution`. Latches `#closed = true` immediately if `.return()` is called
- * before `.next()` so subsequent `interrupt()` never spawns an unstarted driver (`P2-1`).
+ * Interrupt-aware rendezvous event channel powered by `Effect` `Deferred` cells.
+ * Latches `#closed = true` immediately if `.return()` precedes `.next()` (`P2-1`), and awaits
+ * `#driverSettled` on active detach so snapshot flushes / local stops settle before `.return()` resolves.
  */
 export class TurnEventChannel {
   readonly #buffer: NormalizedEvent[] = [];
   #closed = false;
   #consumerDetached = false;
+  #demandDeferred: Deferred.Deferred<void, ConsumerDetachedError> | undefined;
+  readonly #driverSettled = Deferred.makeUnsafe<void>();
   #error: unknown = undefined;
   #hasError = false;
   #interruptSignaled = false;
-  readonly #onDetach: (() => void) | undefined;
-  #pullWaiter:
-    | {
-        reject: (error: unknown) => void;
-        resolve: (result: IteratorResult<NormalizedEvent, void>) => void;
-      }
-    | undefined;
-  #demandWaiter:
-    | { reject: (error: unknown) => void; resolve: () => void }
+  readonly #onDetach: (() => Effect.Effect<void> | void) | undefined;
+  #pullDeferred:
+    | Deferred.Deferred<IteratorResult<NormalizedEvent, void>, unknown>
     | undefined;
   #started = false;
-  readonly #startDriver: () => Promise<void>;
+  readonly #startDriver: () => Effect.Effect<void, unknown> | Promise<void>;
+  readonly runEffect: EffectRunner;
 
-  constructor(startDriver: () => Promise<void>, onDetach?: () => void) {
+  constructor(
+    startDriver: () => Effect.Effect<void, unknown> | Promise<void>,
+    runEffect: EffectRunner,
+    onDetach?: () => Effect.Effect<void> | void,
+  ) {
     this.#startDriver = startDriver;
+    this.runEffect = runEffect;
     this.#onDetach = onDetach;
   }
 
@@ -67,48 +169,63 @@ export class TurnEventChannel {
   ensureStarted(): void {
     if (this.#started || this.#closed || this.#consumerDetached) return;
     this.#started = true;
-    void this.#startDriver().then(
-      () => this.close(),
-      (error: unknown) => {
-        if (error instanceof ConsumerDetachedError) {
-          this.close();
-          return;
-        }
-        this.fail(error);
-      },
+    void this.runEffect(
+      Effect.suspend(() => {
+        const out = this.#startDriver();
+        return Effect.isEffect(out) ? out : tryPromiseEffect(() => out);
+      }).pipe(
+        Effect.matchCauseEffect({
+          onSuccess: () => Effect.sync(() => this.close()),
+          onFailure: (cause) =>
+            Effect.sync(() => {
+              const error = Cause.squash(cause);
+              if (error instanceof ConsumerDetachedError) this.close();
+              else this.fail(error);
+            }),
+        }),
+        Effect.ensuring(
+          Effect.sync(() => Deferred.doneUnsafe(this.#driverSettled, Exit.void)),
+        ),
+      ),
     );
   }
 
-  async emit(event: NormalizedEvent): Promise<void> {
-    if (this.#consumerDetached) throw new ConsumerDetachedError();
-    if (this.#closed) return;
+  emit(event: NormalizedEvent): Effect.Effect<void, ConsumerDetachedError> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.#consumerDetached) {
+        return yield* Effect.fail(new ConsumerDetachedError());
+      }
+      if (this.#closed) return;
 
-    if (this.#pullWaiter) {
-      const waiter = this.#pullWaiter;
-      this.#pullWaiter = undefined;
-      waiter.resolve({ value: event, done: false });
-    } else {
-      this.#buffer.push(event);
-    }
+      if (this.#pullDeferred) {
+        const pull = this.#pullDeferred;
+        this.#pullDeferred = undefined;
+        Deferred.doneUnsafe(pull, Exit.succeed({ value: event, done: false }));
+      } else {
+        this.#buffer.push(event);
+      }
 
-    if (this.#interruptSignaled) {
-      this.#interruptSignaled = false;
-      return;
-    }
-    if (this.#consumerDetached) throw new ConsumerDetachedError();
-    if (this.#pullWaiter) return;
+      if (this.#interruptSignaled) {
+        this.#interruptSignaled = false;
+        return;
+      }
+      if (this.#consumerDetached) {
+        return yield* Effect.fail(new ConsumerDetachedError());
+      }
+      if (this.#pullDeferred) return;
 
-    await new Promise<void>((resolve, reject) => {
-      this.#demandWaiter = { resolve, reject };
+      const demand = yield* Deferred.make<void, ConsumerDetachedError>();
+      this.#demandDeferred = demand;
+      yield* Deferred.await(demand);
     });
   }
 
   emitBuffered(event: NormalizedEvent): void {
     if (this.#closed || this.#consumerDetached) return;
-    if (this.#pullWaiter) {
-      const waiter = this.#pullWaiter;
-      this.#pullWaiter = undefined;
-      waiter.resolve({ value: event, done: false });
+    if (this.#pullDeferred) {
+      const pull = this.#pullDeferred;
+      this.#pullDeferred = undefined;
+      Deferred.doneUnsafe(pull, Exit.succeed({ value: event, done: false }));
       return;
     }
     this.#buffer.push(event);
@@ -117,26 +234,21 @@ export class TurnEventChannel {
   notifyInterrupt(): void {
     if (this.#closed || this.#consumerDetached) return;
     this.ensureStarted();
-    this.#interruptSignaled = true;
-    if (this.#demandWaiter) {
-      const waiter = this.#demandWaiter;
-      this.#demandWaiter = undefined;
-      waiter.resolve();
+    if (this.#demandDeferred) {
+      this.#releaseDemand();
+    } else {
+      this.#interruptSignaled = true;
     }
   }
 
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    if (this.#demandWaiter) {
-      const waiter = this.#demandWaiter;
-      this.#demandWaiter = undefined;
-      waiter.resolve();
-    }
-    if (this.#pullWaiter && this.#buffer.length === 0) {
-      const waiter = this.#pullWaiter;
-      this.#pullWaiter = undefined;
-      waiter.resolve({ value: undefined, done: true });
+    this.#releaseDemand();
+    if (this.#pullDeferred && this.#buffer.length === 0) {
+      const pull = this.#pullDeferred;
+      this.#pullDeferred = undefined;
+      Deferred.doneUnsafe(pull, Exit.succeed({ value: undefined, done: true }));
     }
   }
 
@@ -145,62 +257,68 @@ export class TurnEventChannel {
     this.#closed = true;
     this.#hasError = true;
     this.#error = error;
-    if (this.#demandWaiter) {
-      const waiter = this.#demandWaiter;
-      this.#demandWaiter = undefined;
-      waiter.resolve();
-    }
-    if (this.#pullWaiter && this.#buffer.length === 0) {
-      const waiter = this.#pullWaiter;
-      this.#pullWaiter = undefined;
-      waiter.reject(error);
+    this.#releaseDemand();
+    if (this.#pullDeferred && this.#buffer.length === 0) {
+      const pull = this.#pullDeferred;
+      this.#pullDeferred = undefined;
+      Deferred.doneUnsafe(pull, Exit.fail(error));
     }
   }
 
   detachConsumer(): Promise<IteratorResult<NormalizedEvent, void>> {
-    this.#consumerDetached = true;
-    this.#buffer.length = 0;
-    if (this.#demandWaiter) {
-      const waiter = this.#demandWaiter;
-      this.#demandWaiter = undefined;
-      waiter.reject(new ConsumerDetachedError());
-    }
-    this.close();
-    this.#onDetach?.();
-    return Promise.resolve({ value: undefined, done: true });
+    return this.runEffect(
+      Effect.gen({ self: this }, function* () {
+        const wasStarted = this.#started;
+        this.#consumerDetached = true;
+        this.#buffer.length = 0;
+        if (this.#demandDeferred) {
+          const demand = this.#demandDeferred;
+          this.#demandDeferred = undefined;
+          Deferred.doneUnsafe(demand, Exit.fail(new ConsumerDetachedError()));
+        }
+        this.close();
+        const detachOut = this.#onDetach?.();
+        if (Effect.isEffect(detachOut)) yield* detachOut;
+        if (wasStarted) yield* Deferred.await(this.#driverSettled);
+        return { value: undefined, done: true } as const;
+      }),
+    );
   }
 
   next(): Promise<IteratorResult<NormalizedEvent, void>> {
-    if (!this.#closed && !this.#consumerDetached) this.ensureStarted();
+    return this.runEffect(
+      Effect.gen({ self: this }, function* () {
+        if (this.#buffer.length > 0) {
+          const nextEvent = this.#buffer.shift()!;
+          if (this.#buffer.length === 0) this.#releaseDemand();
+          return { value: nextEvent, done: false };
+        }
+        if (this.#hasError) {
+          const err = this.#error;
+          this.#hasError = false;
+          this.#error = undefined;
+          return yield* Effect.fail(err);
+        }
+        if (this.#closed) return { value: undefined, done: true };
 
-    if (this.#buffer.length > 0) {
-      const nextEvent = this.#buffer.shift()!;
-      if (this.#buffer.length === 0 && this.#demandWaiter) {
-        const waiter = this.#demandWaiter;
-        this.#demandWaiter = undefined;
-        waiter.resolve();
-      }
-      return Promise.resolve({ value: nextEvent, done: false });
+        const pull = yield* Deferred.make<
+          IteratorResult<NormalizedEvent, void>,
+          unknown
+        >();
+        this.#pullDeferred = pull;
+        this.#releaseDemand();
+        this.ensureStarted();
+        return yield* Deferred.await(pull);
+      }),
+    );
+  }
+
+  #releaseDemand(): void {
+    if (this.#demandDeferred) {
+      const demand = this.#demandDeferred;
+      this.#demandDeferred = undefined;
+      Deferred.doneUnsafe(demand, Exit.void);
     }
-
-    if (this.#hasError) {
-      const err = this.#error;
-      this.#hasError = false;
-      this.#error = undefined;
-      return Promise.reject(err);
-    }
-
-    if (this.#closed) return Promise.resolve({ value: undefined, done: true });
-
-    if (this.#demandWaiter) {
-      const waiter = this.#demandWaiter;
-      this.#demandWaiter = undefined;
-      waiter.resolve();
-    }
-
-    return new Promise<IteratorResult<NormalizedEvent, void>>((resolve, reject) => {
-      this.#pullWaiter = { resolve, reject };
-    });
   }
 }
 
@@ -222,14 +340,15 @@ export function createTurnExecutionHandle(options: {
     inspectState: options.inspectState,
     steer: options.steer,
     interrupt(request) {
+      const promise = options.interrupt(request);
       channel.notifyInterrupt();
-      return options.interrupt(request);
+      return promise;
     },
     next: () => channel.next(),
     return: () => channel.detachConsumer(),
-    throw(error) {
-      void channel.detachConsumer();
-      return Promise.reject(error);
+    async throw(error) {
+      await channel.detachConsumer();
+      throw error;
     },
     [Symbol.asyncIterator]: () => handle,
     async [Symbol.asyncDispose]() {
@@ -255,42 +374,89 @@ export interface TurnExecutionController {
   hasAbortWaiters(): boolean;
   readonly machine: TurnStateMachine;
   phase(): TurnPhase;
-  resolveAbortedTurn(status: TerminalStatus, event?: TerminalNormalizedEvent): void;
+  resolveAbortedTurn(
+    status: TerminalStatus,
+    event?: TerminalNormalizedEvent,
+  ): void;
   resolveCoalescedRestart(
     nextTurnId: string,
     mergedInput: NativeItem[],
     interactionIndex?: number,
-  ): void;
+  ): Effect.Effect<void>;
   resolvePreemptedStep(interactionIndex: number): void;
-  rotateStepController(): void;
+  rotateStep(): Effect.Effect<void>;
+  readonly runEffect: EffectRunner;
   settleRemainingWaiters(fallbackStatus?: TerminalStatus): void;
+  sleep(ms: number): Effect.Effect<void, unknown>;
   stepSignal(): AbortSignal | undefined;
 }
 
-function drainWaiters(
-  waiters: Array<(outcome: InterruptOutcome) => void>,
-  outcome: InterruptOutcome,
-): void {
-  for (const resolve of waiters.splice(0)) resolve(outcome);
-}
+const REJECTED_TERMINAL_OUTCOME: InterruptOutcome = {
+  kind: "rejected",
+  phase: "TERMINAL",
+  reason: "already_terminal",
+};
 
 export function createTurnExecutionController(
   machine: TurnStateMachine,
   callerSignal: AbortSignal | undefined,
-  startDriver: (ctx: TurnExecutionController) => Promise<void>,
+  startDriver: (
+    ctx: TurnExecutionController,
+  ) => Effect.Effect<void, unknown> | Promise<void>,
+  runEffect: EffectRunner,
 ): { controller: TurnExecutionController; execution: TurnExecution } {
-  const turnController = new AbortController();
-  let stepController = new AbortController();
+  let turnManaged: ManagedAbortSignal | undefined;
+  let stepManaged: ManagedAbortSignal | undefined;
+  let turnAborted = false;
+  let stepAbortPending = false;
+  let abortPending = false;
   let preemptDowngraded = false;
 
-  const coalesceWaiters: Array<(outcome: InterruptOutcome) => void> = [];
-  const preemptWaiters: Array<(outcome: InterruptOutcome) => void> = [];
-  const abortWaiters: Array<(outcome: InterruptOutcome) => void> = [];
+  let coalesceDeferred = Deferred.makeUnsafe<InterruptOutcome>();
+  let preemptDeferred = Deferred.makeUnsafe<InterruptOutcome>();
+  const abortDeferred = Deferred.makeUnsafe<InterruptOutcome>();
 
-  const rejectedTerminalOutcome: InterruptOutcome = {
-    kind: "rejected",
-    phase: "TERMINAL",
-    reason: "already_terminal",
+  const acquireFreshStep = Effect.gen(function* () {
+    const prev = stepManaged;
+    stepManaged = undefined;
+    if (prev) yield* prev.release();
+    const next = yield* makeManagedAbortSignal;
+    stepManaged = next;
+    if (stepAbortPending || turnAborted || channel.consumerDetached) {
+      yield* next.abort();
+    }
+  });
+
+  const abortStepEffect = Effect.suspend(() => {
+    stepAbortPending = true;
+    return stepManaged ? stepManaged.abort() : Effect.void;
+  });
+
+  const abortTurnAndStepEffect = Effect.suspend(() => {
+    turnAborted = true;
+    stepAbortPending = true;
+    return Effect.all(
+      [
+        stepManaged ? stepManaged.abort() : Effect.void,
+        turnManaged ? turnManaged.abort() : Effect.void,
+      ],
+      { discard: true },
+    );
+  });
+
+  const settleAbort = (
+    status: TerminalStatus,
+    event?: TerminalNormalizedEvent,
+  ): void => {
+    abortPending = false;
+    Deferred.doneUnsafe(preemptDeferred, Exit.succeed(REJECTED_TERMINAL_OUTCOME));
+    Deferred.doneUnsafe(coalesceDeferred, Exit.succeed(REJECTED_TERMINAL_OUTCOME));
+    const outcome: InterruptOutcome = {
+      kind: "aborted_turn",
+      status,
+      ...(event === undefined ? {} : { event }),
+    };
+    Deferred.doneUnsafe(abortDeferred, Exit.succeed(outcome));
   };
 
   let channel!: TurnEventChannel;
@@ -298,98 +464,135 @@ export function createTurnExecutionController(
   const controller: TurnExecutionController = {
     machine,
     callerSignal,
+    runEffect,
     get channel() {
       return channel;
     },
     phase: () => machine.phase,
-    hasAbortWaiters: () => abortWaiters.length > 0,
-    rotateStepController() {
-      stepController = new AbortController();
+    hasAbortWaiters: () =>
+      abortPending && !Deferred.isDoneUnsafe(abortDeferred),
+    rotateStep(): Effect.Effect<void> {
+      stepAbortPending = false;
+      return acquireFreshStep;
     },
-    stepSignal() {
-      const signals: AbortSignal[] = [turnController.signal, stepController.signal];
+    stepSignal(): AbortSignal | undefined {
+      const signals: AbortSignal[] = [];
+      if (turnManaged) signals.push(turnManaged.signal);
+      if (stepManaged) signals.push(stepManaged.signal);
       if (callerSignal) signals.push(callerSignal);
-      return AbortSignal.any(signals);
+      return signals.length === 0
+        ? undefined
+        : signals.length === 1
+          ? signals[0]
+          : AbortSignal.any(signals);
     },
+    sleep: (ms: number) => sleepWithSignal(ms, controller.stepSignal()),
     resolveCoalescedRestart(nextTurnId, mergedInput, interactionIndex = 0) {
-      stepController = new AbortController();
-      machine.coalesceRestarted(nextTurnId, interactionIndex);
-      drainWaiters(coalesceWaiters, { kind: "coalesced", mergedInput, turnId: nextTurnId });
+      return Effect.gen(function* () {
+        stepAbortPending = false;
+        yield* acquireFreshStep;
+        machine.coalesceRestarted(nextTurnId, interactionIndex);
+        const target = coalesceDeferred;
+        coalesceDeferred = Deferred.makeUnsafe<InterruptOutcome>();
+        const outcome: InterruptOutcome = {
+          kind: "coalesced",
+          mergedInput,
+          turnId: nextTurnId,
+        };
+        Deferred.doneUnsafe(target, Exit.succeed(outcome));
+      });
     },
-    resolvePreemptedStep(interactionIndex) {
+    resolvePreemptedStep(interactionIndex: number): void {
       const downgraded = preemptDowngraded;
       preemptDowngraded = false;
-      drainWaiters(preemptWaiters, {
+      const target = preemptDeferred;
+      preemptDeferred = Deferred.makeUnsafe<InterruptOutcome>();
+      const outcome: InterruptOutcome = {
         kind: "preempted_step",
         interactionIndex,
         ...(downgraded ? { downgradedFromCoalesce: true } : {}),
-      });
+      };
+      Deferred.doneUnsafe(target, Exit.succeed(outcome));
     },
-    resolveAbortedTurn(status, event) {
+    resolveAbortedTurn(status, event): void {
       machine.markTerminal(status);
-      drainWaiters(preemptWaiters, rejectedTerminalOutcome);
-      drainWaiters(coalesceWaiters, rejectedTerminalOutcome);
-      drainWaiters(abortWaiters, {
-        kind: "aborted_turn",
-        status,
-        ...(event === undefined ? {} : { event }),
-      });
+      settleAbort(status, event);
     },
-    settleRemainingWaiters(fallbackStatus: TerminalStatus = "cancelled") {
+    settleRemainingWaiters(fallbackStatus: TerminalStatus = "cancelled"): void {
       if (machine.phase !== "TERMINAL") machine.markTerminal(fallbackStatus);
-      const terminalStatus = machine.inspect().terminalStatus ?? fallbackStatus;
-      drainWaiters(preemptWaiters, rejectedTerminalOutcome);
-      drainWaiters(coalesceWaiters, rejectedTerminalOutcome);
-      drainWaiters(abortWaiters, { kind: "aborted_turn", status: terminalStatus });
+      settleAbort(machine.inspect().terminalStatus ?? fallbackStatus);
     },
   };
 
   channel = new TurnEventChannel(
-    async () => {
-      try {
-        await startDriver(controller);
-      } catch (error) {
-        controller.settleRemainingWaiters(
-          error instanceof ConsumerDetachedError ? "cancelled" : "failed",
-        );
-        throw error;
-      } finally {
-        controller.settleRemainingWaiters("completed");
-      }
-    },
-    () => controller.settleRemainingWaiters("cancelled"),
+    () =>
+      Effect.gen(function* () {
+        turnManaged = yield* makeManagedAbortSignal;
+        stepManaged = yield* makeManagedAbortSignal;
+        if (turnAborted || channel.consumerDetached) {
+          yield* abortTurnAndStepEffect;
+        } else if (stepAbortPending) {
+          yield* stepManaged.abort();
+        }
+        const out = startDriver(controller);
+        yield* Effect.isEffect(out) ? out : tryPromiseEffect(() => out);
+      }).pipe(
+        Effect.tapCause((cause) =>
+          Effect.sync(() => {
+            const err = Cause.squash(cause);
+            controller.settleRemainingWaiters(
+              err instanceof ConsumerDetachedError ? "cancelled" : "failed",
+            );
+          }),
+        ),
+        Effect.ensuring(
+          Effect.gen(function* () {
+            controller.settleRemainingWaiters("completed");
+            const [s, t] = [stepManaged, turnManaged];
+            stepManaged = undefined;
+            turnManaged = undefined;
+            if (s) yield* s.release();
+            if (t) yield* t.release();
+          }),
+        ),
+      ),
+    runEffect,
+    () =>
+      Effect.gen(function* () {
+        controller.settleRemainingWaiters("cancelled");
+        yield* abortTurnAndStepEffect;
+      }),
   );
 
   const execution = createTurnExecutionHandle({
     channel,
     inspectState: () => machine.inspect(),
     steer: (items) => machine.steer(items),
-    interrupt: (request: InterruptRequest) => {
-      if (channel.closed) {
-        controller.settleRemainingWaiters("cancelled");
-        return Promise.resolve(rejectedTerminalOutcome);
-      }
-      const decision = machine.evaluateInterrupt(request);
-      if (decision.action === "immediate") return Promise.resolve(decision.outcome);
-      if (decision.action === "coalesce") {
-        return new Promise<InterruptOutcome>((resolve) => {
-          coalesceWaiters.push(resolve);
-          stepController.abort(new Error("Turn coalesced"));
-        });
-      }
-      if (decision.action === "preempt_step") {
-        preemptDowngraded = decision.downgradedFromCoalesce === true;
-        return new Promise<InterruptOutcome>((resolve) => {
-          preemptWaiters.push(resolve);
-          stepController.abort(new Error("Step preempted"));
-        });
-      }
-      return new Promise<InterruptOutcome>((resolve) => {
-        abortWaiters.push(resolve);
-        stepController.abort(new Error("Turn aborted"));
-        turnController.abort(new Error("Turn aborted"));
-      });
-    },
+    interrupt: (request: InterruptRequest): Promise<InterruptOutcome> =>
+      runEffect(
+        Effect.gen(function* () {
+          if (channel.closed) {
+            controller.settleRemainingWaiters("cancelled");
+            return REJECTED_TERMINAL_OUTCOME;
+          }
+          const decision = machine.evaluateInterrupt(request);
+          if (decision.action === "immediate") return decision.outcome;
+          if (decision.action === "coalesce") {
+            const waiter = coalesceDeferred;
+            yield* abortStepEffect;
+            return yield* Deferred.await(waiter);
+          }
+          if (decision.action === "preempt_step") {
+            preemptDowngraded = decision.downgradedFromCoalesce === true;
+            const waiter = preemptDeferred;
+            yield* abortStepEffect;
+            return yield* Deferred.await(waiter);
+          }
+          abortPending = true;
+          yield* abortTurnAndStepEffect;
+          return yield* Deferred.await(abortDeferred);
+        }),
+      ),
     turnId: () => machine.turnId,
   });
 

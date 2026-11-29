@@ -5,6 +5,9 @@ import {
   type ToolExchangeTurnPart,
   type TurnPart,
 } from "./anatomy.js";
+import * as Optic from "effect/Optic";
+import * as Result from "effect/Result";
+import * as SchemaIssue from "effect/SchemaIssue";
 import {
   formatToolMechanicalStub,
   PROTOCOL_TOOL_SPECS,
@@ -252,32 +255,50 @@ export function foldColdTurn(
   const steerSteps = turn.outputItems.filter(
     (step) => step.type === "user_input",
   );
-  let coldInputs = [...turn.inputItems, ...steerSteps];
-  if (trace !== undefined && coldInputs.length > 0) {
-    const lastUserIdx = coldInputs.findLastIndex(
-      (step) => step.type === "user_input",
-    );
-    if (lastUserIdx >= 0) {
-      const target = coldInputs[lastUserIdx]!;
-      const updatedUserStep: NativeItem = Array.isArray(target.content)
-        ? {
-            ...target,
-            content: [
-              ...target.content,
-              { type: "text", text: `\n\n${trace}` },
-            ],
-          }
-        : typeof target.content === "string"
-          ? { ...target, content: `${target.content}\n\n${trace}` }
-          : {
-              ...target,
-              content: [{ type: "text", text: trace }],
-            };
-      coldInputs = coldInputs.map((step, index) =>
-        index === lastUserIdx ? updatedUserStep : step,
-      );
-    }
-  }
+  const baseColdInputs: readonly NativeItem[] = [
+    ...turn.inputItems,
+    ...steerSteps,
+  ];
+  const lastUserInputStepOpt = Optic.makeOptional<
+    readonly NativeItem[],
+    NativeItem
+  >(
+    (items) => {
+      const idx = items.findLastIndex((step) => step.type === "user_input");
+      return idx >= 0
+        ? Result.succeed(items[idx]!)
+        : Result.fail(new SchemaIssue.MissingKey(undefined));
+    },
+    (nextItem, items) => {
+      const idx = items.findLastIndex((step) => step.type === "user_input");
+      if (idx < 0) {
+        return Result.fail(new SchemaIssue.MissingKey(undefined));
+      }
+      if (Object.is(items[idx], nextItem)) return Result.succeed(items);
+      const clone = [...items];
+      clone[idx] = nextItem;
+      return Result.succeed(clone);
+    },
+  );
+  const coldInputs =
+    trace !== undefined && baseColdInputs.length > 0
+      ? lastUserInputStepOpt.modify((target): NativeItem =>
+          Array.isArray(target.content)
+            ? {
+                ...target,
+                content: [
+                  ...target.content,
+                  { type: "text", text: `\n\n${trace}` },
+                ],
+              }
+            : typeof target.content === "string"
+              ? { ...target, content: `${target.content}\n\n${trace}` }
+              : {
+                  ...target,
+                  content: [{ type: "text", text: trace }],
+                },
+        )(baseColdInputs)
+      : baseColdInputs;
 
   const lastBoundaryIdx = turn.outputItems.findLastIndex(
     (step) => step.type === "user_input" || isGeminiToolStep(step),

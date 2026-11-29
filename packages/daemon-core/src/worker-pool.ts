@@ -39,7 +39,7 @@ import {
   type WorkerJobStatus,
   type WorkerVisibility,
 } from "@mas-chat/storage";
-import { DaemonKernelError } from "./errors.js";
+import { DaemonKernelError } from "./effect-kernel.js";
 import { buildLiveStateXml, steerTextItems } from "./live-state.js";
 import {
   DEFAULT_RECALL_INLINE_BUDGET_CHARS,

@@ -14,7 +14,7 @@ import {
   type SessionBinding,
   type SessionCreatedRecord,
 } from "@mas-chat/protocol";
-import { SessionStateError } from "./errors.js";
+import { SessionStateError } from "./state-types.js";
 import { acquirePidSafeFileLock } from "./file-lock.js";
 import { isErrorCode, SAFE_ID, writeJsonAtomically } from "./fs-atomic.js";
 import { parseJournal } from "./parse-journal.js";

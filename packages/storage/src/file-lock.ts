@@ -9,6 +9,7 @@ import {
   utimes,
 } from "node:fs/promises";
 import path from "node:path";
+import * as Data from "effect/Data";
 import {
   isErrnoCode,
   isJsonObject,
@@ -33,21 +34,27 @@ export interface PidSafeFileLockHandle {
   touch(): Promise<void>;
 }
 
-export class PidSafeFileLockError extends Error implements CodedDomainError {
-  readonly code = "file_lock_held" as const;
-  readonly domainCategory: DomainErrorCategory = "conflict";
-  readonly lockPath: string;
-  readonly holderPid: number | undefined;
-
+export class PidSafeFileLockError
+  extends Data.TaggedError("PidSafeFileLockError")<{
+    readonly code: "file_lock_held";
+    readonly domainCategory: DomainErrorCategory;
+    readonly holderPid: number | undefined;
+    readonly lockPath: string;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(lockPath: string, holderPid?: number) {
-    super(
-      holderPid !== undefined
-        ? `Lock '${lockPath}' is already held by live PID ${holderPid}`
-        : `Lock '${lockPath}' is already held by another active owner`,
-    );
-    this.name = "PidSafeFileLockError";
-    this.lockPath = lockPath;
-    this.holderPid = holderPid;
+    super({
+      code: "file_lock_held",
+      domainCategory: "conflict",
+      lockPath,
+      holderPid,
+      message:
+        holderPid !== undefined
+          ? `Lock '${lockPath}' is already held by live PID ${holderPid}`
+          : `Lock '${lockPath}' is already held by another active owner`,
+    });
   }
 }
 

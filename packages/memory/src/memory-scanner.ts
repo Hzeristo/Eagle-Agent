@@ -1,7 +1,7 @@
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoCode, type EntityRef } from "@mas-chat/protocol";
-import { MemorySandboxError } from "./errors.js";
+import { MemorySandboxError } from "./sandbox-fs.js";
 import {
   extractMarkdownHeadings,
   extractRelatedEntityRefs,

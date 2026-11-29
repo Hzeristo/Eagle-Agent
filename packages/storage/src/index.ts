@@ -1,4 +1,10 @@
-export * from "./errors.js";
+export {
+  InvalidSessionIdError,
+  JournalCorruptionError,
+  SESSION_STATE_ERROR_CODES,
+  SessionStateError,
+  type SessionStateErrorCode,
+} from "./state-types.js";
 export {
   acquirePidSafeFileLock,
   isProcessAlive,

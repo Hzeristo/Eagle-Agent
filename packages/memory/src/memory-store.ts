@@ -8,12 +8,6 @@ import {
   type RecallActorKind,
 } from "@mas-chat/protocol";
 import {
-  MEMORY_SEARCH_SCOPES,
-  memoryBoundary,
-  MemorySandboxError,
-  type MemorySearchScope,
-} from "./errors.js";
-import {
   extractRelatedEntityRefs,
   formatInboxNoteMarkdown,
   INBOX_CATEGORIES,
@@ -42,15 +36,21 @@ import {
   type MemoryIndexOverview,
 } from "./memory-scanner.js";
 import {
-  countLines,
   createMemorySnapshotBackup,
+  restoreMemorySnapshotBackup,
+  type MemorySnapshotMetadata,
+} from "./memory-snapshot.js";
+import {
+  countLines,
+  MEMORY_SEARCH_SCOPES,
+  memoryBoundary,
+  MemorySandboxError,
   normalizeNewlines,
   resolveContainedSandboxPath,
   resolveMemoryFileTarget,
-  restoreMemorySnapshotBackup,
   writeTextAtomically,
   writeTextExclusiveNew,
-  type MemorySnapshotMetadata,
+  type MemorySearchScope,
 } from "./sandbox-fs.js";
 import {
   buildEpochMemorySnapshotFromDisk,

@@ -1,5 +1,6 @@
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP, type LookupFunction } from "node:net";
+import * as Data from "effect/Data";
 import { EnvHttpProxyAgent, fetch } from "undici";
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -47,12 +48,12 @@ for (const [address, prefix] of [
   blocked6.addSubnet(address, prefix, "ipv6");
 }
 
-export class WebToolError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
+export class WebToolError extends Data.TaggedError("WebToolError")<{
+  readonly code: string;
+  readonly message: string;
+}> {
+  constructor(code: string, message: string) {
+    super({ code, message });
   }
 }
 

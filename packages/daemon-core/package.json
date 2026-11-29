@@ -20,7 +20,8 @@
     "@mas-chat/memory": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/storage": "workspace:*",
-    "@mas-chat/web-tools": "workspace:*"
+    "@mas-chat/web-tools": "workspace:*",
+    "effect": "^4.1.7"
   },
   "devDependencies": {
     "@mas-chat/runtime-gemini": "workspace:*",

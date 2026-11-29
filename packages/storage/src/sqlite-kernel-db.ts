@@ -3,7 +3,7 @@ import { mkdir, open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isErrnoCode, JOURNAL_SCHEMA_VERSION } from "@mas-chat/protocol";
-import { SessionStateError } from "./errors.js";
+import { SessionStateError } from "./state-types.js";
 import {
   SCHEMA_VERSION_V4,
   type DataDirectoryFormatState,

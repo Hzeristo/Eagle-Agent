@@ -1,5 +1,5 @@
 import type { SessionBinding } from "@mas-chat/protocol";
-import { SessionStateError } from "../errors.js";
+import { SessionStateError } from "../state-types.js";
 import { assertSafeId } from "../fs-atomic.js";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {

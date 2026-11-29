@@ -423,6 +423,8 @@ export interface RunBackend {
   /** Post-crash orphan recovery cancellation (live active runs use `TurnExecution.interrupt`). */
   cancelOrphaned(session: RunSession): Promise<NormalizedEvent>;
   promptInput(prompt: string): NativeItem[];
+  /** Drains or rotates warm persistent sockets (e.g. upon OS wake from sleep or daemon shutdown). */
+  resetConnections?(): Promise<void> | void;
   start(items: NativeItem[], options: BackendStartOptions): TurnExecution;
 }
 

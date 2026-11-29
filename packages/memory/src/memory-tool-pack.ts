@@ -1,188 +1,139 @@
-import type {
-  JsonObject,
-  LocalToolDefinition,
-  ToolOperationSpec,
-  ToolPack,
+import * as Schema from "effect/Schema";
+import {
+  defineTool,
+  defineToolOperation,
+  type JsonObject,
+  type LocalToolDefinition,
+  type ToolOperationSpec,
+  type ToolPack,
 } from "@mas-chat/protocol";
+import { INBOX_CATEGORIES, TOPIC_KINDS } from "./frontmatter.js";
+import type { MemoryStore } from "./memory-store.js";
+import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
 import {
   MEMORY_SEARCH_SCOPES,
   memoryBoundary,
   MemorySandboxError,
-} from "./errors.js";
-import { INBOX_CATEGORIES, TOPIC_KINDS } from "./frontmatter.js";
-import type { MemoryStore } from "./memory-store.js";
-import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
+} from "./sandbox-fs.js";
 
 const MEMORY_ACTIONS = ["index", "read", "search", "note"] as const;
 const INDEXED_KINDS = ["index", "user", "topic", "rubric", "inbox"] as const;
+const PosInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
 
-const strictObject = (
-  properties: JsonObject,
-  required: readonly string[],
-): JsonObject => ({
-  type: "object",
-  additionalProperties: false,
-  properties,
-  required: [...required],
+const LineMatchSchema = Schema.Struct({
+  line: Schema.Int,
+  excerpt: Schema.String,
 });
 
-const memorySearchCardSchema: JsonObject = strictObject(
-  {
-    source: { type: "string", enum: ["memory"] },
-    path: { type: "string" },
-    ref: { type: "string" },
-    kind: { type: "string", enum: [...INDEXED_KINDS] },
-    summary: { type: "string" },
-    headings: { type: "array", items: { type: "string" } },
-    matchedQueries: { type: "array", items: { type: "string" } },
-    matchLines: {
-      type: "array",
-      items: strictObject(
-        { line: { type: "integer" }, excerpt: { type: "string" } },
-        ["line", "excerpt"],
-      ),
-    },
-    lineCount: { type: "integer" },
-    updatedAt: { type: "string" },
-    relatedRefs: { type: "array", items: { type: "string" } },
-  },
-  [
-    "source",
-    "path",
-    "ref",
-    "kind",
-    "summary",
-    "headings",
-    "matchedQueries",
-    "matchLines",
-    "lineCount",
-    "updatedAt",
-    "relatedRefs",
-  ],
-);
+const MemorySearchCardSchema = Schema.Struct({
+  source: Schema.Literal("memory"),
+  path: Schema.String,
+  ref: Schema.String,
+  kind: Schema.Literals(INDEXED_KINDS),
+  summary: Schema.String,
+  headings: Schema.Array(Schema.String),
+  matchedQueries: Schema.Array(Schema.String),
+  matchLines: Schema.Array(LineMatchSchema),
+  lineCount: Schema.Int,
+  updatedAt: Schema.String,
+  relatedRefs: Schema.Array(Schema.String),
+});
 
-const transcriptSearchCardSchema: JsonObject = strictObject(
-  {
-    source: { type: "string", enum: ["transcript"] },
-    ref: { type: "string" },
-    sessionId: { type: "string" },
-    turnId: { type: "string" },
-    title: { type: "string" },
-    excerpt: { type: "string" },
-    matchedQueries: { type: "array", items: { type: "string" } },
-    updatedAt: { type: "string" },
-  },
-  [
-    "source",
-    "ref",
-    "sessionId",
-    "turnId",
-    "excerpt",
-    "matchedQueries",
-    "updatedAt",
-  ],
-);
+const TranscriptSearchCardSchema = Schema.Struct({
+  source: Schema.Literal("transcript"),
+  ref: Schema.String,
+  sessionId: Schema.String,
+  turnId: Schema.String,
+  title: Schema.optionalKey(Schema.String),
+  excerpt: Schema.String,
+  matchedQueries: Schema.Array(Schema.String),
+  updatedAt: Schema.String,
+});
 
-const combinedHitSchema: JsonObject = strictObject(
-  {
-    source: { type: "string", enum: ["memory", "transcript"] },
-    path: { type: "string" },
-    ref: { type: "string" },
-    kind: { type: "string", enum: [...INDEXED_KINDS] },
-    summary: { type: "string" },
-    headings: { type: "array", items: { type: "string" } },
-    matchedQueries: { type: "array", items: { type: "string" } },
-    matchLines: {
-      type: "array",
-      items: strictObject(
-        { line: { type: "integer" }, excerpt: { type: "string" } },
-        ["line", "excerpt"],
-      ),
-    },
-    lineCount: { type: "integer" },
-    sessionId: { type: "string" },
-    turnId: { type: "string" },
-    title: { type: "string" },
-    excerpt: { type: "string" },
-    updatedAt: { type: "string" },
-    relatedRefs: { type: "array", items: { type: "string" } },
-  },
-  ["source", "ref", "matchedQueries", "updatedAt"],
-);
+const CombinedHitSchema = Schema.Struct({
+  source: Schema.Literals(["memory", "transcript"]),
+  path: Schema.optionalKey(Schema.String),
+  ref: Schema.String,
+  kind: Schema.optionalKey(Schema.Literals(INDEXED_KINDS)),
+  summary: Schema.optionalKey(Schema.String),
+  headings: Schema.optionalKey(Schema.Array(Schema.String)),
+  matchedQueries: Schema.Array(Schema.String),
+  matchLines: Schema.optionalKey(Schema.Array(LineMatchSchema)),
+  lineCount: Schema.optionalKey(Schema.Int),
+  sessionId: Schema.optionalKey(Schema.String),
+  turnId: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+  excerpt: Schema.optionalKey(Schema.String),
+  updatedAt: Schema.String,
+  relatedRefs: Schema.optionalKey(Schema.Array(Schema.String)),
+});
 
-export const memoryToolDefinition: LocalToolDefinition = {
+export const memoryToolDefinition: LocalToolDefinition = defineTool({
   name: "memory",
   capability: "personal_memory",
   mutability: "append_only",
   description:
     "Inspect, search, or read personal 4-layer Markdown memory (`MEMORY.md`, `user.md`, `topics/*.md` including `rubric` pages), or append an atomic note into `memory/inbox/`. Live runs never overwrite `MEMORY.md`, `user.md`, or `topics/*.md` directly.",
-  parameters: strictObject(
-    {
-      action: {
-        type: "string",
-        enum: [...MEMORY_ACTIONS],
-        description:
-          "`index`: list directory/topics/inbox metadata; `read`: read numbered lines of a memory file; `search`: broad panorama search across memory and transcripts; `note`: append an atomic note to `inbox/`.",
-      },
-      path: {
-        type: "string",
-        minLength: 1,
+  parameters: Schema.Struct({
+    action: Schema.Literals(MEMORY_ACTIONS).annotate({
+      description:
+        "`index`: list directory/topics/inbox metadata; `read`: read numbered lines of a memory file; `search`: broad panorama search across memory and transcripts; `note`: append an atomic note to `inbox/`.",
+    }),
+    path: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Relative memory file path for `action=\"read\"`, e.g. `\"user.md\"` or `\"topics/reading-craft.md\"`.",
-      },
-      start_line: {
-        type: "integer",
-        minimum: 1,
+      }),
+    ),
+    start_line: Schema.optionalKey(
+      PosInt.annotate({
         description: "Optional 1-based start line for `action=\"read\"`.",
-      },
-      end_line: {
-        type: "integer",
-        minimum: 1,
-        description: "Optional 1-based inclusive end line for `action=\"read\"`.",
-      },
-      queries: {
-        type: "array",
-        items: { type: "string", minLength: 1 },
-        minItems: 1,
-        maxItems: 8,
-        description: "1 to 8 search keywords/phrases for `action=\"search\"`.",
-      },
-      scope: {
-        type: "string",
-        enum: [...MEMORY_SEARCH_SCOPES],
+      }),
+    ),
+    end_line: Schema.optionalKey(
+      PosInt.annotate({
+        description:
+          "Optional 1-based inclusive end line for `action=\"read\"`.",
+      }),
+    ),
+    queries: Schema.optionalKey(
+      Schema.Array(Schema.NonEmptyString)
+        .check(Schema.isMinLength(1), Schema.isMaxLength(8))
+        .annotate({
+          description: "1 to 8 search keywords/phrases for `action=\"search\"`.",
+        }),
+    ),
+    scope: Schema.optionalKey(
+      Schema.Literals(MEMORY_SEARCH_SCOPES).annotate({
         description:
           "Search scope for `action=\"search\"` (defaults to `\"all\"`).",
-      },
-      category: {
-        type: "string",
-        enum: [...INBOX_CATEGORIES],
+      }),
+    ),
+    category: Schema.optionalKey(
+      Schema.Literals(INBOX_CATEGORIES).annotate({
         description:
           "Note category for `action=\"note\"` (`user | feedback | project | reference`).",
-      },
-      slug: {
-        type: "string",
-        minLength: 1,
+      }),
+    ),
+    slug: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Short ASCII kebab-case slug for `action=\"note\"` (stored as `inbox/YYYY-MM-DD-<slug>.md`).",
-      },
-      content: {
-        type: "string",
-        minLength: 1,
+      }),
+    ),
+    content: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Concise atomic note content (<= 2,000 chars) for `action=\"note\"`.",
-      },
-    },
-    ["action"],
-  ),
-  returns: {
-    type: "object",
-    properties: { ok: { type: "boolean" } },
-    required: ["ok"],
-  },
-};
+      }),
+    ),
+  }),
+  returns: Schema.Struct({ ok: Schema.Boolean }),
+  strictReturns: false,
+});
 
 export const memoryToolOperations: readonly ToolOperationSpec[] = [
-  {
+  defineToolOperation({
     id: "memory_index",
     toolName: "memory",
     action: "index",
@@ -190,76 +141,49 @@ export const memoryToolOperations: readonly ToolOperationSpec[] = [
     mutability: "read_only",
     summary:
       "List personal memory index, topic pages (including rubrics), and recent inbox metadata.",
-    parameters: strictObject({}, []),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        memoryIndex: strictObject(
-          {
-            path: { type: "string", enum: ["MEMORY.md"] },
-            exists: { type: "boolean" },
-            lineCount: { type: "integer" },
-            byteLength: { type: "integer" },
-          },
-          ["path", "exists", "lineCount", "byteLength"],
-        ),
-        userProfile: strictObject(
-          {
-            path: { type: "string", enum: ["user.md"] },
-            ref: { type: "string", enum: ["mem:user.md"] },
-            exists: { type: "boolean" },
-            lineCount: { type: "integer" },
-            headings: { type: "array", items: { type: "string" } },
-          },
-          ["path", "ref", "exists", "lineCount", "headings"],
-        ),
-        topics: {
-          type: "array",
-          items: strictObject(
-            {
-              path: { type: "string" },
-              ref: { type: "string" },
-              kind: { type: "string", enum: [...TOPIC_KINDS] },
-              frontmatterValid: { type: "boolean" },
-              summary: { type: "string" },
-              headings: { type: "array", items: { type: "string" } },
-              lineCount: { type: "integer" },
-              updatedAt: { type: "string" },
-              relatedRefs: { type: "array", items: { type: "string" } },
-            },
-            [
-              "path",
-              "ref",
-              "kind",
-              "frontmatterValid",
-              "summary",
-              "headings",
-              "lineCount",
-              "updatedAt",
-              "relatedRefs",
-            ],
-          ),
-        },
-        inbox: {
-          type: "array",
-          items: strictObject(
-            {
-              path: { type: "string" },
-              ref: { type: "string" },
-              category: { type: "string", enum: [...INBOX_CATEGORIES] },
-              createdAt: { type: "string" },
-              summary: { type: "string" },
-              lineCount: { type: "integer" },
-              sourceTurnRef: { type: "string" },
-            },
-            ["path", "ref", "category", "createdAt", "summary", "lineCount"],
-          ),
-        },
-      },
-      ["ok", "memoryIndex", "userProfile", "topics", "inbox"],
-    ),
-  },
-  {
+    parameters: Schema.Struct({}),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      memoryIndex: Schema.Struct({
+        path: Schema.Literal("MEMORY.md"),
+        exists: Schema.Boolean,
+        lineCount: Schema.Int,
+        byteLength: Schema.Int,
+      }),
+      userProfile: Schema.Struct({
+        path: Schema.Literal("user.md"),
+        ref: Schema.Literal("mem:user.md"),
+        exists: Schema.Boolean,
+        lineCount: Schema.Int,
+        headings: Schema.Array(Schema.String),
+      }),
+      topics: Schema.Array(
+        Schema.Struct({
+          path: Schema.String,
+          ref: Schema.String,
+          kind: Schema.Literals(TOPIC_KINDS),
+          frontmatterValid: Schema.Boolean,
+          summary: Schema.String,
+          headings: Schema.Array(Schema.String),
+          lineCount: Schema.Int,
+          updatedAt: Schema.String,
+          relatedRefs: Schema.Array(Schema.String),
+        }),
+      ),
+      inbox: Schema.Array(
+        Schema.Struct({
+          path: Schema.String,
+          ref: Schema.String,
+          category: Schema.Literals(INBOX_CATEGORIES),
+          createdAt: Schema.String,
+          summary: Schema.String,
+          lineCount: Schema.Int,
+          sourceTurnRef: Schema.optionalKey(Schema.String),
+        }),
+      ),
+    }),
+  }),
+  defineToolOperation({
     id: "memory_read",
     toolName: "memory",
     action: "read",
@@ -267,57 +191,36 @@ export const memoryToolOperations: readonly ToolOperationSpec[] = [
     mutability: "read_only",
     summary:
       "Read numbered lines from MEMORY.md, user.md, topics/*.md, or inbox/*.md.",
-    parameters: strictObject(
-      {
-        path: {
-          type: "string",
-          minLength: 1,
-          description:
-            "Relative memory file path, e.g. 'user.md' or 'topics/reading-craft.md'.",
-        },
-        start_line: { type: "integer", minimum: 1 },
-        end_line: { type: "integer", minimum: 1 },
-      },
-      ["path"],
-    ),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        path: { type: "string" },
-        ref: { type: "string" },
-        document: strictObject(
-          {
-            title: { type: "string" },
-            path: { type: "string" },
-            ref: { type: "string" },
-            kind: { type: "string", enum: [...INDEXED_KINDS] },
-            summary: { type: "string" },
-            line_count: { type: "integer" },
-            related_refs: { type: "array", items: { type: "string" } },
-          },
-          ["title", "path", "ref", "kind", "line_count", "related_refs"],
-        ),
-        start_line: { type: "integer" },
-        end_line: { type: "integer" },
-        line_count: { type: "integer" },
-        has_more: { type: "boolean" },
-        next_line: { type: "integer" },
-        content: { type: "string" },
-      },
-      [
-        "ok",
-        "path",
-        "ref",
-        "document",
-        "start_line",
-        "end_line",
-        "line_count",
-        "has_more",
-        "content",
-      ],
-    ),
-  },
-  {
+    parameters: Schema.Struct({
+      path: Schema.NonEmptyString.annotate({
+        description:
+          "Relative memory file path, e.g. 'user.md' or 'topics/reading-craft.md'.",
+      }),
+      start_line: Schema.optionalKey(PosInt),
+      end_line: Schema.optionalKey(PosInt),
+    }),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      path: Schema.String,
+      ref: Schema.String,
+      document: Schema.Struct({
+        title: Schema.String,
+        path: Schema.String,
+        ref: Schema.String,
+        kind: Schema.Literals(INDEXED_KINDS),
+        summary: Schema.optionalKey(Schema.String),
+        line_count: Schema.Int,
+        related_refs: Schema.Array(Schema.String),
+      }),
+      start_line: Schema.Int,
+      end_line: Schema.Int,
+      line_count: Schema.Int,
+      has_more: Schema.Boolean,
+      next_line: Schema.optionalKey(Schema.Int),
+      content: Schema.String,
+    }),
+  }),
+  defineToolOperation({
     id: "memory_search",
     toolName: "memory",
     action: "search",
@@ -325,34 +228,21 @@ export const memoryToolOperations: readonly ToolOperationSpec[] = [
     mutability: "read_only",
     summary:
       "Search personal memory topics and committed conversation transcripts with 1-hop relatedRefs.",
-    parameters: strictObject(
-      {
-        queries: {
-          type: "array",
-          items: { type: "string", minLength: 1 },
-          minItems: 1,
-          maxItems: 8,
-          description: "1 to 8 search keywords or phrases.",
-        },
-        scope: {
-          type: "string",
-          enum: [...MEMORY_SEARCH_SCOPES],
-        },
-      },
-      ["queries"],
-    ),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        scope: { type: "string", enum: [...MEMORY_SEARCH_SCOPES] },
-        hits: { type: "array", items: combinedHitSchema },
-        memory_hits: { type: "array", items: memorySearchCardSchema },
-        transcript_hits: { type: "array", items: transcriptSearchCardSchema },
-      },
-      ["ok", "scope", "hits", "memory_hits", "transcript_hits"],
-    ),
-  },
-  {
+    parameters: Schema.Struct({
+      queries: Schema.Array(Schema.NonEmptyString)
+        .check(Schema.isMinLength(1), Schema.isMaxLength(8))
+        .annotate({ description: "1 to 8 search keywords or phrases." }),
+      scope: Schema.optionalKey(Schema.Literals(MEMORY_SEARCH_SCOPES)),
+    }),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      scope: Schema.Literals(MEMORY_SEARCH_SCOPES),
+      hits: Schema.Array(CombinedHitSchema),
+      memory_hits: Schema.Array(MemorySearchCardSchema),
+      transcript_hits: Schema.Array(TranscriptSearchCardSchema),
+    }),
+  }),
+  defineToolOperation({
     id: "memory_note",
     toolName: "memory",
     action: "note",
@@ -361,28 +251,19 @@ export const memoryToolOperations: readonly ToolOperationSpec[] = [
     exposure: "top_level",
     summary:
       "Append an atomic durable note into memory/inbox/ (top-level declarative only).",
-    parameters: strictObject(
-      {
-        category: {
-          type: "string",
-          enum: [...INBOX_CATEGORIES],
-        },
-        slug: { type: "string", minLength: 1 },
-        content: { type: "string", minLength: 1 },
-      },
-      ["category", "slug", "content"],
-    ),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        path: { type: "string" },
-        ref: { type: "string" },
-        category: { type: "string", enum: [...INBOX_CATEGORIES] },
-        createdAt: { type: "string" },
-      },
-      ["ok", "path", "ref", "category", "createdAt"],
-    ),
-  },
+    parameters: Schema.Struct({
+      category: Schema.Literals(INBOX_CATEGORIES),
+      slug: Schema.NonEmptyString,
+      content: Schema.NonEmptyString,
+    }),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      path: Schema.String,
+      ref: Schema.String,
+      category: Schema.Literals(INBOX_CATEGORIES),
+      createdAt: Schema.String,
+    }),
+  }),
 ];
 
 export function createMemoryToolPack(store: MemoryStore): ToolPack {
@@ -390,9 +271,7 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
     name: "memory",
     definitions: [memoryToolDefinition],
     operations: memoryToolOperations,
-    specs: {
-      memory: MEMORY_TOOL_SPECS.memory,
-    },
+    specs: { memory: MEMORY_TOOL_SPECS.memory },
     async execute(name, args, context) {
       if (name !== "memory") {
         return {
@@ -420,10 +299,7 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
 
         if (action === "index") {
           const overview = await store.inspectIndex();
-          return {
-            ok: true,
-            ...(overview as unknown as JsonObject),
-          };
+          return { ok: true, ...(overview as unknown as JsonObject) };
         }
 
         if (action === "read") {
@@ -479,14 +355,9 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
           ...(context.sessionId ? { sourceSessionId: context.sessionId } : {}),
           ...(context.turnId ? { sourceTurnId: context.turnId } : {}),
         });
-        return {
-          ok: true,
-          ...written,
-        };
+        return { ok: true, ...written };
       } catch (error) {
-        if (error instanceof MemorySandboxError) {
-          return error.toToolResult();
-        }
+        if (error instanceof MemorySandboxError) return error.toToolResult();
         return {
           ok: false,
           error: {

@@ -1,5 +1,6 @@
-# 开源项目审计
+# 早期开源项目选型审计（历史归档）
 
+状态：Historical & Archived（2026-09-20 立项期外部方案排查归档；现行常驻多 Bot 与全栈 `effect@4` 微内核架构见 [daemon-architecture-design.md](./daemon-architecture-design.md) 与 [personal-agent-v5-design.md](./personal-agent-v5-design.md)）  
 审计日期：2026-09-20
 
 方法：GitHub 仓库搜索、Sourcegraph 全局代码搜索，以及当前主分支源码核验。README 声明未作为唯一证据。

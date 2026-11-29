@@ -1,85 +1,72 @@
-import type {
-  JsonObject,
-  LocalToolDefinition,
-  ToolOperationSpec,
-  ToolPack,
+import * as Schema from "effect/Schema";
+import {
+  defineTool,
+  defineToolOperation,
+  type JsonObject,
+  type LocalToolDefinition,
+  type ToolOperationSpec,
+  type ToolPack,
 } from "@mas-chat/protocol";
 import type { BoardStore } from "./board-store.js";
-import { memoryBoundary, MemorySandboxError } from "./errors.js";
 import { MEMORY_TOOL_SPECS } from "./memory-tool-specs.js";
+import { memoryBoundary, MemorySandboxError } from "./sandbox-fs.js";
 
 const BOARD_ACTIONS = ["read", "patch", "archive"] as const;
+const NonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 
-const strictObject = (
-  properties: JsonObject,
-  required: readonly string[],
-): JsonObject => ({
-  type: "object",
-  additionalProperties: false,
-  properties,
-  required: [...required],
-});
-
-export const boardToolDefinition: LocalToolDefinition = {
+export const boardToolDefinition: LocalToolDefinition = defineTool({
   name: "board",
   capability: "working_board",
   mutability: "state_mutating",
   description:
     "Read, patch (with deterministic `##` section-level 3-way merge), or archive completed sections on the shared global working board `board/BOARD.md` (<= 120 lines / <= 8 KB).",
-  parameters: strictObject(
-    {
-      action: {
-        type: "string",
-        enum: [...BOARD_ACTIONS],
-        description:
-          "`read`: inspect current BOARD.md & revision; `patch`: upsert/delete a `##` section or submit updated Markdown against `base_revision`; `archive`: move a finished `##` section into `board/archive/YYYY-MM.md`.",
-      },
-      base_revision: {
-        type: "integer",
-        minimum: 0,
+  parameters: Schema.Struct({
+    action: Schema.Literals(BOARD_ACTIONS).annotate({
+      description:
+        "`read`: inspect current BOARD.md & revision; `patch`: upsert/delete a `##` section or submit updated Markdown against `base_revision`; `archive`: move a finished `##` section into `board/archive/YYYY-MM.md`.",
+    }),
+    base_revision: Schema.optionalKey(
+      NonNegInt.annotate({
         description:
           "Known board revision for optimistic 3-way section merge on `patch` or `archive`.",
-      },
-      section: {
-        type: "string",
-        minLength: 1,
+      }),
+    ),
+    section: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Target `##` section heading for section-scoped `patch` or `archive`.",
-      },
-      section_content: {
-        type: "string",
-        description:
-          "Markdown body for `section` when `action=\"patch\"`.",
-      },
-      delete_section: {
-        type: "string",
-        minLength: 1,
+      }),
+    ),
+    section_content: Schema.optionalKey(
+      Schema.String.annotate({
+        description: "Markdown body for `section` when `action=\"patch\"`.",
+      }),
+    ),
+    delete_section: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Optional `##` section heading to remove when `action=\"patch\"`.",
-      },
-      content: {
-        type: "string",
-        minLength: 1,
+      }),
+    ),
+    content: Schema.optionalKey(
+      Schema.NonEmptyString.annotate({
         description:
           "Full updated `BOARD.md` Markdown (<= 120 lines) when patching the whole board.",
-      },
-      summary_note: {
-        type: "string",
+      }),
+    ),
+    summary_note: Schema.optionalKey(
+      Schema.String.annotate({
         description:
           "Optional resolution note recorded in `board/archive/YYYY-MM.md` when `action=\"archive\"`.",
-      },
-    },
-    ["action"],
-  ),
-  returns: {
-    type: "object",
-    properties: { ok: { type: "boolean" } },
-    required: ["ok"],
-  },
-};
+      }),
+    ),
+  }),
+  returns: Schema.Struct({ ok: Schema.Boolean }),
+  strictReturns: false,
+});
 
 export const boardToolOperations: readonly ToolOperationSpec[] = [
-  {
+  defineToolOperation({
     id: "board_read",
     toolName: "board",
     action: "read",
@@ -87,39 +74,24 @@ export const boardToolOperations: readonly ToolOperationSpec[] = [
     mutability: "read_only",
     summary:
       "Read current BOARD.md content, revision number, and section headings.",
-    parameters: strictObject({}, []),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        revision: { type: "integer" },
-        updatedAt: { type: "string" },
-        line_count: { type: "integer" },
-        byte_length: { type: "integer" },
-        sections: {
-          type: "array",
-          items: strictObject(
-            {
-              slug: { type: "string" },
-              heading: { type: "string" },
-              ref: { type: "string" },
-            },
-            ["slug", "heading", "ref"],
-          ),
-        },
-        content: { type: "string" },
-      },
-      [
-        "ok",
-        "revision",
-        "updatedAt",
-        "line_count",
-        "byte_length",
-        "sections",
-        "content",
-      ],
-    ),
-  },
-  {
+    parameters: Schema.Struct({}),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      revision: Schema.Int,
+      updatedAt: Schema.String,
+      line_count: Schema.Int,
+      byte_length: Schema.Int,
+      sections: Schema.Array(
+        Schema.Struct({
+          slug: Schema.String,
+          heading: Schema.String,
+          ref: Schema.String,
+        }),
+      ),
+      content: Schema.String,
+    }),
+  }),
+  defineToolOperation({
     id: "board_patch",
     toolName: "board",
     action: "patch",
@@ -128,28 +100,22 @@ export const boardToolOperations: readonly ToolOperationSpec[] = [
     exposure: "top_level",
     summary:
       "Patch or delete a ## section on BOARD.md with 3-way section merge (top-level declarative only).",
-    parameters: strictObject(
-      {
-        base_revision: { type: "integer", minimum: 0 },
-        section: { type: "string", minLength: 1 },
-        section_content: { type: "string" },
-        delete_section: { type: "string", minLength: 1 },
-        content: { type: "string", minLength: 1 },
-      },
-      [],
-    ),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        revision: { type: "integer" },
-        merged: { type: "boolean" },
-        changed_sections: { type: "array", items: { type: "string" } },
-        delta: { type: "string" },
-      },
-      ["ok", "revision", "merged", "changed_sections"],
-    ),
-  },
-  {
+    parameters: Schema.Struct({
+      base_revision: Schema.optionalKey(NonNegInt),
+      section: Schema.optionalKey(Schema.NonEmptyString),
+      section_content: Schema.optionalKey(Schema.String),
+      delete_section: Schema.optionalKey(Schema.NonEmptyString),
+      content: Schema.optionalKey(Schema.NonEmptyString),
+    }),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      revision: Schema.Int,
+      merged: Schema.Boolean,
+      changed_sections: Schema.Array(Schema.String),
+      delta: Schema.optionalKey(Schema.String),
+    }),
+  }),
+  defineToolOperation({
     id: "board_archive",
     toolName: "board",
     action: "archive",
@@ -158,25 +124,19 @@ export const boardToolOperations: readonly ToolOperationSpec[] = [
     exposure: "top_level",
     summary:
       "Archive a completed ## section from BOARD.md to board/archive/YYYY-MM.md (top-level declarative only).",
-    parameters: strictObject(
-      {
-        base_revision: { type: "integer", minimum: 0 },
-        section: { type: "string", minLength: 1 },
-        summary_note: { type: "string" },
-      },
-      ["section"],
-    ),
-    returns: strictObject(
-      {
-        ok: { type: "boolean" },
-        revision: { type: "integer" },
-        removed_section_slug: { type: "string" },
-        archive_path: { type: "string" },
-        ref: { type: "string" },
-      },
-      ["ok", "revision", "removed_section_slug", "archive_path", "ref"],
-    ),
-  },
+    parameters: Schema.Struct({
+      base_revision: Schema.optionalKey(NonNegInt),
+      section: Schema.NonEmptyString,
+      summary_note: Schema.optionalKey(Schema.String),
+    }),
+    returns: Schema.Struct({
+      ok: Schema.Boolean,
+      revision: Schema.Int,
+      removed_section_slug: Schema.String,
+      archive_path: Schema.String,
+      ref: Schema.String,
+    }),
+  }),
 ];
 
 export function createBoardToolPack(board: BoardStore): ToolPack {
@@ -184,9 +144,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
     name: "board",
     definitions: [boardToolDefinition],
     operations: boardToolOperations,
-    specs: {
-      board: MEMORY_TOOL_SPECS.board,
-    },
+    specs: { board: MEMORY_TOOL_SPECS.board },
     async execute(name, args, context) {
       if (name !== "board") {
         return {
@@ -322,9 +280,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
           ref: archived.archiveRef,
         };
       } catch (error) {
-        if (error instanceof MemorySandboxError) {
-          return error.toToolResult();
-        }
+        if (error instanceof MemorySandboxError) return error.toToolResult();
         return {
           ok: false,
           error: {

@@ -5,7 +5,7 @@ import {
   type EntityRef,
   type InboxCategory,
 } from "@mas-chat/protocol";
-import { MemorySandboxError } from "./errors.js";
+import { MemorySandboxError } from "./sandbox-fs.js";
 import { countLines, normalizeNewlines } from "./sandbox-fs.js";
 
 export { INBOX_CATEGORIES, type InboxCategory };

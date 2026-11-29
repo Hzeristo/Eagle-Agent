@@ -1,3 +1,4 @@
+import * as Data from "effect/Data";
 import type { CodedDomainError, DomainErrorCategory } from "./domain-errors.js";
 
 export const DEFAULT_INLINE_CHAR_BUDGET = 1_200;
@@ -39,13 +40,20 @@ export interface ParsedEntityRef {
   readonly target: string;
 }
 
-export class EntityRefError extends Error implements CodedDomainError {
-  readonly code = "invalid_entity_ref" as const;
-  readonly domainCategory: DomainErrorCategory = "bad_request";
-
+export class EntityRefError
+  extends Data.TaggedError("EntityRefError")<{
+    readonly code: "invalid_entity_ref";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message: string) {
-    super(message);
-    this.name = "EntityRefError";
+    super({
+      code: "invalid_entity_ref",
+      domainCategory: "bad_request",
+      message,
+    });
   }
 }
 

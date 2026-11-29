@@ -1,24 +1,24 @@
 export {
+  countLines,
   MEMORY_ERROR_CODES,
   MEMORY_SEARCH_SCOPES,
   MemorySandboxError,
-  type MemoryErrorCode,
-  type MemorySearchScope,
-} from "./errors.js";
-
-export {
-  countLines,
-  createMemorySnapshotBackup,
   normalizeNewlines,
   resolveContainedSandboxPath,
   resolveMemoryFileTarget,
-  restoreMemorySnapshotBackup,
   writeTextAtomically,
   writeTextExclusiveNew,
   type ManagedMemoryLayer,
-  type MemorySnapshotMetadata,
+  type MemoryErrorCode,
+  type MemorySearchScope,
   type ResolvedMemoryTarget,
 } from "./sandbox-fs.js";
+
+export {
+  createMemorySnapshotBackup,
+  restoreMemorySnapshotBackup,
+  type MemorySnapshotMetadata,
+} from "./memory-snapshot.js";
 
 export {
   extractMarkdownHeadings,

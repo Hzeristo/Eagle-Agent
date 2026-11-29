@@ -1,6 +1,6 @@
-# Prompt 产品目标与实验假设
+# Prompt 产品目标与早期实验记录（历史归档）
 
-状态：产品目标已锁定；WA2 多轮 prompt 配方暂时冻结，尚非通用验收
+状态：Historical & Archived（2026-09 早期单会话 `web-relaxed` 实验归档；文中 `session-following-v1` Turn-2 动态追加写法已因破坏 Token-0 前缀缓存被正式废止。现行生效提示词与单 Epoch 逐字节冻结规范见 `prompts/personal-agent.md`、`prompts/worker-executor.md`、[agent-memory-design.md](./agent-memory-design.md) 与 [context-folding-design.md](./context-folding-design.md)）
 
 ## 目标
 

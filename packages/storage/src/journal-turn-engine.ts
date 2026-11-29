@@ -21,7 +21,7 @@ import {
   type TurnLineage,
   type TurnOutputCommit,
 } from "@mas-chat/protocol";
-import { SessionStateError } from "./errors.js";
+import { SessionStateError } from "./state-types.js";
 import {
   appendAndSync,
   assertSafeId,

@@ -6,10 +6,10 @@ import {
 } from "@mas-chat/config";
 import type { DaemonKernel } from "@mas-chat/daemon-core";
 import {
-  createBoundaryDecoders,
+  createSchemaDecoders,
   type BackendProvider,
-  type BoundaryDecoders,
   type SafeIntDecodeOptions,
+  type SchemaBoundaryDecoders,
   type SessionBinding,
 } from "@mas-chat/protocol";
 import type {
@@ -54,9 +54,11 @@ export type SubRouteHandler = (
   url: URL,
 ) => Promise<boolean>;
 
-export const bodyDecoders: BoundaryDecoders = createBoundaryDecoders((msg) => {
-  throw new BadRequestError(msg);
-});
+export const bodyDecoders: SchemaBoundaryDecoders = createSchemaDecoders(
+  (msg) => {
+    throw new BadRequestError(msg);
+  },
+);
 
 export function queryRawParam(url: URL, name: string): string | undefined {
   if (!url.searchParams.has(name)) return undefined;

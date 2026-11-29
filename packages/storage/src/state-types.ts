@@ -1,18 +1,111 @@
+import * as Data from "effect/Data";
 import {
-  createBoundaryDecoders,
+  assertNever,
+  createSchemaDecoders,
   EPOCH_ROLLOVER_REASONS,
   exhaustiveTuple,
   USAGE_LEDGER_ROLES,
   type BackendProvider,
-  type BoundaryDecoders,
+  type CodedDomainError,
+  type DomainErrorCategory,
   type EntityRef,
   type EpochRolloverReason,
   type JsonObject,
+  type SchemaBoundaryDecoders,
   type SessionBinding,
   type TokenUsage,
   type UsageLedgerRole,
 } from "@mas-chat/protocol";
-import { SessionStateError } from "./errors.js";
+
+export class InvalidSessionIdError
+  extends Data.TaggedError("InvalidSessionIdError")<{
+    readonly code: "invalid_session_id";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
+  constructor(id: string) {
+    super({
+      code: "invalid_session_id",
+      domainCategory: "bad_request",
+      message: `Invalid session identifier: ${JSON.stringify(id)}`,
+    });
+  }
+}
+
+export type SessionStateErrorCode =
+  | "not_found"
+  | "conflict"
+  | "corrupt_state"
+  | "migration_required"
+  | "turn_ownership_lost"
+  | "invalid_input";
+
+export const SESSION_STATE_ERROR_CODES =
+  exhaustiveTuple<SessionStateErrorCode>()([
+    "not_found",
+    "conflict",
+    "corrupt_state",
+    "migration_required",
+    "turn_ownership_lost",
+    "invalid_input",
+  ]);
+
+function classifySessionStateErrorCode(
+  code: SessionStateErrorCode,
+): DomainErrorCategory {
+  switch (code) {
+    case "not_found":
+      return "not_found";
+    case "conflict":
+    case "migration_required":
+    case "turn_ownership_lost":
+      return "conflict";
+    case "corrupt_state":
+      return "unprocessable";
+    case "invalid_input":
+      return "bad_request";
+    default:
+      return assertNever(code);
+  }
+}
+
+export class SessionStateError
+  extends Data.TaggedError("SessionStateError")<{
+    readonly code: SessionStateErrorCode;
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
+  constructor(message: string, code: SessionStateErrorCode) {
+    super({
+      code,
+      domainCategory: classifySessionStateErrorCode(code),
+      message,
+    });
+  }
+}
+
+export class JournalCorruptionError
+  extends Data.TaggedError("JournalCorruptionError")<{
+    readonly cause: unknown;
+    readonly code: "journal_corrupt";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
+  constructor(lineNumber: number, cause: unknown) {
+    super({
+      code: "journal_corrupt",
+      domainCategory: "unprocessable",
+      message: `Invalid JSONL journal record at line ${lineNumber}`,
+      cause,
+    });
+  }
+}
 
 export {
   EPOCH_ROLLOVER_REASONS,
@@ -344,8 +437,7 @@ export function toSessionBinding(
   return { provider: "gemini", api: "interactions", model };
 }
 
-export const storageBoundaryDecoders: BoundaryDecoders = createBoundaryDecoders(
-  (message) => {
+export const storageBoundaryDecoders: SchemaBoundaryDecoders =
+  createSchemaDecoders((message) => {
     throw new SessionStateError(message, "invalid_input");
-  },
-);
+  });

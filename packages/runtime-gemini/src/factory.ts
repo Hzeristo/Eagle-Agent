@@ -46,6 +46,7 @@ export function createGeminiBackend(
           nativeTransport.resume(id, cursor, signal),
         retrieve: (id, signal) => nativeTransport.retrieve(id, signal),
         cancel: (id, signal) => nativeTransport.cancel(id, signal),
+        resetConnections: () => nativeTransport.resetConnections?.(),
       }
     : nativeTransport;
 

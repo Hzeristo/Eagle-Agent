@@ -1,6 +1,11 @@
-import type { SourceCitation } from "./citations.js";
+import { collectCitations, type SourceCitation } from "./citations.js";
 import { analyzeGeminiTurnSteps } from "./anatomy-gemini.js";
 import { analyzeOpenAITurnItems } from "./anatomy-openai.js";
+import { extractMidTurnSteerText } from "./steer-codec.js";
+import {
+  extractToolActivityDescriptor,
+  resolveCanonicalToolName,
+} from "./tool-specs.js";
 import type {
   AssistantMessagePhase,
   BackendProvider,
@@ -14,11 +19,6 @@ import type {
 import type { TokenUsage, TurnUsage } from "./usage.js";
 import { isJsonObject } from "./utils.js";
 
-/**
- * Whitelisted, UI-free structured tool telemetry safe for both live SSE events
- * (never leaks raw code, credentials, signatures, or large text bodies)
- * and presentation-layer formatting.
- */
 export interface ToolActivityDescriptor {
   action?: string;
   artifactRefs?: string[];
@@ -143,10 +143,7 @@ export interface TurnAnatomy {
   status: RunStatus;
   turnId: string;
   usage?: TurnUsage;
-  userInput: {
-    chars: number;
-    text: string;
-  };
+  userInput: { chars: number; text: string };
 }
 
 export interface TurnAnalysisTarget {
@@ -163,6 +160,13 @@ export interface TurnAnalysisTarget {
   status?: RunStatus;
   turnId?: string;
   usage?: TurnUsage;
+}
+
+export interface AnalyzedProviderTurn {
+  finalAnswers: FinalAnswerTurnPart[];
+  metrics: TurnAnatomyMetrics;
+  parts: TurnPart[];
+  userInput: { chars: number; text: string };
 }
 
 export function extractAnatomyText(value: unknown): string {
@@ -196,12 +200,12 @@ export function plainCharsWithoutOpaqueState(value: unknown): number {
 
 export function opaqueCharsInObject(value: unknown): number {
   if (!isJsonObject(value)) return 0;
-  let total = 0;
-  if (typeof value.signature === "string") total += value.signature.length;
-  if (typeof value.encrypted_content === "string") {
-    total += value.encrypted_content.length;
-  }
-  return total;
+  return (
+    (typeof value.signature === "string" ? value.signature.length : 0) +
+    (typeof value.encrypted_content === "string"
+      ? value.encrypted_content.length
+      : 0)
+  );
 }
 
 export function parseJsonObjectSafe(raw: unknown): JsonObject | undefined {
@@ -215,11 +219,224 @@ export function parseJsonObjectSafe(raw: unknown): JsonObject | undefined {
   }
 }
 
-/**
- * Single canonical parser from native persisted turn items into strongly-typed,
- * UI-free `TurnAnatomy`. Used by FTS indexing, Context Folding, CLI diagnostics,
- * and Web UI presentation mapping.
- */
+export function createTurnPartAccumulator(
+  provider: BackendProvider,
+  userText: string,
+) {
+  const parts: TurnPart[] = [];
+  const openCalls = new Map<string, number>();
+  let reasoningSummaryChars = 0;
+  let commentaryChars = 0;
+  let steerCount = 0;
+  let steerChars = 0;
+  let toolCallCount = 0;
+  let toolPayloadChars = 0;
+  let finalAnswerChars = 0;
+  let opaqueSignatureChars = 0;
+
+  return {
+    addOpaque(chars: number): void {
+      opaqueSignatureChars += chars;
+    },
+    addSteer(item: NativeItem, id: string): void {
+      const steer = extractMidTurnSteerText(item, provider);
+      if (!steer) return;
+      steerCount += 1;
+      steerChars += steer.cleanText.length;
+      parts.push({
+        kind: "steer",
+        id,
+        text: steer.cleanText,
+        rawText: steer.rawText,
+        chars: steer.cleanText.length,
+      });
+    },
+    addReasoning(
+      id: string,
+      summary: unknown,
+      opaqueStateChars: number,
+      expandable: boolean,
+    ): void {
+      const summaryText = extractAnatomyText(summary).trim();
+      reasoningSummaryChars += summaryText.length;
+      if (summaryText || opaqueStateChars > 0) {
+        parts.push({
+          kind: "reasoning",
+          id,
+          provider,
+          summaryText,
+          summaryChars: summaryText.length,
+          expandable,
+          hasOpaqueState: opaqueStateChars > 0,
+          opaqueStateChars,
+        });
+      }
+    },
+    addAssistant(
+      id: string,
+      content: unknown,
+      isCommentary: boolean,
+      phase: AssistantMessagePhase,
+    ): void {
+      const text = extractAnatomyText(content);
+      if (!text) return;
+      if (isCommentary) {
+        commentaryChars += text.length;
+        parts.push({ kind: "commentary", id, text, chars: text.length });
+      } else {
+        finalAnswerChars += text.length;
+        parts.push({
+          kind: "final_answer",
+          id,
+          phase,
+          text,
+          chars: text.length,
+          citations: collectCitations(content),
+        });
+      }
+    },
+    addToolCall(options: {
+      argChars: number;
+      args?: JsonObject;
+      callId: string;
+      explicitName?: string;
+      id: string;
+      opaqueStateChars: number;
+      origin: "local" | "hosted";
+      registerKey?: string;
+      status: ToolStatus;
+      toolType: string;
+    }): void {
+      toolCallCount += 1;
+      toolPayloadChars += options.argChars;
+      const toolName = resolveCanonicalToolName(
+        options.toolType,
+        options.explicitName,
+      );
+      const listIndex = parts.length;
+      parts.push({
+        kind: "tool_exchange",
+        id: options.id,
+        callId: options.callId,
+        origin: options.origin,
+        toolType: options.toolType,
+        toolName,
+        status: options.status,
+        isError: options.status === "failed",
+        ...(options.args ? { arguments: options.args } : {}),
+        argChars: options.argChars,
+        resultChars: 0,
+        opaqueStateChars: options.opaqueStateChars,
+        descriptor: extractToolActivityDescriptor({
+          toolType: options.toolType,
+          ...(options.explicitName ? { name: options.explicitName } : {}),
+          ...(options.args ? { arguments: options.args } : {}),
+        }),
+      });
+      if (options.registerKey) openCalls.set(options.registerKey, listIndex);
+    },
+    addToolResult(options: {
+      callId: string | undefined;
+      descriptorResult: unknown;
+      explicitName?: string;
+      fallbackId: string;
+      failed: boolean;
+      opaqueStateChars: number;
+      origin: "local" | "hosted";
+      preservePrevName?: boolean;
+      rawResult: JsonValue | undefined;
+      resultChars: number;
+      toolType: string;
+    }): void {
+      toolPayloadChars += options.resultChars;
+      const pairedIdx = options.callId ? openCalls.get(options.callId) : undefined;
+      if (options.callId) openCalls.delete(options.callId);
+
+      if (pairedIdx !== undefined) {
+        const prev = parts[pairedIdx] as ToolExchangeTurnPart;
+        const nameForDesc = options.explicitName ?? prev.toolName;
+        parts[pairedIdx] = {
+          ...prev,
+          toolType: options.toolType,
+          toolName: options.preservePrevName
+            ? nameForDesc
+            : resolveCanonicalToolName(options.toolType, nameForDesc),
+          status: options.failed ? "failed" : "completed",
+          isError: options.failed,
+          ...(options.rawResult === undefined
+            ? {}
+            : { result: options.rawResult }),
+          resultChars: options.resultChars,
+          opaqueStateChars: prev.opaqueStateChars + options.opaqueStateChars,
+          descriptor: extractToolActivityDescriptor({
+            toolType: options.toolType,
+            name: nameForDesc,
+            ...(prev.arguments ? { arguments: prev.arguments } : {}),
+            result: options.descriptorResult,
+          }),
+        };
+      } else {
+        const toolName = resolveCanonicalToolName(
+          options.toolType,
+          options.explicitName,
+        );
+        parts.push({
+          kind: "tool_exchange",
+          id: options.fallbackId,
+          callId: options.callId || options.fallbackId,
+          origin: options.origin,
+          toolType: options.toolType,
+          toolName,
+          status: options.failed ? "failed" : "completed",
+          isError: options.failed,
+          ...(options.rawResult === undefined
+            ? {}
+            : { result: options.rawResult }),
+          argChars: 0,
+          resultChars: options.resultChars,
+          opaqueStateChars: options.opaqueStateChars,
+          descriptor: extractToolActivityDescriptor({
+            toolType: options.toolType,
+            ...(options.preservePrevName
+              ? { name: toolName }
+              : options.explicitName
+                ? { name: options.explicitName }
+                : {}),
+            result: options.descriptorResult,
+          }),
+        });
+      }
+    },
+    finish(): AnalyzedProviderTurn {
+      const finalAnswers = parts.filter(
+        (part): part is FinalAnswerTurnPart => part.kind === "final_answer",
+      );
+      const scaffoldingChars =
+        toolPayloadChars + reasoningSummaryChars + commentaryChars;
+      return {
+        userInput: { text: userText, chars: userText.length },
+        parts,
+        finalAnswers,
+        metrics: {
+          userChars: userText.length,
+          steerCount,
+          steerChars,
+          reasoningSummaryChars,
+          commentaryChars,
+          toolCallCount,
+          toolPayloadChars,
+          scaffoldingChars,
+          finalAnswerChars,
+          plainTotalChars:
+            userText.length + steerChars + scaffoldingChars + finalAnswerChars,
+          opaqueSignatureChars,
+          hasTools: toolCallCount > 0 || toolPayloadChars > 0,
+        },
+      };
+    },
+  };
+}
+
 export function analyzeTurn(
   turn: TurnAnalysisTarget,
   provider: BackendProvider,

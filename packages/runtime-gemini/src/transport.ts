@@ -1,5 +1,11 @@
+import { Effect } from "effect";
 import { GoogleGenAI, type Interactions } from "@google/genai";
-import type { JsonObject } from "@mas-chat/protocol";
+import {
+  awaitAbortSignal,
+  makeManagedAbortSignal,
+  tryPromiseEffect,
+  type JsonObject,
+} from "@mas-chat/protocol";
 import { GeminiIdleTimeoutError } from "./errors.js";
 import {
   DEFAULT_GEMINI_IDLE_TIMEOUT_MS,
@@ -43,17 +49,18 @@ export type GeminiStreamingParams =
   Interactions.InteractionCreateParams.CreateModelInteractionParamsStreaming;
 
 export interface GeminiTransport {
+  cancel(id: string, signal?: AbortSignal): Promise<JsonObject>;
   create(
     request: ReturnType<typeof buildGeminiRequest>,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>>;
+  resetConnections?(): Promise<void> | void;
   resume(
     id: string,
     cursor: string | undefined,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>>;
   retrieve(id: string, signal?: AbortSignal): Promise<JsonObject>;
-  cancel(id: string, signal?: AbortSignal): Promise<JsonObject>;
 }
 
 export function createGoogleInteractionsTransport(
@@ -75,6 +82,7 @@ export function createGoogleInteractionsTransport(
 export class GoogleInteractionsTransport implements GeminiTransport {
   readonly #client: GoogleGenAI;
   readonly #dispatcher: UndiciDispatcherLike | undefined;
+  #forceFreshNextConnection = false;
 
   constructor(
     client: GoogleGenAI,
@@ -85,13 +93,29 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     this.#dispatcher = dispatcher;
   }
 
+  /**
+   * Marks the next outbound Interactions request to rotate away from any pre-sleep
+   * pooled socket (`SleepWakeMonitor` integration), then resumes Keep-Alive reuse.
+   */
+  resetConnections(): void {
+    this.#forceFreshNextConnection = true;
+  }
+
+  #consumeConnectionHeader(): "close" | "keep-alive" {
+    if (this.#forceFreshNextConnection) {
+      this.#forceFreshNextConnection = false;
+      return "close";
+    }
+    return "keep-alive";
+  }
+
   #requestOptions(signal: AbortSignal) {
     return {
       signal,
       retries: { strategy: "none" as const },
       headers: {
         "X-Server-Timeout": "1800",
-        Connection: "close",
+        Connection: this.#consumeConnectionHeader(),
       },
       ...(this.#dispatcher
         ? ({
@@ -104,14 +128,14 @@ export class GoogleInteractionsTransport implements GeminiTransport {
   create(
     request: ReturnType<typeof buildGeminiRequest>,
     signal?: AbortSignal,
-  ) {
+  ): Promise<AsyncIterable<JsonObject>> {
     return this.createStream(request, signal);
   }
 
   createStream(
     request: GeminiStreamingParams,
     signal?: AbortSignal,
-  ) {
+  ): Promise<AsyncIterable<JsonObject>> {
     return this.#stream(
       (combined) =>
         this.#client.interactions.create(
@@ -122,7 +146,11 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     );
   }
 
-  resume(id: string, cursor: string | undefined, signal?: AbortSignal) {
+  resume(
+    id: string,
+    cursor: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<AsyncIterable<JsonObject>> {
     return this.#stream(
       (combined) =>
         this.#client.interactions.get(
@@ -145,8 +173,6 @@ export class GoogleInteractionsTransport implements GeminiTransport {
         { include_input: false },
         this.#requestOptions(combined),
       );
-      // Keep the native payload; the SDK's public wrapper also carries HTTP
-      // headers, a Response object and computed output convenience properties.
       return response.sdkHttpResponse!.json() as Promise<JsonObject>;
     }, signal);
   }
@@ -167,130 +193,134 @@ export class GoogleInteractionsTransport implements GeminiTransport {
     }, signal);
   }
 
-  async #call<T>(
+  #call<T>(
     operation: (signal: AbortSignal) => PromiseLike<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const abort = new AbortController();
-    const combined = signal
-      ? AbortSignal.any([signal, abort.signal])
-      : abort.signal;
-    try {
-      return await this.#wait(() => operation(combined), combined, abort);
-    } finally {
-      abort.abort();
-    }
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const managed = yield* makeManagedAbortSignal;
+        const combined = signal
+          ? AbortSignal.any([signal, managed.signal])
+          : managed.signal;
+        return yield* this.#waitEffect(() => operation(combined), signal).pipe(
+          Effect.tapError(() => managed.abort()),
+          Effect.ensuring(managed.release()),
+        );
+      }),
+    );
   }
 
-  async #stream(
+  #stream(
     operation: (signal: AbortSignal) => PromiseLike<AsyncIterable<unknown>>,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>> {
-    const abort = new AbortController();
-    const combined = signal
-      ? AbortSignal.any([signal, abort.signal])
-      : abort.signal;
-    const wait = <T>(fn: () => PromiseLike<T>) =>
-      this.#wait(fn, combined, abort);
-    let events: AsyncIterable<unknown>;
-    try {
-      events = await wait(() => operation(combined));
-    } catch (error) {
-      abort.abort();
-      throw error;
-    }
+    return Effect.runPromise(
+      Effect.gen({ self: this }, function* () {
+        const managed = yield* makeManagedAbortSignal;
+        const combined = signal
+          ? AbortSignal.any([signal, managed.signal])
+          : managed.signal;
+        const events = yield* this.#waitEffect(
+          () => operation(combined),
+          signal,
+        ).pipe(Effect.tapError(() => managed.abort()));
 
-    let iterator: AsyncIterator<unknown> | undefined;
-    let closed = false;
-    let inFlightNext = false;
+        let iterator: AsyncIterator<unknown> | undefined;
+        let closed = false;
+        let inFlightNext = false;
 
-    const closeStream = async (): Promise<void> => {
-      if (closed) return;
-      closed = true;
-      abort.abort();
-      const target = iterator ?? events[Symbol.asyncIterator]();
-      iterator = target;
-      const returning = Promise.resolve()
-        .then(() => target.return?.())
-        .then(
-          () => undefined,
-          () => undefined,
-        );
-      if (!inFlightNext) {
-        await returning;
-      }
-    };
+        const closeStreamEffect = (
+          abortSocket: boolean,
+        ): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            if (closed) return;
+            closed = true;
+            yield* abortSocket ? managed.abort() : managed.release();
+            const target = iterator ?? events[Symbol.asyncIterator]();
+            iterator = target;
+            const returning = tryPromiseEffect(() =>
+              Promise.resolve(target.return?.()),
+            ).pipe(Effect.catch(() => Effect.void));
+            if (!inFlightNext) {
+              yield* returning;
+            } else {
+              void Effect.runPromise(returning);
+            }
+          });
 
-    const streamIterator: AsyncIterableIterator<JsonObject> = {
-      [Symbol.asyncIterator]() {
+        const self = this;
+        const streamIterator: AsyncIterableIterator<JsonObject> = {
+          [Symbol.asyncIterator]() {
+            return streamIterator;
+          },
+          next(): Promise<IteratorResult<JsonObject>> {
+            return Effect.runPromise(
+              Effect.gen(function* () {
+                if (closed) return { value: undefined, done: true } as const;
+                iterator ??= events[Symbol.asyncIterator]();
+                inFlightNext = true;
+                return yield* self
+                  .#waitEffect(() => iterator!.next(), signal)
+                  .pipe(
+                    Effect.flatMap(
+                      (event): Effect.Effect<IteratorResult<JsonObject>> => {
+                        inFlightNext = false;
+                        if (event.done) {
+                          return closeStreamEffect(false).pipe(
+                            Effect.as({ value: undefined, done: true }),
+                          );
+                        }
+                        return Effect.succeed({
+                          value: event.value as JsonObject,
+                          done: false,
+                        });
+                      },
+                    ),
+                    Effect.tapError(() => {
+                      inFlightNext = false;
+                      return closeStreamEffect(true);
+                    }),
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        inFlightNext = false;
+                      }),
+                    ),
+                  );
+              }),
+            );
+          },
+          return(): Promise<IteratorResult<JsonObject>> {
+            return Effect.runPromise(
+              closeStreamEffect(true).pipe(
+                Effect.as({ value: undefined, done: true } as const),
+              ),
+            );
+          },
+          throw(error?: unknown): Promise<IteratorResult<JsonObject>> {
+            return Effect.runPromise(
+              closeStreamEffect(true).pipe(Effect.andThen(Effect.fail(error))),
+            );
+          },
+        };
         return streamIterator;
-      },
-      async next(): Promise<IteratorResult<JsonObject>> {
-        if (closed) return { value: undefined, done: true };
-        iterator ??= events[Symbol.asyncIterator]();
-        inFlightNext = true;
-        try {
-          const event = await wait(() => iterator!.next());
-          inFlightNext = false;
-          if (event.done) {
-            await closeStream();
-            return { value: undefined, done: true };
-          }
-          return { value: event.value as JsonObject, done: false };
-        } catch (error) {
-          await closeStream();
-          throw error;
-        } finally {
-          inFlightNext = false;
-        }
-      },
-      async return(): Promise<IteratorResult<JsonObject>> {
-        await closeStream();
-        return { value: undefined, done: true };
-      },
-      async throw(error?: unknown): Promise<IteratorResult<JsonObject>> {
-        await closeStream();
-        throw error;
-      },
-    };
-    return streamIterator;
+      }),
+    );
   }
 
-  #wait<T>(
+  #waitEffect<T>(
     operation: () => PromiseLike<T>,
-    combined: AbortSignal,
-    abort: AbortController,
-  ): Promise<T> {
-    return new Promise((resolve, reject) => {
-      if (combined.aborted) {
-        reject(combined.reason);
-        return;
-      }
-      const onAbort = () => {
-        finish();
-        reject(combined.reason);
-      };
-      const timeout = setTimeout(
-        () => abort.abort(new GeminiIdleTimeoutError(this.idleTimeoutMs)),
-        this.idleTimeoutMs,
-      );
-      const finish = () => {
-        clearTimeout(timeout);
-        combined.removeEventListener("abort", onAbort);
-      };
-      combined.addEventListener("abort", onAbort, { once: true });
-      Promise.resolve()
-        .then(operation)
-        .then(
-          (value) => {
-            finish();
-            resolve(value);
-          },
-          (error) => {
-            finish();
-            reject(error);
-          },
-        );
-    });
+    callerSignal?: AbortSignal,
+  ): Effect.Effect<T, unknown> {
+    const withTimeout = tryPromiseEffect(operation).pipe(
+      Effect.timeoutOrElse({
+        duration: this.idleTimeoutMs,
+        orElse: () =>
+          Effect.fail(new GeminiIdleTimeoutError(this.idleTimeoutMs)),
+      }),
+    );
+    return callerSignal
+      ? Effect.raceFirst(withTimeout, awaitAbortSignal(callerSignal))
+      : withTimeout;
   }
 }

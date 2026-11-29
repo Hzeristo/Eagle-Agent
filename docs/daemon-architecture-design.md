@@ -1,18 +1,19 @@
-# 本地桌面常驻多 Bot 智能体系统（v4.2）总体架构规范：同心三环、微秒级事件内核与操作系统原生借力
+# 本地桌面常驻多 Bot 智能体系统总体架构规范：同心三环、微秒级事件内核与操作系统原生借力
 
-状态：Architecture Locked（v4.2 Concentric Rings & OS-Native Leverage Baseline，唯一总体架构规范）  
-日期：2026-11-27
+状态：Architecture Locked（Concentric Rings, SQLite Fast-Path & OS-Native Leverage Baseline；关于全栈 `effect@4` 替换重构、一等 `AgentCell` 与因果票据等 Schema v5.0 升级以 [personal-agent-v5-design.md](./personal-agent-v5-design.md) 为准）  
+日期：2026-11-28（退役 v4.2 过渡期手搓原语与一次性二等 Worker 假设）
 
 ## 0. 架构文档导航地图（Active Baseline vs Historical Records）
 
-本仓库文档体系围绕以下 **6 份现行有效基线规范（Active Baseline）** 组织（其余早期阶段性方案仅作历史演进备查）：
+本仓库文档体系围绕以下 **7 份现行有效基线规范（Active Baseline）** 组织（早期探索与阶段整固归档文档已在各自页首显式标注 `Historical / Archived / Superseded`）：
 
-1. **[daemon-architecture-design.md](./daemon-architecture-design.md)（本文档）**：系统总纲——同心三环边界（Personal Agent → Super Agent 演进路径）、主从双层本体、微秒级 SQLite 事件内核、8 态全双工 Runtime、单真源工具中台、Tier-2 受控算力舱与桌面 OS 原生借力矩阵。
-2. **[architecture-diagrams.md](./architecture-diagrams.md)**：5 张高信噪比结构与并发时序全景图（由 `architecture-dag.test.ts` 在测试期自动锁死包分层 DAG）。
-3. **[agent-memory-design.md](./agent-memory-design.md)** & **[agent-memory-reference.md](./agent-memory-reference.md)**：单层扁平四级个人记忆、`BOARD.md` 小节级三路合并、`Dream` 级联失效裁决及 2026 前沿记忆实证消融约束。
-4. **[context-folding-design.md](./context-folding-design.md)**：`180k` 单调水位线跨轮轨迹折叠、保正文双引擎原生重放与 Token-0 前缀缓存保护规范。
-5. **[implementation-plan.md](./implementation-plan.md)**：六阶段垂直切片交付台账、每轮 SWE 审阅清债记录与跨切片协议字段活性矩阵（Field Liveness Matrix）。
-6. **[technical-route.md](./technical-route.md)**：按时间倒序维护的架构决策记录（ADR）。
+1. **[daemon-architecture-design.md](./daemon-architecture-design.md)（本文档）**：长期不变的系统物理边界——同心三环安全隔离、角色个性化/无偏二分、微秒级 SQLite 快慢平面、8 态全双工 Runtime、四级可变性工具门禁与桌面 OS 原生借力矩阵。
+2. **[personal-agent-v5-design.md](./personal-agent-v5-design.md)（Post-Slice 5 / Schema v5.0 演进总纲）**：全栈官方 `effect@4` 替换式重构宪章（`Slice 5.6`）、TypeScript 7 原生编译链、统一五态 `AgentCell` 进程内核、零轮询代数 `ContinuationTicket`、双端协议级热长连接 + `gemini-4-hydrogen` 冷唤醒分层、`Action Outbox` / `ApprovalGate`、可演化 `workflows/` 与三级降噪 Proactive Service。
+3. **[architecture-diagrams.md](./architecture-diagrams.md)**：高信噪比结构与并发时序全景图（由 `architecture-dag.test.ts` 在测试期自动锁死包分层 DAG 与反双栈 AST 棘轮）。
+4. **[agent-memory-design.md](./agent-memory-design.md)** & **[agent-memory-reference.md](./agent-memory-reference.md)**：单层扁平四级个人记忆、`BOARD.md` 小节级三路合并、`Dream` 级联失效裁决及 2026 前沿记忆实证消融约束。
+5. **[context-folding-design.md](./context-folding-design.md)**：`180k` 单调水位线跨轮轨迹折叠、保正文双引擎原生重放与 Token-0 前缀缓存保护规范。
+6. **[implementation-plan.md](./implementation-plan.md)**：垂直切片交付台账、替换清退清单与跨切片协议字段活性矩阵（Field Liveness Matrix）。
+7. **[technical-route.md](./technical-route.md)**：按时间倒序维护的架构决策记录（ADR）。
 
 ---
 
@@ -44,11 +45,11 @@
 │  │  • 宿主侧 CQS `PtcHostBridge`：100% 仅暴露当前角色受权的 `read_only` 工具 │  │  │
 │  │  • 可插拔升级缝：远期重型工程需求可无缝替换硬件级 MicroVM (`vsock`)       │  │  │
 │  │  ┌─────────────────────────────────────────────────────────────────────┐  │  │
-│  │  │ Ring 0 — 跨平台零依赖认知与事件微内核 (Slices 1–5 核心自研层)       │  │  │
-│  │  │  • 双原生流式引擎 + 显式 8 态 TurnStateMachine (Gear 1–4 抢占/转向) │  │  │
+│  │  │ Ring 0 — 跨平台函数式认知与事件微内核 (effect@4 单一底座)           │  │  │
+│  │  │  • 双原生流式引擎 (WS/H2 长连接) + 显式 8 态 TurnStateMachine       │  │  │
 │  │  │  • 单写者 node:sqlite 微秒级内核总线 + Inline & Spill 引用图链式召回│  │  │
-│  │  │  • 常驻个性化 Bot vs 零画像后台 Worker + 4 层记忆/Dream + BOARD.md  │  │  │
-│  │  │  • 单真源透明工具中台 (ToolOperationSpec + .pyi/.d.ts 确定性桩编译) │  │  │
+│  │  │  • 统一 AgentCell (常驻个性化 Bot vs 零画像 Scoped Worker) [5.6/7]  │  │  │
+│  │  │  • Effect.Schema 单真源工具中台 (.pyi/.d.ts 桩编译) [Slice 5.6 合一]│  │  │
 │  │  │  • 127.0.0.1 零信任守护进程 (`apps/daemon`) + 薄 CLI + 三栏 Web 台  │  │  │
 │  │  └─────────────────────────────────────────────────────────────────────┘  │  │
 │  └───────────────────────────────────────────────────────────────────────────┘  │
@@ -68,9 +69,9 @@
 | --- | --- | --- |
 | **个性化边界** | **强 Personal 化**：挂载个人四层记忆（`MEMORY.md` / `user.md` / `topics/`）与全局工作白板（`BOARD.md`），承接长期认知品味与默契 | **零自我画像污染（`memoryScope: "none"`）+ 可选客观标尺投影（`rubricRefs`）**：不可见且不可写 `MEMORY.md`、`user.md` 与 `BOARD.md` 手写区（零迎合税）；允许 `JobBrief.rubricRefs` 显式挂载只读方法论标尺（如 `mem:topics/reading-craft.md`） |
 | **任务规约与轮次硬预算** | **无任务 Spec + 轻量前台轮次上限（默认 `maxToolRounds = 6`）**：通用前沿强推理基模自由思辨、即时快查与全局统筹；物理限制前台重度循环，机制化推动多步重活下放给 Worker | **强任务 Spec + 重度执行预算（默认 `maxToolRounds = 24`）**：由自包含的客观 `JobBrief` 限定目标、能力域黑名单守卫、授权引用闭包（`refs ∪ rubricRefs ∪ runMintedRefs`）与 Token 预算，专注高吞吐深度执行 |
-| **模型选型** | 强推理前沿模型并列常驻（如 `gpt-6-astra`、`gemini-4-argon`、`gemini-4-carbon`） | 按任务异构选配（前沿强模或高性价比工作模型） |
-| **生命周期** | **永久常驻（Continuous Spine）**：对外呈现唯一连续对话流，水下按物理 `Epoch` 滚动换帧 | **一次性隔离闭环（Disposable Run）**：在独立 `jobs/<job-id>/` 中运行，深度锁死为 `1`（禁止递归派子 Worker），封存 `Deliverable` 或以 `blocked` 早停求援 |
-| **跨体协同边界** | **零私聊工具（无 `peer`）**：跨常驻 Bot 协同仅走人类可读的 `BOARD.md` 共享桌面，或由**人类在控制面显式发起中性无偏二审（`sayNeutralReview`）** | **同层 Worker 零点对点通信**：仅通过订阅同一作用域事件（§3.2）获知共享前提变更，输出统一回流归属常驻 Bot 或任务台 |
+| **模型选型** | 强推理前沿模型并列常驻（如 `gpt-6-astra`、`gemini-4-argon`、`gemini-4-carbon`） | 按任务异构分层选配（高频初筛/分诊默认 `gemini-4-hydrogen`，深层核查采用 `carbon` / `astra`） |
+| **进程底座与生命周期** | **永久常驻（Resident Bot Cell）**：对外呈现唯一连续对话流，水下按物理 `Epoch` 滚动换帧（含 `idle` 态因果唤醒防抖护栏） | **受限多轮一等单元（Scoped Worker Cell）**：在 `Slice 5.6` 中与主脑统一收敛至五态 `AgentCell`（**退役 v4.2 一次性 `turnCount = 1` 割裂包装**），支持多轮持久化轨迹、`[BLOCKED]` 零内存挂起冷恢复（`worker.resume`）、`tail_continue` 尾递归换帧及父信封严格扣减的有界预算（详见 [personal-agent-v5-design.md](./personal-agent-v5-design.md) §2） |
+| **跨体协同边界** | **零私聊工具（无 `peer`）**：跨常驻 Bot 协同仅走人类可读的 `BOARD.md` 共享桌面，或由**人类在控制面显式发起中性无偏二审（`sayNeutralReview`）** | **同层 Worker 零点对点通信**：仅通过订阅同一作用域事件（§3.2）获知共享前提变更，并经 SQLite 纯因果汇合门（`all / quorum / race`）统一回流父节点或任务台 |
 
 ---
 
@@ -136,9 +137,9 @@
 - **Gear 4（`abort_turn` 硬急停封存）**：向服务端确认取消，干净封存 `status: "cancelled"` 与累计槽位账单；最外层单出口 `try / catch / finally` 强制收束全部未决 Promise Waiter。
 - **冷折叠纠偏锚点保真**：轮内 `<steer_update>` 提取为一等公民 `SteerTurnPart`，退入 `180k` 冷区折叠时与 `user` 及 `final_answer` 一并原字保留。
 
-### 4.2 单真源透明工具中台（LLM-Transparent Tool Hub）与四级可变性安全门禁
+### 4.2 单真源透明工具中台（`Effect.Schema` SSOT Tool Hub）与四级可变性安全门禁
 
-工具层在 `@mas-chat/protocol` 与 `@mas-chat/backends` 中统一收敛为**单真源声明（`ToolOperationSpec`）、双表面投影（顶层原生 JSON Schema ⊕ 确定性编译的 `.pyi` / `.d.ts` SDK 类型桩）**，并按可变性与副作用半径实施 **四级门禁分类（贯通 Ring 0 → Ring 2）**：
+工具层在 `@mas-chat/protocol` 与 `@mas-chat/backends` 中统一收敛为**单真源声明（Slice 5.6 起由手写 JSON Schema 字面量全面替换为 `Effect.Schema` SSOT）、双表面自动投影（顶层原生 JSON Schema ⊕ 确定性编译的 `.pyi` / `.d.ts` SDK 类型桩）**，并按可变性与副作用半径实施 **四级门禁分类（贯通 Ring 0 → Ring 2）**：
 
 | 可变性等级 (`mutability`) | 允许暴露面 (`exposure`) | 同批并发策略 | 允许进入 PTC 脚本？ | 典型工具操作（含 Ring 0–2） |
 | --- | --- | --- | --- | --- |
@@ -200,15 +201,18 @@
 
 ```text
 .chat-runtime-v2/
-├── format.json                        # { "schemaVersion": 4 }（显式迁移守门，绝不静默覆写 v3）
+├── format.json                        # { "schemaVersion": 4 } -> [Slice 7 显式迁移至 5]（绝不静默覆写旧版本）
 ├── daemon.lock / daemon.json          # 单实例 PID 活性租约锁与 0600 鉴权端点元数据
 ├── state.sqlite                       # 微秒级单写者 SQLite 内核 (WAL + synchronous=NORMAL + FTS5 trigram)：
-│                                      #   bots, epochs, jobs, board_state, board_revisions, signals,
-│                                      #   subscriptions, entity_edges, friction_events, turns_fts, usage_ledger
+│                                      #   v4 已落地: bots, epochs, jobs, board_state, board_revisions, signals,
+│                                      #             subscriptions, entity_edges, friction_events, turns_fts, usage_ledger
+│                                      #   v5 演进项: continuation_tickets, gate_dependencies, schedules,
+│                                      #             outbox_items, approval_tickets [Slices 7–8]
 ├── web-documents/                     # 共享不可变网页与台本快照缓存 (SnapshotStore, doc:<id>)
 ├── artifacts/<owner-id>/              # 工作台持久化结构化产物出口 (artifact:<owner>/<file>)
-├── workspaces/<epoch-or-job-id>/      # [Slice 6] 绑定 Epoch/Job 生命周期的受控算力舱工作目录
-├── vaults.json                        # [Ring 2 预留] 用户显式授权挂载的本地只读文献库白名单 (vault:<mount>/...)
+├── workspaces/<cell-id>/              # [Slice 6] 绑定 Epoch/Job Cell 生命周期的受控算力舱工作目录
+├── workflows/*.md                     # [Slice 9] 受管可演化常规例程 (Standing Routines)
+├── vaults.json                        # [Slice 8] 用户显式授权挂载的本地只读文献库白名单 (vault:<mount>/...)
 ├── board/
 │   ├── BOARD.md                       # 全局活跃工作白板（自由 Markdown，≤ 120 行 / ≤ 8 KB）
 │   └── archive/                       # 已下桌结案归档（YYYY-MM.md，archive:<ym>#<slug>）
@@ -219,20 +223,17 @@
 
 ---
 
-## 7. 六阶段内核闭环路线图与 Post-Slice 6 演进阶梯
+## 7. 内核闭环进展（Slices 1–5.5 已封板）与替换重构及 v5.0 路线（Slices 5.6–9）
 
-各切片详细验收台账、SWE 清债记录与协议字段活性矩阵统一由 [implementation-plan.md](./implementation-plan.md) 权威维护，包分层边界见 [architecture-diagrams.md](./architecture-diagrams.md) §1：
+各切片详细验收台账、物理删除清单与协议字段活性矩阵统一由 [implementation-plan.md](./implementation-plan.md) 权威维护，Post-Slice 5 完整架构与替换重构宪章见 **[personal-agent-v5-design.md](./personal-agent-v5-design.md)**：
 
-### 第一阶段：Personal Agent 完全体闭环（Ring 0 + Ring 1，Slices 1–6）
-- ✅ **Slice 1（已完成）**：Runtime Infra 换代（8 态 `TurnStateMachine`、`TurnExecution` Gear 1–4、模块化 `ToolPack`、`<steer_update>` 折叠保真）与通用提示词体系切换。
-- ✅ **Slice 2（已完成）**：`@mas-chat/memory`（单层扁平四层记忆沙箱、`kind: "rubric"`、全景题要检索、`BOARD.md` 小节级三路合并）。
-- ✅ **Slice 3 & 3.5（已完成）**：Schema v4 `state.sqlite`、`@mas-chat/daemon-core`（主从调度、直通订阅、`recall`、`DreamRunner`）及单真源透明工具中台（`.pyi`/`.d.ts` 桩编译器、`doc:`/`artifact:` 动态血缘闭环）。
-- ✅ **Slice 4（已完成）**：`apps/daemon`（`127.0.0.1` 零信任单写者守护进程 + 多路复用 SSE + 休眠自愈）与零本地锁薄客户端 `apps/cli`。
-- ✅ **Slice 5（已完成）**：`apps/web` 三栏常驻多 Bot 与全双工任务桌面工作台（同源零信任回环网关 + 单向单源 `WorkbenchStore` `Last-Event-ID` SSE 投影，并已物理删除过渡包 `packages/application` 与 `RunBackend.cancel`）。
-- 🔜 **Slice 6（收官闭环）**：`@mas-chat/sandbox-compute` Ring 1 近存受控算力舱（Node 24 `--permission` + Python PEP 578 / `sandbox-exec` / `taskpolicy -b` 能效核钳制 + 只读 `PtcHostBridge` + `workspaces/` & `artifacts/` 闭环）。
+### 第一阶段：认知工作台底座与函数式传输筑基（Slices 1–5.5，已全部封板）
+- ✅ **Slice 1–5（已完成）**：8 态 `TurnStateMachine`（Gear 1–4）、单层扁平四层记忆与 `BOARD.md` 三路合并、Schema v4 `state.sqlite` 与透明工具中台、`apps/daemon` 零信任守护进程 + 薄 `apps/cli`、以及 `apps/web` 三栏全双工桌面工作台（物理删除历史过渡包 `packages/application`）。
+- ✅ **Slice 5.5（已完成）**：全仓升级 `typescript@7.0.2` 原生并行编译器（`1.03s` 检查）；验证 `effect@4.1.7` 微内核原语；落地 OpenAI `/v1/responses` 持久化双向 WebSocket 热池与 Gemini 受管 Keep-Alive 连接复用（移除 `Connection: "close"`，联动唤醒排空）。
 
-### 第二阶段：Ring 2 原生系统服务按需挂载阶梯（Post-Slice 6 → Desktop Super Agent）
-在 Ring 0–1 底座全面封板稳定运行后，无需改动微内核与协议表结构，即可按需逐块挂载 Ring 2 原生能力包：
-1. **无感守护体验升级**：接入 `caffeinate -i` 活跃任务防闲置断流、系统钥匙串（Keychain/DPAPI）秘钥读取与 `launchd` 用户级按需自启配置；
-2. **`local_vault_ro`（`vault:` 本地文献与知识库工具包）**：借力 `mdfind`（Spotlight）、`textutil`、Apple `Vision` OCR 与只读 SQLite 直连用户授权的本地 PDF/Markdown/Zotero 文献仓；
-3. **只读宿主机探针与 `ApprovalGate` 带外审批卡**：挂载只读 `host_telemetry`（无缝汇入 PTC 定量诊断），并在 `DaemonKernel` + `apps/web` 激活 `approval_required` 挂起审批卡与系统原生 Touch ID 拍板通道（重型计算场景可按需选配 `MicroVmRunner`）。
+### 第二阶段：全栈 `Effect 4` 清仓替换与 Schema v5.0 完整 Personal Agent（Slices 5.6–9）
+- 🔜 **Slice 5.6（全栈 `Effect 4` 替换式清仓重构，零新业务特性，净删减 ≥ 2,000 行生产代码）**：按 Batch A（Layer 0–1 `Effect.Schema` SSOT + 删 `optics.ts`/`boundary.ts`/`tool-schema-gate.ts`/手写异常与裸 JSON Schema）→ Batch B（Layer 2–3 流与取消 `Scope` 化）→ Batch C（Layer 4–5 `PubSub` `ReplayWindow` + 删 `keyed-mutex.ts`/`sse-sink.ts` + `BotSupervisor` 与 `WorkerPool` 合流为单一 `AgentCell` + 开启第 6 道反双栈 AST 棘轮）彻底打扫历史包袱。
+- 🔜 **Slice 6（Ring 1 近存受控算力舱 `@mas-chat/sandbox-compute`）**：以 `Effect` `Scope` 托管 `node --permission` + Python PEP 578 / Seatbelt / `taskpolicy -b`、只读 `PtcHostBridge` 与母语级 `.d.ts`/`.pyi` SDK，打通 `workspaces/` 与 `artifact:` 闭环。
+- 🔜 **Slice 7（零轮询 `ContinuationTicket`、多轮冷恢复与 `WakeClock`，Schema v5）**：在统一 `AgentCell` 上接通 Worker 多轮续接、`SUSPENDED -> READY` 冷恢复、`worker.resume` 与 `tail_continue`；落地 `all / quorum / race / state_edge` 微秒级纯因果汇合门、主脑 `idle` 自治唤醒护栏及休眠感知 `schedules` 时钟投影。
+- 🔜 **Slice 8（三级可治理 Action：`Action Outbox` + `ApprovalGate` + 首批个人连接器）**：落地草稿箱投机预备、第四档 `mutability: "approval_required"` 非阻塞票据流（Web/CLI/Touch ID 拍板）与 `local_vault_ro`（`vault:`）等个人语境只读连接器。
+- 🔜 **Slice 9（可演化 `workflows/` 例程引擎与三级 Proactive Service 闭环）**：落地 `.chat-runtime-v2/workflows/*.md`（Selective 静态图预检 ⊕ 动态 `AgentCell` 执行）、三级主动降噪漏斗（0-Token 水位传感 → `hydrogen` 投机预备 → 注意力治理分流）及桌面保活/轻量跨端触达桥。

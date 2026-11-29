@@ -332,6 +332,11 @@ export class DaemonKernel {
     });
   }
 
+  /** Drains/rotates warm OpenAI WebSocket & Gemini Keep-Alive sockets upon OS wake from sleep. */
+  async resetTransports(): Promise<void> {
+    await this.backends.resetConnections();
+  }
+
   inspectStatus(): KernelInspectionSnapshot {
     const dayUtc = this.#now().toISOString().slice(0, 10);
     return {
@@ -385,6 +390,7 @@ export class DaemonKernel {
     while (this.#pendingKernelTasks.size > 0) {
       await Promise.allSettled([...this.#pendingKernelTasks]);
     }
+    await this.backends.resetConnections();
     this.memoryStore.close();
     this.stateStore.close();
   }

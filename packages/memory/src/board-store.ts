@@ -16,7 +16,7 @@ import {
   type BoardSectionConflict,
   type ParsedBoardDocument,
 } from "./board-merge.js";
-import { memoryBoundary, MemorySandboxError } from "./errors.js";
+import { memoryBoundary, MemorySandboxError } from "./sandbox-fs.js";
 import {
   countLines,
   normalizeNewlines,

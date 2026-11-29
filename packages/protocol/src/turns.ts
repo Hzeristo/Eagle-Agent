@@ -1,3 +1,4 @@
+import * as Data from "effect/Data";
 import { analyzeTurn } from "./anatomy.js";
 import {
   assertNever,
@@ -33,18 +34,23 @@ function categoryForTurnHistoryCode(
   }
 }
 
-export class TurnHistoryError extends Error implements CodedDomainError {
-  readonly code: TurnHistoryErrorCode;
-  readonly domainCategory: DomainErrorCategory;
-
+export class TurnHistoryError
+  extends Data.TaggedError("TurnHistoryError")<{
+    readonly code: TurnHistoryErrorCode;
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(
     message: string,
     code: TurnHistoryErrorCode = "active_turn_conflict",
   ) {
-    super(message);
-    this.name = "TurnHistoryError";
-    this.code = code;
-    this.domainCategory = categoryForTurnHistoryCode(code);
+    super({
+      code,
+      domainCategory: categoryForTurnHistoryCode(code),
+      message,
+    });
   }
 }
 

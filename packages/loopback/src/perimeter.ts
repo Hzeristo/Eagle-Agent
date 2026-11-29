@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type http from "node:http";
+import * as Data from "effect/Data";
 import { ConfigError } from "@mas-chat/config";
 import {
   assertNever,
@@ -24,77 +25,106 @@ export const ALLOWED_LOOPBACK_HOSTS: ReadonlySet<string> = new Set([
   "::1",
 ]);
 
-export class BadRequestError extends Error implements CodedDomainError {
-  readonly code = "bad_request" as const;
-  readonly domainCategory: DomainErrorCategory = "bad_request";
-
+export class BadRequestError
+  extends Data.TaggedError("BadRequestError")<{
+    readonly cause?: unknown;
+    readonly code: "bad_request";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.name = "BadRequestError";
+    super({
+      code: "bad_request",
+      domainCategory: "bad_request",
+      message,
+      ...(options?.cause !== undefined ? { cause: options.cause } : {}),
+    });
   }
 }
 
-export class UnauthorizedError extends Error implements CodedDomainError {
-  readonly code = "unauthorized" as const;
-  readonly domainCategory: DomainErrorCategory = "unauthorized";
-
+export class UnauthorizedError
+  extends Data.TaggedError("UnauthorizedError")<{
+    readonly code: "unauthorized";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message = "Missing or invalid loopback authentication token") {
-    super(message);
-    this.name = "UnauthorizedError";
+    super({ code: "unauthorized", domainCategory: "unauthorized", message });
   }
 }
 
-export class ForbiddenOriginError extends Error implements CodedDomainError {
-  readonly code = "forbidden" as const;
-  readonly domainCategory: DomainErrorCategory = "forbidden";
-
+export class ForbiddenOriginError
+  extends Data.TaggedError("ForbiddenOriginError")<{
+    readonly code: "forbidden";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(
     message = "Cross-origin or non-loopback requests are forbidden",
   ) {
-    super(message);
-    this.name = "ForbiddenOriginError";
+    super({ code: "forbidden", domainCategory: "forbidden", message });
   }
 }
 
-export class NotFoundError extends Error implements CodedDomainError {
-  readonly code = "not_found" as const;
-  readonly domainCategory: DomainErrorCategory = "not_found";
-
+export class NotFoundError
+  extends Data.TaggedError("NotFoundError")<{
+    readonly code: "not_found";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message: string) {
-    super(message);
-    this.name = "NotFoundError";
+    super({ code: "not_found", domainCategory: "not_found", message });
   }
 }
 
-export class PayloadTooLargeError extends Error implements CodedDomainError {
-  readonly code = "payload_too_large" as const;
-  readonly domainCategory: DomainErrorCategory = "payload_too_large";
-
+export class PayloadTooLargeError
+  extends Data.TaggedError("PayloadTooLargeError")<{
+    readonly code: "payload_too_large";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(message = "Payload exceeds allowed byte limit") {
-    super(message);
-    this.name = "PayloadTooLargeError";
+    super({
+      code: "payload_too_large",
+      domainCategory: "payload_too_large",
+      message,
+    });
   }
 }
 
-export class DaemonGatewayError extends Error implements CodedDomainError {
-  readonly code: string;
-  readonly details: JsonObject | undefined;
-  readonly domainCategory: DomainErrorCategory;
-
+export class DaemonGatewayError
+  extends Data.TaggedError("DaemonGatewayError")<{
+    readonly cause?: unknown;
+    readonly code: string;
+    readonly details: JsonObject | undefined;
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(
     code: string,
     category: DomainErrorCategory,
     message: string,
     options?: ErrorOptions & { readonly details?: JsonObject },
   ) {
-    super(
+    super({
+      code,
+      domainCategory: category,
       message,
-      options?.cause !== undefined ? { cause: options.cause } : undefined,
-    );
-    this.name = "DaemonGatewayError";
-    this.code = code;
-    this.domainCategory = category;
-    this.details = options?.details;
+      details: options?.details,
+      ...(options?.cause !== undefined ? { cause: options.cause } : {}),
+    });
   }
 }
 

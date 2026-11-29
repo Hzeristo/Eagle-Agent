@@ -73,20 +73,58 @@ describe("Gemini SDK transport", () => {
     expect(includeInput).toBe("false");
   });
 
-  it("sends the 1800-second server timeout hint and Connection: close through the official SDK", async () => {
-    let serverTimeout: string | string[] | undefined;
-    let connectionHeader: string | string[] | undefined;
+  it("reuses warm Keep-Alive sockets across steps and rotates cleanly after resetConnections()", async () => {
+    const serverTimeouts: Array<string | string[] | undefined> = [];
+    const connectionHeaders: Array<string | string[] | undefined> = [];
+    const remotePorts: Array<number | undefined> = [];
+
     const transport = await endpoint((response, input) => {
-      serverTimeout = input.headers["x-server-timeout"];
-      connectionHeader = input.headers.connection;
+      serverTimeouts.push(input.headers["x-server-timeout"]);
+      connectionHeaders.push(input.headers.connection);
+      remotePorts.push(input.socket.remotePort);
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      response.end('data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}\n\n');
+      response.end(
+        'data: {"event_type":"interaction.completed","interaction":{"status":"completed"}}\n\n',
+      );
     });
-    const events = [];
-    for await (const event of await transport.create(request)) events.push(event);
-    expect(serverTimeout).toBe("1800");
-    expect(connectionHeader).toBe("close");
-    expect(events).toHaveLength(1);
+
+    const settlePool = () =>
+      new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+    for await (const _ev of await transport.create(request)) {
+      /* drain step 1 */
+    }
+    await settlePool();
+    for await (const _ev of await transport.create(request)) {
+      /* drain step 2 over warm pooled socket */
+    }
+
+    expect(serverTimeouts).toEqual(["1800", "1800"]);
+    expect(connectionHeaders).toEqual(["keep-alive", "keep-alive"]);
+    expect(remotePorts[0]).toBeDefined();
+    expect(remotePorts[1]).toBe(remotePorts[0]);
+
+    // Simulate OS wake-from-sleep pool rotation: next call sends Connection: close once, then resumes keep-alive!
+    await transport.resetConnections?.();
+    await settlePool();
+    for await (const _ev of await transport.create(request)) {
+      /* drain post-wake step 3 */
+    }
+    await settlePool();
+    for await (const _ev of await transport.create(request)) {
+      /* drain step 4 */
+    }
+    await settlePool();
+    await transport.create(request).then(async (s) => {
+      for await (const _ev of s) {
+        /* drain step 5 over rotated warm socket */
+      }
+    });
+    expect(connectionHeaders[2]).toBe("close");
+    expect(connectionHeaders[3]).toBe("keep-alive");
+    expect(connectionHeaders[4]).toBe("keep-alive");
+    expect(remotePorts[3]).not.toBe(remotePorts[2]);
+    expect(remotePorts[4]).toBe(remotePorts[3]);
   });
 
   it("allows six-minute waits for both response and events with the default timeout", async () => {

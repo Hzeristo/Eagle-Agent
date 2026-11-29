@@ -1,3 +1,4 @@
+import { Data, Effect } from "effect";
 import type {
   LocalToolDefinition,
   LocalToolHost,
@@ -7,7 +8,10 @@ import type {
 } from "./tool-host.js";
 import { extractToolActivityDescriptor } from "./tool-specs.js";
 import { coerceCancelledIfNonTerminal } from "./turn-driver.js";
-import type { TurnExecutionController } from "./turn-execution.js";
+import {
+  tryPromiseEffect,
+  type TurnExecutionController,
+} from "./turn-execution.js";
 import type {
   JsonObject,
   NativeItem,
@@ -21,16 +25,16 @@ export const TOOL_BUDGET_EXCEEDED_CODE = "tool_budget_exceeded";
 export const TOOL_BUDGET_EXCEEDED_MESSAGE =
   "Local tool budget reached for this turn. Stop calling local tools and answer directly from the evidence already gathered.";
 
-export class ToolPreemptedError extends Error {
+export class ToolPreemptedError extends Data.TaggedError("ToolPreemptedError")<{
+  readonly message: string;
   readonly partialResult: JsonObject;
-
+}> {
   constructor(
     partialResult: JsonObject = {},
     message = "Tool execution was preempted by user steering.",
   ) {
-    super(message);
+    super({ message, partialResult });
     this.name = "ToolPreemptedError";
-    this.partialResult = partialResult;
   }
 }
 
@@ -59,10 +63,6 @@ export function createBudgetExceededToolResult(): JsonObject {
   };
 }
 
-/**
- * Groups contiguous `mutability === "read_only"` tool calls into concurrent `Promise.all`
- * batches while isolating `append_only`, `state_mutating`, and unknown calls into serial steps.
- */
 export function partitionToolCallsByMutability<T>(
   calls: readonly T[],
   getToolName: (call: T) => string,
@@ -75,7 +75,7 @@ export function partitionToolCallsByMutability<T>(
   const batches: ToolExecutionBatch<T>[] = [];
   let currentReadOnly: T[] = [];
 
-  const flushReadOnly = () => {
+  const flushReadOnly = (): void => {
     if (currentReadOnly.length > 0) {
       batches.push({
         parallel: currentReadOnly.length > 1,
@@ -129,8 +129,8 @@ export interface SandboxedToolBatchDriverOptions<TCall> {
   readonly getCallId: (call: TCall) => string;
   readonly getToolName: (call: TCall) => string;
   readonly interactionIndex: number;
-  readonly onCallerAborted: () => Promise<"terminated">;
-  readonly onCancelTurn: () => Promise<void>;
+  readonly onCallerAborted: () => Effect.Effect<unknown, unknown>;
+  readonly onCancelTurn: () => Effect.Effect<void, unknown>;
   readonly onEventIndex: (eventIndex: number) => void;
   readonly parseArguments: (call: TCall) => ParsedToolCallArguments;
   readonly sessionId: string;
@@ -142,237 +142,270 @@ export interface SandboxedToolBatchDriverOptions<TCall> {
 }
 
 /**
- * Provider-independent sandboxed local tool step driver with stable `:sub:n` IDs (`P0-6`),
- * Gear 3 `ToolPreemptedError` partial-output preservation, and durable `recordToolResult` sealing.
+ * Provider-independent sandboxed local tool step `Effect` driver with `Effect.forEach`
+ * concurrency, stable `:sub:n` IDs (`P0-6`), Gear 3 `ToolPreemptedError` partial-output
+ * preservation, and durable `recordToolResult` sealing.
  */
-export async function executeSandboxedToolBatches<TCall>(
+export function executeSandboxedToolBatches<TCall>(
   options: SandboxedToolBatchDriverOptions<TCall>,
-): Promise<"completed" | "terminated"> {
-  const {
-    budgetExceeded,
-    buildEventIds,
-    buildOutputItem,
-    calls,
-    ctx,
-    getCallId,
-    getToolName,
-    interactionIndex,
-    onCallerAborted,
-    onCancelTurn,
-    onEventIndex,
-    parseArguments,
-    sessionId,
-    store,
-    toolContext,
-    toolHost,
-    toolResults,
-    turnId,
-  } = options;
+): Effect.Effect<"completed" | "terminated", unknown> {
+  return Effect.gen(function* () {
+    const {
+      budgetExceeded,
+      buildEventIds,
+      buildOutputItem,
+      calls,
+      ctx,
+      getCallId,
+      getToolName,
+      interactionIndex,
+      onCallerAborted,
+      onCancelTurn,
+      onEventIndex,
+      parseArguments,
+      sessionId,
+      store,
+      toolContext,
+      toolHost,
+      toolResults,
+      turnId,
+    } = options;
 
-  const parsedByCall = new Map<TCall, ParsedToolCallArguments>();
-  for (const call of calls) parsedByCall.set(call, parseArguments(call));
+    const parsedByCall = new Map<TCall, ParsedToolCallArguments>();
+    for (const call of calls) parsedByCall.set(call, parseArguments(call));
 
-  const batches = partitionToolCallsByMutability(
-    calls,
-    getToolName,
-    (name, args) =>
-      args !== undefined && toolHost.resolveCallMutability
-        ? toolHost.resolveCallMutability(name, args)
-        : toolHost.definitionFor(name),
-    (call) => {
-      const p = parsedByCall.get(call);
-      return p?.ok ? p.args : undefined;
-    },
-  );
-
-  for (const batch of batches) {
-    if (ctx.phase() === "CANCELLING_TURN") {
-      await onCancelTurn();
-      return "terminated";
-    }
-    if (ctx.callerSignal?.aborted) return await onCallerAborted();
-
-    const latestMeta = await store.getMetadata(sessionId);
-    if (latestMeta.activeTurnId !== turnId) {
-      ctx.machine.markTerminal(coerceCancelledIfNonTerminal(latestMeta.status));
-      return "terminated";
-    }
-
-    const pendingInBatch = batch.calls.filter(
-      (call) => !toolResults.has(getCallId(call)),
+    const batches = partitionToolCallsByMutability(
+      calls,
+      getToolName,
+      (name, args) =>
+        args !== undefined && toolHost.resolveCallMutability
+          ? toolHost.resolveCallMutability(name, args)
+          : toolHost.definitionFor(name),
+      (call) => {
+        const p = parsedByCall.get(call);
+        return p?.ok ? p.args : undefined;
+      },
     );
-    if (pendingInBatch.length === 0) continue;
 
-    const evaluateCall = async (call: TCall) => {
-      const parsed = parsedByCall.get(call) ?? parseArguments(call);
-      if (!parsed.ok) return { call, parsedArgs: undefined, result: parsed.result };
-      if (ctx.phase() === "PREEMPTING_STEP") {
-        return { call, parsedArgs: parsed.args, result: createPreemptedToolResult() };
-      }
-      if (budgetExceeded) {
-        return { call, parsedArgs: parsed.args, result: createBudgetExceededToolResult() };
-      }
-
-      const rawCallId = getCallId(call);
-      const parentIds = buildEventIds(call, rawCallId);
-      const invocationId = `${sessionId}:${turnId}:${interactionIndex}:${rawCallId}`;
-      let nextSubSeq = 0;
-      const subCallSeqByCallId = new Map<string, number>();
-      let openAnonymousSeq: number | undefined;
-
-      const emitProgress = (sub: ToolSubActivityEvent): void => {
-        let seq: number;
-        let subCallId: string;
-        if (sub.callId !== undefined && sub.callId !== "") {
-          const existing = subCallSeqByCallId.get(sub.callId);
-          seq = existing ?? ++nextSubSeq;
-          if (existing === undefined) subCallSeqByCallId.set(sub.callId, seq);
-          subCallId = sub.callId;
-        } else if (sub.status === "in_progress") {
-          seq = ++nextSubSeq;
-          openAnonymousSeq = seq;
-          subCallId = `${parentIds.callId}:sub:${seq}`;
-        } else {
-          seq = openAnonymousSeq ?? ++nextSubSeq;
-          openAnonymousSeq = undefined;
-          subCallId = `${parentIds.callId}:sub:${seq}`;
+    const evaluateCall = (
+      call: TCall,
+      serialGuard: boolean,
+    ): Effect.Effect<
+      | { call: TCall; parsedArgs: JsonObject | undefined; result: JsonObject }
+      | undefined,
+      unknown
+    > =>
+      Effect.gen(function* () {
+        if (
+          serialGuard &&
+          (ctx.phase() === "CANCELLING_TURN" || ctx.callerSignal?.aborted)
+        ) {
+          return undefined;
         }
-
-        const subToolType =
-          sub.status === "in_progress" ? "function_call" : "function_result";
-        ctx.channel.emitBuffered({
-          kind: "tool",
-          sourceType:
-            sub.status === "in_progress"
-              ? "local.tool.subcall"
-              : "local.tool.subresult",
-          itemId: `${parentIds.itemId}:sub:${seq}`,
-          callId: subCallId,
-          parentCallId: parentIds.callId,
-          toolType: subToolType,
-          name: sub.toolName,
-          status: sub.status,
-          descriptor:
-            sub.descriptor ??
-            extractToolActivityDescriptor({
-              toolType: subToolType,
-              name: sub.toolName,
-              ...(sub.arguments ? { arguments: sub.arguments } : {}),
-              ...(sub.result ? { result: sub.result } : {}),
-            }),
-        });
-        toolContext?.emitProgress?.(sub);
-      };
-
-      try {
-        const result = await toolHost.execute(
-          getToolName(call),
-          parsed.args,
-          invocationId,
-          ctx.stepSignal(),
-          {
-            ...toolContext,
-            sessionId,
-            turnId,
-            interactionIndex,
-            parentCallId: parentIds.callId,
-            emitProgress,
-          },
-        );
-        return { call, parsedArgs: parsed.args, result };
-      } catch (error) {
+        const parsed = parsedByCall.get(call) ?? parseArguments(call);
+        if (!parsed.ok) {
+          return { call, parsedArgs: undefined, result: parsed.result };
+        }
         if (ctx.phase() === "PREEMPTING_STEP") {
-          const partial =
-            error instanceof ToolPreemptedError ? error.partialResult : undefined;
           return {
             call,
             parsedArgs: parsed.args,
-            result: createPreemptedToolResult(partial),
+            result: createPreemptedToolResult(),
           };
         }
-        throw error;
-      }
-    };
-
-    let evaluated: Array<{
-      call: TCall;
-      parsedArgs: JsonObject | undefined;
-      result: JsonObject;
-    }>;
-    try {
-      if (batch.parallel) {
-        evaluated = await Promise.all(pendingInBatch.map(evaluateCall));
-      } else {
-        evaluated = [];
-        for (const call of pendingInBatch) {
-          if (ctx.phase() === "CANCELLING_TURN") break;
-          if (ctx.callerSignal?.aborted) return await onCallerAborted();
-          evaluated.push(await evaluateCall(call));
+        if (budgetExceeded) {
+          return {
+            call,
+            parsedArgs: parsed.args,
+            result: createBudgetExceededToolResult(),
+          };
         }
-      }
-    } catch (error) {
-      if (ctx.phase() === "CANCELLING_TURN") {
-        await onCancelTurn();
+
+        const rawCallId = getCallId(call);
+        const parentIds = buildEventIds(call, rawCallId);
+        const invocationId = `${sessionId}:${turnId}:${interactionIndex}:${rawCallId}`;
+        let nextSubSeq = 0;
+        const subCallSeqByCallId = new Map<string, number>();
+        let openAnonymousSeq: number | undefined;
+
+        const emitProgress = (sub: ToolSubActivityEvent): void => {
+          let seq: number;
+          let subCallId: string;
+          if (sub.callId !== undefined && sub.callId !== "") {
+            const existing = subCallSeqByCallId.get(sub.callId);
+            seq = existing ?? ++nextSubSeq;
+            if (existing === undefined) subCallSeqByCallId.set(sub.callId, seq);
+            subCallId = sub.callId;
+          } else if (sub.status === "in_progress") {
+            seq = ++nextSubSeq;
+            openAnonymousSeq = seq;
+            subCallId = `${parentIds.callId}:sub:${seq}`;
+          } else {
+            seq = openAnonymousSeq ?? ++nextSubSeq;
+            openAnonymousSeq = undefined;
+            subCallId = `${parentIds.callId}:sub:${seq}`;
+          }
+
+          const subToolType =
+            sub.status === "in_progress" ? "function_call" : "function_result";
+          ctx.channel.emitBuffered({
+            kind: "tool",
+            sourceType:
+              sub.status === "in_progress"
+                ? "local.tool.subcall"
+                : "local.tool.subresult",
+            itemId: `${parentIds.itemId}:sub:${seq}`,
+            callId: subCallId,
+            parentCallId: parentIds.callId,
+            toolType: subToolType,
+            name: sub.toolName,
+            status: sub.status,
+            descriptor:
+              sub.descriptor ??
+              extractToolActivityDescriptor({
+                toolType: subToolType,
+                name: sub.toolName,
+                ...(sub.arguments ? { arguments: sub.arguments } : {}),
+                ...(sub.result ? { result: sub.result } : {}),
+              }),
+          });
+          toolContext?.emitProgress?.(sub);
+        };
+
+        return yield* tryPromiseEffect(() =>
+          toolHost.execute(
+            getToolName(call),
+            parsed.args,
+            invocationId,
+            ctx.stepSignal(),
+            {
+              ...toolContext,
+              sessionId,
+              turnId,
+              interactionIndex,
+              parentCallId: parentIds.callId,
+              emitProgress,
+            },
+          ),
+        ).pipe(
+          Effect.map((result) => ({ call, parsedArgs: parsed.args, result })),
+          Effect.catchIf(
+            () => ctx.phase() === "PREEMPTING_STEP",
+            (error) =>
+              Effect.succeed({
+                call,
+                parsedArgs: parsed.args,
+                result: createPreemptedToolResult(
+                  error instanceof ToolPreemptedError
+                    ? error.partialResult
+                    : undefined,
+                ),
+              }),
+          ),
+        );
+      });
+
+    const checkTermination = (): Effect.Effect<
+      "terminated" | undefined,
+      unknown
+    > =>
+      Effect.gen(function* () {
+        if (ctx.phase() === "CANCELLING_TURN") {
+          yield* onCancelTurn();
+          return "terminated" as const;
+        }
+        if (ctx.callerSignal?.aborted) {
+          yield* onCallerAborted();
+          return "terminated" as const;
+        }
+        return undefined;
+      });
+
+    for (const batch of batches) {
+      if ((yield* checkTermination()) === "terminated") return "terminated";
+
+      const latestMeta = yield* tryPromiseEffect(() =>
+        store.getMetadata(sessionId),
+      );
+      if (latestMeta.activeTurnId !== turnId) {
+        ctx.machine.markTerminal(coerceCancelledIfNonTerminal(latestMeta.status));
         return "terminated";
       }
-      if (ctx.callerSignal?.aborted) return await onCallerAborted();
-      throw error;
-    }
 
-    if (ctx.phase() === "CANCELLING_TURN") {
-      await onCancelTurn();
-      return "terminated";
-    }
-    if (ctx.callerSignal?.aborted) return await onCallerAborted();
+      const pendingInBatch = batch.calls.filter(
+        (call) => !toolResults.has(getCallId(call)),
+      );
+      if (pendingInBatch.length === 0) continue;
 
-    for (const { call, parsedArgs, result } of evaluated) {
-      const callId = getCallId(call);
-      const outputItem = buildOutputItem(call, result);
-      let metadata: Awaited<ReturnType<TurnRunStore["recordToolResult"]>>;
-      try {
-        metadata = await store.recordToolResult(
-          sessionId,
-          turnId,
-          interactionIndex,
-          callId,
-          outputItem,
+      const evaluatedOrTerminated = yield* Effect.forEach(
+        pendingInBatch,
+        (call) => evaluateCall(call, !batch.parallel),
+        { concurrency: batch.parallel ? "unbounded" : 1 },
+      ).pipe(
+        Effect.catch((error) =>
+          checkTermination().pipe(
+            Effect.flatMap((term) =>
+              term === "terminated"
+                ? Effect.succeed("terminated" as const)
+                : Effect.fail(error),
+            ),
+          ),
+        ),
+      );
+      if (evaluatedOrTerminated === "terminated") return "terminated";
+      if ((yield* checkTermination()) === "terminated") return "terminated";
+
+      for (const entry of evaluatedOrTerminated) {
+        if (!entry) continue;
+        const { call, parsedArgs, result } = entry;
+        const callId = getCallId(call);
+        const outputItem = buildOutputItem(call, result);
+        const persistedOrLost = yield* tryPromiseEffect(() =>
+          store.recordToolResult(
+            sessionId,
+            turnId,
+            interactionIndex,
+            callId,
+            outputItem,
+          ),
+        ).pipe(
+          Effect.catchIf(isTurnOwnershipLostError, () =>
+            tryPromiseEffect(() => store.getMetadata(sessionId)).pipe(
+              Effect.map((latest) => {
+                ctx.machine.markTerminal(
+                  coerceCancelledIfNonTerminal(latest.status),
+                );
+                return "terminated" as const;
+              }),
+            ),
+          ),
         );
-      } catch (error) {
-        if (isTurnOwnershipLostError(error)) {
-          const latest = await store.getMetadata(sessionId);
-          ctx.machine.markTerminal(coerceCancelledIfNonTerminal(latest.status));
-          return "terminated";
-        }
-        throw error;
-      }
-      onEventIndex(metadata.lastEventIndex);
-      toolResults.set(callId, outputItem);
+        if (persistedOrLost === "terminated") return "terminated";
 
-      const ids = buildEventIds(call, callId);
-      const toolName = getToolName(call);
-      await ctx.channel.emit({
-        kind: "tool",
-        sourceType: "local.tool.result",
-        eventIndex: metadata.lastEventIndex,
-        itemId: ids.itemId,
-        callId: ids.callId,
-        toolType: "function_result",
-        ...(toolName ? { name: toolName } : {}),
-        status: result.ok === false ? "failed" : "completed",
-        descriptor: extractToolActivityDescriptor({
+        onEventIndex(persistedOrLost.lastEventIndex);
+        toolResults.set(callId, outputItem);
+
+        const ids = buildEventIds(call, callId);
+        const toolName = getToolName(call);
+        yield* ctx.channel.emit({
+          kind: "tool",
+          sourceType: "local.tool.result",
+          eventIndex: persistedOrLost.lastEventIndex,
+          itemId: ids.itemId,
+          callId: ids.callId,
           toolType: "function_result",
           ...(toolName ? { name: toolName } : {}),
-          ...(parsedArgs ? { arguments: parsedArgs } : {}),
-          result,
-        }),
-      });
+          status: result.ok === false ? "failed" : "completed",
+          descriptor: extractToolActivityDescriptor({
+            toolType: "function_result",
+            ...(toolName ? { name: toolName } : {}),
+            ...(parsedArgs ? { arguments: parsedArgs } : {}),
+            result,
+          }),
+        });
+      }
     }
-  }
 
-  if (ctx.phase() === "CANCELLING_TURN") {
-    await onCancelTurn();
-    return "terminated";
-  }
-  if (ctx.callerSignal?.aborted) return await onCallerAborted();
-  return "completed";
+    return (yield* checkTermination()) ?? "completed";
+  });
 }

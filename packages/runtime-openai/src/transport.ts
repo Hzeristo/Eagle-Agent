@@ -5,6 +5,10 @@ import type {
 } from "openai/resources/responses/responses";
 
 import type { JsonObject } from "@mas-chat/protocol";
+import {
+  OpenAIWarmWebSocketPool,
+  WebSocketHandshakeError,
+} from "./ws-transport.js";
 
 export interface ResponsesTransport {
   cancel(responseId: string): Promise<JsonObject>;
@@ -12,11 +16,17 @@ export interface ResponsesTransport {
     request: ResponseCreateParamsStreaming,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>>;
+  resetConnections?(): Promise<void> | void;
   resume(
     responseId: string,
     startingAfter: number,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>>;
+}
+
+export interface OpenAIResponsesTransportOptions {
+  readonly fallbackToHttpOnWsHandshakeFailure?: boolean;
+  readonly wsPool?: OpenAIWarmWebSocketPool;
 }
 
 function asJsonObject(event: ResponseStreamEvent): JsonObject {
@@ -31,12 +41,28 @@ async function* mapStream(
   }
 }
 
-/** Thin official-SDK transport. Constructing it performs no API request. */
+/**
+ * Official-SDK Responses transport (`docs/personal-agent-v5-design.md` §3.1):
+ * - Routes `background: true` durable runs through server-detached HTTP SSE (`responses.create` /
+ *   `retrieve` cursor resume / `cancel`) so 30-minute disconnect durability stays intact;
+ * - Routes foreground (`background !== true`) bursts through the persistent `/v1/responses`
+ *   `OpenAIWarmWebSocketPool` when configured, falling back to HTTP SSE only if the WebSocket
+ *   handshake fails before yielding any event (never mid-stream).
+ */
 export class OpenAIResponsesTransport implements ResponsesTransport {
   readonly #client: OpenAI;
+  readonly #wsPool: OpenAIWarmWebSocketPool | undefined;
+  readonly #fallbackToHttpOnHandshake: boolean;
 
-  constructor(client: OpenAI) {
+  constructor(client: OpenAI, options: OpenAIResponsesTransportOptions = {}) {
     this.#client = client;
+    this.#wsPool = options.wsPool;
+    this.#fallbackToHttpOnHandshake =
+      options.fallbackToHttpOnWsHandshakeFailure ?? true;
+  }
+
+  resetConnections(): void {
+    this.#wsPool?.resetConnections();
   }
 
   async cancel(responseId: string): Promise<JsonObject> {
@@ -48,6 +74,24 @@ export class OpenAIResponsesTransport implements ResponsesTransport {
     request: ResponseCreateParamsStreaming,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>> {
+    if (request.background !== true && this.#wsPool) {
+      try {
+        return await this.#wsPool.createStream(request, signal);
+      } catch (error) {
+        if (
+          this.#fallbackToHttpOnHandshake &&
+          error instanceof WebSocketHandshakeError &&
+          !signal?.aborted
+        ) {
+          const fallbackStream = await this.#client.responses.create(request, {
+            signal,
+          });
+          return mapStream(fallbackStream);
+        }
+        throw error;
+      }
+    }
+
     const stream = await this.#client.responses.create(request, { signal });
     return mapStream(stream);
   }

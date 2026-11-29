@@ -5,10 +5,10 @@ import {
   type SessionBinding,
   type TokenUsage,
 } from "@mas-chat/protocol";
-import { SessionStateError } from "../errors.js";
 import { assertSafeId } from "../fs-atomic.js";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {
+  SessionStateError,
   storageBoundaryDecoders,
   TERMINAL_DELIVERABLE_DISPOSITIONS,
   toSessionBinding,

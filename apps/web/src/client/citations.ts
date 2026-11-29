@@ -15,7 +15,7 @@ export interface CitationSourcesContainerLike<
   TLink extends CitationAnchorLike = HTMLAnchorElement,
 > {
   append(link: TLink): void;
-  hidden: boolean;
+  hidden: boolean | string;
   replaceChildren(): void;
 }
 

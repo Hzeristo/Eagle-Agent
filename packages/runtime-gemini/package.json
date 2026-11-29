@@ -16,7 +16,8 @@
   },
   "dependencies": {
     "@mas-chat/protocol": "workspace:*",
-    "@google/genai": "2.31.0"
+    "@google/genai": "2.31.0",
+    "effect": "^4.1.7"
   },
   "devDependencies": {
     "@mas-chat/storage": "workspace:*"

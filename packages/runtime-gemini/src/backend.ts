@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { Effect } from "effect";
 import {
+  createAttachedTurnMachine,
   createTurnExecutionController,
-  latestCompletedTurnIdFromTurns,
+  resolveBackendStartContext,
   resolveTurns,
+  runCoalescibleTurnStartLoop,
+  tryPromiseEffect,
+  trySyncEffect,
   TurnStateMachine,
   unpackAttachOptions,
   type BackendAttachOptions,
@@ -15,7 +20,6 @@ import {
   type RunSession,
   type TurnExecution,
   type TurnExecutionController,
-  type TurnLineage,
   type TurnRunStore,
 } from "@mas-chat/protocol";
 import {
@@ -32,23 +36,23 @@ import {
   snapshotGeminiRequest,
   type GeminiRequestSettings,
 } from "./request.js";
-import { acceptGeminiEvent, consumeGeminiRun } from "./stream-consumer.js";
+import {
+  acceptGeminiEventEffect,
+  consumeGeminiRunEffect,
+} from "./stream-consumer.js";
 import type { GeminiTransport } from "./transport.js";
-import { cancelOrphanedGeminiTurn } from "./turn-cancel.js";
+import { cancelOrphanedGeminiTurnEffect } from "./turn-cancel.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
 
 function countGeminiVisibleChars(items: readonly NativeItem[]): number {
   let total = 0;
   for (const step of items) {
-    if (step.type === "model_output") {
-      total += stepText(step.content).length;
-    }
+    if (step.type === "model_output") total += stepText(step.content).length;
   }
   return total;
 }
 
-/** O(1) trusted restoration of an active Gemini turn from inflight checkpoint. */
 function restoreActiveRun(
   session: RunSession,
   toolHost: LocalToolHost | undefined,
@@ -66,29 +70,23 @@ function restoreActiveRun(
       "no_resumable_task",
     );
   }
-  const turns = resolveTurns(records);
   const baseInput = restoreGeminiBaseInput(
-    turns,
+    resolveTurns(records),
     inflight.lineage.parentTurnId,
     inflight.configuration.foldedThroughTurnId,
     inflight.inputItems,
     toolHost,
   );
   const submittedInput = [...baseInput, ...inflight.prefix];
-  const assembler = GeminiAssembler.fromCheckpoint(
-    inflight.turnId,
-    submittedInput,
-    inflight.prefix.length,
-    inflight.providerState,
-  );
-  const toolResults = new Map<string, NativeItem>(
-    inflight.toolResults.map((entry) => [entry.callId, entry.item]),
-  );
-
   return {
     sessionId,
     turnId: inflight.turnId,
-    assembler,
+    assembler: GeminiAssembler.fromCheckpoint(
+      inflight.turnId,
+      submittedInput,
+      inflight.prefix.length,
+      inflight.providerState,
+    ),
     background: inflight.configuration.background,
     baseInput,
     eventIndex: inflight.eventIndex,
@@ -101,7 +99,7 @@ function restoreActiveRun(
     snapshotDirty: false,
     toolContext,
     toolHost,
-    toolResults,
+    toolResults: new Map(inflight.toolResults.map((e) => [e.callId, e.item])),
   };
 }
 
@@ -130,12 +128,18 @@ export class GeminiBackend implements RunBackend {
     return [{ type: "user_input", content: [{ type: "text", text: prompt }] }];
   }
 
+  resetConnections(): Promise<void> | void {
+    return this.#transport.resetConnections?.();
+  }
+
   #resolveRunToolHost(
     override: LocalToolHost | null | undefined,
   ): LocalToolHost | undefined {
-    if (override === null) return undefined;
-    if (override !== undefined) return override;
-    return this.#defaultToolHost;
+    return override === null
+      ? undefined
+      : override !== undefined
+        ? override
+        : this.#defaultToolHost;
   }
 
   start(input: NativeItem[], options: BackendStartOptions): TurnExecution {
@@ -144,8 +148,11 @@ export class GeminiBackend implements RunBackend {
       phase: "PREPARING",
       turnId: initialTurnId,
     });
-    return createTurnExecutionController(machine, options.signal, (ctx) =>
-      this.#driveStart(input, options, ctx, initialTurnId),
+    return createTurnExecutionController(
+      machine,
+      options.signal,
+      (ctx) => this.#driveStartEffect(input, options, ctx, initialTurnId),
+      Effect.runPromise,
     ).execution;
   }
 
@@ -154,209 +161,170 @@ export class GeminiBackend implements RunBackend {
     rawOptions?: AbortSignal | BackendAttachOptions,
   ): TurnExecution {
     const options = unpackAttachOptions(rawOptions);
-    const inflight = session.inflight;
-    const machine = new TurnStateMachine({
-      phase: "STEP_QUEUED_OR_THINKING",
-      turnId: session.metadata.activeTurnId,
-      interactionIndex: inflight?.interactionIndex ?? 0,
-      ...(session.metadata.responseId === undefined
-        ? {}
-        : { responseId: session.metadata.responseId }),
-      visibleChars: inflight
-        ? countGeminiVisibleChars(inflight.reducedItems)
-        : 0,
-    });
-    return createTurnExecutionController(machine, options.signal, (ctx) =>
-      this.#driveAttach(session, options, ctx),
+    return createTurnExecutionController(
+      createAttachedTurnMachine(session, countGeminiVisibleChars),
+      options.signal,
+      (ctx) => this.#driveAttachEffect(session, options, ctx),
+      Effect.runPromise,
     ).execution;
   }
 
-  async cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
+  cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
     const maxToolRounds =
       this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
-    return cancelOrphanedGeminiTurn({
-      session,
-      store: this.#store,
-      transport: this.#transport,
-      restoreRun: (target) =>
-        restoreActiveRun(
-          target,
-          this.#defaultToolHost,
-          maxToolRounds,
-          undefined,
-        ),
-      acceptEvent: (run, event, ctx) =>
-        acceptGeminiEvent(run, event, ctx, this.#store),
-    });
+    return Effect.runPromise(
+      cancelOrphanedGeminiTurnEffect({
+        session,
+        store: this.#store,
+        transport: this.#transport,
+        restoreRun: (target) =>
+          restoreActiveRun(target, this.#defaultToolHost, maxToolRounds, undefined),
+        acceptEvent: (run, event, ctx) =>
+          acceptGeminiEventEffect(run, event, ctx, this.#store),
+      }),
+    );
   }
 
-  async #driveStart(
+  #driveStartEffect(
     initialInput: NativeItem[],
     options: BackendStartOptions,
     ctx: TurnExecutionController,
     initialTurnId: string,
-  ): Promise<void> {
-    const {
-      metadata: { sessionId },
-      records,
-    } = options.session;
-    const turns = resolveTurns(records);
-    const head =
-      options.parentTurnId === undefined
-        ? latestCompletedTurnIdFromTurns(turns)
-        : options.parentTurnId;
-    const effectiveToolHost = this.#resolveRunToolHost(options.toolHost);
-    const folded = buildGeminiContents(
-      turns,
-      head,
-      options.foldTriggerChars,
-      effectiveToolHost,
+  ): Effect.Effect<void, unknown> {
+    const startCtx = resolveBackendStartContext(
+      options,
+      this.#defaultToolHost,
+      this.#settings,
+      DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
     );
-    const maxToolRounds =
-      options.maxToolRounds ??
-      this.#settings.maxToolRounds ??
-      DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
+    const folded = buildGeminiContents(
+      startCtx.turns,
+      startCtx.parentTurnId,
+      options.foldTriggerChars,
+      startCtx.effectiveToolHost,
+    );
 
-    const localToolDefinitions =
-      options.toolHost === null
-        ? []
-        : options.toolHost !== undefined
-          ? (effectiveToolHost?.definitions ?? [])
-          : (this.#settings.localToolDefinitions ??
-            effectiveToolHost?.definitions ??
-            []);
+    return runCoalescibleTurnStartLoop({
+      ctx,
+      initialInput,
+      initialTurnId,
+      nextTurnId: this.#ids,
+      parentTurnId: startCtx.parentTurnId,
+      startOptions: options,
+      runAttempt: (turnId, currentInput, currentLineage) =>
+        Effect.gen({ self: this }, function* () {
+          const request = buildGeminiRequest(folded.history, currentInput, {
+            ...this.#settings,
+            localToolDefinitions: startCtx.localToolDefinitions,
+            ...(options.foldTriggerChars === undefined
+              ? {}
+              : { foldTriggerChars: options.foldTriggerChars }),
+            ...(options.developerPrompt === undefined
+              ? {}
+              : { developerPrompt: options.developerPrompt }),
+            ...(options.sessionFollowingInstruction === undefined
+              ? {}
+              : {
+                  sessionFollowingInstruction:
+                    options.sessionFollowingInstruction,
+                }),
+          });
+          yield* tryPromiseEffect(() =>
+            this.#store.beginTurn(
+              startCtx.sessionId,
+              turnId,
+              currentInput,
+              snapshotGeminiRequest(
+                request,
+                this.#settings.idleTimeoutMs,
+                folded.foldedThroughTurnId,
+              ),
+              currentLineage,
+            ),
+          );
 
-    let currentInput = initialInput;
-    let currentLineage: TurnLineage = {
-      parentTurnId: head,
-      ...(options.fork ? { fork: options.fork } : {}),
-    };
-    let preallocatedTurnId: string | undefined = initialTurnId;
+          const run: ActiveGeminiRun = {
+            sessionId: startCtx.sessionId,
+            turnId,
+            assembler: new GeminiAssembler(
+              turnId,
+              request.input as unknown as NativeItem[],
+            ),
+            background: request.background,
+            baseInput: [...folded.history, ...currentInput],
+            eventIndex: -1,
+            foldedThroughTurnId: folded.foldedThroughTurnId,
+            cursor: undefined,
+            interactionIndex: 0,
+            maxToolRounds: startCtx.maxToolRounds,
+            prefix: [],
+            request,
+            snapshotDirty: false,
+            toolContext: options.toolContext,
+            toolHost: startCtx.effectiveToolHost,
+            toolResults: new Map(),
+          };
 
-    while (true) {
-      if (
-        ctx.phase() === "CANCELLING_TURN" &&
-        ctx.machine.coalescingInput === undefined
-      ) {
-        ctx.resolveAbortedTurn("cancelled");
-        return;
-      }
-
-      const request = buildGeminiRequest(folded.history, currentInput, {
-        ...this.#settings,
-        localToolDefinitions,
-        ...(options.foldTriggerChars === undefined
-          ? {}
-          : { foldTriggerChars: options.foldTriggerChars }),
-        ...(options.developerPrompt === undefined
-          ? {}
-          : { developerPrompt: options.developerPrompt }),
-        ...(options.sessionFollowingInstruction === undefined
-          ? {}
-          : {
-              sessionFollowingInstruction: options.sessionFollowingInstruction,
-            }),
-      });
-      const turnId = preallocatedTurnId ?? this.#ids();
-      preallocatedTurnId = undefined;
-      ctx.machine.turnStarted(turnId, 0);
-      await this.#store.beginTurn(
-        sessionId,
-        turnId,
-        currentInput,
-        snapshotGeminiRequest(
-          request,
-          this.#settings.idleTimeoutMs,
-          folded.foldedThroughTurnId,
-        ),
-        currentLineage,
-      );
-
-      const baseInput = [...folded.history, ...currentInput];
-      const run: ActiveGeminiRun = {
-        sessionId,
-        turnId,
-        assembler: new GeminiAssembler(
-          turnId,
-          request.input as unknown as NativeItem[],
-        ),
-        background: request.background,
-        baseInput,
-        eventIndex: -1,
-        foldedThroughTurnId: folded.foldedThroughTurnId,
-        cursor: undefined,
-        interactionIndex: 0,
-        maxToolRounds,
-        prefix: [],
-        request,
-        snapshotDirty: false,
-        toolContext: options.toolContext,
-        toolHost: effectiveToolHost,
-        toolResults: new Map(),
-      };
-
-      const outcome = await consumeGeminiRun(
-        run,
-        () => this.#transport.create(request, ctx.stepSignal()),
-        ctx,
-        {
-          store: this.#store,
-          transport: this.#transport,
-          idleTimeoutMs: this.#settings.idleTimeoutMs,
-        },
-      );
-      if (outcome.kind === "coalesce_restart") {
-        currentInput = outcome.mergedInput;
-        currentLineage = {
-          parentTurnId: head,
-          fork: { kind: "coalesce", sourceTurnId: turnId },
-        };
-        const replacementTurnId = this.#ids();
-        preallocatedTurnId = replacementTurnId;
-        ctx.resolveCoalescedRestart(replacementTurnId, outcome.mergedInput, 0);
-        continue;
-      }
-      return;
-    }
+          const outcome = yield* consumeGeminiRunEffect(
+            run,
+            () =>
+              tryPromiseEffect(() =>
+                this.#transport.create(request, ctx.stepSignal()),
+              ),
+            ctx,
+            {
+              store: this.#store,
+              transport: this.#transport,
+              idleTimeoutMs: this.#settings.idleTimeoutMs,
+            },
+          );
+          return outcome.kind === "coalesce_restart"
+            ? {
+                kind: "coalesce_restart" as const,
+                mergedInput: outcome.mergedInput,
+                sourceTurnId: turnId,
+              }
+            : outcome;
+        }),
+    });
   }
 
-  async #driveAttach(
+  #driveAttachEffect(
     session: RunSession,
     options: BackendAttachOptions,
     ctx: TurnExecutionController,
-  ): Promise<void> {
-    const { activeTurnId, responseId } = session.metadata;
-    if (!activeTurnId || !responseId || !session.inflight) {
-      ctx.machine.markTerminal("failed");
-      throw new GeminiProtocolError(
-        "Session has no resumable Gemini task",
-        "no_resumable_task",
-      );
-    }
-    if (!session.inflight.configuration.background) {
-      ctx.machine.markTerminal("failed");
-      throw new ForegroundInteractionNotResumableError();
-    }
-    const effectiveToolHost = this.#resolveRunToolHost(options.toolHost);
-    const maxToolRounds =
-      options.maxToolRounds ??
-      this.#settings.maxToolRounds ??
-      DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
+  ): Effect.Effect<void, unknown> {
+    return Effect.gen({ self: this }, function* () {
+      const { activeTurnId, responseId } = session.metadata;
+      if (!activeTurnId || !responseId || !session.inflight) {
+        ctx.machine.markTerminal("failed");
+        return yield* Effect.fail(
+          new GeminiProtocolError(
+            "Session has no resumable Gemini task",
+            "no_resumable_task",
+          ),
+        );
+      }
+      if (!session.inflight.configuration.background) {
+        ctx.machine.markTerminal("failed");
+        return yield* Effect.fail(new ForegroundInteractionNotResumableError());
+      }
 
-    await consumeGeminiRun(
-      restoreActiveRun(
-        session,
-        effectiveToolHost,
-        maxToolRounds,
-        options.toolContext,
-      ),
-      undefined,
-      ctx,
-      {
+      const run = yield* trySyncEffect(() =>
+        restoreActiveRun(
+          session,
+          this.#resolveRunToolHost(options.toolHost),
+          options.maxToolRounds ??
+            this.#settings.maxToolRounds ??
+            DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
+          options.toolContext,
+        ),
+      );
+      yield* consumeGeminiRunEffect(run, undefined, ctx, {
         store: this.#store,
         transport: this.#transport,
         idleTimeoutMs: this.#settings.idleTimeoutMs,
-      },
-    );
+      });
+    });
   }
 }

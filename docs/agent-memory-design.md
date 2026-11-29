@@ -24,7 +24,7 @@
 
 4. **与全局工作记忆（`board/BOARD.md`）、无个性化 Worker 及客观标尺投影的职责边界**
    - **长期记忆 vs 系统工作记忆分离**：`memory/`（`MEMORY.md` / `user.md` / `topics/`）专门承载跨周月的持久认知、个人偏好与专题方法论；而「当前桌面上正在推进的在研局势与进度」交由单一无槽位自由白板 **`board/BOARD.md`（≤ 120 行，支持小节级三路自动合并）+ 内核实时 `<live_state>`** 承担（详见 [daemon-architecture-design.md](./daemon-architecture-design.md) 第 2 节）。完结下桌的 `board/archive/` 记录与内核落盘的交互摩擦遥测（`friction_events`）自动作为下次手动 `Dream` 的高价值结构化输入。
-   - **常驻 Bot 共享 vs Worker 自我画像绝对隔离 + 客观标尺投影（`rubricRefs`）**：个人桌面常驻的多个通用强模型 Bot（如 `astra`、`argon`、`carbon`）默认共享同一个人 `memory/` 库（同时各自严格隔离原生 API 历史 `epochs/`；亦支持配置独立隔离库）；所有一次性后台 **Worker 严格无权访问 `MEMORY.md`、`user.md` 或任意 `memory.search`（`memoryScope: "none"`，杜绝主观迎合税）**，但支持在 `topics/*.md` 标注 `kind: "rubric"`（纯领域方法论与审稿/核查判准，不含个人画像），允许常驻 Bot 或任务模板通过 `JobBrief.rubricRefs` 显式授权 Worker 只读调阅指定标尺。
+   - **常驻 Bot 共享 vs Worker 自我画像绝对隔离 + 客观标尺投影（`rubricRefs`）**：个人桌面常驻的多个通用强模型 Bot（如 `astra`、`argon`、`carbon`）默认共享同一个人 `memory/` 库（同时各自严格隔离原生 API 历史 `epochs/`；亦支持配置独立隔离库）；所有无偏后台 **Worker Cell（含 v5.0 多轮续接形态）严格无权访问 `MEMORY.md`、`user.md` 或任意 `memory.search`（`PersonalMemory ∉ WorkerCapabilityEnv`，杜绝主观迎合税）**，但支持在 `topics/*.md` 标注 `kind: "rubric"`（纯领域方法论与审稿/核查判准，不含个人画像），允许常驻 Bot 或例程模板通过 `JobBrief.rubricRefs` 显式授权 Worker 只读调阅指定标尺。
 
 ---
 
@@ -54,7 +54,7 @@
 ### 2.2 四层职责与认识论保真要求
 
 1. **Layer 1（不可变原始事实底座，已完备）**：
-   - 即现有的 `sessions/<id>/turns.jsonl`、`index.sqlite`（`turns_fts`）与 `web-documents/`（`SnapshotStore`）。作为核对原话、纠正错误记忆与回溯原文行号的唯一权威真源。
+   - 即现有的 `bots/*/epochs/*/turns.jsonl`、`jobs/*/turns.jsonl`、`state.sqlite`（`turns_fts`）与 `web-documents/`（`SnapshotStore`）。作为核对原话、纠正错误记忆与回溯原文行号的唯一权威真源。
 2. **Layer 2（`inbox/*.md` 原子便签）**：
    - 采用轻量 YAML frontmatter 标注正交分类：
      ```markdown

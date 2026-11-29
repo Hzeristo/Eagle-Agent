@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
+import * as Schema from "effect/Schema";
 import {
   analyzeTurn,
   buildMechanicalToolStubsFromParts,
   composeLocalToolHost,
+  defineTool,
   isErrnoCode,
   resolveTurns,
   type BackendProvider,
@@ -32,7 +34,7 @@ import {
   type RunJournalStore,
   type StateStore,
 } from "@mas-chat/storage";
-import { DaemonKernelError } from "./errors.js";
+import { DaemonKernelError } from "./effect-kernel.js";
 import { estimateUsageCostUsd, type ModelRateCard } from "./pricing.js";
 import type { KernelEventBus } from "./trigger-bus.js";
 
@@ -628,85 +630,61 @@ export class DreamRunner {
     const { allowedInboxFiles, archiveRoot, dehydratedTurnsByRef, tracker } =
       options;
     const memoryStore = this.#deps.memoryStore;
+    const PosInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
     const definitions: LocalToolDefinition[] = [
-      {
+      defineTool({
         name: "read_memory",
         capability: "personal_memory",
         mutability: "read_only",
         description:
           "Read a managed file inside memory/ ('MEMORY.md', 'user.md', 'topics/*.md', or 'inbox/*.md').",
-        parameters: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            path: { type: "string", minLength: 1 },
-            start_line: { type: "integer", minimum: 1 },
-            end_line: { type: "integer", minimum: 1 },
-          },
-          required: ["path"],
-        },
-      },
-      {
+        parameters: Schema.Struct({
+          path: Schema.NonEmptyString,
+          start_line: Schema.optionalKey(PosInt),
+          end_line: Schema.optionalKey(PosInt),
+        }),
+      }),
+      defineTool({
         name: "inspect_turn",
         capability: "personal_memory",
         mutability: "read_only",
         description:
           "Inspect the dehydrated transcript of a specific turn ('turn:<botId>/<turnId>').",
-        parameters: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            turn_ref: { type: "string", minLength: 1 },
-          },
-          required: ["turn_ref"],
-        },
-      },
-      {
+        parameters: Schema.Struct({
+          turn_ref: Schema.NonEmptyString,
+        }),
+      }),
+      defineTool({
         name: "read_board_archive",
         capability: "personal_memory",
         mutability: "read_only",
         description:
           "Read an archived working-board log inside board/archive/ (e.g. '2026-11' or '2026-11.md').",
-        parameters: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            month: { type: "string", minLength: 1 },
-          },
-          required: ["month"],
-        },
-      },
-      {
+        parameters: Schema.Struct({
+          month: Schema.NonEmptyString,
+        }),
+      }),
+      defineTool({
         name: "write_memory_file",
         capability: "personal_memory",
         mutability: "state_mutating",
         description:
           "Atomically write 'MEMORY.md' (neutral router <= 200 lines), 'user.md', or 'topics/<slug>.md' (requires frontmatter kind: 'topic'|'rubric' and single-line summary <= 120 chars).",
-        parameters: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            path: { type: "string", minLength: 1 },
-            content: { type: "string", minLength: 1 },
-          },
-          required: ["path", "content"],
-        },
-      },
-      {
+        parameters: Schema.Struct({
+          path: Schema.NonEmptyString,
+          content: Schema.NonEmptyString,
+        }),
+      }),
+      defineTool({
         name: "remove_inbox_note",
         capability: "personal_memory",
         mutability: "state_mutating",
         description:
           "Remove a consolidated note from 'inbox/<filename>.md' captured in the pre-Dream snapshot.",
-        parameters: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            path: { type: "string", minLength: 1 },
-          },
-          required: ["path"],
-        },
-      },
+        parameters: Schema.Struct({
+          path: Schema.NonEmptyString,
+        }),
+      }),
     ];
 
     return {

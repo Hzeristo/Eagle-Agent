@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import {
   citationFromAnnotation,
   collectCitations,
@@ -159,6 +161,26 @@ function emitStepTextAndCitations(
   }
 }
 
+const JsonObjectSchema = Schema.Unknown.pipe(Schema.refine(isJsonObject));
+const GeminiCheckpointSchema = Schema.Struct({
+  responseId: Schema.optional(Schema.String),
+  status: Schema.optional(Schema.String),
+  terminal: Schema.optional(Schema.Boolean),
+  requiresAction: Schema.optional(Schema.Boolean),
+  usage: Schema.optional(JsonObjectSchema),
+  response: Schema.optional(JsonObjectSchema),
+  diagnostic: Schema.optional(JsonObjectSchema),
+  steps: Schema.optional(
+    Schema.Array(Schema.Tuple([Schema.Number, JsonObjectSchema])),
+  ),
+  stopped: Schema.optional(Schema.Array(Schema.Number)),
+  ambiguousSteps: Schema.optional(Schema.Array(Schema.Number)),
+  argumentFragments: Schema.optional(
+    Schema.Array(Schema.Tuple([Schema.Number, Schema.String])),
+  ),
+  seenEventIds: Schema.optional(Schema.Array(Schema.String)),
+});
+
 /** A fresh assembler belongs to exactly one interaction, across read connections. */
 export class GeminiAssembler {
   readonly #steps = new Map<number, JsonObject>();
@@ -186,67 +208,27 @@ export class GeminiAssembler {
     outputOffset: number,
     checkpoint: JsonObject | undefined,
   ): GeminiAssembler {
-    const assembler = new GeminiAssembler(
-      streamId,
-      submittedInput,
-      outputOffset,
-    );
+    const assembler = new GeminiAssembler(streamId, submittedInput, outputOffset);
     if (!checkpoint) return assembler;
-
-    if (typeof checkpoint.responseId === "string") {
-      assembler.#responseId = checkpoint.responseId;
+    const decoded = Schema.decodeUnknownOption(GeminiCheckpointSchema)(checkpoint);
+    if (Option.isNone(decoded)) return assembler;
+    const cp = decoded.value;
+    assembler.#responseId = cp.responseId;
+    if (cp.status !== undefined) assembler.#status = cp.status as RunStatus;
+    assembler.#terminal = cp.terminal === true;
+    assembler.#requiresAction = cp.requiresAction === true;
+    if (cp.usage) assembler.#usage = structuredClone(cp.usage);
+    if (cp.response) assembler.#response = structuredClone(cp.response);
+    if (cp.diagnostic) assembler.#diagnostic = structuredClone(cp.diagnostic);
+    for (const [idx, step] of cp.steps ?? []) {
+      assembler.#steps.set(idx, structuredClone(step));
     }
-    if (typeof checkpoint.status === "string") {
-      assembler.#status = checkpoint.status as RunStatus;
+    for (const idx of cp.stopped ?? []) assembler.#stopped.add(idx);
+    for (const idx of cp.ambiguousSteps ?? []) assembler.#ambiguousSteps.add(idx);
+    for (const [idx, frag] of cp.argumentFragments ?? []) {
+      assembler.#argumentFragments.set(idx, frag);
     }
-    assembler.#terminal = checkpoint.terminal === true;
-    assembler.#requiresAction = checkpoint.requiresAction === true;
-    if (isJsonObject(checkpoint.usage)) {
-      assembler.#usage = structuredClone(checkpoint.usage);
-    }
-    if (isJsonObject(checkpoint.response)) {
-      assembler.#response = structuredClone(checkpoint.response);
-    }
-    if (isJsonObject(checkpoint.diagnostic)) {
-      assembler.#diagnostic = structuredClone(checkpoint.diagnostic);
-    }
-    if (Array.isArray(checkpoint.steps)) {
-      for (const entry of checkpoint.steps) {
-        if (
-          Array.isArray(entry) &&
-          typeof entry[0] === "number" &&
-          isJsonObject(entry[1])
-        ) {
-          assembler.#steps.set(entry[0], structuredClone(entry[1]));
-        }
-      }
-    }
-    if (Array.isArray(checkpoint.stopped)) {
-      for (const index of checkpoint.stopped) {
-        if (typeof index === "number") assembler.#stopped.add(index);
-      }
-    }
-    if (Array.isArray(checkpoint.ambiguousSteps)) {
-      for (const index of checkpoint.ambiguousSteps) {
-        if (typeof index === "number") assembler.#ambiguousSteps.add(index);
-      }
-    }
-    if (Array.isArray(checkpoint.argumentFragments)) {
-      for (const entry of checkpoint.argumentFragments) {
-        if (
-          Array.isArray(entry) &&
-          typeof entry[0] === "number" &&
-          typeof entry[1] === "string"
-        ) {
-          assembler.#argumentFragments.set(entry[0], entry[1]);
-        }
-      }
-    }
-    if (Array.isArray(checkpoint.seenEventIds)) {
-      for (const eventId of checkpoint.seenEventIds) {
-        if (typeof eventId === "string") assembler.#seenEventIds.add(eventId);
-      }
-    }
+    for (const id of cp.seenEventIds ?? []) assembler.#seenEventIds.add(id);
     return assembler;
   }
 

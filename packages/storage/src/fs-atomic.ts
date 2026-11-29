@@ -6,7 +6,7 @@ import {
   JOURNAL_SCHEMA_VERSION,
   type JournalRecord,
 } from "@mas-chat/protocol";
-import { InvalidSessionIdError, SessionStateError } from "./errors.js";
+import { InvalidSessionIdError, SessionStateError } from "./state-types.js";
 
 export { isErrnoCode as isErrorCode } from "@mas-chat/protocol";
 

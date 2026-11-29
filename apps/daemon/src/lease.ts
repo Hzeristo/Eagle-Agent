@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import * as Data from "effect/Data";
 import {
   assertNever,
   exhaustiveTuple,
@@ -43,19 +44,26 @@ function classifyDaemonLeaseError(
   }
 }
 
-export class DaemonLeaseError extends Error implements CodedDomainError {
-  readonly code: DaemonLeaseErrorCode;
-  readonly domainCategory: DomainErrorCategory;
-
+export class DaemonLeaseError
+  extends Data.TaggedError("DaemonLeaseError")<{
+    readonly cause?: unknown;
+    readonly code: DaemonLeaseErrorCode;
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor(
     code: DaemonLeaseErrorCode,
     message: string,
     options?: ErrorOptions,
   ) {
-    super(message, options);
-    this.name = "DaemonLeaseError";
-    this.code = code;
-    this.domainCategory = classifyDaemonLeaseError(code);
+    super({
+      code,
+      domainCategory: classifyDaemonLeaseError(code),
+      message,
+      ...(options?.cause !== undefined ? { cause: options.cause } : {}),
+    });
   }
 }
 

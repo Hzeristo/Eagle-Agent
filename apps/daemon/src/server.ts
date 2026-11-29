@@ -66,6 +66,7 @@ export async function startDaemonServer(
     onWakeDetected: async () => {
       if (closed) return;
       await lease.touch();
+      await kernel.resetTransports();
       await kernel.reconcileOrphans("attach_or_cancel");
     },
   });

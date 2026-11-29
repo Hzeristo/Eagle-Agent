@@ -22,3 +22,10 @@ export type { OpenAITitleGeneratorConfig } from "./title.js";
 export { buildOpenAIInput, derivePromptCacheKey } from "./request.js";
 export type { BuildOpenAIInputOptions } from "./request.js";
 export type { ResponsesTransport } from "./transport.js";
+export {
+  OpenAIWarmWebSocketPool,
+  resolveResponsesWebSocketUrl,
+  WebSocketHandshakeError,
+  type OpenAIWarmWebSocketPoolOptions,
+  type OpenAIWebSocketPrewarmParams,
+} from "./ws-transport.js";

@@ -11,11 +11,14 @@ import {
   OpenAIResponsesTransport,
   type ResponsesTransport,
 } from "./transport.js";
+import { OpenAIWarmWebSocketPool } from "./ws-transport.js";
 
 export interface OpenAIBackendConfig extends OpenAIRequestSettings {
   apiKey: string;
   baseURL: string;
+  enableWarmWebSocket?: boolean;
   model: string;
+  wsIdleLeaseMs?: number;
 }
 
 export interface OpenAIBackendDependencies {
@@ -51,10 +54,28 @@ export function createOpenAIBackend(
   config: OpenAIBackendConfig,
   dependencies: OpenAIBackendDependencies,
 ): RunBackend {
-  const { apiKey, baseURL, ...requestSettings } = config;
+  const {
+    apiKey,
+    baseURL,
+    enableWarmWebSocket = true,
+    wsIdleLeaseMs,
+    ...requestSettings
+  } = config;
+  const wsPool =
+    dependencies.transport === undefined && enableWarmWebSocket
+      ? new OpenAIWarmWebSocketPool({
+          apiKey,
+          baseURL,
+          ...(wsIdleLeaseMs === undefined
+            ? {}
+            : { idleLeaseMs: wsIdleLeaseMs }),
+        })
+      : undefined;
   const nativeTransport =
     dependencies.transport ??
-    new OpenAIResponsesTransport(createClient({ apiKey, baseURL }));
+    new OpenAIResponsesTransport(createClient({ apiKey, baseURL }), {
+      ...(wsPool ? { wsPool } : {}),
+    });
   const transport: ResponsesTransport = dependencies.onRequest
     ? {
         create(request, signal) {
@@ -64,6 +85,7 @@ export function createOpenAIBackend(
         resume: (id, startingAfter, signal) =>
           nativeTransport.resume(id, startingAfter, signal),
         cancel: (id) => nativeTransport.cancel(id),
+        resetConnections: () => nativeTransport.resetConnections?.(),
       }
     : nativeTransport;
 

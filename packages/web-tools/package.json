@@ -17,6 +17,7 @@
   "dependencies": {
     "@mas-chat/protocol": "workspace:*",
     "cheerio": "1.1.2",
+    "effect": "^4.1.7",
     "undici": "7.30.1"
   }
 }

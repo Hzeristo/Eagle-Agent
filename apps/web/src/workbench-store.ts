@@ -1,3 +1,4 @@
+import * as Optic from "effect/Optic";
 import {
   isJsonObject,
   type BackendProvider,
@@ -589,135 +590,132 @@ function reduceKernelEvent(
           pending: prev.pending + (sigStatus === "pending" ? 1 : 0),
           staged: prev.staged + (sigStatus === "staged" ? 1 : 0),
         };
-    next = {
-      ...next,
-      botSignalCounts: {
-        ...next.botSignalCounts,
-        [ev.botId]: nextCounts,
-      },
-    };
+    next = Optic.id<WorkbenchState>()
+      .key("botSignalCounts")
+      .optionalKey(ev.botId)
+      .replace(nextCounts, next);
   } else if (ev.kind === "bot_turn_event" && ev.botId) {
     const payload = ev.payload as NormalizedEvent;
     const isTerminal = payload.kind === "terminal" || payload.kind === "error";
-    const prevTimeline = next.timelinesByBot[ev.botId];
-    const nextLive = stepLiveTurnState(prevTimeline?.liveState, payload);
-    let updatedTimeline: BotTimelineView | undefined;
-    if (prevTimeline) {
-      const { liveState: _prevLive, ...restTimeline } = prevTimeline;
-      updatedTimeline = {
-        ...restTimeline,
-        isRunning: !isTerminal,
-        ...(nextLive ? { liveState: nextLive } : {}),
-      };
-    }
-    next = {
-      ...next,
-      bots: next.bots.map((bot) =>
-        bot.botId === ev.botId
-          ? { ...bot, status: isTerminal ? "idle" : "running" }
-          : bot,
-      ),
-      ...(isTerminal ? { coalesceArmed: false } : {}),
-      ...(updatedTimeline
-        ? {
-            timelinesByBot: {
-              ...next.timelinesByBot,
-              [ev.botId]: updatedTimeline,
-            },
-          }
-        : {}),
-    };
-  } else if (ev.kind === "worker_turn_event" && ev.jobId) {
-    const detail = next.jobDetailsById[ev.jobId];
-    const payload = ev.payload as NormalizedEvent;
-    if (detail) {
-      let liveSteps = detail.liveSteps;
-      let liveAnswerText = detail.liveAnswerText;
-      let isRunning = detail.isRunning;
 
-      if (payload.kind === "reasoning" && payload.delta) {
-        const stepId = payload.itemId || "thought";
-        const idx = liveSteps.findIndex((s) => s.id === stepId);
-        if (idx >= 0) {
-          const existing = liveSteps[idx]!;
-          const combined = `${existing.text ?? ""}${payload.delta}`;
-          liveSteps = liveSteps.map((s, i) =>
-            i === idx
-              ? { ...s, title: combined.slice(0, 72), text: combined }
-              : s,
-          );
-        } else {
-          liveSteps = [
-            ...liveSteps,
-            {
-              id: stepId,
-              kind: "reasoning",
-              title: payload.delta.slice(0, 72),
-              text: payload.delta,
-            },
-          ];
-        }
-      } else if (payload.kind === "tool") {
-        const key = payload.callId ?? payload.itemId;
-        const step: WorkerLiveStep = {
-          id: key,
-          kind: "tool",
-          title: `${payload.name ?? payload.toolType} (${payload.status})`,
-          status: payload.status,
+    next = Optic.id<WorkbenchState>()
+      .key("timelinesByBot")
+      .at(ev.botId)
+      .modify((prevTimeline) => {
+        const nextLive = stepLiveTurnState(prevTimeline.liveState, payload);
+        const { liveState: _prevLive, ...restTimeline } = prevTimeline;
+        return {
+          ...restTimeline,
+          isRunning: !isTerminal,
+          ...(nextLive ? { liveState: nextLive } : {}),
         };
-        const idx = liveSteps.findIndex((s) => s.id === key);
-        liveSteps =
-          idx >= 0
-            ? liveSteps.map((s, i) => (i === idx ? step : s))
-            : [...liveSteps, step];
-      } else if (payload.kind === "assistant_text" && payload.delta) {
-        liveAnswerText += payload.delta;
-      } else if (payload.kind === "terminal" || payload.kind === "error") {
-        isRunning = false;
-      }
-
-      next = {
-        ...next,
-        jobDetailsById: {
-          ...next.jobDetailsById,
-          [ev.jobId]: {
-            ...detail,
-            isRunning,
-            liveSteps,
-            liveAnswerText,
-          },
-        },
-      };
+      })(next);
+    const nextStatus = isTerminal ? ("idle" as const) : ("running" as const);
+    next = Optic.id<WorkbenchState>()
+      .key("bots")
+      .forEach((bot) => bot.refine((b): b is BotRecord => b.botId === ev.botId))
+      .modifyAll((bot) =>
+        bot.status === nextStatus ? bot : { ...bot, status: nextStatus },
+      )(next);
+    if (isTerminal && next.coalesceArmed) {
+      next = { ...next, coalesceArmed: false };
     }
+  } else if (ev.kind === "worker_turn_event" && ev.jobId) {
+    const payload = ev.payload as NormalizedEvent;
+
+    next = Optic.id<WorkbenchState>()
+      .key("jobDetailsById")
+      .at(ev.jobId)
+      .modify((detail) => {
+        let liveSteps = detail.liveSteps;
+        let liveAnswerText = detail.liveAnswerText;
+        let isRunning = detail.isRunning;
+
+        if (payload.kind === "reasoning" && payload.delta) {
+          const stepId = payload.itemId || "thought";
+          const idx = liveSteps.findIndex((s) => s.id === stepId);
+          if (idx >= 0) {
+            const existing = liveSteps[idx]!;
+            const combined = `${existing.text ?? ""}${payload.delta}`;
+            liveSteps = liveSteps.map((s, i) =>
+              i === idx
+                ? { ...s, title: combined.slice(0, 72), text: combined }
+                : s,
+            );
+          } else {
+            liveSteps = [
+              ...liveSteps,
+              {
+                id: stepId,
+                kind: "reasoning",
+                title: payload.delta.slice(0, 72),
+                text: payload.delta,
+              },
+            ];
+          }
+        } else if (payload.kind === "tool") {
+          const key = payload.callId ?? payload.itemId;
+          const step: WorkerLiveStep = {
+            id: key,
+            kind: "tool",
+            title: `${payload.name ?? payload.toolType} (${payload.status})`,
+            status: payload.status,
+          };
+          const idx = liveSteps.findIndex((s) => s.id === key);
+          liveSteps =
+            idx >= 0
+              ? liveSteps.map((s, i) => (i === idx ? step : s))
+              : [...liveSteps, step];
+        } else if (payload.kind === "assistant_text" && payload.delta) {
+          liveAnswerText += payload.delta;
+        } else if (payload.kind === "terminal" || payload.kind === "error") {
+          isRunning = false;
+        }
+
+        if (
+          isRunning === detail.isRunning &&
+          liveSteps === detail.liveSteps &&
+          liveAnswerText === detail.liveAnswerText
+        ) {
+          return detail;
+        }
+        return {
+          ...detail,
+          isRunning,
+          liveSteps,
+          liveAnswerText,
+        };
+      })(next);
   } else if (ev.kind === "job_lifecycle" && ev.jobId && isJsonObject(ev.payload)) {
     const nextStatus =
       typeof ev.payload.status === "string"
         ? (ev.payload.status as WorkerJobRecord["status"])
         : undefined;
     if (nextStatus) {
-      next = {
-        ...next,
-        jobs: next.jobs.map((job) =>
-          job.jobId === ev.jobId ? { ...job, status: nextStatus } : job,
-        ),
-      };
+      next = Optic.id<WorkbenchState>()
+        .key("jobs")
+        .forEach((job) =>
+          job.refine((j): j is WorkerJobRecord => j.jobId === ev.jobId),
+        )
+        .modifyAll((job) =>
+          job.status === nextStatus ? job : { ...job, status: nextStatus },
+        )(next);
     }
   } else if (ev.kind === "board_updated" && isJsonObject(ev.payload)) {
     const toRevision =
       typeof ev.payload.toRevision === "number"
         ? ev.payload.toRevision
         : undefined;
-    if (toRevision !== undefined && next.board) {
-      const prevRemote = next.board.remoteRevision ?? next.board.revision;
-      if (toRevision > prevRemote) {
-        next = {
-          ...next,
-          board: {
-            ...next.board,
-            remoteRevision: toRevision,
-          },
-        };
-      }
+    if (toRevision !== undefined) {
+      next = Optic.id<WorkbenchState>()
+        .key("board")
+        .refine((b): b is BoardWorkbenchView => b !== null)
+        .modify((board) => {
+          const prevRemote = board.remoteRevision ?? board.revision;
+          return toRevision > prevRemote
+            ? { ...board, remoteRevision: toRevision }
+            : board;
+        })(next);
     }
   } else if (ev.kind === "dream_completed" && isJsonObject(ev.payload)) {
     next = {

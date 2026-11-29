@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Effect } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as configBoundary from "@mas-chat/config";
 import { loadConfig, sessionBinding } from "@mas-chat/config";
@@ -34,7 +35,7 @@ async function directory() {
 function stub(): RunBackend {
   const emptyExec = () => {
     const fsm = new TurnStateMachine();
-    const channel = new TurnEventChannel(async () => {});
+    const channel = new TurnEventChannel(async () => {}, Effect.runPromise);
     return createTurnExecutionHandle({
       channel,
       inspectState: () => fsm.inspect(),

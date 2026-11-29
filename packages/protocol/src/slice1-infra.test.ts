@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   assertEntityRef,
@@ -182,22 +183,24 @@ describe("Slice 1 Protocol Infrastructure", () => {
         resolveInterrupt = r;
       });
 
-      const channel = new TurnEventChannel(async () => {
-        const ev0: NormalizedEvent = {
-          kind: "lifecycle",
-          sourceType: "test",
-          status: "in_progress",
-          eventIndex: 0,
-        };
-        await channel.emit(ev0);
-        // Should pause on demand until either next() or interrupt()!
-        emittedSecond = true;
-        if (fsm.phase === "CANCELLING_TURN") {
-          fsm.markTerminal("cancelled");
-          resolveInterrupt();
-          return;
-        }
-      });
+      const channel = new TurnEventChannel(
+        Effect.gen(function* () {
+          const ev0: NormalizedEvent = {
+            kind: "lifecycle",
+            sourceType: "test",
+            status: "in_progress",
+            eventIndex: 0,
+          };
+          yield* channel.emit(ev0);
+          // Should pause on demand until either next() or interrupt()!
+          emittedSecond = true;
+          if (fsm.phase === "CANCELLING_TURN") {
+            fsm.markTerminal("cancelled");
+            resolveInterrupt();
+          }
+        }).pipe((eff) => () => eff),
+        Effect.runPromise,
+      );
 
       const handle = createTurnExecutionHandle({
         channel,
@@ -236,6 +239,7 @@ describe("Slice 1 Protocol Infrastructure", () => {
           new Promise<void>((_resolve, reject) => {
             rejectDriver = reject;
           }),
+        Effect.runPromise,
       );
 
       const nextPromise = execErr.next();
@@ -255,20 +259,22 @@ describe("Slice 1 Protocol Infrastructure", () => {
       const { execution: execDetach } = createTurnExecutionController(
         fsm2,
         undefined,
-        async (ctx) => {
-          await ctx.channel.emit({
-            kind: "lifecycle",
-            sourceType: "test",
-            status: "in_progress",
-            eventIndex: 0,
-          });
-          await ctx.channel.emit({
-            kind: "lifecycle",
-            sourceType: "test",
-            status: "in_progress",
-            eventIndex: 1,
-          });
-        },
+        (ctx) =>
+          Effect.gen(function* () {
+            yield* ctx.channel.emit({
+              kind: "lifecycle",
+              sourceType: "test",
+              status: "in_progress",
+              eventIndex: 0,
+            });
+            yield* ctx.channel.emit({
+              kind: "lifecycle",
+              sourceType: "test",
+              status: "in_progress",
+              eventIndex: 1,
+            });
+          }),
+        Effect.runPromise,
       );
 
       await execDetach.next();
@@ -289,6 +295,7 @@ describe("Slice 1 Protocol Infrastructure", () => {
         async () => {
           driverStarted = true;
         },
+        Effect.runPromise,
       );
       await expect(execUnstarted.return(undefined)).resolves.toEqual({
         value: undefined,

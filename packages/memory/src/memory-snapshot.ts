@@ -11,7 +11,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { isErrnoCode } from "@mas-chat/protocol";
-import { memoryBoundary, MemorySandboxError } from "./errors.js";
+import { memoryBoundary, MemorySandboxError } from "./sandbox-fs.js";
 import { resolveContainedSandboxPath, SAFE_SEGMENT_RE } from "./sandbox-fs.js";
 
 export interface MemorySnapshotMetadata {

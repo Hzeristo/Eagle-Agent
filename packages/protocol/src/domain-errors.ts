@@ -1,3 +1,4 @@
+import * as Data from "effect/Data";
 import type {
   RecallActorKind,
   ToolActorKind,
@@ -6,9 +7,9 @@ import type {
 import type { JsonObject } from "./types.js";
 
 /**
- * HTTP/transport-neutral semantic error taxonomy carried directly by domain exceptions
- * across Layers 0–4 so HTTP/CLI adapters map statuses via exhaustive `switch` + `assertNever`
- * without cross-layer `instanceof` coupling.
+ * HTTP/transport-neutral semantic error taxonomy carried directly by `Data.TaggedError`
+ * domain exceptions across Layers 0–4 so HTTP/CLI adapters map statuses via exhaustive
+ * `switch` + `assertNever` without cross-layer `instanceof` coupling.
  */
 export type DomainErrorCategory =
   | "bad_request"
@@ -26,9 +27,6 @@ export interface CodedDomainError extends Error {
   readonly domainCategory: DomainErrorCategory;
 }
 
-/**
- * Compile-time exhaustiveness guard for discriminated unions and enums.
- */
 export function assertNever(value: never, message?: string): never {
   throw new Error(
     message ?? `Unhandled discriminated union member: ${JSON.stringify(value)}`,
@@ -101,11 +99,6 @@ export const RECALL_ACTOR_KINDS = exhaustiveTuple<RecallActorKind>()([
   "worker",
 ]);
 
-/**
- * Only active task-executing agents (`bot` | `worker`) contribute to `recall_hit`
- * telemetry; human (`user`) inspection and `dream` consolidation reads never pollute
- * zero-hit pruning signals.
- */
 export function shouldRecordRecallHit(
   actor: RecallActorKind,
 ): actor is "bot" | "worker" {
@@ -150,22 +143,38 @@ export const USAGE_LEDGER_ROLES = exhaustiveTuple<UsageLedgerRole>()([
 ]);
 
 /** Reading stopped, but the remote task still owns this turn and may be attached. */
-export class RunInterruptedError extends Error implements CodedDomainError {
-  readonly code = "run_interrupted" as const;
-  readonly domainCategory: DomainErrorCategory = "conflict";
-
-  constructor(readonly diagnostic: JsonObject) {
-    super(String(diagnostic.message));
-    this.name = "RunInterruptedError";
+export class RunInterruptedError
+  extends Data.TaggedError("RunInterruptedError")<{
+    readonly code: "run_interrupted";
+    readonly diagnostic: JsonObject;
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
+  constructor(diagnostic: JsonObject) {
+    super({
+      code: "run_interrupted",
+      domainCategory: "conflict",
+      diagnostic,
+      message: String(diagnostic.message),
+    });
   }
 }
 
-export class ConsumerDetachedError extends Error implements CodedDomainError {
-  readonly code = "consumer_detached" as const;
-  readonly domainCategory: DomainErrorCategory = "conflict";
-
+export class ConsumerDetachedError
+  extends Data.TaggedError("ConsumerDetachedError")<{
+    readonly code: "consumer_detached";
+    readonly domainCategory: DomainErrorCategory;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
   constructor() {
-    super("Turn event consumer detached");
-    this.name = "ConsumerDetachedError";
+    super({
+      code: "consumer_detached",
+      domainCategory: "conflict",
+      message: "Turn event consumer detached",
+    });
   }
 }

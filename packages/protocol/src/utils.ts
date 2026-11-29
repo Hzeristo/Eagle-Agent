@@ -109,28 +109,12 @@ export function toErrorRecord(
  * keeps Token-0 prefix bytes identical across Turn 1 and Turn 2+ for KV cache hits.
  */
 export function buildSessionInstructions(
-  policy?: BackendRunPolicy,
-): string | undefined;
-/** @deprecated Pass `(policy)` directly; `_hasHistory` is unused. */
-export function buildSessionInstructions(
-  _hasHistory: boolean,
-  policy?: BackendRunPolicy,
-): string | undefined;
-export function buildSessionInstructions(
-  first?: BackendRunPolicy | boolean,
-  second?: BackendRunPolicy,
+  policy: BackendRunPolicy = {},
 ): string | undefined {
-  const policy = (typeof first === "boolean" ? second : first) ?? {};
-  if (!policy.developerPrompt) {
-    return undefined;
-  }
-
-  const base = policy.developerPrompt.trim();
+  const base = policy.developerPrompt?.trim();
   if (!base) return undefined;
-
   const following = policy.sessionFollowingInstruction?.trim();
-  const combined = [base, following]
+  return [base, following]
     .filter((section): section is string => Boolean(section))
-    .join("\n\n");
-  return combined || undefined;
+    .join("\n\n") || undefined;
 }

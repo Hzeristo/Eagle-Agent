@@ -1,6 +1,6 @@
 # 架构边界、状态生命周期与数据流全景图
 
-> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **5 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、Schema v4.1 多 Bot 内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图）。  
+> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、同心三环多 Bot 内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图，以及 Schema v5.0 一等 `AgentCell` 进程与纯因果 `ContinuationTicket` 挂起唤醒状态图）。  
 > - **严禁在此维护手绘 UML 接口/方法签名图**（以 `packages/protocol/src/*.ts` 编译器类型为唯一权威）；  
 > - **跨切片字段是否空转**不在图中连线，统一由 `docs/implementation-plan.md` §2.4「跨切片协议字段与端口活性矩阵」跟踪；  
 > - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 强制锁死。
@@ -13,8 +13,8 @@
 
 ```mermaid
 flowchart TB
-  subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态）"]
-    PROTO["@mas-chat/protocol (Pure FSM / EntityRef / Tool Hub & Stub Compiler / Folding)"]
+  subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态 / Slice 5.6 起唯一底层库 effect）"]
+    PROTO["@mas-chat/protocol (Pure FSM / Effect.Schema SSOT [5.6] / EntityRef / Tool Stub Compiler / Folding)"]
     CFG["@mas-chat/config (Dual-Provider Env, Daemon Guardrails & Prompt Loader)"]
     CFG --> PROTO
   end
@@ -23,13 +23,13 @@ flowchart TB
     LOOPBACK["@mas-chat/loopback (Zero-SQLite Loopback Perimeter, CLI Discovery & Backpressure Proxy)"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
-    STORE["@mas-chat/storage (Schema v4 state.sqlite + RunJournalStore + v3->v4 Migrator)"]
+    STORE["@mas-chat/storage (Schema v4->v5 state.sqlite + RunJournalStore + Migrator)"]
     SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
   subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
-    RTOA["@mas-chat/runtime-openai (Official openai SDK / Responses store:false)"]
-    RTGM["@mas-chat/runtime-gemini (Official @google/genai SDK / Interactions store:true)"]
+    RTOA["@mas-chat/runtime-openai (Official openai SDK / Responses store:false + Warm WS Pool)"]
+    RTGM["@mas-chat/runtime-gemini (Official @google/genai SDK / Interactions store:true + Keep-Alive Pool)"]
   end
 
   subgraph L3["Layer 3 — 后端注册与按角色能力装配（不自建 SDK 客户端）"]
@@ -37,7 +37,7 @@ flowchart TB
   end
 
   subgraph L4["Layer 4 — 常驻多 Bot 事件微内核（零厂商 SDK）"]
-    CORE["@mas-chat/daemon-core (DaemonKernel / BotSupervisor / WorkerPool / recall / DreamRunner)"]
+    CORE["@mas-chat/daemon-core (DaemonKernel / Unified AgentCell [5.6] / PubSub / recall / DreamRunner)"]
   end
 
   subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
@@ -92,10 +92,11 @@ flowchart TB
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 五道门禁实时锁死）：
-1. `@mas-chat/protocol` 运行时 `dependencies` 必须为空，严禁模块级可变单例或硬编码具名业务工具；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
-2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol` 与 `@mas-chat/config`（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
+**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` AST 门禁实时锁死）：
+1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（当前 Slice 5.5 `dependencies` 为空；**Slice 5.6 Batch A 起唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`**，同步清退手搓 `optics.ts`/`boundary.ts`/`tool-schema-gate.ts`）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
+2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config`（及 `effect`）（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
 3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
+4. **反双栈逃逸棘轮（Slice 5.6 Batch C 启用 Gate 6）**：`Layer 1–4` 生产源码严禁调用 `Effect.runPromise` / `Effect.runSync`（执行权统一收口至 `Layer 5` `ManagedRuntime` 与 Layer 2 原生流边界桥），且业务与内核层严禁新建裸 `new AbortController()`。
 
 ---
 
@@ -219,11 +220,11 @@ flowchart LR
     ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron)"]
   end
 
-  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live]"]
-    ROUTER["TriggerBatcher & SubscriptionRouter"]
-    BOT_A["Resident Bot A (e.g. gpt-6-astra, maxToolRounds=6)"]
-    BOT_B["Resident Bot B (e.g. gemini-4-argon, maxToolRounds=6)"]
-    WPOOL["WorkerPoolScheduler (Zero-Persona, depth=1, maxToolRounds=24)"]
+  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live -> Slice 5.6 AgentCell 合流]"]
+    ROUTER["TriggerBatcher & SubscriptionRouter & PubSub [5.6]"]
+    BOT_A["Resident Bot Cell A (e.g. gpt-6-astra, maxToolRounds=6)"]
+    BOT_B["Resident Bot Cell B (e.g. gemini-4-argon, maxToolRounds=6)"]
+    WPOOL["Scoped Worker Cell Pool (Zero-Persona, Multi-Turn [5.6/7], maxSteps=24)"]
     DREAM["Manual DreamRunner (Cascade Invalidation & Consolidation)"]
   end
 
@@ -337,4 +338,35 @@ flowchart TB
     B_CAP -->|"Exceeds Ceiling"| B_CONF
     B_CAP -->|"Within Budget"| B_COMMIT
   end
+```
+
+---
+
+## 6. Schema v5.0 一等 `AgentCell` 进程生命周期与纯因果 `ContinuationTicket` 汇合图（Slices 5.5–9 目标态）
+
+展示常驻 `Bot` 与受限 `Worker` 如何收敛至统一的 `Effect<A, E, R>` 驱动 `AgentCell` 底座，将秒～分钟级内存热 `Fiber + Scope` 与跨小时/跨重启零内存驻留的 SQLite `ContinuationTicket`（`all / quorum / race / approval` 纯因果边触发，零时间戳轮询）无缝闭合（详规见 [personal-agent-v5-design.md](./personal-agent-v5-design.md) §2）：
+
+```mermaid
+stateDiagram-v2
+  state "IDLE / READY (Queued with Input or Continuation Frame)" as READY
+  state "RUNNING (Active Fiber + RAII Scope + 8-State TurnStateMachine)" as RUNNING
+  state "SUSPENDED (0 RAM / 0 Socket: Persisted ContinuationTicket in state.sqlite)" as SUSPENDED
+  state "TRAMPOLINE (tail_continue: Clean Context Frame under Same JobHandle & Budget)" as TRAMPOLINE
+  state "TERMINAL (Worker Sealed Deliverable | Bot Returns to IDLE)" as DONE
+
+  [*] --> READY: User say / Routine Trigger / worker.spawn
+
+  READY --> RUNNING: Acquire Concurrency Slot & Warm Transport Lease (OpenAI WS / Gemini H2 Pool)
+
+  RUNNING --> RUNNING: Read-Only Parallel Tool Batch / Ring-1 Sandbox Exec (Bound to Scope)
+  RUNNING --> TRAMPOLINE: tail_continue(nextObjective, carryRefs)
+  TRAMPOLINE --> RUNNING: Archive Prior Slice & Start Fresh Turn Frame
+
+  RUNNING --> SUSPENDED: awaitGate(all | quorum | race) / [BLOCKED] / approval_required -> Close Scope
+  SUSPENDED --> READY: SQLite SAVEPOINT Causal Edge Satisfied (0-Polling Gate Flip / worker.resume / Approval Commit)
+  SUSPENDED --> READY: Optional WakeClock Deadline Edge Fired (SleepWakeMonitor Catch-Up Safe)
+
+  RUNNING --> DONE: Turn Completed (Silent Convergence or Visible Delivery) / Cancelled / Failed
+  SUSPENDED --> DONE: Explicit Cancel or Ticket Expired
+  DONE --> [*]
 ```

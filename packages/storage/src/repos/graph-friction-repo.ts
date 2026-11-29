@@ -1,7 +1,7 @@
 import type { EntityRef, JsonObject } from "@mas-chat/protocol";
-import { SessionStateError } from "../errors.js";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {
+  SessionStateError,
   storageBoundaryDecoders,
   type EntityEdgeRelation,
   type FrictionEventKind,

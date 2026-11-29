@@ -1,11 +1,13 @@
+import * as Schema from "effect/Schema";
 import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { EntityRef } from "./entities.js";
 import {
   assertValidToolReturn,
   canonicalJsonStringify,
   gateTopLevelToolCall,
-  validateJsonAgainstSchema,
-} from "./tool-schema-gate.js";
+  validateToolValueWithSchema,
+  type SyncSchema,
+} from "./schema.js";
 import type { ProtocolToolSpec } from "./tool-specs.js";
 import type { JsonObject } from "./types.js";
 import { isJsonObject } from "./utils.js";
@@ -51,8 +53,11 @@ export interface LocalToolDefinition {
   readonly exposure?: ToolExposureMode;
   readonly mutability: ToolMutability;
   readonly name: string;
+  readonly parameterSchema?: SyncSchema;
   readonly parameters: JsonObject;
+  readonly returnSchema?: SyncSchema;
   readonly returns?: JsonObject;
+  readonly strictReturns?: boolean;
 }
 
 export interface ToolOperationSpec {
@@ -61,8 +66,11 @@ export interface ToolOperationSpec {
   readonly exposure?: ToolExposureMode;
   readonly id: string;
   readonly mutability: ToolMutability;
+  readonly parameterSchema?: SyncSchema;
   readonly parameters: JsonObject;
+  readonly returnSchema?: SyncSchema;
   readonly returns: JsonObject;
+  readonly strictReturns?: boolean;
   readonly summary: string;
   readonly toolName: string;
 }
@@ -198,8 +206,11 @@ const synthesizeDefaultOperation = (
   mutability: def.mutability,
   exposure,
   summary: def.description,
+  parameterSchema: def.parameterSchema ?? Schema.JsonObject,
   parameters: def.parameters,
+  returnSchema: def.returnSchema ?? Schema.JsonObject,
   returns: def.returns ?? { type: "object" },
+  strictReturns: def.strictReturns ?? false,
 });
 
 const errResult = (code: string, message: string): JsonObject => ({
@@ -379,7 +390,7 @@ export function composeLocalToolHost(
 
       const result = await entry.pack.execute(name, arguments_, context, signal);
       if (options.validateReturns === true && result.ok !== false) {
-        assertValidToolReturn(gate.matchedOp.id, result, gate.matchedOp.returns);
+        assertValidToolReturn(gate.matchedOp.id, result, gate.matchedOp);
       }
       return result;
     },
@@ -412,7 +423,7 @@ export function composeLocalToolHost(
       if (!isJsonObject(sdkArguments)) {
         return errResult("invalid_tool_arguments", `Arguments for SDK operation '${operationId}' must be a JSON object`);
       }
-      const schemaCheck = validateJsonAgainstSchema(sdkArguments, anyOp.operation.parameters, "$");
+      const schemaCheck = validateToolValueWithSchema(sdkArguments, anyOp.operation.parameterSchema);
       if (!schemaCheck.ok) {
         return errResult("invalid_tool_arguments", `Invalid arguments for SDK operation '${operationId}': ${schemaCheck.message}`);
       }
@@ -435,7 +446,7 @@ export function composeLocalToolHost(
       }
       context.emitProgress?.({ ...baseSub, result, status: result.ok === false ? "failed" : "completed" });
       if (options.validateReturns === true && result.ok !== false) {
-        assertValidToolReturn(operationId, result, anyOp.operation.returns);
+        assertValidToolReturn(operationId, result, anyOp.operation);
       }
       return result;
     },

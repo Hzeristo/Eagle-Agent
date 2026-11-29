@@ -377,12 +377,6 @@ describe("stateless history replay and turn classification", () => {
     expect(buildSessionInstructions(policy)).toBe(
       "Base behavior\n\nContinue this session",
     );
-    expect(buildSessionInstructions(false, policy)).toBe(
-      "Base behavior\n\nContinue this session",
-    );
-    expect(buildSessionInstructions(true, policy)).toBe(
-      "Base behavior\n\nContinue this session",
-    );
     expect(buildSessionInstructions()).toBeUndefined();
     expect(buildSessionInstructions({})).toBeUndefined();
     expect(buildSessionInstructions({ developerPrompt: null })).toBeUndefined();

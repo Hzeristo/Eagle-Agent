@@ -1,64 +1,120 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import {
   isJsonObject,
-  isValidTokenUsage,
-  isValidTurnUsage,
   JOURNAL_SCHEMA_VERSION,
+  TERMINAL_STATUSES,
+  TokenUsageSchema,
+  TurnUsageSchema,
   type BackendProvider,
-  type InflightToolResult,
   type InflightTurnSnapshot,
   type JournalRecord,
 } from "@mas-chat/protocol";
-import { JournalCorruptionError, SessionStateError } from "./errors.js";
+import { JournalCorruptionError, SessionStateError } from "./state-types.js";
 
-const TERMINAL_STATUSES = new Set([
-  "completed",
-  "failed",
-  "incomplete",
-  "cancelled",
-]);
-const INFLIGHT_STATUSES = new Set([
+const JsonObjectSchema = Schema.Unknown.pipe(Schema.refine(isJsonObject));
+const NonEmptyStr = Schema.String.check(Schema.isMinLength(1));
+const TrimmedNonEmpty = Schema.String.pipe(
+  Schema.refine((s): s is string => s.trim().length > 0),
+);
+const SafeNonNegInt = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+);
+const SafeSignedCursor = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(-1),
+);
+const TerminalStatusSchema = Schema.Literals(TERMINAL_STATUSES);
+const InflightStatusSchema = Schema.Literals([
   "queued",
   "in_progress",
   ...TERMINAL_STATUSES,
+] as const);
+
+const LineageSchema = Schema.Struct({
+  parentTurnId: Schema.NullOr(NonEmptyStr),
+  fork: Schema.optional(
+    Schema.Struct({
+      kind: Schema.Literals([
+        "edit",
+        "retry",
+        "coalesce",
+        "transport_fallback",
+      ] as const),
+      sourceTurnId: NonEmptyStr,
+    }),
+  ),
+});
+
+const SessionBindingSchema = Schema.Union([
+  Schema.Struct({
+    provider: Schema.Literal("openai"),
+    api: Schema.Literal("responses"),
+    model: TrimmedNonEmpty,
+  }),
+  Schema.Struct({
+    provider: Schema.Literal("gemini"),
+    api: Schema.Literal("interactions"),
+    model: TrimmedNonEmpty,
+  }),
 ]);
 
-function isCursor(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const SessionTitledSchema = Schema.Struct({
+  title: TrimmedNonEmpty.check(Schema.isMaxLength(200)),
+  source: Schema.Literals(["auto", "user"] as const),
+  usage: Schema.optional(TokenUsageSchema),
+});
+
+const TurnCommittedPayloadSchema = Schema.Struct({
+  startedAt: Schema.String,
+  inputItems: Schema.Array(JsonObjectSchema),
+  outputItems: Schema.Array(JsonObjectSchema),
+  status: TerminalStatusSchema,
+  responseId: Schema.optional(Schema.String),
+  response: Schema.optional(JsonObjectSchema),
+  usage: Schema.optional(TurnUsageSchema),
+  error: Schema.optional(JsonObjectSchema),
+  aborted: Schema.optional(Schema.Literal(true)),
+});
+
+const TurnDigestSchema = Schema.Struct({
+  turnId: NonEmptyStr,
+  digest: TrimmedNonEmpty.check(Schema.isMaxLength(4000)),
+  usage: Schema.optional(TokenUsageSchema),
+});
+
+const InflightPayloadSchema = Schema.Struct({
+  startedAt: Schema.String,
+  updatedAt: Schema.String,
+  status: InflightStatusSchema,
+  interactionIndex: SafeNonNegInt,
+  eventIndex: SafeSignedCursor,
+  lastSequenceNumber: SafeSignedCursor,
+  inputItems: Schema.Array(JsonObjectSchema),
+  prefix: Schema.Array(JsonObjectSchema),
+  reducedItems: Schema.Array(JsonObjectSchema),
+  toolResults: Schema.Array(
+    Schema.Struct({ callId: NonEmptyStr, item: JsonObjectSchema }),
+  ),
+  responseId: Schema.optional(Schema.String),
+  providerEventId: Schema.optional(Schema.String),
+  providerState: Schema.optional(JsonObjectSchema),
+  diagnostic: Schema.optional(JsonObjectSchema),
+  interactionUsages: Schema.optional(
+    Schema.Array(Schema.NullOr(TokenUsageSchema)),
+  ),
+});
+
+function matchesSchema<A>(schema: Schema.Decoder<A>, value: unknown): boolean {
+  return Option.isSome(Schema.decodeUnknownOption(schema)(value));
 }
 
-function isSignedCursor(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= -1;
-}
-
-function isObjectArray(value: unknown): boolean {
-  return Array.isArray(value) && value.every(isJsonObject);
-}
-
-function isValidLineage(
-  value: unknown,
-  turnIds: ReadonlySet<string>,
-): boolean {
-  if (!isJsonObject(value)) return false;
-  if (
-    value.parentTurnId !== null &&
-    (typeof value.parentTurnId !== "string" || !turnIds.has(value.parentTurnId))
-  ) {
-    return false;
-  }
-  if (value.fork !== undefined) {
-    if (
-      !isJsonObject(value.fork) ||
-      typeof value.fork.sourceTurnId !== "string" ||
-      !value.fork.sourceTurnId ||
-      (value.fork.kind !== "edit" &&
-        value.fork.kind !== "retry" &&
-        value.fork.kind !== "coalesce" &&
-        value.fork.kind !== "transport_fallback")
-    ) {
-      return false;
-    }
-  }
-  return true;
+function isValidLineage(value: unknown, turnIds: ReadonlySet<string>): boolean {
+  const decoded = Schema.decodeUnknownOption(LineageSchema)(value);
+  if (Option.isNone(decoded)) return false;
+  const parent = decoded.value.parentTurnId;
+  return parent === null || turnIds.has(parent);
 }
 
 export function isValidRunConfig(
@@ -86,7 +142,11 @@ export function isValidRunConfig(
   );
 }
 
-/** Sole validation boundary for persisted turns.jsonl data. Native payloads stay opaque. */
+function failCorrupt(message: string): never {
+  throw new SessionStateError(message, "corrupt_state");
+}
+
+/** Sole `Effect.Schema` validation boundary for persisted `turns.jsonl` data. */
 export function parseJournal(
   text: string,
   expectedSessionId?: string,
@@ -117,65 +177,33 @@ export function parseJournal(
       );
     }
     if (typeof value.sessionId !== "string" || typeof value.at !== "string") {
-      throw new SessionStateError(
-        "Invalid persisted record header",
-        "corrupt_state",
-      );
+      failCorrupt("Invalid persisted record header");
     }
     sessionId ??= value.sessionId;
     if (value.sessionId !== sessionId) {
-      throw new SessionStateError(
+      failCorrupt(
         `Journal for ${sessionId} contains record for ${value.sessionId}`,
-        "corrupt_state",
       );
     }
 
     if (value.kind === "session.created") {
-      if (records.length !== 0) {
-        throw new SessionStateError(
-          "Duplicate session creation record",
-          "corrupt_state",
-        );
-      }
-      const binding = value.binding;
-      if (
-        !isJsonObject(binding) ||
-        typeof binding.model !== "string" ||
-        !binding.model.trim() ||
-        !(
-          (binding.provider === "openai" && binding.api === "responses") ||
-          (binding.provider === "gemini" && binding.api === "interactions")
-        )
-      ) {
-        throw new SessionStateError(
-          "Invalid persisted session binding",
-          "corrupt_state",
-        );
-      }
-      provider = binding.provider;
+      if (records.length !== 0) failCorrupt("Duplicate session creation record");
+      const binding = Schema.decodeUnknownOption(SessionBindingSchema)(
+        value.binding,
+      );
+      if (Option.isNone(binding)) failCorrupt("Invalid persisted session binding");
+      provider = binding.value.provider;
       records.push(value as unknown as JournalRecord);
       continue;
     }
 
     if (records.length === 0 || provider === undefined) {
-      throw new SessionStateError(
-        `Session ${sessionId} has no creation record`,
-        "corrupt_state",
-      );
+      failCorrupt(`Session ${sessionId} has no creation record`);
     }
 
     if (value.kind === "session.titled") {
-      if (
-        typeof value.title !== "string" ||
-        !value.title.trim() ||
-        value.title.length > 200 ||
-        (value.source !== "auto" && value.source !== "user") ||
-        (value.usage !== undefined && !isValidTokenUsage(value.usage))
-      ) {
-        throw new SessionStateError(
-          "Invalid persisted session title",
-          "corrupt_state",
-        );
+      if (!matchesSchema(SessionTitledSchema, value)) {
+        failCorrupt("Invalid persisted session title");
       }
       records.push(value as unknown as JournalRecord);
       continue;
@@ -183,45 +211,19 @@ export function parseJournal(
 
     if (value.kind === "turn.committed") {
       if (typeof value.turnId !== "string" || !value.turnId) {
-        throw new SessionStateError(
-          "Invalid persisted turn ID",
-          "corrupt_state",
-        );
+        failCorrupt("Invalid persisted turn ID");
       }
       if (turnIds.has(value.turnId)) {
-        throw new SessionStateError(
-          `Turn ${value.turnId} has duplicate commit`,
-          "corrupt_state",
-        );
+        failCorrupt(`Turn ${value.turnId} has duplicate commit`);
       }
       if (!isValidLineage(value.lineage, turnIds)) {
-        throw new SessionStateError(
-          `Turn ${value.turnId} references an unknown parent`,
-          "corrupt_state",
-        );
+        failCorrupt(`Turn ${value.turnId} references an unknown parent`);
       }
       if (!isValidRunConfig(value.configuration, provider, turnIds)) {
-        throw new SessionStateError(
-          "Invalid persisted request configuration",
-          "corrupt_state",
-        );
+        failCorrupt("Invalid persisted request configuration");
       }
-      if (
-        typeof value.startedAt !== "string" ||
-        !isObjectArray(value.inputItems) ||
-        !isObjectArray(value.outputItems) ||
-        !TERMINAL_STATUSES.has(String(value.status)) ||
-        (value.responseId !== undefined &&
-          typeof value.responseId !== "string") ||
-        (value.response !== undefined && !isJsonObject(value.response)) ||
-        (value.usage !== undefined && !isValidTurnUsage(value.usage)) ||
-        (value.error !== undefined && !isJsonObject(value.error)) ||
-        (value.aborted !== undefined && value.aborted !== true)
-      ) {
-        throw new SessionStateError(
-          "Invalid persisted committed turn",
-          "corrupt_state",
-        );
+      if (!matchesSchema(TurnCommittedPayloadSchema, value)) {
+        failCorrupt("Invalid persisted committed turn");
       }
       turnIds.add(value.turnId);
       records.push(value as unknown as JournalRecord);
@@ -229,48 +231,24 @@ export function parseJournal(
     }
 
     if (value.kind === "turn.digest") {
-      if (
-        typeof value.turnId !== "string" ||
-        !turnIds.has(value.turnId) ||
-        typeof value.digest !== "string" ||
-        !value.digest.trim() ||
-        value.digest.length > 4000 ||
-        (value.usage !== undefined && !isValidTokenUsage(value.usage))
-      ) {
-        throw new SessionStateError(
-          "Invalid persisted turn digest",
-          "corrupt_state",
-        );
+      const digest = Schema.decodeUnknownOption(TurnDigestSchema)(value);
+      if (Option.isNone(digest) || !turnIds.has(digest.value.turnId)) {
+        failCorrupt("Invalid persisted turn digest");
       }
       records.push(value as unknown as JournalRecord);
       continue;
     }
 
-    throw new SessionStateError(
-      `Unknown journal record kind ${String(value.kind)}`,
-      "corrupt_state",
-    );
+    failCorrupt(`Unknown journal record kind ${String(value.kind)}`);
   }
 
   if (records.length === 0) {
-    throw new SessionStateError(
-      `Session ${sessionId ?? "journal"} has no creation record`,
-      "corrupt_state",
-    );
+    failCorrupt(`Session ${sessionId ?? "journal"} has no creation record`);
   }
   return records;
 }
 
-function isToolResultEntry(value: unknown): value is InflightToolResult {
-  return (
-    isJsonObject(value) &&
-    typeof value.callId === "string" &&
-    value.callId.length > 0 &&
-    isJsonObject(value.item)
-  );
-}
-
-/** Validates an ephemeral inflight.json recovery checkpoint. */
+/** Validates an ephemeral `inflight.json` recovery checkpoint via `Effect.Schema`. */
 export function parseInflight(
   text: string,
   expectedSessionId: string,
@@ -291,60 +269,22 @@ export function parseInflight(
     );
   }
   if (value.sessionId !== expectedSessionId) {
-    throw new SessionStateError(
+    failCorrupt(
       `Inflight checkpoint for ${expectedSessionId} contains ${String(value.sessionId)}`,
-      "corrupt_state",
     );
   }
   if (typeof value.turnId !== "string" || !value.turnId) {
-    throw new SessionStateError(
-      "Invalid persisted inflight turn ID",
-      "corrupt_state",
-    );
+    failCorrupt("Invalid persisted inflight turn ID");
   }
-  if (committedTurnIds.has(value.turnId)) {
-    return undefined;
-  }
-
+  if (committedTurnIds.has(value.turnId)) return undefined;
   if (!isValidLineage(value.lineage, committedTurnIds)) {
-    throw new SessionStateError(
-      `Inflight turn ${value.turnId} references an unknown parent`,
-      "corrupt_state",
-    );
+    failCorrupt(`Inflight turn ${value.turnId} references an unknown parent`);
   }
   if (!isValidRunConfig(value.configuration, provider, committedTurnIds)) {
-    throw new SessionStateError(
-      "Invalid persisted request configuration",
-      "corrupt_state",
-    );
+    failCorrupt("Invalid persisted request configuration");
   }
-  if (
-    typeof value.startedAt !== "string" ||
-    typeof value.updatedAt !== "string" ||
-    !INFLIGHT_STATUSES.has(String(value.status)) ||
-    !isCursor(value.interactionIndex) ||
-    !isSignedCursor(value.eventIndex) ||
-    !isSignedCursor(value.lastSequenceNumber) ||
-    !isObjectArray(value.inputItems) ||
-    !isObjectArray(value.prefix) ||
-    !isObjectArray(value.reducedItems) ||
-    !Array.isArray(value.toolResults) ||
-    !value.toolResults.every(isToolResultEntry) ||
-    (value.responseId !== undefined && typeof value.responseId !== "string") ||
-    (value.providerEventId !== undefined &&
-      typeof value.providerEventId !== "string") ||
-    (value.providerState !== undefined && !isJsonObject(value.providerState)) ||
-    (value.diagnostic !== undefined && !isJsonObject(value.diagnostic)) ||
-    (value.interactionUsages !== undefined &&
-      (!Array.isArray(value.interactionUsages) ||
-        !value.interactionUsages.every(
-          (slot) => slot === null || isValidTokenUsage(slot),
-        )))
-  ) {
-    throw new SessionStateError(
-      "Invalid persisted inflight turn state",
-      "corrupt_state",
-    );
+  if (!matchesSchema(InflightPayloadSchema, value)) {
+    failCorrupt("Invalid persisted inflight turn state");
   }
 
   return value as unknown as InflightTurnSnapshot;

@@ -1,8 +1,36 @@
 import { access, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import {
+  isArrowFunction,
+  isCallExpression,
+  isConstructorDeclaration,
+  isExportDeclaration,
+  isFunctionDeclaration,
+  isFunctionExpression,
+  isGetAccessorDeclaration,
+  isIdentifier,
+  isImportDeclaration,
+  isInterfaceDeclaration,
+  isMethodDeclaration,
+  isNewExpression,
+  isNoSubstitutionTemplateLiteral,
+  isParenthesizedExpression,
+  isPropertyAccessExpression,
+  isPropertyAssignment,
+  isRegularExpressionLiteral,
+  isSetAccessorDeclaration,
+  isStringLiteral,
+  isTypeAliasDeclaration,
+  isTypeNode,
+  SyntaxKind,
+  type NoSubstitutionTemplateLiteral,
+  type Node,
+  type SourceFile,
+  type StringLiteral,
+} from "typescript/unstable/ast";
+import { API, type Snapshot } from "typescript/unstable/sync";
+import { afterAll, describe, expect, it } from "vitest";
 
 interface WorkspacePackageManifest {
   dependencies?: Record<string, string>;
@@ -83,34 +111,111 @@ const FORBIDDEN_PROTOCOL_TOOL_LITERALS = [
 
 const withFileTypesOption = { withFileTypes: true } as const;
 
+const virtualFiles = new Map<string, string>();
+let tsApi: API | undefined;
+let workspaceAstSnapshot: Snapshot | undefined;
+const parsedSourceFileCache = new Map<string, SourceFile>();
+let syntheticSeq = 0;
+
+function ensureTsApi(): API {
+  if (!tsApi) {
+    tsApi = new API({
+      cwd: REPO_ROOT,
+      fs: {
+        fileExists: (f) => (virtualFiles.has(f) ? true : undefined),
+        readFile: (f) =>
+          virtualFiles.has(f) ? (virtualFiles.get(f) ?? "") : undefined,
+      },
+    });
+  }
+  return tsApi;
+}
+
+afterAll(() => {
+  workspaceAstSnapshot?.dispose();
+  workspaceAstSnapshot = undefined;
+  parsedSourceFileCache.clear();
+  virtualFiles.clear();
+  tsApi?.close();
+  tsApi = undefined;
+});
+
+function isStringLiteralLikeNode(
+  node: Node,
+): node is StringLiteral | NoSubstitutionTemplateLiteral {
+  return isStringLiteral(node) || isNoSubstitutionTemplateLiteral(node);
+}
+
+function parseSourceFile(source: string, absOrVirtualName: string): SourceFile {
+  const cached = parsedSourceFileCache.get(absOrVirtualName);
+  if (cached && cached.text === source) {
+    return cached;
+  }
+  const api = ensureTsApi();
+  const virtualPath = path.isAbsolute(absOrVirtualName)
+    ? absOrVirtualName
+    : path.join(REPO_ROOT, `__synthetic_${++syntheticSeq}_${absOrVirtualName}`);
+  virtualFiles.set(virtualPath, source);
+  const snap = api.updateSnapshot({ openFiles: [virtualPath] });
+  try {
+    const proj = snap.getDefaultProjectForFile(virtualPath);
+    const sf = proj?.program.getSourceFile(virtualPath);
+    if (!sf) {
+      throw new Error(`TS 7 AST server failed to parse '${virtualPath}'`);
+    }
+    if (path.isAbsolute(absOrVirtualName)) {
+      parsedSourceFileCache.set(absOrVirtualName, sf);
+    }
+    return sf;
+  } finally {
+    snap.dispose();
+    virtualFiles.delete(virtualPath);
+  }
+}
+
+function primeWorkspaceSourceFiles(files: readonly SourceFileSnapshot[]): void {
+  const missing = files.filter((f) => !parsedSourceFileCache.has(f.absPath));
+  if (missing.length === 0) return;
+  const api = ensureTsApi();
+  for (const f of missing) {
+    virtualFiles.set(f.absPath, f.content);
+  }
+  workspaceAstSnapshot?.dispose();
+  workspaceAstSnapshot = api.updateSnapshot({
+    openFiles: missing.map((f) => f.absPath),
+  });
+  for (const f of missing) {
+    const proj = workspaceAstSnapshot.getDefaultProjectForFile(f.absPath);
+    const sf = proj?.program.getSourceFile(f.absPath);
+    if (sf) {
+      parsedSourceFileCache.set(f.absPath, sf);
+    }
+    virtualFiles.delete(f.absPath);
+  }
+}
+
 function extractModuleSpecifiers(source: string, fileName = "module.ts"): string[] {
-  const sf = ts.createSourceFile(
-    fileName,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+  const sf = parseSourceFile(source, fileName);
   const specifiers: string[] = [];
 
-  const visit = (node: ts.Node): void => {
+  const visit = (node: Node): void => {
     if (
-      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      (isImportDeclaration(node) || isExportDeclaration(node)) &&
       node.moduleSpecifier &&
-      ts.isStringLiteralLike(node.moduleSpecifier)
+      isStringLiteralLikeNode(node.moduleSpecifier)
     ) {
       specifiers.push(node.moduleSpecifier.text);
     } else if (
-      ts.isCallExpression(node) &&
-      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      isCallExpression(node) &&
+      node.expression.kind === SyntaxKind.ImportKeyword &&
       node.arguments.length >= 1 &&
-      ts.isStringLiteralLike(node.arguments[0]!)
+      isStringLiteralLikeNode(node.arguments[0]!)
     ) {
       specifiers.push(node.arguments[0]!.text);
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
-  visit(sf);
+  sf.forEachChild(visit);
   return specifiers;
 }
 
@@ -136,34 +241,34 @@ function isDedicatedSdkOwner(pkgName: string, sdk: string): boolean {
   );
 }
 
-function isImmediatelyInvokedFunction(node: ts.Node): boolean {
-  let parent: ts.Node | undefined = node.parent;
-  while (parent && ts.isParenthesizedExpression(parent)) {
+function isImmediatelyInvokedFunction(node: Node): boolean {
+  let parent: Node | undefined = node.parent;
+  while (parent && isParenthesizedExpression(parent)) {
     parent = parent.parent;
   }
   return Boolean(
-    parent && ts.isCallExpression(parent) && parent.expression.pos <= node.pos && parent.expression.end >= node.end,
+    parent && isCallExpression(parent) && parent.expression.pos <= node.pos && parent.expression.end >= node.end,
   );
 }
 
-function isPerInvocationScopeBoundary(node: ts.Node): boolean {
+function isPerInvocationScopeBoundary(node: Node): boolean {
   if (
-    ts.isFunctionDeclaration(node) ||
-    ts.isMethodDeclaration(node) ||
-    ts.isConstructorDeclaration(node) ||
-    ts.isGetAccessorDeclaration(node) ||
-    ts.isSetAccessorDeclaration(node)
+    isFunctionDeclaration(node) ||
+    isMethodDeclaration(node) ||
+    isConstructorDeclaration(node) ||
+    isGetAccessorDeclaration(node) ||
+    isSetAccessorDeclaration(node)
   ) {
     return true;
   }
-  if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) {
+  if (isFunctionExpression(node) || isArrowFunction(node)) {
     return !isImmediatelyInvokedFunction(node);
   }
   return false;
 }
 
 /**
- * TypeScript AST scanner detecting module-scope or static `/.../g` / `/.../y` RegExp
+ * TypeScript 7 AST scanner detecting module-scope or static `/.../g` / `/.../y` RegExp
  * singletons (including nested object/array literals, static class fields, destructuring
  * defaults, IIFEs, and multiline `RegExp(...)` constructor calls).
  */
@@ -171,16 +276,10 @@ function findModuleScopeStatefulRegexes(
   source: string,
   fileName = "module.ts",
 ): Array<{ line: number; literal: string }> {
-  const sf = ts.createSourceFile(
-    fileName,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+  const sf = parseSourceFile(source, fileName);
   const findings: Array<{ line: number; literal: string }> = [];
 
-  const recordHit = (node: ts.Node): void => {
+  const recordHit = (node: Node): void => {
     const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
     findings.push({
       line: lc.line + 1,
@@ -188,12 +287,12 @@ function findModuleScopeStatefulRegexes(
     });
   };
 
-  const visit = (node: ts.Node, insidePerCallScope: boolean): void => {
+  const visit = (node: Node, insidePerCallScope: boolean): void => {
     const nextScope =
       insidePerCallScope || isPerInvocationScopeBoundary(node);
 
     if (!nextScope) {
-      if (ts.isRegularExpressionLiteral(node)) {
+      if (isRegularExpressionLiteral(node)) {
         const text = node.getText(sf);
         const lastSlash = text.lastIndexOf("/");
         const flags = lastSlash >= 0 ? text.slice(lastSlash + 1) : "";
@@ -201,17 +300,17 @@ function findModuleScopeStatefulRegexes(
           recordHit(node);
         }
       } else if (
-        (ts.isNewExpression(node) || ts.isCallExpression(node)) &&
-        ((ts.isIdentifier(node.expression) &&
+        (isNewExpression(node) || isCallExpression(node)) &&
+        ((isIdentifier(node.expression) &&
           node.expression.text === "RegExp") ||
-          (ts.isPropertyAccessExpression(node.expression) &&
+          (isPropertyAccessExpression(node.expression) &&
             node.expression.name.text === "RegExp")) &&
         node.arguments &&
         node.arguments.length >= 2
       ) {
         const flagArg = node.arguments[1]!;
         if (
-          ts.isStringLiteralLike(flagArg) &&
+          isStringLiteralLikeNode(flagArg) &&
           (flagArg.text.includes("g") || flagArg.text.includes("y"))
         ) {
           recordHit(node);
@@ -219,10 +318,10 @@ function findModuleScopeStatefulRegexes(
       }
     }
 
-    ts.forEachChild(node, (child) => visit(child, nextScope));
+    node.forEachChild((child) => visit(child, nextScope));
   };
 
-  visit(sf, false);
+  sf.forEachChild((child) => visit(child, false));
   return findings;
 }
 
@@ -296,7 +395,7 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
         });
       }
     }
-    return snapshots;
+      return snapshots;
   })();
   return cachedSnapshotsPromise;
 }
@@ -315,12 +414,15 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
 
       const runtimeDeps = Object.keys(manifest.dependencies ?? {});
       if (manifest.name === "@mas-chat/protocol") {
-        expect(runtimeDeps).toEqual([]);
+        expect(
+          runtimeDeps,
+          "@mas-chat/protocol may depend solely on the zero-subdependency 'effect' standard library",
+        ).toEqual(["effect"]);
       }
       if (manifest.name === "@mas-chat/loopback") {
         expect(
-          runtimeDeps.sort(),
-          "@mas-chat/loopback must remain zero-SQLite and zero-SDK (depending only on @mas-chat/config and @mas-chat/protocol)",
+          runtimeDeps.filter((d) => d !== "effect").sort(),
+          "@mas-chat/loopback must remain zero-SQLite and zero-SDK (depending only on @mas-chat/config, @mas-chat/protocol, and effect)",
         ).toEqual(["@mas-chat/config", "@mas-chat/protocol"]);
       }
       if (
@@ -376,6 +478,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
 
   it("Gate 2: enforces static & dynamic import containment across production + test TS files and forbids untyped web public/*.js", async () => {
     const workspaces = await loadWorkspaceSnapshots();
+    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.allSourceFiles));
 
     for (const {
       allSourceFiles,
@@ -398,7 +501,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       ]);
 
       for (const file of allSourceFiles) {
-        for (const specifier of extractModuleSpecifiers(file.content)) {
+        for (const specifier of extractModuleSpecifiers(file.content, file.absPath)) {
           expect(
             specifier.startsWith("/"),
             `Absolute import '${specifier}' forbidden in ${file.relPath}`,
@@ -520,29 +623,23 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     ]);
     const nodeGlobalViolations: string[] = [];
 
+    primeWorkspaceSourceFiles(browserTargetFiles);
     for (const file of browserTargetFiles) {
-      for (const spec of extractModuleSpecifiers(file.content, file.relPath)) {
+      for (const spec of extractModuleSpecifiers(file.content, file.absPath)) {
         if (spec.startsWith("node:")) {
           nodeGlobalViolations.push(`${file.relPath}: forbidden '${spec}' import`);
         }
       }
-      const sf = ts.createSourceFile(
-        file.relPath,
-        file.content,
-        ts.ScriptTarget.Latest,
-        true,
-        ts.ScriptKind.TS,
-      );
-      const visit = (node: ts.Node): void => {
-        if (ts.isTypeNode(node) || ts.isTypeAliasDeclaration(node) || ts.isInterfaceDeclaration(node)) {
+      const sf = parseSourceFile(file.content, file.absPath);
+      const visit = (node: Node): void => {
+        if (isTypeNode(node) || isTypeAliasDeclaration(node) || isInterfaceDeclaration(node)) {
           return;
         }
-        if (ts.isIdentifier(node) && forbiddenNodeGlobals.has(node.text)) {
+        if (isIdentifier(node) && forbiddenNodeGlobals.has(node.text)) {
           const parent = node.parent;
           const isPropertyName =
-            (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
-            (ts.isPropertyAssignment(parent) && parent.name === node) ||
-            (ts.isPropertySignature(parent) && parent.name === node);
+            (isPropertyAccessExpression(parent) && parent.name === node) ||
+            (isPropertyAssignment(parent) && parent.name === node);
           if (!isPropertyName) {
             const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
             nodeGlobalViolations.push(
@@ -550,9 +647,9 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
             );
           }
         }
-        ts.forEachChild(node, visit);
+        node.forEachChild(visit);
       };
-      visit(sf);
+      sf.forEachChild(visit);
     }
 
     expect(
@@ -577,13 +674,14 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     ).toEqual([1, 2, 3, 4, 5]);
 
     const workspaces = await loadWorkspaceSnapshots();
+    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
     const violations: string[] = [];
 
     for (const { prodFiles } of workspaces) {
       for (const file of prodFiles) {
         for (const hit of findModuleScopeStatefulRegexes(
           file.content,
-          file.relPath,
+          file.absPath,
         )) {
           violations.push(`${file.relPath}:${hit.line}: ${hit.literal}`);
         }

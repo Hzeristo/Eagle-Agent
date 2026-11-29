@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import OpenAI from "openai";
 import {
   formatSessionTitlePrompt,
@@ -6,6 +7,7 @@ import {
   sanitizeGeneratedDigest,
   sanitizeGeneratedTitle,
   SESSION_TITLE_INSTRUCTIONS,
+  tryPromiseEffect,
   TURN_DIGEST_INSTRUCTIONS,
   type SessionTitlePromptSlice,
   type SidecarGeneratedText,
@@ -19,68 +21,77 @@ export interface OpenAITitleGeneratorConfig {
   timeoutMs?: number;
 }
 
-const DEFAULT_TITLE_TIMEOUT_MS = 20_000;
-
-export function createOpenAITitleGenerator(config: OpenAITitleGeneratorConfig) {
+function createOpenAISidecarGenerator<TSlice>(
+  config: OpenAITitleGeneratorConfig,
+  spec: {
+    readonly defaultTimeoutMs: number;
+    readonly formatPrompt: (slice: TSlice) => string;
+    readonly instructions: string;
+    readonly maxOutputTokens: number;
+    readonly sanitize: (raw: string) => string | undefined;
+  },
+): (
+  slice: TSlice,
+  signal?: AbortSignal,
+) => Promise<SidecarGeneratedText | undefined> {
   const client = new OpenAI({
     apiKey: config.apiKey,
     baseURL: config.baseURL,
     maxRetries: 0,
-    timeout: config.timeoutMs ?? DEFAULT_TITLE_TIMEOUT_MS,
+    timeout: config.timeoutMs ?? spec.defaultTimeoutMs,
   });
 
-  return async function generateOpenAITitle(
-    slice: SessionTitlePromptSlice,
-    signal?: AbortSignal,
-  ): Promise<SidecarGeneratedText | undefined> {
-    const response = await client.responses.create(
-      {
-        model: config.model,
-        store: false,
-        stream: false,
-        instructions: SESSION_TITLE_INSTRUCTIONS,
-        input: formatSessionTitlePrompt(slice),
-        max_output_tokens: 1024,
-      },
-      ...(signal ? [{ signal }] : []),
+  return (slice: TSlice, signal?: AbortSignal) =>
+    Effect.runPromise(
+      tryPromiseEffect(() =>
+        client.responses.create(
+          {
+            model: config.model,
+            store: false,
+            stream: false,
+            instructions: spec.instructions,
+            input: spec.formatPrompt(slice),
+            max_output_tokens: spec.maxOutputTokens,
+          },
+          ...(signal ? [{ signal }] : []),
+        ),
+      ).pipe(
+        Effect.map((response) => {
+          const clean = spec.sanitize(response.output_text ?? "");
+          if (!clean) return undefined;
+          const usage = normalizeTokenUsage(response.usage, "openai");
+          return { text: clean, ...(usage === undefined ? {} : { usage }) };
+        }),
+      ),
     );
-
-    const clean = sanitizeGeneratedTitle(response.output_text ?? "");
-    if (!clean) return undefined;
-    const usage = normalizeTokenUsage(response.usage, "openai");
-    return { text: clean, ...(usage === undefined ? {} : { usage }) };
-  };
 }
 
-const DEFAULT_DIGEST_TIMEOUT_MS = 30_000;
-
-export function createOpenAIDigestGenerator(config: OpenAITitleGeneratorConfig) {
-  const client = new OpenAI({
-    apiKey: config.apiKey,
-    baseURL: config.baseURL,
-    maxRetries: 0,
-    timeout: config.timeoutMs ?? DEFAULT_DIGEST_TIMEOUT_MS,
+export function createOpenAITitleGenerator(
+  config: OpenAITitleGeneratorConfig,
+): (
+  slice: SessionTitlePromptSlice,
+  signal?: AbortSignal,
+) => Promise<SidecarGeneratedText | undefined> {
+  return createOpenAISidecarGenerator(config, {
+    defaultTimeoutMs: 20_000,
+    instructions: SESSION_TITLE_INSTRUCTIONS,
+    formatPrompt: formatSessionTitlePrompt,
+    maxOutputTokens: 1024,
+    sanitize: sanitizeGeneratedTitle,
   });
+}
 
-  return async function generateOpenAIDigest(
-    slice: TurnDigestPromptSlice,
-    signal?: AbortSignal,
-  ): Promise<SidecarGeneratedText | undefined> {
-    const response = await client.responses.create(
-      {
-        model: config.model,
-        store: false,
-        stream: false,
-        instructions: TURN_DIGEST_INSTRUCTIONS,
-        input: formatTurnDigestPrompt(slice),
-        max_output_tokens: 4096,
-      },
-      ...(signal ? [{ signal }] : []),
-    );
-
-    const clean = sanitizeGeneratedDigest(response.output_text ?? "");
-    if (!clean) return undefined;
-    const usage = normalizeTokenUsage(response.usage, "openai");
-    return { text: clean, ...(usage === undefined ? {} : { usage }) };
-  };
+export function createOpenAIDigestGenerator(
+  config: OpenAITitleGeneratorConfig,
+): (
+  slice: TurnDigestPromptSlice,
+  signal?: AbortSignal,
+) => Promise<SidecarGeneratedText | undefined> {
+  return createOpenAISidecarGenerator(config, {
+    defaultTimeoutMs: 30_000,
+    instructions: TURN_DIGEST_INSTRUCTIONS,
+    formatPrompt: formatTurnDigestPrompt,
+    maxOutputTokens: 4096,
+    sanitize: sanitizeGeneratedDigest,
+  });
 }

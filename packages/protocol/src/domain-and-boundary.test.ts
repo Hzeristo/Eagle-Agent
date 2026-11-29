@@ -1,3 +1,5 @@
+import { Effect } from "effect";
+import * as Optic from "effect/Optic";
 import { describe, expect, it, vi } from "vitest";
 import {
   assertNever,
@@ -5,7 +7,7 @@ import {
   canonicalJsonStringify,
   coerceCancelledIfNonTerminal,
   ConsumerDetachedError,
-  createBoundaryDecoders,
+  createSchemaDecoders,
   DOMAIN_ERROR_CATEGORIES,
   ensureTerminalOrStopTurn,
   EntityRefError,
@@ -62,8 +64,8 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
     expect(() => assertNever("boom" as never)).toThrow(/Unhandled/);
   });
 
-  it("enforces fail-closed Parse-Don't-Coerce semantics on createBoundaryDecoders and parseStrictLineAnchor", () => {
-    const d = createBoundaryDecoders((msg) => {
+  it("enforces fail-closed Parse-Don't-Coerce semantics on createSchemaDecoders, parseStrictLineAnchor, and effect/Optic", () => {
+    const d = createSchemaDecoders((msg) => {
       throw new EntityRefError(msg);
     });
 
@@ -136,6 +138,14 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
     ]) {
       expect(() => parseStrictLineAnchor(badAnchor)).toThrow(EntityRefError);
     }
+
+    // Verify official effect/Optic nested key / at / optionalKey laws:
+    type State = { readonly counts: Readonly<Record<string, { readonly n: number }>> };
+    const astraN = Optic.id<State>().key("counts").at("astra").key("n");
+    expect(astraN.modify((n) => n + 2)({ counts: { astra: { n: 3 } } })).toEqual({
+      counts: { astra: { n: 5 } },
+    });
+    expect(astraN.modify((n) => n + 2)({ counts: {} })).toEqual({ counts: {} });
   });
 
   it("traverses nested error.cause chains by default and canonicalizes JSON deterministically", () => {
@@ -193,14 +203,16 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
       getMetadata: vi.fn(async () => baseMeta),
     } as unknown as TurnRunStore;
 
-    const nonTerminal = await ensureTerminalOrStopTurn({
-      store,
-      sessionId: "s-1",
-      turnId: "t-1",
-      responseId: "ix-1",
-      candidateStatus: "requires_action",
-      sourceType: "interaction.cancel",
-    });
+    const nonTerminal = await Effect.runPromise(
+      ensureTerminalOrStopTurn({
+        store,
+        sessionId: "s-1",
+        turnId: "t-1",
+        responseId: "ix-1",
+        candidateStatus: "requires_action",
+        sourceType: "interaction.cancel",
+      }),
+    );
     expect(stopTurn).toHaveBeenCalledWith("s-1", "t-1");
     expect(nonTerminal).toEqual({
       sealedViaStopTurn: true,
@@ -214,25 +226,29 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
       },
     });
 
-    const alreadyTerminal = await ensureTerminalOrStopTurn({
-      store,
-      sessionId: "s-1",
-      turnId: "t-1",
-      candidateStatus: "completed",
-      eventIndex: 9,
-      sourceType: "interaction.cancel",
-    });
+    const alreadyTerminal = await Effect.runPromise(
+      ensureTerminalOrStopTurn({
+        store,
+        sessionId: "s-1",
+        turnId: "t-1",
+        candidateStatus: "completed",
+        eventIndex: 9,
+        sourceType: "interaction.cancel",
+      }),
+    );
     expect(stopTurn).toHaveBeenCalledTimes(1);
     expect(alreadyTerminal).toMatchObject({
       sealedViaStopTurn: false,
       status: "completed",
     });
 
-    const localStopped = await settleLocalStopTurn({
-      store,
-      sessionId: "s-1",
-      activeTurnId: "t-2",
-    });
+    const localStopped = await Effect.runPromise(
+      settleLocalStopTurn({
+        store,
+        sessionId: "s-1",
+        activeTurnId: "t-2",
+      }),
+    );
     expect(localStopped.status).toBe("cancelled");
 
     expect(
