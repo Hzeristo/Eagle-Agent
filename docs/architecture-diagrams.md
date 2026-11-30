@@ -1,47 +1,47 @@
 # 架构边界、状态生命周期与数据流全景图
 
-> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、同心三环多 Bot 内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图，以及 Schema v5.0 一等 `AgentCell` 进程与纯因果 `ContinuationTicket` 挂起唤醒状态图）。  
+> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、同心三环多 Thread 内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图，以及 Schema v5.0 统一 `Thread (AgentCell)` 状态迁移、代数挂起恢复与响应式监听状态图）。  
 > - **严禁在此维护手绘 UML 接口/方法签名图**（以 `packages/protocol/src/*.ts` 编译器类型为唯一权威）；  
 > - **跨切片字段是否空转**不在图中连线，统一由 `docs/implementation-plan.md` §2.4「跨切片协议字段与端口活性矩阵」跟踪；  
-> - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 强制锁死。
+> - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 与 AST 强制锁死。
 
 ---
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–5.6，历史过渡包 `@mas-chat/application` 及 10 个手搓/v3 遗留模块已物理删除），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用、越权直连厂商 SDK 或双栈并发逃逸均由 `architecture-dag.test.ts`（6 道 AST 门禁）红灯拦截。
+实线节点为当前已落地包（Slice 1–5.6 已封板，Slice 5.7 执行破坏性收口），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用、越权直连厂商 SDK、双栈并发逃逸、手写 `_tag` 级联分支或裸定时器均由 `architecture-dag.test.ts`（8 道 AST 门禁）红灯拦截。
 
 ```mermaid
 flowchart TB
-  subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态 / Slice 5.6 起唯一底层库 effect）"]
-    PROTO["@mas-chat/protocol (Pure FSM / Effect.Schema SSOT [5.6] / EntityRef / Tool Stub Compiler / Folding)"]
+  subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态 / 唯一底层标准库 effect）"]
+    PROTO["@mas-chat/protocol (Pure ADT FSM / Effect.Schema SSOT / Stream & Schedule Contracts / EntityRef / Folding)"]
     CFG["@mas-chat/config (Dual-Provider Env, Daemon Guardrails & Prompt Loader)"]
     CFG --> PROTO
   end
 
   subgraph L1["Layer 1 — 环回边界、沙箱工具包与持久化存储（零厂商 SDK）"]
-    LOOPBACK["@mas-chat/loopback (Zero-SQLite Loopback Perimeter, CLI Discovery & Backpressure Proxy)"]
+    LOOPBACK["@mas-chat/loopback (Zero-SQLite Loopback Perimeter, Schedule Discovery & Stream Proxy)"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Flat 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
-    STORE["@mas-chat/storage (Schema v4->v5 state.sqlite + RunJournalStore + Migrator)"]
+    STORE["@mas-chat/storage (Schema v5 state.sqlite + Thread RunJournalStore + Schedule Lease)"]
     SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
-  subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 仅认识 LocalToolHost 端口）"]
+  subgraph L2["Layer 2 — 原生双引擎运行时（彼此隔离 / 输出原生 Effect Stream & Channel）"]
     RTOA["@mas-chat/runtime-openai (Official openai SDK / Responses store:false + Warm WS Pool)"]
     RTGM["@mas-chat/runtime-gemini (Official @google/genai SDK / Interactions store:true + Keep-Alive Pool)"]
   end
 
-  subgraph L3["Layer 3 — 后端注册与按角色能力装配（不自建 SDK 客户端）"]
-    BACKENDS["@mas-chat/backends (BackendRegistry + createToolHostForRole)"]
+  subgraph L3["Layer 3 — 后端注册与按线程能力装配（不自建 SDK 客户端）"]
+    BACKENDS["@mas-chat/backends (BackendRegistry + createToolHostForThread)"]
   end
 
-  subgraph L4["Layer 4 — 常驻多 Bot 事件微内核（零厂商 SDK）"]
-    CORE["@mas-chat/daemon-core (DaemonKernel / Unified AgentCell [5.6] / PubSub / recall / DreamRunner)"]
+  subgraph L4["Layer 4 — 统一 Thread 事件微内核与函数式可观测性（零厂商 SDK）"]
+    CORE["@mas-chat/daemon-core (DaemonKernel / Thread AgentCell & Mailbox [5.7] / SubscriptionRef / Observability Layer / DreamRunner)"]
   end
 
   subgraph L5["Layer 5 — 端应用入口（零厂商 SDK）"]
-    DAEMON["@mas-chat/daemon (127.0.0.1:4319 Single-Writer HTTP + Multiplexed SSE)"]
+    DAEMON["@mas-chat/daemon (127.0.0.1:4319 Single-Writer HTTP + Stream SSE)"]
     WEB["@mas-chat/web (127.0.0.1:8787 Lock-Free Loopback Gateway & Full-TS 3-Pane Workbench)"]
     CLI["@mas-chat/cli (Zero-SQLite Thin HTTP/SSE Client)"]
   end
@@ -92,11 +92,14 @@ flowchart TB
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 6 道 AST 门禁实时锁死）：
-1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`，手搓 `optics.ts` / `boundary.ts` / `tool-schema-gate.ts` / `sidecar.ts` 已物理删除）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
+**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 8 道 AST 门禁实时锁死）：
+1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
 2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config` 与 `effect`（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
 3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
-4. **反双栈逃逸棘轮（Gate 6 已在线）**：`Layer 0 / 0.5 / 1 / 3 / 4` 与 `apps/daemon` 生产源码严禁出现 `Effect.run*` 逃逸（执行权统一收口至 `apps/daemon` 全进程唯一 `ManagedRuntime` 与 Layer 2 原生流边界桥），服务端与内核各层严禁新建裸 `new AbortController()`，`@mas-chat/{protocol,storage,daemon-core}` 严禁新建裸 `new Promise(...)` Waiter，且 10 个已退役历史文件路径永久禁止复活。
+4. **反双栈与函数式纯度棘轮（Gates 6–8）**：
+   - **Gate 6（已在线）**：`Layer 0 / 1 / 3 / 4` 与 `apps/daemon` 生产源码严禁 `Effect.run*` 逃逸（唯一持有 `ManagedRuntime`），服务端与内核各层严禁裸 `new AbortController()`，`@mas-chat/{protocol,storage,daemon-core}` 严禁裸 `new Promise(...)` Waiter，已退役模块路径永久禁止复活；
+   - **Gate 7（Slice 5.7）**：状态机与控制协议核心模块严禁对 `Data.TaggedEnum` 手写级联 `if (x._tag === ...)` 或缺省 `default:` 的 `switch`，强制经 `Match.tagsExhaustive` 穷尽匹配；
+   - **Gate 8（Slice 5.7）**：`Layer 0–4` 及服务端应用（`apps/daemon`、`apps/cli`）生产源码严禁裸调 `setTimeout` / `setInterval`（除 `SleepWakeMonitor` 物理挂钟跳变探针单点豁免外），所有退避、轮询、空闲淘汰、锁续期与日程统一走 `Effect` `Schedule` + `Clock`。
 
 ---
 
@@ -149,130 +152,134 @@ stateDiagram-v2
 
 ---
 
-## 3. 单轮异步背压、只读并发批处理与落盘里程碑时序图
+## 3. 单轮流式管道（`Stream / Channel`）、只读并发批处理与代数挂起落盘时序图
 
-展示内存中流式增量零 `fsync` 归约、5 个关键恢复里程碑落盘点（`inflight.json`）、只读工具 `Effect.forEach(..., { concurrency: "unbounded" })` 并发执行以及 `turns.jsonl` 单行封存的完整闭环：
+展示 Layer 2 原生 `Stream / Channel` 零逐帧 `fsync` 归约、5 个恢复里程碑落盘点（`inflight.json`）、只读工具 `Effect.forEach(..., { concurrency: "unbounded" })` 并发执行、控制工具 `CellSuspendEffect` 代数挂起以及 `turns.jsonl` 单行封存的完整闭环：
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant Caller as Caller / Supervisor
-  participant Exec as TurnExecutionController & Channel
+  participant Caller as AgentCell Mailbox Loop
+  participant Exec as TurnExecution & Effect Channel
   participant Store as RunStore (inflight.json / turns.jsonl)
   participant SDK as Native Transport (OpenAI / Gemini)
   participant Tools as LocalToolHost (ToolPacks)
 
-  Caller->>Exec: start(input) -> TurnExecution
-  Caller->>Exec: next() / for await
-  Exec->>Store: beginTurn (Milestone 1: create inflight.json)
-  Exec->>SDK: create(request, stepSignal)
+  Caller->>Exec: start(input) -> Stream<RunStreamEvent>
+  Exec->>Store: beginTurn (Milestone 1: create inflight.json, wchan=ProviderTtft)
+  Exec->>SDK: create(request, stepScope)
 
   SDK-->>Exec: created (responseId / taskId)
-  Exec->>Store: checkpointTurn (Milestone 2: persist responseId + cursor)
-  Exec-->>Caller: emit(lifecycle: in_progress) [demand backpressure]
+  Exec->>Store: checkpointTurn (Milestone 2: persist responseId + cursor, wchan=ProviderStream)
+  Exec-->>Caller: emit(lifecycle: in_progress)
 
   loop Streaming Reasoning & Commentary / Text
-    SDK-->>Exec: SSE delta
-    Note over Exec: Reduce in RAM (zero per-delta disk fsync)
+    SDK-->>Exec: SSE / WS frame
+    Note over Exec: Pure ADT Reduce in RAM (zero per-delta disk fsync)
     Exec-->>Caller: emit(reasoning / assistant_text)
   end
 
-  alt Step Requests Local Tools
+  alt Step Requests Read/Write Tools
     SDK-->>Exec: step terminal with function_calls
-    Exec->>Store: checkpointTurn(flush=true)
+    Exec->>Store: checkpointTurn(flush=true, wchan=ToolIo)
     Note over Exec,Tools: partitionToolCallsByMutability(name, args.action)
     par Contiguous mutability == "read_only" batch
-      Exec->>Tools: execute(call_1, stepSignal)
-      Exec->>Tools: execute(call_2, stepSignal)
+      Exec->>Tools: execute(call_1, stepScope)
+      Exec->>Tools: execute(call_2, stepScope)
     and Serial state_mutating / append_only batch
-      Exec->>Tools: execute(call_3, stepSignal)
+      Exec->>Tools: execute(call_3, stepScope)
     end
-    Tools-->>Exec: JsonObject results (or synthesized {code: "preempted"})
+    Tools-->>Exec: JsonObject results (+ increment retired counters)
     Exec->>Store: recordToolResult (Milestone 3: durable per call_id)
     Exec-->>Caller: emit(local.tool.result)
     Exec->>Store: beginInteraction(idx+1, prefix + <steer_update>) (Milestone 4)
-    Exec->>Exec: rotateStepController()
     Exec->>SDK: continuation create(full local history, store:false / no prev_id)
+  else Step Invokes Control Suspension Tool (ask_parent / await_threads / approval_required)
+    Tools-->>Exec: throw CellSuspendEffect(reason, pendingCallId)
+    Exec->>Store: sealPendingToolCall(pendingCallId) & close stepScope (0 RAM / 0 Socket)
+    Exec-->>Caller: emit(CellState.Suspended(reason, pendingCallId))
   end
 
-  alt Mid-Stream Caller Preempts / Coalesces / Aborts
+  alt Mid-Stream Mailbox Delivers Preempt / Coalesce / Abort
     Caller->>Exec: interrupt(coalesce | preempt_step | abort_turn)
-    Exec->>Exec: notifyInterrupt() wakes channel backpressure immediately
-    Exec->>SDK: abort stepController (+ server cancel if background)
+    Exec->>SDK: interrupt stepScope (+ server cancel if background)
   end
 
   SDK-->>Exec: final step completed
   Exec->>Store: recordTurnOutput (Milestone 5: append 1 line to turns.jsonl & unlink inflight.json)
   Exec-->>Caller: emit(terminal)
-  Note over Exec: Outer try/catch/finally -> settleRemainingWaiters() guarantees zero hung Promises
+  Note over Exec: Effect.acquireUseRelease Scope finalizer guarantees zero leaked Fibers or Waiters
 ```
 
 ---
 
-## 4. Schema v4.2 同心三环架构：微内核（Ring 0）、受控算力舱（Ring 1）与原生系统服务环（Ring 2）
+## 4. Schema v5.0 同心三环架构：统一 `Thread` 微内核（Ring 0）、受控算力舱（Ring 1）与原生系统服务环（Ring 2）
 
-展示系统如何在坚守「严禁裸宿主机 Shell、严禁 Bot-to-Bot 私聊回音壁、严禁明文凭据入上下文」的前提下，将自研认知微内核（Ring 0）、零外网近存算力舱（Ring 1）与桌面 OS 原生系统服务借力及带外审批闸门（Ring 2）有机分层闭合：
+展示系统如何在坚守「严禁裸宿主机 Shell、严禁跨根线程私聊、严禁明文凭据入上下文」的前提下，将统一 `Thread (AgentCell)` 微内核与正交可观测性层（Ring 0）、零外网近存算力舱（Ring 1）及桌面 OS 原生系统服务借力与带外审批闸门（Ring 2）分层闭合：
 
 ```mermaid
 flowchart LR
   subgraph Inputs["输入与感知源"]
     USER["User (Web Workbench / Thin CLI)"]
-    ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron)"]
+    ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron Schedule)"]
   end
 
-  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live: Unified AgentCell & PubSub]"]
-    ROUTER["TriggerBatcher & SubscriptionRouter & PubSub (ReplayWindow) [Live]"]
-    BOT_A["Resident Bot Cell A (e.g. gpt-6-astra, maxToolRounds=6)"]
-    BOT_B["Resident Bot Cell B (e.g. gemini-4-argon, maxToolRounds=6)"]
-    WPOOL["Scoped Worker Cell Pool (Zero-Persona, Multi-Turn [5.6/7], maxSteps=24)"]
+  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Slice 5.7 Clean-Slate]"]
+    ROUTER["TriggerBatcher & SubscriptionRouter & PubSub Stream"]
+    ROOT_A["Root Resident Thread A (e.g. gpt-6-astra, maxToolRounds=6, Personal Memory ON)"]
+    ROOT_B["Root Resident Thread B (e.g. gemini-4-argon, maxToolRounds=6, Personal Memory ON)"]
+    SUB_POOL["Isolated Subagent Threads (parentThreadId=Some, Inherit Strong Model, Personal Memory OFF, maxToolRounds=24)"]
+    OBS["Observability & Persistence Layer (Tracer Spans / Metrics / Audit Sinks)"]
     DREAM["Manual DreamRunner (Cascade Invalidation & Consolidation)"]
   end
 
   subgraph Ring1["Ring 1 — @mas-chat/sandbox-compute 受控算力舱 [Slice 6]"]
-    PTC["Tier-2 Workbench (node --permission | python3 + sandbox-exec + taskpolicy -b) + Read-Only PtcHostBridge"]
+    PTC["Tier-2 Workbench (node --permission | python3 + sandbox-exec + taskpolicy -b) + Read-Only PtcHostBridge + Stateless llm_map"]
   end
 
-  subgraph Ring2["Ring 2 — OS-as-a-Service 原生桥与带外审批环 [Post-Slice 6 扩展]"]
+  subgraph Ring2["Ring 2 — OS-as-a-Service 原生桥与带外审批环 [Slices 7-8]"]
     OS_RO["Read-Only OS Adapters (Spotlight mdfind / textutil / Vision OCR / RO-SQLite / vm_stat)"]
     APPROVAL["ApprovalGate Ticket + Out-of-Band OS Auth (Touch ID / SecurityAgent / Polkit / UAC)"]
   end
 
   subgraph Sandbox["MAS_CHAT_DATA_DIR 受管状态层"]
-    BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge) [Live]"]
-    MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router) [Live]"]
-    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ [Live]"]
-    MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama) [Live]"]
-    SQLITE["state.sqlite (bots / epochs / jobs / signals / entity_edges / friction_events / turns_fts / usage_ledger) [Live]"]
-    JOURNALS["bots/*/epochs/*/turns.jsonl & jobs/*/turns.jsonl (Native Sealed History + 180k Cold Folding) [Live]"]
-    ARTIFACTS["web-documents/* & artifacts/* [Live] + workspaces/* [Slice 6]"]
+    BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge)"]
+    MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router)"]
+    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/"]
+    MEM_FTS["memory/.dream/memory-index.sqlite (FTS5 trigram + Top-12 Panorama)"]
+    SQLITE["state.sqlite (threads / turns / signals / entity_edges / friction_events / turns_fts / usage_ledger)"]
+    JOURNALS["threads/<threadId>/turns.jsonl (Native Sealed History + headTurnId Rewind + 180k Cold Folding)"]
+    ARTIFACTS["web-documents/* & artifacts/* + workspaces/* [Slice 6]"]
   end
 
-  USER -->|"Say / Gear 1-4 Steer & Preempt"| BOT_A
-  USER -->|"Neutral Cross-Bot Review Packet"| BOT_B
-  USER -->|"Direct Job / Steer"| WPOOL
+  USER -->|"Send / Gear 1-4 Steer & Preempt / Rewind"| ROOT_A
+  USER -->|"Neutral Cross-Thread Review Packet"| ROOT_B
+  USER -->|"Direct Inspect / Steer / Reply"| SUB_POOL
   ADAPTER --> ROUTER
-  ROUTER -->|"Fast-Path M:N Scope Subscription"| WPOOL
-  ROUTER -->|"trigger_batch Envelope"| BOT_A
+  ROUTER -->|"Fast-Path M:N Scope Subscription"| SUB_POOL
+  ROUTER -->|"trigger_batch Envelope"| ROOT_A
 
-  BOT_A -->|"worker.spawn(JobBrief: refs + rubricRefs)"| WPOOL
-  WPOOL -->|"Capability-Locked recall(refs U rubricRefs U runMinted) + web-tools"| TOPICS
-  BOT_A -.->|"workbench_exec (Read-Only PTC)"| PTC
-  WPOOL -.->|"workbench_exec (Zero-Net Compute-to-Data)"| PTC
+  ROOT_A -->|"thread.spawn / send / steer / await_threads"| SUB_POOL
+  SUB_POOL -->|"Capability-Locked recall(refs U rubricRefs U runMinted) + web-tools"| TOPICS
+  ROOT_A -.->|"workbench_exec (Read-Only PTC)"| PTC
+  SUB_POOL -.->|"workbench_exec (Compute + Stateless llm_map)"| PTC
   PTC -.->|"executeSdkOperation(read_only) & Emit artifact:"| ARTIFACTS
   PTC -.->|"Read-Only Telemetry & Vault Queries"| OS_RO
-  BOT_A -.->|"mutability == approval_required (Top-Level ONLY)"| APPROVAL
+  ROOT_A -.->|"mutability == approval_required (Top-Level ONLY)"| APPROVAL
   USER -.->|"Out-of-Band Biometric / UI Approve"| APPROVAL
-  WPOOL -->|"Deliverable: Inline <=2400 chars + Spill Cursor"| BOT_A
-  WPOOL -->|"Persist Full Trace & Deliverable"| SQLITE
+  SUB_POOL -->|"SubscriptionRef<CellState> Watch (all | quorum | first_suspended) + ask_parent"| ROOT_A
 
-  BOT_A <-->|"board patch/archive + tail board_delta (Frozen Top Instructions)"| BOARD
-  BOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
+  ROOT_A <-->|"board patch/archive + tail board_delta (Frozen Top Instructions)"| BOARD
+  ROOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
 
-  BOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
+  ROOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
   MEM_IDX --- TOPICS
   TOPICS -->|"Direct In-Memory Diff + Lazy Sync"| MEM_FTS
-  BOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
-  BOT_A -->|"coalesce / preempt / override / recall_hit"| SQLITE
+  ROOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
+  SUB_POOL -->|"Seal Native Turns & Pending function_call"| JOURNALS
+  ROOT_A -->|"Effect.withSpan & Audit Sinks"| OBS
+  SUB_POOL -->|"Effect.withSpan & Audit Sinks"| OBS
+  OBS -->|"usage_ledger / friction_events / entity_edges"| SQLITE
   SQLITE -->|"friction_events + entity_edges"| DREAM
   DREAM -->|"Snapshot Backup + Neutral Router Gate"| TOPICS
 
@@ -283,19 +290,19 @@ flowchart LR
 
 ---
 
-## 5. 四层扁平记忆守门与 `BOARD.md` 小节级三路合并决策流（Slice 2 已落地）
+## 5. 四层扁平记忆守门与 `BOARD.md` 小节级三路合并决策流
 
-展示 `@mas-chat/memory` 如何在沙箱文件边界同时保证「严格单层扁平披露、零个人画像泄漏至 Worker、手工编辑容错」与「`BOARD.md` 亚毫秒级三路自动合入 vs 语义覆写冲突拦截」：
+展示 `@mas-chat/memory` 如何在沙箱文件边界同时保证「严格单层扁平披露、默认零个人画像泄漏至隔离 Subagent、手工编辑容错」与「`BOARD.md` 亚毫秒级三路自动合入 vs 语义覆写冲突拦截」：
 
 ```mermaid
 flowchart TB
-  subgraph MemFlow["A. memory/ 四层单层扁平沙箱守门与角色隔离"]
-    M_IN["Caller Request (Bot / Worker / User / Dream)"]
+  subgraph MemFlow["A. memory/ 四层单层扁平沙箱守门与权限隔离"]
+    M_IN["Caller Request (Root Thread / Subagent Thread / User / Dream)"]
     M_PATH{"lstat + realpath Containment & Flat Layout?"}
     M_DENY["Reject: path_escape / forbidden_target (Blocks .., symlinks, .dream, topics/a/b.md)"]
-    M_ROLE{"Actor == worker?"}
+    M_ROLE{"mountPersonalMemory == false?"}
     M_RUBRIC{"kind == rubric & ref in allowedRefs?"}
-    M_LIVE{"Live Bot memory Tool vs Dream Maintenance?"}
+    M_LIVE{"Live Thread memory Tool vs Dream Maintenance?"}
     M_INBOX["appendInboxNote ONLY (wx inbox/YYYY-MM-DD-slug.md)"]
     M_GATE["Strict Write Gate: MEMORY.md <=200L Neutral Router | topics/*.md kind+summary<=120c"]
     M_READ["Lenient Read & FTS5 Panorama Card (Top-12 summary + headings + CJK/Unicode relatedRefs)"]
@@ -303,11 +310,11 @@ flowchart TB
     M_IN --> M_PATH
     M_PATH -->|"Invalid / Nested"| M_DENY
     M_PATH -->|"Valid 1-Hop .md"| M_ROLE
-    M_ROLE -->|"Yes (Zero-Persona Worker)"| M_RUBRIC
+    M_ROLE -->|"Yes (Isolated Subagent)"| M_RUBRIC
     M_RUBRIC -->|"No (user.md / topic / unauth)"| M_DENY
     M_RUBRIC -->|"Yes"| M_READ
-    M_ROLE -->|"No (Bot / User / Dream)"| M_LIVE
-    M_LIVE -->|"Live Bot Note"| M_INBOX
+    M_ROLE -->|"No (Root Thread / User / Dream)"| M_LIVE
+    M_LIVE -->|"Live Thread Note"| M_INBOX
     M_LIVE -->|"Live Read / Search"| M_READ
     M_LIVE -->|"Dream / User Write"| M_GATE
   end
@@ -342,31 +349,34 @@ flowchart TB
 
 ---
 
-## 6. Schema v5.0 一等 `AgentCell` 进程生命周期与纯因果 `ContinuationTicket` 汇合图（Slices 5.5–9 目标态）
+## 6. Schema v5.0 统一 `Thread (AgentCell)` 状态迁移、代数挂起恢复与 `wchan ⊕ retired` 状态面（Slice 5.7+）
 
-展示常驻 `Bot` 与受限 `Worker` 如何收敛至统一的 `Effect<A, E, R>` 驱动 `AgentCell` 底座，将秒～分钟级内存热 `Fiber + Scope` 与跨小时/跨重启零内存驻留的 SQLite `ContinuationTicket`（`all / quorum / race / approval` 纯因果边触发，零时间戳轮询）无缝闭合（详规见 [personal-agent-v5-design.md](./personal-agent-v5-design.md) §2）：
+展示根常驻线程与隔离 Subagent 线程如何共用同一套 `Data.TaggedEnum` 驱动的 `AgentCell` 状态机与 `Mailbox: Queue<CellCommand>`，以未决工具调用（`pendingCallId -> function_result`）和 `SubscriptionRef<CellState>` 流订阅替代旧版正则阻塞扫描与一次性任务表（详规见 [personal-agent-v5-design.md](./personal-agent-v5-design.md) §2）：
 
 ```mermaid
 stateDiagram-v2
-  state "IDLE / READY (Queued with Input or Continuation Frame)" as READY
-  state "RUNNING (Active Fiber + RAII Scope + 8-State TurnStateMachine)" as RUNNING
-  state "SUSPENDED (0 RAM / 0 Socket: Persisted ContinuationTicket in state.sqlite)" as SUSPENDED
-  state "TRAMPOLINE (tail_continue: Clean Context Frame under Same JobHandle & Budget)" as TRAMPOLINE
-  state "TERMINAL (Worker Sealed Deliverable | Bot Returns to IDLE)" as DONE
+  state "Idle (0 Active Fiber / headTurnId Pointer Ready)" as IDLE
+  state "Queued (Mailbox Non-Empty / Waiting Concurrency Permit)" as QUEUED
+  state "Running (Active Scope + wchan: ProviderTtft|ProviderStream|ToolIo|SandboxCpu + Monotonic retired)" as RUNNING
+  state "Suspended (0 RAM / 0 Socket: Pending function_call[callId] — AskingParent | AskingUser | AwaitingThreads | AwaitingApproval)" as SUSPENDED
+  state "Archived (ExitKind: Completed | Stalled | Cancelled | BudgetExhausted | Faulted)" as ARCHIVED
 
-  [*] --> READY: User say / Routine Trigger / worker.spawn
+  [*] --> IDLE: thread.create (Root Seat)
+  [*] --> QUEUED: thread.spawn (Subagent with Initial Prompt)
 
-  READY --> RUNNING: Acquire Concurrency Slot & Warm Transport Lease (OpenAI WS / Gemini H2 Pool)
+  IDLE --> QUEUED: Mailbox.offer(Send | WatchFired)
+  IDLE --> IDLE: Human rewind(targetTurnId) moves headTurnId pointer (Raw turns.jsonl Intact)
 
-  RUNNING --> RUNNING: Read-Only Parallel Tool Batch / Ring-1 Sandbox Exec (Bound to Scope)
-  RUNNING --> TRAMPOLINE: tail_continue(nextObjective, carryRefs)
-  TRAMPOLINE --> RUNNING: Archive Prior Slice & Start Fresh Turn Frame
+  QUEUED --> RUNNING: Acquire Concurrency Permit & Warm Transport Lease
 
-  RUNNING --> SUSPENDED: awaitGate(all | quorum | race) / [BLOCKED] / approval_required -> Close Scope
-  SUSPENDED --> READY: SQLite SAVEPOINT Causal Edge Satisfied (0-Polling Gate Flip / worker.resume / Approval Commit)
-  SUSPENDED --> READY: Optional WakeClock Deadline Edge Fired (SleepWakeMonitor Catch-Up Safe)
+  RUNNING --> RUNNING: Read-Only Parallel Batch / Steer / PreemptStep (retired++ on Verified Progress)
+  RUNNING --> SUSPENDED: CellSuspendEffect(reason, callId) -> Seal Pending Call & Close Scope
 
-  RUNNING --> DONE: Turn Completed (Silent Convergence or Visible Delivery) / Cancelled / Failed
-  SUSPENDED --> DONE: Explicit Cancel or Ticket Expired
-  DONE --> [*]
+  SUSPENDED --> QUEUED: Mailbox.offer(Resume[callId, payload] | WatchFired[all | quorum | first_suspended])
+  SUSPENDED --> QUEUED: Schedule / WakeClock Timeout Edge Appends Timeout function_result(callId)
+
+  RUNNING --> IDLE: Turn Sealed (Root Thread) or Subagent Awaiting Follow-Up
+  RUNNING --> ARCHIVED: Explicit Archive or Subagent Terminal ExitKind
+  SUSPENDED --> ARCHIVED: Explicit Abort / Cancel
+  ARCHIVED --> [*]
 ```

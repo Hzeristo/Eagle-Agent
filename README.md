@@ -36,14 +36,14 @@
 为在保留历史原话的前提下控制长对话成本与窗口体积，系统将对话历史、顶层指令与外部长文本分开处理：
 
 - **`180k` 单调冷折叠**：上下文达到 `180k` 字符阈值后，保留历史轮次的用户提问、轮中 `<steer_update>` 修正指令与最终回答原文，仅将旧轮次的中间推理和工具往返替换为位置存根与旁路摘要 `turn.digest`；需要核对旧工具细节时仍可按坐标回查本地日志。
-- **前缀冻结与 `Inline & Spill`**：单个上下文周期（`Epoch`）内顶层系统指令保持字节不变，以维持前缀缓存命中；白板变更、后台交付与运行状态作为增量块（`<board_delta>`、`<trigger_batch>`、`<live_state>`）追加在输入尾部。网页快照（`read_web` / `baka_tsuki`）、任务交付与沙盒产物默认内联不超过 2,400 字符摘要，其余内容通过 `EntityRef`（如 `doc:id#L10-L80`、`artifact:`、`job:`）按需分段读取。
+- **前缀冻结与 `Inline & Spill`**：单个上下文周期（`Epoch`）内顶层系统指令保持字节不变，以维持前缀缓存命中；白板变更、子线程通知与运行状态作为增量块（`<board_delta>`、`<trigger_batch>`、`<live_state>`）追加在输入尾部。网页快照（`read_web` / `baka_tsuki`）、子线程结论与沙盒产物默认内联不超过 2,400 字符摘要，其余内容通过 `EntityRef`（如 `doc:id#L10-L80`、`artifact:`、`thread:`）按需分段读取。
 
 ### 前后台隔离与任务挂起
 
 主对话连续执行大量工具步会迅速挤占窗口；而如果把用户画像与个人偏好一并传给子任务，子模型在检索核验时容易迎合既有倾向。
 
-- **个人画像隔离**：前台常驻 Bot（默认单轮上限 6 步工具）挂载个人记忆与工作白板，负责讨论与派单；后台 Worker（默认单轮上限 24 步）由任务书 `JobBrief` 驱动，不读取 `MEMORY.md`、`user.md` 与普通专题记忆，仅按 `rubricRefs` 只读加载指定的方法论文档（如 `topics/reading-craft.md`）及运行期自产引用（`runMintedRefs`）。
-- **`AgentCell` 与条件唤醒**：常驻 Bot 与受限 Worker 共用同一套五态进程模型。受限 Worker（含运行 `gemini-4-hydrogen` 等轻量模型的实例）同样支持多轮日志、受阻时释放内存与连接转入挂起态（`SUSPENDED`）、补齐授权后原地恢复（`resume`），以及阶段完成后归档中间过程换新窗口续跑的尾续接（`tail_continue`）。多任务等待（`all` / `quorum` / `race`）与审批等待记录为 SQLite 依赖关系，在状态变更事务内触发唤醒，不做定时轮询。
+- **个人画像隔离与算力分层**：前台常驻主线程（默认单轮上限 6 步工具）挂载个人记忆与工作白板，负责讨论与统筹；派生的隔离 Subagent 线程（默认单轮上限 24 步，默认继承父线程强模型）默认不挂载 `MEMORY.md`、`user.md` 与普通专题记忆（`mountPersonalMemory: false`），仅按 `rubricRefs` 只读加载指定的方法论文档（如 `topics/reading-craft.md`）及运行期自产引用（`runMintedRefs`）。确定性枚举交由计算沙盒脚本处理，高并发浅层初筛通过沙盒脚本内的无状态单步 `llm_map`（如 `gemini-4-hydrogen`）完成。
+- **统一 `Thread` 与事件驱动挂起**：常驻主线程与 Subagent 共用同一套 `AgentCell` 状态机与命令邮箱（`Mailbox`），不区分一次性后台任务与多轮会话，也不靠正则匹配输出文本判断阻塞。需要向上级提问（`ask_parent`）、等待其他子线程（`await_threads`）或等待敏感操作审批时，线程在落盘未决工具调用 `callId` 后挂起并释放内存与网络连接；收到回复、子线程状态流（`SubscriptionRef`：`all` / `quorum` / `first_suspended`）满足条件或审批落定后，将结果回填至对应 `callId` 原地续跑。运行期同时记录等待通道（`wchan`）与单调有效步进计数（`retired`），支持人工将对话指针回退至指定历史轮次（`rewind`）。
 
 ### 记忆整理与流程演化
 
@@ -68,7 +68,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **状态位置与模型关系** | 状态与记忆托管在各家云端专属容器，绑定单一厂商模型；跨厂商无法共享同一工作面 | 状态依托本地代码仓，推理层绑定单一模型栈（或统一网关），无跨模型共享白板与盲审设计 | 本地运行，经 `pi-ai` 转换为通用消息格式并注入全局 `SOUL.md`，不保留加密推理与原生步签名 | 本地运行，以 `chat_completions` 形态转译接口，由 `.hermes/SOUL.md` 统一设定人格 | 纯文本日志、记忆与白板保存在本地；直连 OpenAI / Gemini 官方 SDK 保留原生推理结构与签名；不设 `SOUL.md`，经 `BOARD.md` 与去身份盲审协作 |
 | **长上下文处理** | 依托超大窗口（如 Muse Spark 1M 混合注意力）或云端后台隐式裁剪，压缩边界不对外公开 | 有磁盘源文件与 `git diff` 兜底，普遍采用会话内有损 `/compact` 摘要覆盖旧轮次 | 沿用 `pi-coding-agent` 的会话内 `compact()` 摘要，在无代码兜底场景易丢失限定条件与原词 | 窗口超限时截断或压缩历史，早期细节与引文行号随之丢失 | 超过 `180k` 字符触发单调冷折叠：保留用户提问、轮中 `<steer_update>` 与最终回答原文，仅折叠旧轮中间推理与工具输出；单周期固定顶层指令维持缓存命中 |
-| **后台任务与前后台分工** | 云端 7×24 容器运行后台例程与角色分身（免本地运维），调度层闭源，不便直连本机未上云环境 | 具备成熟的轮中 `steer`、后台命令与 Subagent，子任务多为单次委派且默认共享项目配置 | 支持 `steer` / `followup` 队列与多 IM 转发，无上游 API 后台流游标续传与条件汇合门 | 支持 `/steer`、`/bg` 与 Cron，无上游流游标续传，子任务未隔离个人画像权限 | 支持 OpenAI `starting_after` / Gemini `event_id` 后台流游标续传与休眠重连；后台 Worker 隔离个人记忆，采用统一的五态 `AgentCell` 与 SQLite 条件唤醒 |
+| **后台任务与前后台分工** | 云端 7×24 容器运行后台例程与角色分身（免本地运维），调度层闭源，不便直连本机未上云环境 | 具备成熟的轮中 `steer`、后台命令与 Subagent，子任务多为单次委派且默认共享项目配置 | 支持 `steer` / `followup` 队列与多 IM 转发，无上游 API 后台流游标续传与条件汇合门 | 支持 `/steer`、`/bg` 与 Cron，无上游流游标续传，子任务未隔离个人画像权限 | 支持 OpenAI `starting_after` / Gemini `event_id` 后台流游标续传与休眠重连；主线程与 Subagent 共用统一 `AgentCell`，Subagent 默认隔离个人记忆，基于未决工具调用与状态流订阅（`SubscriptionRef`）挂起和唤醒 |
 | **长期记忆与演化机制** | 云端维护结构化或角色隔离记忆（如 Grok Bot 口头管理记忆与 `Teach-a-Task` 录屏转例程），不便直接文本审阅与回滚 | Claude Code 确立受限 `MEMORY.md` 索引与 `Auto Dream` 巩固模式，主要面向单模型代码仓约定 | 纯文本笔记与会话内有损压缩混用，未引入基于修改/驳回记录的失效清理与工作流更新 | 运行中筛选记忆并自动提取程序化 `skills/`，长期运行需额外防范技能条目膨胀与旧规则残留 | `MEMORY.md` 仅存目录索引；离线 `Dream` 结合对话原文与 `friction_events` 清理过期派生结论、维护 `rubric` 文档，并通过草稿箱审批更新 `workflows/*.md` |
 | **执行环境与安全边界** | 云端容器 + 带外凭据隔离（如 Muse `Sentinel` / `authd`、Duet 与 Grok 敏感操作确认窗）+ 大量现成 SaaS 连接器 | 围绕开放本机 `bash` + 命令审批构建，适合代码仓库；直接用于外部网页阅读时本机暴露面较大 | 继承 `pi-coding-agent` 默认开放宿主机 `bash` 与文件读写，接入外部消息与网页时需自行收紧权限 | 围绕本地/远程终端 Shell 与浏览器自动化构建，处理不可信网页内容时暴露面较大 | 不开放宿主机裸 Shell；采用受管数据目录、禁外网 Node/Python 计算沙盒（只读宿主桥）、本地只读连接器、`Action Outbox` 草稿箱与系统级带外审批 |
 
@@ -212,9 +212,9 @@ pnpm test
 - [x] 抗 SSRF 本地网页与 Baka-Tsuki 快照阅读器（`@mas-chat/web-tools`）及 `EntityRef` 引用记录
 - [x] 纯文本四层个人记忆、`friction_events` 纠偏记录、离线 `Dream` 整理与 `BOARD.md` 小节级三路合并
 - [x] `127.0.0.1` 单写者守护进程（`state.sqlite` WAL）、无本地锁 CLI 与 TypeScript 三栏桌面控制台
-- [x] TypeScript 7 原生并行编译链与 AST 架构边界检查
-- [ ] 全栈 `effect@4` 单一真源契约收口与统一的五态 `AgentCell` 内核
-- [ ] `@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）与只读宿主 SDK 桥
-- [ ] 基于 SQLite 状态转移的条件挂起票据（`ContinuationTicket`）、多路汇合门与 Worker 多轮挂起恢复
+- [x] TypeScript 7 原生并行编译链、`Effect.Schema` 单一真源契约与 AST 架构边界门禁
+- [ ] 统一 `Thread`（`AgentCell` + `Mailbox`）、全栈 ADT、原生 `Stream/Channel`、`Schedule/TestClock`、可观测性 `Layer` 与属性测试（PBT）
+- [ ] `@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）、只读宿主 SDK 桥与无状态 `llm_map`
+- [ ] 跨重启持久化的条件挂起票据（`ContinuationTicket`）、多路因果唤醒与休眠感知日程（`WakeClock`）
 - [ ] 行动草稿箱（`Action Outbox`）、敏感操作带外审批（`ApprovalGate`）与本地只读资料库连接器（`vault:`）
 - [ ] 工作流引擎（`workflows/*.md` 静态权限预算检查 + 动态执行）与基于采纳反馈调整的主动服务
