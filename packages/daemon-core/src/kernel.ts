@@ -1,18 +1,21 @@
 import path from "node:path";
-import type {
-  BackendProvider,
-  EntityRef,
-  JsonObject,
-  LocalToolHost,
-  ProtocolToolSpec,
-  RecallActorKind,
-  ToolCapabilityScope,
-  ToolInvocationHook,
-  ToolPack,
+import { Effect, Fiber } from "effect";
+import {
+  tryPromiseEffect,
+  type BackendProvider,
+  type EntityRef,
+  type JsonObject,
+  type LocalToolHost,
+  type ProtocolToolSpec,
+  type RecallActorKind,
+  type ToolCapabilityScope,
+  type ToolInvocationHook,
+  type ToolPack,
 } from "@mas-chat/protocol";
 import {
   createBackendRegistry,
   type BackendFactories,
+  type BackendRegistry,
   type BackendRequestObservers,
 } from "@mas-chat/backends";
 import {
@@ -33,8 +36,13 @@ import {
   type UsageRoleRollup,
 } from "@mas-chat/storage";
 import { SnapshotStore } from "@mas-chat/web-tools";
-import { BotSupervisor } from "./bot-supervisor.js";
+import { AgentCell, createWorkerToolPack } from "./agent-cell.js";
 import { DreamRunner } from "./dream-runner.js";
+import {
+  makeKernelRuntime,
+  trackForkedFiber,
+  type KernelRuntime,
+} from "./effect-kernel.js";
 import { estimateUsageCostUsd, type ModelRateCard } from "./pricing.js";
 import { createRecallToolPack } from "./recall-tool.js";
 import {
@@ -47,7 +55,6 @@ import {
   KernelWatchdog,
   type OrphanReconciliationSummary,
 } from "./watchdog.js";
-import { createWorkerToolPack, WorkerPoolScheduler } from "./worker-pool.js";
 
 const DEFAULT_BOT_CAPABILITIES: readonly ToolCapabilityScope[] = [
   "public_web",
@@ -73,6 +80,7 @@ export interface DaemonKernelOptions {
   readonly now?: () => Date;
   readonly observers?: BackendRequestObservers;
   readonly orphanStrategy?: "attach_or_cancel" | "cancel_all";
+  readonly runtime?: KernelRuntime;
 }
 
 export interface KernelInspectionSnapshot {
@@ -88,10 +96,10 @@ export interface KernelInspectionSnapshot {
 
 /**
  * Single-writer event-driven Multi-Bot & Background Worker Kernel (`@mas-chat/daemon-core`, Layer 4).
- * Zero HTTP/CLI/React dependencies; embeds cleanly in tests and powers `apps/daemon`.
  */
 export class DaemonKernel {
   readonly config: AppConfig;
+  readonly runtime: KernelRuntime;
   readonly stateStore: StateStore;
   readonly journalStore: RunJournalStore;
   readonly memoryStore: MemoryStore;
@@ -101,34 +109,39 @@ export class DaemonKernel {
   readonly router: SubscriptionRouter;
   readonly triggerBatcher: TriggerBatcher;
   readonly watchdog: KernelWatchdog;
-  readonly workerPool: WorkerPoolScheduler;
-  readonly botSupervisor: BotSupervisor;
+  readonly cells: AgentCell;
   readonly dreamRunner: DreamRunner;
-  readonly backends: ReturnType<typeof createBackendRegistry>;
+  readonly backends: BackendRegistry;
 
+  readonly #ownsRuntime: boolean;
   readonly #now: () => Date;
   readonly #orphanStrategy: "attach_or_cancel" | "cancel_all";
-  readonly #pendingKernelTasks = new Set<Promise<void>>();
+  readonly #pendingFibers = new Set<Fiber.Fiber<void, never>>();
   readonly #recallPack: ToolPack;
+  #closingPromise: Promise<void> | undefined;
   #initialized = false;
 
   constructor(config: AppConfig, options: DaemonKernelOptions = {}) {
     this.config = config;
+    this.#ownsRuntime = options.runtime === undefined;
+    this.runtime = options.runtime ?? makeKernelRuntime();
     this.#now = options.now ?? (() => new Date());
     this.#orphanStrategy = options.orphanStrategy ?? "cancel_all";
 
     this.eventBus = new KernelEventBus({ now: this.#now });
     this.stateStore = new StateStore(config.dataDirectory, { now: this.#now });
-    this.router = new SubscriptionRouter(this.stateStore);
+    this.router = new SubscriptionRouter(this.stateStore, this.runtime);
     this.triggerBatcher = new TriggerBatcher(
       this.stateStore,
       this.eventBus,
       this.router,
+      this.runtime,
     );
 
     this.journalStore = new RunJournalStore({
       stateStore: this.stateStore,
       now: this.#now,
+      runtime: this.runtime,
       onTurnCommitted: (ev) => {
         if (!ev.record.usage || !this.stateStore.isOpen) return;
         const usage = ev.record.usage.totals;
@@ -197,6 +210,7 @@ export class DaemonKernel {
 
     this.watchdog = new KernelWatchdog(this.stateStore, this.journalStore, {
       now: this.#now,
+      runtime: this.runtime,
     });
 
     const dynamicPacks: ToolPack[] = [
@@ -213,8 +227,9 @@ export class DaemonKernel {
       { memoryStore: this.memoryStore, boardStore: this.boardStore },
     );
 
-    this.workerPool = new WorkerPoolScheduler({
+    this.cells = new AgentCell({
       config,
+      runtime: this.runtime,
       stateStore: this.stateStore,
       journalStore: this.journalStore,
       memoryStore: this.memoryStore,
@@ -224,7 +239,18 @@ export class DaemonKernel {
       triggerBatcher: this.triggerBatcher,
       watchdog: this.watchdog,
       now: this.#now,
+      ...(options.customRates ? { customRates: options.customRates } : {}),
       resolveBackend: (binding) => this.backends.get(binding),
+      createBotToolHost: (
+        botId: string,
+        provider: BackendProvider,
+      ): LocalToolHost | undefined =>
+        this.backends.createToolHostForRole({
+          provider,
+          actor: "bot",
+          actorId: botId,
+          allowedCapabilities: DEFAULT_BOT_CAPABILITIES,
+        }),
       createWorkerToolHost: ({
         jobId,
         provider,
@@ -247,41 +273,19 @@ export class DaemonKernel {
           ...(mergedHook ? { onToolInvocationAttempt: mergedHook } : {}),
         });
       },
-    });
-
-    dynamicPacks.push(createWorkerToolPack(this.workerPool, this.stateStore));
-
-    this.botSupervisor = new BotSupervisor({
-      config,
-      stateStore: this.stateStore,
-      journalStore: this.journalStore,
-      memoryStore: this.memoryStore,
-      boardStore: this.boardStore,
-      eventBus: this.eventBus,
-      triggerBatcher: this.triggerBatcher,
-      now: this.#now,
-      ...(options.customRates ? { customRates: options.customRates } : {}),
-      resolveBackend: (binding) => this.backends.get(binding),
-      createBotToolHost: (
-        botId: string,
-        provider: BackendProvider,
-      ): LocalToolHost | undefined =>
-        this.backends.createToolHostForRole({
-          provider,
-          actor: "bot",
-          actorId: botId,
-          allowedCapabilities: DEFAULT_BOT_CAPABILITIES,
-        }),
       generateTurnDigest: (provider, slice) =>
         this.backends.generateTurnDigest(provider, slice),
     });
 
+    dynamicPacks.push(createWorkerToolPack(this.cells, this.stateStore));
+
     this.triggerBatcher.onBotWake((botId) => {
-      this.botSupervisor.tryDeliverPendingTriggersMidTurn(botId);
+      this.cells.tryDeliverPendingTriggersMidTurn(botId);
     });
 
     this.dreamRunner = new DreamRunner({
       config,
+      runtime: this.runtime,
       dataDirectory: config.dataDirectory,
       stateStore: this.stateStore,
       journalStore: this.journalStore,
@@ -294,47 +298,61 @@ export class DaemonKernel {
     });
   }
 
-  async initialize(): Promise<OrphanReconciliationSummary> {
+  initializeEffect(): Effect.Effect<OrphanReconciliationSummary, unknown> {
     if (this.#initialized) {
-      return {
+      return Effect.succeed({
         reattachedRuns: [],
         cancelledBackgroundRuns: [],
         failedUnrecoverableRuns: [],
-      };
+      });
     }
-    await this.stateStore.initialize();
-    await Promise.all([
-      this.memoryStore.initialize(),
-      this.boardStore.initialize(),
-    ]);
-    this.#initialized = true;
-    const summary = await this.reconcileOrphans();
-    this.workerPool.resumeQueuedJobs();
-    return summary;
-  }
-
-  async reconcileOrphans(
-    strategyOverride?: "attach_or_cancel" | "cancel_all",
-  ): Promise<OrphanReconciliationSummary> {
-    return this.watchdog.reconcileOrphans({
-      strategy: strategyOverride ?? this.#orphanStrategy,
-      isBotRunning: (botId) => this.botSupervisor.isBotRunning(botId),
-      isJobRunning: (jobId) => this.workerPool.isJobRunning(jobId),
-      resolveBackend: (binding) => this.backends.get(binding),
-      reattachEpoch: (botId, epochId, snapshot) =>
-        this.botSupervisor.reattachAndDrainOrphanedEpoch(
-          botId,
-          epochId,
-          snapshot,
-        ),
-      reattachJob: (jobId, snapshot) =>
-        this.workerPool.reattachOrphanedJob(jobId, snapshot),
+    return Effect.gen({ self: this }, function* () {
+      yield* tryPromiseEffect(() => this.stateStore.initialize());
+      yield* Effect.all(
+        [
+          tryPromiseEffect(() => this.memoryStore.initialize()),
+          tryPromiseEffect(() => this.boardStore.initialize()),
+        ],
+        { concurrency: "unbounded", discard: true },
+      );
+      this.#initialized = true;
+      const summary = yield* this.reconcileOrphansEffect();
+      this.cells.resumeQueuedJobs();
+      return summary;
     });
   }
 
-  /** Drains/rotates warm OpenAI WebSocket & Gemini Keep-Alive sockets upon OS wake from sleep. */
-  async resetTransports(): Promise<void> {
-    await this.backends.resetConnections();
+  initialize(): Promise<OrphanReconciliationSummary> {
+    return this.runtime.runPromise(this.initializeEffect());
+  }
+
+  reconcileOrphansEffect(
+    strategyOverride?: "attach_or_cancel" | "cancel_all",
+  ): Effect.Effect<OrphanReconciliationSummary, unknown> {
+    return this.watchdog.reconcileOrphansEffect({
+      strategy: strategyOverride ?? this.#orphanStrategy,
+      isBotRunning: (botId) => this.cells.isBotRunning(botId),
+      isJobRunning: (jobId) => this.cells.isJobRunning(jobId),
+      resolveBackend: (binding) => this.backends.get(binding),
+      reattachEpoch: (botId, epochId, snapshot) =>
+        this.cells.reattachAndDrainOrphanedEpoch(botId, epochId, snapshot),
+      reattachJob: (jobId, snapshot) =>
+        this.cells.reattachOrphanedJob(jobId, snapshot),
+    });
+  }
+
+  reconcileOrphans(
+    strategyOverride?: "attach_or_cancel" | "cancel_all",
+  ): Promise<OrphanReconciliationSummary> {
+    return this.runtime.runPromise(this.reconcileOrphansEffect(strategyOverride));
+  }
+
+  resetTransportsEffect(): Effect.Effect<void> {
+    return this.backends.resetConnectionsEffect();
+  }
+
+  resetTransports(): Promise<void> {
+    return this.runtime.runPromise(this.resetTransportsEffect());
   }
 
   inspectStatus(): KernelInspectionSnapshot {
@@ -358,7 +376,7 @@ export class DaemonKernel {
     return this.eventBus.subscribe(listener, afterSeq);
   }
 
-  async recall(input: {
+  recall(input: {
     readonly actor?: RecallActorKind;
     readonly limit?: number;
     readonly offset?: number;
@@ -380,30 +398,38 @@ export class DaemonKernel {
     );
   }
 
-  async close(): Promise<void> {
-    await Promise.allSettled([
-      this.botSupervisor.close(),
-      this.workerPool.close(),
-      this.dreamRunner.close(),
-      this.triggerBatcher.close(),
-    ]);
-    while (this.#pendingKernelTasks.size > 0) {
-      await Promise.allSettled([...this.#pendingKernelTasks]);
-    }
-    await this.backends.resetConnections();
-    this.memoryStore.close();
-    this.stateStore.close();
+  closeEffect(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      yield* Effect.all(
+        [
+          this.cells.closeEffect(),
+          this.dreamRunner.closeEffect(),
+          this.triggerBatcher.closeEffect(),
+        ],
+        { concurrency: "unbounded", discard: true },
+      );
+      while (this.#pendingFibers.size > 0) {
+        yield* Fiber.awaitAll([...this.#pendingFibers]);
+      }
+      yield* this.backends.resetConnectionsEffect();
+      this.memoryStore.close();
+      this.stateStore.close();
+    });
+  }
+
+  close(): Promise<void> {
+    this.#closingPromise ??= this.runtime
+      .runPromise(this.closeEffect())
+      .finally(() => (this.#ownsRuntime ? this.runtime.dispose() : undefined));
+    return this.#closingPromise;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
   }
 
-  #trackKernelTask(promise: Promise<unknown>): void {
-    const tracked = promise
-      .then(() => undefined)
-      .finally(() => this.#pendingKernelTasks.delete(tracked));
-    this.#pendingKernelTasks.add(tracked);
+  #forkKernelTask(effect: Effect.Effect<unknown, unknown>): void {
+    trackForkedFiber(this.runtime, this.#pendingFibers, effect);
   }
 
   #handleBoardMutation(mutation: BoardMutationEvent): void {
@@ -440,8 +466,8 @@ export class DaemonKernel {
     if (!mutation.delta) return;
 
     for (const bot of this.stateStore.listBots()) {
-      if (this.botSupervisor.isBotRunning(bot.botId)) {
-        this.botSupervisor.tryDeliverBoardDeltaMidTurn(
+      if (this.cells.isBotRunning(bot.botId)) {
+        this.cells.tryDeliverBoardDeltaMidTurn(
           bot.botId,
           mutation.toRevision,
           mutation.delta,
@@ -451,8 +477,8 @@ export class DaemonKernel {
 
     for (const slug of mutation.changedSections) {
       const scopeKey = `board#${slug}`;
-      this.#trackKernelTask(
-        this.router.routeScopeEvent({
+      this.#forkKernelTask(
+        this.router.routeScopeEventEffect({
           scopeKey,
           source: "board",
           message: mutation.delta,

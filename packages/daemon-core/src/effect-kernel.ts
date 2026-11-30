@@ -4,7 +4,10 @@ import {
   Data,
   Effect,
   Exit,
+  type Fiber,
   type HKT,
+  Layer,
+  ManagedRuntime,
   type Optic,
   Result,
   Scope,
@@ -19,16 +22,39 @@ import {
   type ToolCapabilityScope,
 } from "@mas-chat/protocol";
 
-/**
- * Official `effect@4` Kernel Foundation (`docs/personal-agent-v5-design.md` §1):
- * 1. Compile-time `CapabilityEnv` (`R`) services & role Contexts (`BotCapabilityEnv`,
- *    `WorkerCapabilityEnv`, `PtcReadOnlyCapabilityEnv`);
- * 2. Yieldable `Data.TaggedError` domain errors bridging `CodedDomainError` for exhaustive HTTP mapping;
- * 3. Four-state `CellTurnOutcome<A>` algebra bridging hot `Fiber + Scope` execution with
- *    zero-RAM cold SQLite `Suspended<CellGateSpec>` continuation boundaries;
- * 4. Official `effect/Optic` effectful traversals (`modifyOptionalEffect`, `modifyTraversalEffect`);
- * 5. Contained `effect/HKT` (`TypeLambda`) Selective Plan dual-interpreter (`StaticPlanMeta` ⊕ `Effect`).
- */
+export type KernelRuntime = Pick<
+  ManagedRuntime.ManagedRuntime<never, never>,
+  "dispose" | "disposeEffect" | "runFork" | "runPromise" | "runSync"
+>;
+
+export function makeKernelRuntime(): ManagedRuntime.ManagedRuntime<never, never> {
+  return ManagedRuntime.make(Layer.empty);
+}
+
+export function trackForkedFiber(
+  runtime: KernelRuntime,
+  set: Set<Fiber.Fiber<void, never>>,
+  effect: Effect.Effect<unknown, unknown>,
+): Fiber.Fiber<void, never> {
+  let completedSync = false;
+  let tracked: Fiber.Fiber<void, never> | undefined;
+  const fiber = runtime.runFork(
+    effect.pipe(
+      Effect.ignore,
+      Effect.ensuring(
+        Effect.sync(() => {
+          completedSync = true;
+          if (tracked) set.delete(tracked);
+        }),
+      ),
+    ),
+  );
+  tracked = fiber;
+  if (!completedSync) {
+    set.add(fiber);
+  }
+  return fiber;
+}
 
 export interface CapabilityToken<ScopeName extends string> {
   readonly actorId: string;
@@ -300,7 +326,7 @@ export type KernelDomainError =
   | KernelCapabilityDeniedError;
 
 // ---------------------------------------------------------------------------
-// Algebraic Continuation Gate & 4-State Scoped Cell Burst Runner
+// Algebraic Continuation Gate & 4-State Scoped Cell Burst Effect
 // ---------------------------------------------------------------------------
 
 export type CellGateSpec =
@@ -310,14 +336,8 @@ export type CellGateSpec =
       readonly refs: readonly EntityRef[];
       readonly required: number;
     }
-  | {
-      readonly kind: "race";
-      readonly branches: readonly CellGateSpec[];
-    }
-  | {
-      readonly edgeKey: string;
-      readonly kind: "state_edge";
-    };
+  | { readonly branches: readonly CellGateSpec[]; readonly kind: "race" }
+  | { readonly edgeKey: string; readonly kind: "state_edge" };
 
 export class YieldGateSignal extends Data.TaggedError("YieldGateSignal")<{
   readonly gate: CellGateSpec;
@@ -336,8 +356,8 @@ export type CellBurstOutcome<A, E = never> =
 
 /**
  * Yields delimited cold suspension to the Kernel (`CapSuspendGate` must be present in `R`).
- * The surrounding `runScopedCellBurst` deterministically closes the active `Scope` (releasing
- * child processes, file locks, and sockets to 0 RAM) before persisting the SQLite ticket.
+ * `runScopedCellBurst` deterministically closes the active `Scope` (releasing child processes,
+ * file locks, and sockets to 0 RAM) before returning `Suspended`.
  */
 export function yieldContinuationGate(
   gate: CellGateSpec,
@@ -354,13 +374,13 @@ export function yieldContinuationGate(
 }
 
 /**
- * Runs a single `AgentCell` active burst inside a fresh deterministic `Scope`, guaranteeing
- * reverse-order finalizer teardown across all 4 exit branches (`Completed`, `Suspended`, `Failed`, `Interrupted`).
+ * Pure `Effect` 4-state `AgentCell` burst runner inside a fresh deterministic `Scope`,
+ * guaranteeing reverse-order finalizer teardown across `Completed`, `Suspended`, `Failed`, and `Interrupted`.
  */
-export function runScopedCellBurst<A, E = never>(
-  program: Effect.Effect<A, E | YieldGateSignal, Scope.Scope>,
-): Promise<CellBurstOutcome<A, E>> {
-  const scoped: Effect.Effect<CellBurstOutcome<A, E>> = Effect.gen(function* () {
+export function runScopedCellBurst<A, E = never, R = never>(
+  program: Effect.Effect<A, E | YieldGateSignal, R>,
+): Effect.Effect<CellBurstOutcome<A, E>, never, Exclude<R, Scope.Scope>> {
+  return Effect.gen(function* () {
     const scope = yield* Scope.make();
     const exit = yield* program.pipe(Scope.provide(scope), Effect.exit);
     yield* Scope.close(scope, exit);
@@ -368,11 +388,9 @@ export function runScopedCellBurst<A, E = never>(
     if (Exit.isSuccess(exit)) {
       return { _tag: "Completed", value: exit.value } as const;
     }
-
     if (Cause.hasInterruptsOnly(exit.cause)) {
       return { _tag: "Interrupted" } as const;
     }
-
     const foundFail = Cause.findFail(exit.cause);
     if (Result.isSuccess(foundFail)) {
       const err = foundFail.success.error;
@@ -385,12 +403,8 @@ export function runScopedCellBurst<A, E = never>(
       }
       return { _tag: "Failed", error: err as E } as const;
     }
-
-    const squashed = Cause.squash(exit.cause);
-    throw squashed;
+    return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
   });
-
-  return Effect.runPromise(scoped);
 }
 
 // ---------------------------------------------------------------------------
@@ -459,17 +473,15 @@ export interface SelectivePlanAlgebra<F extends HKT.TypeLambda> {
     fa: HKT.Kind<F, never, KernelDomainError, never, A>,
     fn: (a: A) => B,
   ) => HKT.Kind<F, never, KernelDomainError, never, B>;
-  readonly parAll: <const Items extends readonly unknown[]>(
-    items: {
-      readonly [K in keyof Items]: HKT.Kind<
-        F,
-        never,
-        KernelDomainError,
-        never,
-        Items[K]
-      >;
-    },
-  ) => HKT.Kind<F, never, KernelDomainError, never, Items>;
+  readonly parAll: <const Items extends readonly unknown[]>(items: {
+    readonly [K in keyof Items]: HKT.Kind<
+      F,
+      never,
+      KernelDomainError,
+      never,
+      Items[K]
+    >;
+  }) => HKT.Kind<F, never, KernelDomainError, never, Items>;
   readonly seq: <A, B>(
     first: HKT.Kind<F, never, KernelDomainError, never, A>,
     second: HKT.Kind<F, never, KernelDomainError, never, B>,
@@ -492,29 +504,11 @@ interface StaticPlanConstTypeLambda extends HKT.TypeLambda {
 }
 
 interface LivePlanEffectTypeLambda extends HKT.TypeLambda {
-  readonly type: Effect.Effect<
-    this["Target"],
-    this["Out2"],
-    this["Out1"]
-  >;
+  readonly type: Effect.Effect<this["Target"], this["Out2"], this["Out1"]>;
 }
 
-function mergeStaticSequential(
-  left: StaticWorkflowPlanAnalysis,
-  right: StaticWorkflowPlanAnalysis,
-): StaticWorkflowPlanAnalysis {
-  return {
-    stepIds: [...left.stepIds, ...right.stepIds],
-    requiredCapabilities: new Set([
-      ...left.requiredCapabilities,
-      ...right.requiredCapabilities,
-    ]),
-    approvalStepIds: [...left.approvalStepIds, ...right.approvalStepIds],
-    maxParallelism: Math.max(left.maxParallelism, right.maxParallelism),
-    estimatedMaxCostUsd:
-      Math.round((left.estimatedMaxCostUsd + right.estimatedMaxCostUsd) * 1e8) /
-      1e8,
-  };
+function roundCost(n: number): number {
+  return Math.round(n * 1e8) / 1e8;
 }
 
 const staticPlanInterpreter: SelectivePlanAlgebra<StaticPlanConstTypeLambda> = {
@@ -526,18 +520,20 @@ const staticPlanInterpreter: SelectivePlanAlgebra<StaticPlanConstTypeLambda> = {
     estimatedMaxCostUsd: meta.estimatedCostUsd ?? 0,
   }),
   map: (fa) => fa,
-  seq: (first, second) => mergeStaticSequential(first, second),
+  seq: (first, second) => ({
+    stepIds: [...first.stepIds, ...second.stepIds],
+    requiredCapabilities: new Set([
+      ...first.requiredCapabilities,
+      ...second.requiredCapabilities,
+    ]),
+    approvalStepIds: [...first.approvalStepIds, ...second.approvalStepIds],
+    maxParallelism: Math.max(first.maxParallelism, second.maxParallelism),
+    estimatedMaxCostUsd: roundCost(
+      first.estimatedMaxCostUsd + second.estimatedMaxCostUsd,
+    ),
+  }),
   parAll: (items) => {
     const analyses = items as unknown as readonly StaticWorkflowPlanAnalysis[];
-    if (analyses.length === 0) {
-      return {
-        stepIds: [],
-        requiredCapabilities: new Set(),
-        approvalStepIds: [],
-        maxParallelism: 0,
-        estimatedMaxCostUsd: 0,
-      };
-    }
     const stepIds: string[] = [];
     const caps = new Set<ToolCapabilityScope>();
     const approvals: string[] = [];
@@ -554,8 +550,8 @@ const staticPlanInterpreter: SelectivePlanAlgebra<StaticPlanConstTypeLambda> = {
       stepIds,
       requiredCapabilities: caps,
       approvalStepIds: approvals,
-      maxParallelism: parallelSum,
-      estimatedMaxCostUsd: Math.round(costSum * 1e8) / 1e8,
+      maxParallelism: analyses.length === 0 ? 0 : parallelSum,
+      estimatedMaxCostUsd: roundCost(costSum),
     };
   },
   branch: (cond, onTrue, onFalse) => ({
@@ -575,12 +571,10 @@ const staticPlanInterpreter: SelectivePlanAlgebra<StaticPlanConstTypeLambda> = {
       onTrue.maxParallelism,
       onFalse.maxParallelism,
     ),
-    estimatedMaxCostUsd:
-      Math.round(
-        (cond.estimatedMaxCostUsd +
-          Math.max(onTrue.estimatedMaxCostUsd, onFalse.estimatedMaxCostUsd)) *
-          1e8,
-      ) / 1e8,
+    estimatedMaxCostUsd: roundCost(
+      cond.estimatedMaxCostUsd +
+        Math.max(onTrue.estimatedMaxCostUsd, onFalse.estimatedMaxCostUsd),
+    ),
   }),
 };
 

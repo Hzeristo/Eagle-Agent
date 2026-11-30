@@ -225,13 +225,13 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(existsSync(config.dataDirectory)).toBe(false);
 
     await kernel.initialize();
-    await kernel.botSupervisor.ensureBot({
+    await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
 
     // Turn 1 of Epoch 1: freezes instructions at board rev="0"
-    const turn1 = await kernel.botSupervisor.say("astra", "第一轮设定");
+    const turn1 = await kernel.cells.say("astra", "第一轮设定");
     await drainEvents(turn1.events);
     const epoch1Instructions = capturedRequests[0]!.instructions as string;
     expect(epoch1Instructions).toContain('<working_board rev="0">');
@@ -252,7 +252,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     // Turn 2 (5 minutes later, same Epoch 1): top-level `instructions` is 100% byte-identical,
     // while `<board_delta rev="0->1">` arrives on the input tail!
     clockMs += 5 * 60 * 1000;
-    const turn2 = await kernel.botSupervisor.say("astra", "继续推进第二轮");
+    const turn2 = await kernel.cells.say("astra", "继续推进第二轮");
     expect(turn2.epochId).toBe(turn1.epochId);
     await drainEvents(turn2.events);
     expect(capturedRequests[1]!.instructions).toBe(epoch1Instructions);
@@ -273,7 +273,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       sectionContent: "- [user] 改用双盲对照核验引文\n- [user] 新增第 3908 节核查",
     });
 
-    const turn3 = await kernel.botSupervisor.say("astra", "两小时后回来继续");
+    const turn3 = await kernel.cells.say("astra", "两小时后回来继续");
     expect(turn3.epochId).not.toBe(turn1.epochId);
     await drainEvents(turn3.events);
 
@@ -453,24 +453,24 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
 
     // Reject smuggling `mem:user.md` as a `rubricRef`!
     await expect(
-      kernel.workerPool.dispatchJob({
+      kernel.cells.dispatchJob({
         objective: "Attempt invalid rubric",
         refs: [],
         rubricRefs: ["mem:user.md"],
       }),
     ).rejects.toMatchObject({ code: "invalid_brief" });
 
-    const bot = await kernel.botSupervisor.ensureBot({
+    const bot = await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
     expect(bot.maxToolRounds).toBe(6);
 
     // Bot Turn 1 spawns Worker
-    const t1 = await kernel.botSupervisor.say("astra", "请派后台任务核查");
+    const t1 = await kernel.cells.say("astra", "请派后台任务核查");
     await drainEvents(t1.events);
 
-    await kernel.workerPool.waitForAllSettled();
+    await kernel.cells.waitForAllSettled();
     const jobs = kernel.stateStore.listJobs({ limit: 20 });
     expect(jobs).toHaveLength(1);
     expect(jobs[0]!.status).toBe("completed");
@@ -508,7 +508,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     ).toEqual([`turn:astra/${t1.turnId}`]);
 
     // Bot Turn 2 receives `<trigger_batch>` with Inline & Spill `<worker_deliverable>` and recalls spilled offset!
-    const t2 = await kernel.botSupervisor.say("astra", "查看刚才的核查交付");
+    const t2 = await kernel.cells.say("astra", "查看刚才的核查交付");
     await drainEvents(t2.events);
 
     // Verify `delivers_to` now points strictly to the REAL consuming Bot turn `turn:astra/${t2.turnId}`, and `job:*` recall_hit incremented!
@@ -602,7 +602,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
     activeKernels.push(kernel);
     await kernel.initialize();
-    await kernel.botSupervisor.ensureBot({
+    await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
@@ -613,7 +613,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       sectionContent: "- [hypothesis: @astra] 初始假设 A",
     });
 
-    const subscribedJob = await kernel.workerPool.dispatchJob({
+    const subscribedJob = await kernel.cells.dispatchJob({
       ownerBotId: "astra",
       objective: "依据 board#focus 推进查证",
       refs: ["board#focus"],
@@ -628,7 +628,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
     releaseWorkerStep1();
 
-    const finishedSubJob = await kernel.workerPool.waitForJob(
+    const finishedSubJob = await kernel.cells.waitForJob(
       subscribedJob.jobId,
     );
     expect(finishedSubJob.status).toBe("completed");
@@ -636,12 +636,12 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(workerContinuationInputs[0]).toContain("改为核查方向 B");
 
     // Blocked escalation test
-    const blockedJob = await kernel.workerPool.dispatchJob({
+    const blockedJob = await kernel.cells.dispatchJob({
       ownerBotId: "astra",
       objective: "超出授权范围的任务",
       refs: [],
     });
-    const finishedBlocked = await kernel.workerPool.waitForJob(
+    const finishedBlocked = await kernel.cells.waitForJob(
       blockedJob.jobId,
     );
     expect(finishedBlocked.status).toBe("blocked");
@@ -654,14 +654,14 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
 
     // Double-blind `groupId` + `visibility: "isolated"` twin jobs
     const [twinA, twinB] = await Promise.all([
-      kernel.workerPool.dispatchJob({
+      kernel.cells.dispatchJob({
         jobId: "twin-a",
         objective: "双盲核验任务",
         groupId: "blind-pair-1",
         visibility: "isolated",
         refs: [],
       }),
-      kernel.workerPool.dispatchJob({
+      kernel.cells.dispatchJob({
         jobId: "twin-b",
         objective: "双盲核验任务",
         groupId: "blind-pair-1",
@@ -670,8 +670,8 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       }),
     ]);
     await Promise.all([
-      kernel.workerPool.waitForJob(twinA.jobId),
-      kernel.workerPool.waitForJob(twinB.jobId),
+      kernel.cells.waitForJob(twinA.jobId),
+      kernel.cells.waitForJob(twinB.jobId),
     ]);
     expect(twinLiveStates).toHaveLength(2);
     const stateA = twinLiveStates.find((s) => s.includes('job="twin-a"'))!;
@@ -792,31 +792,31 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
     activeKernels.push(kernel);
     await kernel.initialize();
-    await kernel.botSupervisor.ensureBot({
+    await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
 
     // 1. Identical tool-call loop breaker aborts at streak === 4!
-    const loopJob = await kernel.workerPool.dispatchJob({
+    const loopJob = await kernel.cells.dispatchJob({
       objective: "死循环测试任务",
       refs: ["board#missing"],
     });
-    const settledLoop = await kernel.workerPool.waitForJob(loopJob.jobId);
+    const settledLoop = await kernel.cells.waitForJob(loopJob.jobId);
     expect(settledLoop.status).toBe("cancelled");
 
     // 2. Uncached token budget ceiling seals job as `incomplete` AND spends $0.06 >= $0.05 daily cap!
-    const heavyJob = await kernel.workerPool.dispatchJob({
+    const heavyJob = await kernel.cells.dispatchJob({
       objective: "超额未缓存预算任务",
       refs: ["board#missing"],
       uncachedTokenBudget: 500,
     });
-    const settledHeavy = await kernel.workerPool.waitForJob(heavyJob.jobId);
+    const settledHeavy = await kernel.cells.waitForJob(heavyJob.jobId);
     expect(settledHeavy.status).toBe("incomplete");
 
     // 3. Daily background spend circuit breaker trips on next Worker dispatch, while foreground Bot still works!
     await expect(
-      kernel.workerPool.dispatchJob({
+      kernel.cells.dispatchJob({
         objective: "超日预算的新任务",
         refs: [],
       }),
@@ -824,14 +824,14 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
 
     // Advance simulated clock across UTC midnight -> daily Worker budget resets deterministically!
     clockMs = Date.parse("2026-11-28T00:05:00.000Z");
-    const nextDayJob = await kernel.workerPool.dispatchJob({
+    const nextDayJob = await kernel.cells.dispatchJob({
       objective: "跨 UTC 零点后的新任务",
       refs: [],
     });
-    const settledNextDay = await kernel.workerPool.waitForJob(nextDayJob.jobId);
+    const settledNextDay = await kernel.cells.waitForJob(nextDayJob.jobId);
     expect(settledNextDay.status).toBe("completed");
 
-    const fgTurn = await kernel.botSupervisor.say("astra", "前台仍然可用吗？");
+    const fgTurn = await kernel.cells.say("astra", "前台仍然可用吗？");
     const fgEvents = await drainEvents(fgTurn.events);
     expect(fgEvents.at(-1)).toMatchObject({
       kind: "terminal",
@@ -996,7 +996,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
     activeKernels.push(kernel);
     await kernel.initialize();
-    await kernel.botSupervisor.ensureBot({
+    await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
@@ -1010,11 +1010,11 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       sourceTurnId: "t-prev",
     });
 
-    const liveSay = await kernel.botSupervisor.say("astra", "初始未想好提问");
+    const liveSay = await kernel.cells.say("astra", "初始未想好提问");
     const consuming = drainEvents(liveSay.events);
     await phase0Ready;
 
-    const coalesceOutcome = await kernel.botSupervisor.interrupt("astra", {
+    const coalesceOutcome = await kernel.cells.interrupt("astra", {
       kind: "coalesce",
       mergedPrompt: "初始未想好提问（补充：请用平实白描）",
     });
@@ -1156,12 +1156,12 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
     activeKernels.push(kernel);
     await kernel.initialize();
-    await kernel.botSupervisor.ensureBot({
+    await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
 
-    const liveTurn = await kernel.botSupervisor.say("astra", "执行多步检视");
+    const liveTurn = await kernel.cells.say("astra", "执行多步检视");
     const draining = drainEvents(liveTurn.events);
     await botStep1Ready;
 
@@ -1358,19 +1358,19 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
 
     // Objective `sandbox_artifact` capability is permitted on Workers, while `personal_memory` is forbidden!
     await expect(
-      kernel.workerPool.dispatchJob({
+      kernel.cells.dispatchJob({
         objective: "非法请求个人记忆权限",
         allowedCapabilities: ["public_web", "personal_memory"],
       }),
     ).rejects.toThrow(DaemonKernelError);
 
-    const job = await kernel.workerPool.dispatchJob({
+    const job = await kernel.cells.dispatchJob({
       jobId: "job-mint-1",
       objective: "抓取指标页并与产物表格对勘",
       allowedCapabilities: ["public_web", "graph_recall", "sandbox_artifact"],
       refs: ["artifact:job-mint-1/summary.csv"],
     });
-    const settled = await kernel.workerPool.waitForJob(job.jobId);
+    const settled = await kernel.cells.waitForJob(job.jobId);
     expect(settled.status).toBe("completed");
 
     // Both run-minted `doc:<id>#L1-L2` AND `artifact:job-mint-1/summary.csv#L1-L2` succeeded, while `mem:user.md` was denied!
@@ -1452,23 +1452,23 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     activeKernels.push(kernel);
     await kernel.initialize();
 
-    const bot = await kernel.botSupervisor.ensureBot({
+    const bot = await kernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
     const firstEpochId = bot.activeEpochId!;
 
     // Call `say()` WITHOUT ever iterating `.events` -> background pump MUST still seal `turns.jsonl` and clear `bot_busy`!
-    const unconsumed = await kernel.botSupervisor.say("astra", "unconsumed");
+    const unconsumed = await kernel.cells.say("astra", "unconsumed");
     expect(unconsumed.epochId).toBe(firstEpochId);
 
     await vi.waitFor(() => {
-      expect(kernel.botSupervisor.isBotRunning("astra")).toBe(false);
+      expect(kernel.cells.isBotRunning("astra")).toBe(false);
     });
     expect(kernel.stateStore.getEpoch(firstEpochId)?.turnCount).toBe(1);
 
     // Subsequent `say("astra", "second")` MUST succeed cleanly without `bot_busy`!
-    const second = await kernel.botSupervisor.say("astra", "second");
+    const second = await kernel.cells.say("astra", "second");
     const secondEvents = await drainEvents(second.events);
     expect(secondEvents.at(-1)).toMatchObject({
       kind: "terminal",
@@ -1477,7 +1477,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(kernel.stateStore.getEpoch(firstEpochId)?.turnCount).toBe(2);
 
     // Idle `ensureBot` with changed binding rolls over active epoch to a fresh epoch!
-    const rebound = await kernel.botSupervisor.ensureBot({
+    const rebound = await kernel.cells.ensureBot({
       botId: "astra",
       binding: {
         provider: "gemini",
@@ -1498,7 +1498,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       payload: { message: "must not be lost on preflight failure" },
     });
     await expect(
-      kernel.botSupervisor.say("astra", "will fail credential check"),
+      kernel.cells.say("astra", "will fail credential check"),
     ).rejects.toThrow();
     const pendingAfterFailedPreflight = kernel.stateStore.listSignals({
       targetKind: "bot",
@@ -1603,22 +1603,22 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     });
 
     // ① 5 paginated `recall` calls with distinct offsets complete with 0 false kills!
-    const paginatedJob = await kernel.workerPool.dispatchJob({
+    const paginatedJob = await kernel.cells.dispatchJob({
       objective: "分页顺读任务",
       refs: ["doc:long-doc"],
     });
-    const settledPaginated = await kernel.workerPool.waitForJob(
+    const settledPaginated = await kernel.cells.waitForJob(
       paginatedJob.jobId,
     );
     expect(settledPaginated.status).toBe("completed");
     expect(settledPaginated.deliverableSummary).toContain("5 段分页顺读");
 
     // ② 4 identical `recall({ ref: "board#focus" })` calls are deterministically stopped by watchdog!
-    const loopingJob = await kernel.workerPool.dispatchJob({
+    const loopingJob = await kernel.cells.dispatchJob({
       objective: "重复读取同一锚点",
       refs: ["board#focus"],
     });
-    const settledLooping = await kernel.workerPool.waitForJob(loopingJob.jobId);
+    const settledLooping = await kernel.cells.waitForJob(loopingJob.jobId);
     expect(settledLooping.status).toBe("cancelled");
   });
 
@@ -1673,7 +1673,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
         return origInspect(runId);
       });
 
-    const dispatched = await kernel.workerPool.dispatchJob({
+    const dispatched = await kernel.cells.dispatchJob({
       jobId: "gap-job-1",
       objective: "测试 inspectRun 期间零盲窗取消",
       refs: [],
@@ -1681,7 +1681,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(dispatched.jobId).toBe("gap-job-1");
     await enteredInspectPromise;
 
-    const cancelPromise = kernel.workerPool.cancelJob("gap-job-1");
+    const cancelPromise = kernel.cells.cancelJob("gap-job-1");
     releaseInspect();
     const cancelled = await cancelPromise;
     inspectSpy.mockRestore();
@@ -1718,7 +1718,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
           boardStore: kernel.boardStore,
           snapshotStore: kernel.snapshotStore,
         }),
-        createWorkerToolPack(kernel.workerPool, kernel.stateStore),
+        createWorkerToolPack(kernel.cells, kernel.stateStore),
       ],
       { validateReturns: true },
     );
@@ -1750,7 +1750,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       "inv-4",
     );
     expect(spawned.ok).toBe(true);
-    await kernel.workerPool.waitForJob(String(spawned.job_id));
+    await kernel.cells.waitForJob(String(spawned.job_id));
 
     const singleStatus = await strictHost.execute(
       "worker",
@@ -1770,11 +1770,11 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     const beforeDispFriction = kernel.stateStore
       .listUnconsumedFrictionEvents()
       .filter((f) => f.kind === "deliverable_disposition").length;
-    kernel.workerPool.recordDeliverableDisposition(
+    kernel.cells.recordDeliverableDisposition(
       String(spawned.job_id),
       "adopted",
     );
-    kernel.workerPool.recordDeliverableDisposition(
+    kernel.cells.recordDeliverableDisposition(
       String(spawned.job_id),
       "adopted",
     );
@@ -1947,7 +1947,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     // Kernel 1 stages a queued job + an epoch with leftover `inflight.json` whose `activeTurnId` was cleared in SQLite
     const seedKernel = new DaemonKernel(config);
     await seedKernel.initialize();
-    const bot = await seedKernel.botSupervisor.ensureBot({
+    const bot = await seedKernel.cells.ensureBot({
       botId: "astra",
       binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
     });
@@ -2018,7 +2018,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
       bootedKernel.stateStore.listSubscribersForScope("board#focus"),
     ).toEqual([]);
 
-    const resumed = await bootedKernel.workerPool.waitForJob("queued-on-boot");
+    const resumed = await bootedKernel.cells.waitForJob("queued-on-boot");
     expect(resumed.status).toBe("completed");
     expect(resumed.deliverableSummary).toContain("重启后自动消费队列完成");
   });
@@ -2030,7 +2030,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     activeKernels.push(ambiguousKernel);
     await ambiguousKernel.initialize();
     await expect(
-      ambiguousKernel.workerPool.dispatchJob({
+      ambiguousKernel.cells.dispatchJob({
         objective: "Ambiguous ownerless worker",
         refs: [],
       }),
@@ -2118,12 +2118,12 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     const userBoardRecall = await geminiKernel.recall({ ref: "board#focus" });
     expect(userBoardRecall.ok).toBe(true);
 
-    const gemJob = await geminiKernel.workerPool.dispatchJob({
+    const gemJob = await geminiKernel.cells.dispatchJob({
       objective: "Ownerless Gemini worker",
       refs: [],
     });
     expect(gemJob.binding.provider).toBe("gemini");
-    const settledGemJob = await geminiKernel.workerPool.waitForJob(gemJob.jobId);
+    const settledGemJob = await geminiKernel.cells.waitForJob(gemJob.jobId);
     expect(settledGemJob.status).toBe("completed");
 
     const gemDream = await geminiKernel.dreamRunner.runDream();
@@ -2131,7 +2131,7 @@ describe("@mas-chat/daemon-core Resident Multi-Bot & Event-Driven Kernel (Slice 
     expect(geminiKernel.stateStore.getRecallHitCounts().size).toBe(0);
 
     // 3. Cold-start watchdog gracefully seals attachable background orphan locally when provider key is missing!
-    const bot = await geminiKernel.botSupervisor.ensureBot({
+    const bot = await geminiKernel.cells.ensureBot({
       botId: "oa-orphan-bot",
       binding: { provider: "openai", api: "responses", model: "gpt-6" },
     });

@@ -95,23 +95,25 @@ describe("Official Effect 4 Kernel Foundation (@mas-chat/daemon-core)", () => {
     const releaseLog: string[] = [];
 
     // 1. Delimited cold suspension closes Scope cleanly before returning Suspended<GateSpec>
-    const suspendedOutcome = await runScopedCellBurst(
-      Effect.gen(function* () {
-        yield* Effect.acquireRelease(Effect.succeed("socket"), () =>
-          Effect.sync(() => {
-            releaseLog.push("close:socket");
-          }),
-        );
-        yield* Effect.acquireRelease(Effect.succeed("sandbox-proc"), () =>
-          Effect.sync(() => {
-            releaseLog.push("close:sandbox-proc");
-          }),
-        );
-        return yield* yieldContinuationGate(
-          { kind: "all", refs: ["job:a", "job:b"] },
-          { stage: 2 },
-        ).pipe(Effect.provide(makeWorkerCapabilityContext("job-parent")));
-      }),
+    const suspendedOutcome = await Effect.runPromise(
+      runScopedCellBurst(
+        Effect.gen(function* () {
+          yield* Effect.acquireRelease(Effect.succeed("socket"), () =>
+            Effect.sync(() => {
+              releaseLog.push("close:socket");
+            }),
+          );
+          yield* Effect.acquireRelease(Effect.succeed("sandbox-proc"), () =>
+            Effect.sync(() => {
+              releaseLog.push("close:sandbox-proc");
+            }),
+          );
+          return yield* yieldContinuationGate(
+            { kind: "all", refs: ["job:a", "job:b"] },
+            { stage: 2 },
+          ).pipe(Effect.provide(makeWorkerCapabilityContext("job-parent")));
+        }),
+      ),
     );
 
     expect(suspendedOutcome).toEqual({

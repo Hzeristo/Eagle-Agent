@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { Effect, Fiber, PubSub, type Scope } from "effect";
 import {
   encodeScopeEventXml,
   encodeTriggerBatchXml,
   exhaustiveTuple,
+  tryPromiseEffect,
   type BackendProvider,
   type EntityRef,
   type JsonObject,
@@ -16,6 +18,11 @@ import type {
   StateStore,
   TriggerDeliveryPolicy,
 } from "@mas-chat/storage";
+import {
+  makeKernelRuntime,
+  trackForkedFiber,
+  type KernelRuntime,
+} from "./effect-kernel.js";
 import { steerTextItems } from "./live-state.js";
 
 export interface ExternalTriggerCandidate {
@@ -73,18 +80,16 @@ export interface KernelStreamHandshake {
 }
 
 /**
- * In-memory replayable multiplexed event ring backed by a fixed-capacity circular array
- * (`O(1)` publish without `Array.shift()`), stamped with a per-process `bootId` epoch
- * and `oldestBufferedSeq` ring-eviction watermark.
+ * Multiplexed Kernel Event Bus backed by official `effect/PubSub` (`makeAtomicBounded` +
+ * `SlidingStrategy` + built-in `ReplayWindow`) for `Last-Event-ID` SSE catch-up and zero-leak
+ * scoped subscriptions.
  */
 export class KernelEventBus {
   readonly bootId: string;
-  readonly #maxRetained: number;
   readonly #now: () => Date;
-  readonly #ring: Array<KernelStreamEvent | undefined>;
+  readonly #atomic: PubSub.PubSub.Atomic<KernelStreamEvent>;
   readonly #listeners = new Set<(event: KernelStreamEvent) => void>();
-  #head = 0;
-  #count = 0;
+  #pubsub: PubSub.PubSub<KernelStreamEvent> | undefined;
   #seq = 0;
 
   constructor(
@@ -94,16 +99,19 @@ export class KernelEventBus {
   ) {
     const rawCap =
       typeof options === "number" ? options : (options?.maxRetained ?? 2_000);
+    const maxRetained = Math.max(1, Math.trunc(rawCap));
     this.bootId =
       typeof options === "object" && options?.bootId
         ? options.bootId
         : randomUUID();
-    this.#maxRetained = Math.max(1, Math.trunc(rawCap));
     this.#now =
       typeof options === "number"
         ? () => new Date()
         : (options?.now ?? (() => new Date()));
-    this.#ring = new Array<KernelStreamEvent | undefined>(this.#maxRetained);
+    this.#atomic = PubSub.makeAtomicBounded<KernelStreamEvent>({
+      capacity: Math.max(64, maxRetained),
+      replay: maxRetained,
+    });
   }
 
   get latestSeq(): number {
@@ -111,14 +119,16 @@ export class KernelEventBus {
   }
 
   get oldestBufferedSeq(): number {
-    if (this.#count === 0) return this.#seq + 1;
-    return this.#ring[this.#head]?.seq ?? this.#seq + 1;
+    const rw = this.#atomic.replayWindow();
+    const first = rw.take();
+    rw.close();
+    return first?.seq ?? this.#seq + 1;
   }
 
   snapshotHandshake(): KernelStreamHandshake {
     return {
       bootId: this.bootId,
-      latestSeq: this.#seq,
+      latestSeq: this.latestSeq,
       oldestBufferedSeq: this.oldestBufferedSeq,
     };
   }
@@ -132,13 +142,13 @@ export class KernelEventBus {
       seq: ++this.#seq,
       at: event.at ?? this.#now().toISOString(),
     };
-    if (this.#count < this.#maxRetained) {
-      const writeIdx = (this.#head + this.#count) % this.#maxRetained;
-      this.#ring[writeIdx] = stamped;
-      this.#count += 1;
+    if (this.#pubsub) {
+      PubSub.publishUnsafe(this.#pubsub, stamped);
     } else {
-      this.#ring[this.#head] = stamped;
-      this.#head = (this.#head + 1) % this.#maxRetained;
+      if (this.#atomic.isFull()) {
+        this.#atomic.slide();
+      }
+      this.#atomic.publish(stamped);
     }
 
     for (const listener of [...this.#listeners]) {
@@ -148,14 +158,10 @@ export class KernelEventBus {
   }
 
   replayAfter(afterSeq: number): KernelStreamEvent[] {
-    const out: KernelStreamEvent[] = [];
-    for (let i = 0; i < this.#count; i += 1) {
-      const ev = this.#ring[(this.#head + i) % this.#maxRetained];
-      if (ev && ev.seq > afterSeq) {
-        out.push(ev);
-      }
-    }
-    return out;
+    const rw = this.#atomic.replayWindow();
+    const retained = rw.takeAll();
+    rw.close();
+    return retained.filter((ev) => ev.seq > afterSeq);
   }
 
   subscribe(
@@ -172,6 +178,23 @@ export class KernelEventBus {
       this.#listeners.delete(listener);
     };
   }
+
+  subscribeScoped(): Effect.Effect<
+    PubSub.Subscription<KernelStreamEvent>,
+    never,
+    Scope.Scope
+  > {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.#pubsub) {
+        self.#pubsub = yield* PubSub.make<KernelStreamEvent>({
+          atomicPubSub: () => self.#atomic,
+          strategy: () => new PubSub.SlidingStrategy<KernelStreamEvent>(),
+        });
+      }
+      return yield* PubSub.subscribe(self.#pubsub);
+    });
+  }
 }
 
 export interface ActiveExecutionBinding {
@@ -186,41 +209,31 @@ export interface FastPathRouteOutcome {
   readonly queuedBotIds: readonly string[];
 }
 
+export interface BotSignalInput {
+  readonly dedupeKey?: string;
+  readonly deliveryPolicy: TriggerDeliveryPolicy;
+  readonly kind: SignalKind;
+  readonly payload: JsonObject;
+  readonly ref?: EntityRef;
+  readonly source: SignalSource;
+  readonly targetBotId: string;
+}
+
 /**
  * M:N Scope Subscription & Microsecond Fast-Path Router (`docs/daemon-architecture-design.md` §3.2).
- * Injects scope/board/user updates directly into subscribed active Worker handles without
- * consuming a Resident Bot turn.
  */
 export class SubscriptionRouter {
   readonly #stateStore: StateStore;
+  readonly #runtime: KernelRuntime;
   readonly #activeJobs = new Map<string, ActiveExecutionBinding>();
-  #botSignalSink:
-    | ((input: {
-        readonly dedupeKey?: string;
-        readonly deliveryPolicy: TriggerDeliveryPolicy;
-        readonly kind: SignalKind;
-        readonly payload: JsonObject;
-        readonly ref?: EntityRef;
-        readonly source: SignalSource;
-        readonly targetBotId: string;
-      }) => SignalRecord)
-    | undefined;
+  #botSignalSink: ((input: BotSignalInput) => SignalRecord) | undefined;
 
-  constructor(stateStore: StateStore) {
+  constructor(stateStore: StateStore, runtime?: KernelRuntime) {
     this.#stateStore = stateStore;
+    this.#runtime = runtime ?? makeKernelRuntime();
   }
 
-  bindBotSignalSink(
-    sink: (input: {
-      readonly dedupeKey?: string;
-      readonly deliveryPolicy: TriggerDeliveryPolicy;
-      readonly kind: SignalKind;
-      readonly payload: JsonObject;
-      readonly ref?: EntityRef;
-      readonly source: SignalSource;
-      readonly targetBotId: string;
-    }) => SignalRecord,
-  ): void {
+  bindBotSignalSink(sink: (input: BotSignalInput) => SignalRecord): void {
     this.#botSignalSink = sink;
   }
 
@@ -243,7 +256,89 @@ export class SubscriptionRouter {
     };
   }
 
-  async routeScopeEvent(
+  routeScopeEventEffect(
+    options: {
+      readonly deliveryPolicy?: TriggerDeliveryPolicy;
+      readonly message: string;
+      readonly mode?: "steer" | "preempt_step";
+      readonly ref?: EntityRef;
+      readonly scopeKey: string;
+      readonly source: SignalSource;
+    },
+    onBotNotified?: (botId: string) => void,
+  ): Effect.Effect<FastPathRouteOutcome, unknown> {
+    const self = this;
+    return Effect.gen(function* () {
+      const subscribers = self.#stateStore.listSubscribersForScope(
+        options.scopeKey,
+      );
+      const deliveredJobIds: string[] = [];
+      const queuedBotIds: string[] = [];
+      const envelope = encodeScopeEventXml({
+        scopeKey: options.scopeKey,
+        source: options.source,
+        message: options.message,
+      });
+
+      for (const sub of subscribers) {
+        if (sub.subscriberKind === "job") {
+          const live = self.#activeJobs.get(sub.subscriberId);
+          if (!live) continue;
+          const steerItems = steerTextItems(envelope, live.provider);
+          if (options.mode === "preempt_step") {
+            const outcome = yield* tryPromiseEffect(() =>
+              live.execution.interrupt({
+                kind: "preempt_step",
+                steerItems,
+              }),
+            );
+            if (outcome.kind !== "rejected") {
+              deliveredJobIds.push(sub.subscriberId);
+            }
+          } else if (live.execution.steer(steerItems).accepted) {
+            deliveredJobIds.push(sub.subscriberId);
+          }
+          continue;
+        }
+
+        const policy = options.deliveryPolicy ?? "notify";
+        const signalPayload = {
+          scopeKey: options.scopeKey,
+          message: options.message,
+        };
+        if (self.#botSignalSink) {
+          self.#botSignalSink({
+            source: options.source,
+            kind: "scope_event",
+            targetBotId: sub.subscriberId,
+            deliveryPolicy: policy,
+            dedupeKey: `scope:${options.scopeKey}`,
+            payload: signalPayload,
+            ...(options.ref ? { ref: options.ref } : {}),
+          });
+        } else {
+          self.#stateStore.enqueueSignal({
+            source: options.source,
+            kind: "scope_event",
+            targetKind: "bot",
+            targetId: sub.subscriberId,
+            deliveryPolicy: policy,
+            dedupeKey: `scope:${options.scopeKey}`,
+            payload: signalPayload,
+            ...(options.ref ? { ref: options.ref } : {}),
+          });
+        }
+        if (policy === "notify") {
+          onBotNotified?.(sub.subscriberId);
+        }
+        queuedBotIds.push(sub.subscriberId);
+      }
+
+      return { deliveredJobIds, queuedBotIds };
+    });
+  }
+
+  routeScopeEvent(
     options: {
       readonly deliveryPolicy?: TriggerDeliveryPolicy;
       readonly message: string;
@@ -254,97 +349,35 @@ export class SubscriptionRouter {
     },
     onBotNotified?: (botId: string) => void,
   ): Promise<FastPathRouteOutcome> {
-    const subscribers = this.#stateStore.listSubscribersForScope(
-      options.scopeKey,
+    return this.#runtime.runPromise(
+      this.routeScopeEventEffect(options, onBotNotified),
     );
-    const deliveredJobIds: string[] = [];
-    const queuedBotIds: string[] = [];
-    const envelope = encodeScopeEventXml({
-      scopeKey: options.scopeKey,
-      source: options.source,
-      message: options.message,
-    });
-
-    for (const sub of subscribers) {
-      if (sub.subscriberKind === "job") {
-        const live = this.#activeJobs.get(sub.subscriberId);
-        if (!live) continue;
-        const steerItems = steerTextItems(envelope, live.provider);
-        if (options.mode === "preempt_step") {
-          const outcome = await live.execution.interrupt({
-            kind: "preempt_step",
-            steerItems,
-          });
-          if (outcome.kind !== "rejected") {
-            deliveredJobIds.push(sub.subscriberId);
-          }
-        } else {
-          const receipt = live.execution.steer(steerItems);
-          if (receipt.accepted) {
-            deliveredJobIds.push(sub.subscriberId);
-          }
-        }
-      } else {
-        const policy = options.deliveryPolicy ?? "notify";
-        if (this.#botSignalSink) {
-          this.#botSignalSink({
-            source: options.source,
-            kind: "scope_event",
-            targetBotId: sub.subscriberId,
-            deliveryPolicy: policy,
-            dedupeKey: `scope:${options.scopeKey}`,
-            payload: {
-              scopeKey: options.scopeKey,
-              message: options.message,
-            },
-            ...(options.ref ? { ref: options.ref } : {}),
-          });
-        } else {
-          this.#stateStore.enqueueSignal({
-            source: options.source,
-            kind: "scope_event",
-            targetKind: "bot",
-            targetId: sub.subscriberId,
-            deliveryPolicy: policy,
-            dedupeKey: `scope:${options.scopeKey}`,
-            payload: {
-              scopeKey: options.scopeKey,
-              message: options.message,
-            },
-            ...(options.ref ? { ref: options.ref } : {}),
-          });
-        }
-        if (policy === "notify") {
-          onBotNotified?.(sub.subscriberId);
-        }
-        queuedBotIds.push(sub.subscriberId);
-      }
-    }
-
-    return { deliveredJobIds, queuedBotIds };
   }
 }
 
 /**
- * Persistent Trigger Admission, Deduplication, and Parallel-Prefill Batcher (`docs/daemon-architecture-design.md` §2.1 & §3.1).
+ * Persistent Trigger Admission, Deduplication, and Parallel-Prefill Batcher.
  */
 export class TriggerBatcher {
   readonly #stateStore: StateStore;
   readonly #eventBus: KernelEventBus;
   readonly #router: SubscriptionRouter;
+  readonly #runtime: KernelRuntime;
   readonly #botWakeHooks = new Set<(botId: string) => void>();
   readonly #adapterCleanups: Array<() => void | Promise<void>> = [];
-  readonly #pendingIngestions = new Set<Promise<void>>();
+  readonly #pendingFibers = new Set<Fiber.Fiber<void, never>>();
   #closed = false;
 
   constructor(
     stateStore: StateStore,
     eventBus: KernelEventBus,
     router: SubscriptionRouter,
+    runtime?: KernelRuntime,
   ) {
     this.#stateStore = stateStore;
     this.#eventBus = eventBus;
     this.#router = router;
+    this.#runtime = runtime ?? makeKernelRuntime();
     this.#router.bindBotSignalSink((input) => this.enqueueBotSignal(input));
   }
 
@@ -361,15 +394,19 @@ export class TriggerBatcher {
     }
   }
 
-  enqueueBotSignal(input: {
-    readonly dedupeKey?: string;
-    readonly deliveryPolicy: TriggerDeliveryPolicy;
-    readonly kind: SignalKind;
-    readonly payload: JsonObject;
-    readonly ref?: EntityRef;
-    readonly source: SignalSource;
-    readonly targetBotId: string;
-  }): SignalRecord {
+  #publishSignalCounts(
+    botId: string,
+    extra: JsonObject,
+  ): void {
+    const counts = this.#stateStore.getSignalCountsForTarget("bot", botId);
+    this.#eventBus.publish({
+      kind: "signal_enqueued",
+      botId,
+      payload: { ...extra, counts },
+    });
+  }
+
+  enqueueBotSignal(input: BotSignalInput): SignalRecord {
     const record = this.#stateStore.enqueueSignal({
       source: input.source,
       kind: input.kind,
@@ -381,20 +418,11 @@ export class TriggerBatcher {
       ...(input.ref ? { ref: input.ref } : {}),
     });
 
-    const counts = this.#stateStore.getSignalCountsForTarget(
-      "bot",
-      input.targetBotId,
-    );
-    this.#eventBus.publish({
-      kind: "signal_enqueued",
-      botId: input.targetBotId,
-      payload: {
-        signalId: record.signalId,
-        signalKind: record.kind,
-        status: record.status,
-        counts,
-        ...(record.ref ? { ref: record.ref } : {}),
-      },
+    this.#publishSignalCounts(input.targetBotId, {
+      signalId: record.signalId,
+      signalKind: record.kind,
+      status: record.status,
+      ...(record.ref ? { ref: record.ref } : {}),
     });
 
     if (input.deliveryPolicy === "notify") {
@@ -406,31 +434,18 @@ export class TriggerBatcher {
   promoteSignal(signalId: number): SignalRecord {
     const promoted = this.#stateStore.promoteStagedSignal(signalId);
     if (promoted.targetKind === "bot") {
-      const counts = this.#stateStore.getSignalCountsForTarget(
-        "bot",
-        promoted.targetId,
-      );
-      this.#eventBus.publish({
-        kind: "signal_enqueued",
-        botId: promoted.targetId,
-        payload: {
-          signalId: promoted.signalId,
-          signalKind: promoted.kind,
-          status: promoted.status,
-          promoted: true,
-          counts,
-          ...(promoted.ref ? { ref: promoted.ref } : {}),
-        },
+      this.#publishSignalCounts(promoted.targetId, {
+        signalId: promoted.signalId,
+        signalKind: promoted.kind,
+        status: promoted.status,
+        promoted: true,
+        ...(promoted.ref ? { ref: promoted.ref } : {}),
       });
       this.notifyBotWake(promoted.targetId);
     }
     return promoted;
   }
 
-  /**
-   * Atomically drains all pending signals for a target and packs them into a single
-   * `<trigger_batch>` XML envelope so concurrent arrivals share one parallel prefill.
-   */
   drainBotTriggerBatchXml(botId: string): {
     readonly records: readonly SignalRecord[];
     readonly xml: string | null;
@@ -440,15 +455,9 @@ export class TriggerBatcher {
       return { records: [], xml: null };
     }
 
-    const counts = this.#stateStore.getSignalCountsForTarget("bot", botId);
-    this.#eventBus.publish({
-      kind: "signal_enqueued",
-      botId,
-      payload: {
-        status: "consumed",
-        drainedCount: drained.length,
-        counts,
-      },
+    this.#publishSignalCounts(botId, {
+      status: "consumed",
+      drainedCount: drained.length,
     });
 
     const xml = encodeTriggerBatchXml(
@@ -466,10 +475,7 @@ export class TriggerBatcher {
       })),
     );
 
-    return {
-      records: drained,
-      xml,
-    };
+    return { records: drained, xml };
   }
 
   requeueBotSignals(records: readonly SignalRecord[]): void {
@@ -480,15 +486,7 @@ export class TriggerBatcher {
       if (r.targetKind === "bot") affectedBots.add(r.targetId);
     }
     for (const botId of affectedBots) {
-      const counts = this.#stateStore.getSignalCountsForTarget("bot", botId);
-      this.#eventBus.publish({
-        kind: "signal_enqueued",
-        botId,
-        payload: {
-          status: "requeued",
-          counts,
-        },
-      });
+      this.#publishSignalCounts(botId, { status: "requeued" });
     }
   }
 
@@ -498,67 +496,91 @@ export class TriggerBatcher {
     if (adapter.start) {
       const stop = adapter.start((candidate) => {
         if (this.#closed) return;
-        const tracked = this.#ingestAdapterCandidate(source, candidate).finally(
-          () => {
-            this.#pendingIngestions.delete(tracked);
-          },
+        trackForkedFiber(
+          this.#runtime,
+          this.#pendingFibers,
+          this.#ingestAdapterCandidateEffect(source, candidate),
         );
-        this.#pendingIngestions.add(tracked);
       });
       this.#adapterCleanups.push(stop);
     }
   }
 
-  async pollAdapter(adapter: TriggerSourceAdapter): Promise<number> {
-    if (!adapter.poll || this.#closed) return 0;
+  pollAdapterEffect(
+    adapter: TriggerSourceAdapter,
+  ): Effect.Effect<number, unknown> {
+    if (!adapter.poll || this.#closed) return Effect.succeed(0);
+    const poll = adapter.poll.bind(adapter);
     const source: SignalSource = `sensor:${adapter.id}`;
-    const candidates = await adapter.poll();
-    for (const candidate of candidates) {
-      await this.#ingestAdapterCandidate(source, candidate);
-    }
-    return candidates.length;
+    const self = this;
+    return Effect.gen(function* () {
+      const candidates = yield* tryPromiseEffect(() => poll());
+      for (const candidate of candidates) {
+        yield* self.#ingestAdapterCandidateEffect(source, candidate);
+      }
+      return candidates.length;
+    });
   }
 
-  async close(): Promise<void> {
-    this.#closed = true;
-    const cleanups = this.#adapterCleanups.splice(0);
-    await Promise.allSettled(cleanups.map((fn) => fn()));
-    while (this.#pendingIngestions.size > 0) {
-      await Promise.allSettled([...this.#pendingIngestions]);
-    }
+  pollAdapter(adapter: TriggerSourceAdapter): Promise<number> {
+    return this.#runtime.runPromise(this.pollAdapterEffect(adapter));
   }
 
-  async #ingestAdapterCandidate(
+  closeEffect(): Effect.Effect<void> {
+    const self = this;
+    return Effect.gen(function* () {
+      self.#closed = true;
+      const cleanups = self.#adapterCleanups.splice(0);
+      yield* Effect.forEach(
+        cleanups,
+        (fn) =>
+          tryPromiseEffect(() => Promise.resolve(fn())).pipe(Effect.ignore),
+        { concurrency: "unbounded", discard: true },
+      );
+      while (self.#pendingFibers.size > 0) {
+        yield* Fiber.awaitAll([...self.#pendingFibers]);
+      }
+    });
+  }
+
+  close(): Promise<void> {
+    return this.#runtime.runPromise(this.closeEffect());
+  }
+
+  #ingestAdapterCandidateEffect(
     source: SignalSource,
     candidate: ExternalTriggerCandidate,
-  ): Promise<void> {
-    const policy = candidate.deliveryPolicy ?? "notify";
-    if (candidate.scopeKey) {
-      const msg =
-        typeof candidate.payload.message === "string"
-          ? candidate.payload.message
-          : JSON.stringify(candidate.payload);
-      await this.#router.routeScopeEvent(
-        {
-          scopeKey: candidate.scopeKey,
+  ): Effect.Effect<void, unknown> {
+    const self = this;
+    return Effect.gen(function* () {
+      const policy = candidate.deliveryPolicy ?? "notify";
+      if (candidate.scopeKey) {
+        const msg =
+          typeof candidate.payload.message === "string"
+            ? candidate.payload.message
+            : JSON.stringify(candidate.payload);
+        yield* self.#router.routeScopeEventEffect(
+          {
+            scopeKey: candidate.scopeKey,
+            source,
+            message: msg,
+            deliveryPolicy: policy,
+            ...(candidate.ref ? { ref: candidate.ref } : {}),
+          },
+          (botId) => self.notifyBotWake(botId),
+        );
+      }
+      if (candidate.targetBotId) {
+        self.enqueueBotSignal({
           source,
-          message: msg,
+          kind: candidate.kind ?? "sensor_event",
+          targetBotId: candidate.targetBotId,
           deliveryPolicy: policy,
+          ...(candidate.dedupeKey ? { dedupeKey: candidate.dedupeKey } : {}),
+          payload: candidate.payload,
           ...(candidate.ref ? { ref: candidate.ref } : {}),
-        },
-        (botId) => this.notifyBotWake(botId),
-      );
-    }
-    if (candidate.targetBotId) {
-      this.enqueueBotSignal({
-        source,
-        kind: candidate.kind ?? "sensor_event",
-        targetBotId: candidate.targetBotId,
-        deliveryPolicy: policy,
-        ...(candidate.dedupeKey ? { dedupeKey: candidate.dedupeKey } : {}),
-        payload: candidate.payload,
-        ...(candidate.ref ? { ref: candidate.ref } : {}),
-      });
-    }
+        });
+      }
+    });
   }
 }

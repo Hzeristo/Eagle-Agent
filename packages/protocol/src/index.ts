@@ -32,6 +32,5 @@ export * from "./turn-envelope.js";
 export * from "./session-inspector.js";
 export * from "./folding.js";
 export * from "./citations.js";
-export * from "./sidecar.js";
 export * from "./sse.js";
 export * from "./utils.js";

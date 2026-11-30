@@ -83,9 +83,7 @@ export {
   type V3ToV4MigrationOptions,
   type V3ToV4MigrationResult,
 } from "./migrate-v3-to-v4.js";
-export type { IndexedTurnText, SessionIndexEntry } from "./metadata.js";
 export type {
-  HistoricalJournalRecord,
   StoredSessionSnapshot,
   TurnCheckpoint,
   TurnOutputCommit,

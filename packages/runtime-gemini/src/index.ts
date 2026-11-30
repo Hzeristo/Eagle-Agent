@@ -5,9 +5,8 @@ export type {
 } from "./factory.js";
 export {
   createGeminiDigestGenerator,
-  createGeminiTitleGenerator,
+  type GeminiDigestGeneratorConfig,
 } from "./title.js";
-export type { GeminiTitleGeneratorConfig } from "./title.js";
 export type { GeminiTransport } from "./transport.js";
 export type { buildGeminiRequest } from "./request.js";
 export {

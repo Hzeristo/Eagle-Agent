@@ -8,7 +8,6 @@ import {
   DEFAULT_DATA_DIRECTORY,
   DEFAULT_FOLD_TRIGGER_CHARS,
   type BackendProvider,
-  type BackendRunPolicy,
   type CodedDomainError,
   type DomainErrorCategory,
   type SessionBinding,
@@ -645,15 +644,6 @@ export function sessionBinding(
   }
   const profile = config.providers[provider];
   return { provider: profile.provider, api: profile.api, model: profile.model } as SessionBinding;
-}
-
-export function conversationPolicy(config: AppConfig): BackendRunPolicy {
-  const prompt = config.readPrompt();
-  return {
-    developerPrompt: prompt.developerPrompt,
-    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
-    foldTriggerChars: config.foldTriggerChars,
-  };
 }
 
 export function publicConfig(config: AppConfig) {

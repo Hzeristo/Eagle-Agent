@@ -128,8 +128,6 @@ export type JournalRecord =
   | TurnCommittedRecord
   | TurnDigestRecord;
 
-export type HistoricalJournalRecord = TurnCommittedRecord | TurnDigestRecord;
-
 export interface InflightToolResult {
   callId: string;
   item: NativeItem;
@@ -175,29 +173,6 @@ export interface SessionMetadata {
   title?: string;
   titleSource?: SessionTitleSource;
   updatedAt: string;
-}
-
-export interface SessionSummary {
-  activeTurnId?: string;
-  archived: boolean;
-  binding: SessionBinding;
-  createdAt: string;
-  fork?: SessionForkMetadata;
-  preview?: string;
-  responseId?: string;
-  sessionId: string;
-  status: RunStatus;
-  title?: string;
-  titleSource?: SessionTitleSource;
-  updatedAt: string;
-}
-
-export interface SessionQueryFilter {
-  includeArchived?: boolean;
-  limit?: number;
-  provider?: BackendProvider;
-  status?: RunStatus;
-  updatedAfter?: string;
 }
 
 export interface TurnSearchFilter {

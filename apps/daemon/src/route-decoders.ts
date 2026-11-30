@@ -1,10 +1,11 @@
 import type http from "node:http";
+import type { Fiber } from "effect";
 import {
   parseBackend,
   sessionBinding,
   type AppConfig,
 } from "@mas-chat/config";
-import type { DaemonKernel } from "@mas-chat/daemon-core";
+import type { DaemonKernel, KernelRuntime } from "@mas-chat/daemon-core";
 import {
   createSchemaDecoders,
   type BackendProvider,
@@ -36,11 +37,12 @@ export const BOT_INTERRUPT_KINDS = [
 ] as const;
 
 export interface DaemonRouteDependencies {
-  readonly activeTurnDrains: Set<Promise<void>>;
+  readonly activeTurnFibers: Set<Fiber.Fiber<void, never>>;
   readonly closeServer: () => Promise<void>;
   readonly config: AppConfig;
   readonly kernel: DaemonKernel;
   readonly onShutdownRequested?: () => void;
+  readonly runtime: KernelRuntime;
   readonly sseCleanups: Set<() => void>;
   readonly startedAt: string;
 }

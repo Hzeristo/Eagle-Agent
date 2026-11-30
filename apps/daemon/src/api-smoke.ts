@@ -87,7 +87,7 @@ async function main(): Promise<void> {
       writeStage("models", { status: "warning", error: toErrorRecord(error, 2) });
     }
 
-    const bot = await kernel.botSupervisor.ensureBot({
+    const bot = await kernel.cells.ensureBot({
       botId: "astra-smoke",
       binding: sessionBinding(app, "openai"),
     });
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
     writeStage("epoch", { botId: bot.botId, epochId });
     const counts: Record<string, number> = {};
 
-    const started = await kernel.botSupervisor.say(bot.botId, prompt);
+    const started = await kernel.cells.say(bot.botId, prompt);
     for await (const event of started.events) {
       countEvent(counts, event);
     }

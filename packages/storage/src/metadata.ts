@@ -1,53 +1,10 @@
 import {
-  extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
-  type BackendProvider,
   type InflightTurnSnapshot,
   type JournalRecord,
   type SessionCreatedRecord,
   type SessionMetadata,
-  type SessionSummary,
 } from "@mas-chat/protocol";
-
-export interface SessionIndexEntry {
-  archived: boolean;
-  hasInflight: boolean;
-  journalMtimeMs: number;
-  journalSize: number;
-  metadata: SessionMetadata;
-  preview?: string;
-}
-
-export interface IndexedTurnText {
-  assistantText: string;
-  sessionId: string;
-  turnId: string;
-  userText: string;
-}
-
-export function toSessionSummary(entry: SessionIndexEntry): SessionSummary {
-  const { metadata } = entry;
-  return {
-    sessionId: metadata.sessionId,
-    archived: entry.archived,
-    binding: metadata.binding,
-    status: metadata.status,
-    ...(metadata.activeTurnId === undefined
-      ? {}
-      : { activeTurnId: metadata.activeTurnId }),
-    ...(metadata.responseId === undefined
-      ? {}
-      : { responseId: metadata.responseId }),
-    createdAt: metadata.createdAt,
-    updatedAt: metadata.updatedAt,
-    ...(metadata.title === undefined ? {} : { title: metadata.title }),
-    ...(metadata.titleSource === undefined
-      ? {}
-      : { titleSource: metadata.titleSource }),
-    ...(entry.preview === undefined ? {} : { preview: entry.preview }),
-    ...(metadata.fork === undefined ? {} : { fork: metadata.fork }),
-  };
-}
 
 export function initialMetadata(
   sessionId: string,
@@ -131,25 +88,4 @@ export function rebuildSealedMetadata(
   }
 
   return metadata;
-}
-
-export function extractIndexedTurns(
-  sessionId: string,
-  records: readonly JournalRecord[],
-  provider: BackendProvider,
-): IndexedTurnText[] {
-  const result: IndexedTurnText[] = [];
-  for (const record of records) {
-    if (record.kind !== "turn.committed") continue;
-    const { userText, assistantText } = extractPlainTurnText(record, provider);
-    if (userText || assistantText) {
-      result.push({
-        sessionId,
-        turnId: record.turnId,
-        userText,
-        assistantText,
-      });
-    }
-  }
-  return result;
 }

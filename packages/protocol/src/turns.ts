@@ -10,7 +10,6 @@ import type {
   InflightTurnSnapshot,
   JournalRecord,
   ResolvedTurn,
-  SessionForkMetadata,
   SessionMetadata,
 } from "./types.js";
 import { summarizeTurnUsage, type TokenUsage } from "./usage.js";
@@ -83,32 +82,6 @@ export function hiddenTransportAttempts(
         : [],
     ),
   );
-}
-
-export function deriveSessionPreview(
-  turns: readonly ResolvedTurn[],
-  provider: BackendProvider,
-  fork?: SessionForkMetadata,
-): string | undefined {
-  const hidden = hiddenTransportAttempts(turns);
-  const visibleTurns = turns.filter((turn) => !hidden.has(turn.turnId));
-  const headTurn = visibleTurns.at(-1);
-  const rootTurn =
-    headTurn === undefined
-      ? undefined
-      : turnPathFromTurns(turns, headTurn.turnId).find(
-          (turn) => !hidden.has(turn.turnId),
-        );
-  const previewTurn = fork
-    ? (visibleTurns.find((turn) => turn.parentTurnId === fork.sourceTurnId) ??
-      headTurn ??
-      rootTurn)
-    : rootTurn;
-  if (!previewTurn) return undefined;
-  const raw = extractPlainTurnText(previewTurn, provider)
-    .userText.replace(/\s+/g, " ")
-    .trim();
-  return raw === "" ? undefined : raw.slice(0, 96);
 }
 
 /** Projects validated sealed turns plus optional active inflight turn. */

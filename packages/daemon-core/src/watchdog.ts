@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import path from "node:path";
+import { Effect } from "effect";
 import {
   isErrnoCode,
+  tryPromiseEffect,
+  trySyncEffect,
   type BackendProvider,
   type RunBackend,
   type SessionBinding,
@@ -17,6 +20,7 @@ import type {
   StateStore,
   WorkerJobRecord,
 } from "@mas-chat/storage";
+import { makeKernelRuntime, type KernelRuntime } from "./effect-kernel.js";
 import { steerTextItems } from "./live-state.js";
 
 export interface OrphanReconciliationSummary {
@@ -56,221 +60,215 @@ function hashToolFingerprint(toolName: string, canonicalArgs: string): string {
     .digest("hex");
 }
 
-async function hasInflightOnDisk(directory: string): Promise<boolean> {
-  try {
-    const info = await stat(path.join(directory, "inflight.json"));
-    return info.isFile();
-  } catch (error) {
-    if (isErrnoCode(error, "ENOENT")) return false;
-    throw error;
-  }
+function hasInflightOnDiskEffect(
+  directory: string,
+): Effect.Effect<boolean, unknown> {
+  return tryPromiseEffect(() => stat(path.join(directory, "inflight.json"))).pipe(
+    Effect.map((info) => info.isFile()),
+    Effect.catchIf(
+      (err) => isErrnoCode(err, "ENOENT"),
+      () => Effect.succeed(false),
+    ),
+  );
 }
 
 /**
- * Zero-LLM-token deterministic control loop (`docs/daemon-architecture-design.md` §3.4.4):
- * 1. Cold-start & wake-from-sleep orphan turn reconciliation (`attach`, `cancelOrphaned`,
- *    leftover `inflight.json` cleanup even when `activeTurnId === null`, and orphaned subscription sweep);
- * 2. Provider-independent `ToolHub` pre-execution canonical fingerprint loop breaker (`P0-1`).
+ * Zero-LLM-token deterministic control loop (`docs/daemon-architecture-design.md` §3.4.4).
  */
 export class KernelWatchdog {
   readonly #stateStore: StateStore;
   readonly #journalStore: RunJournalStore;
+  readonly #runtime: KernelRuntime;
   readonly #now: () => Date;
   readonly #loopStates = new Map<string, LoopState>();
 
   constructor(
     stateStore: StateStore,
     journalStore: RunJournalStore,
-    options?: { now?: () => Date },
+    options?: { now?: () => Date; runtime?: KernelRuntime },
   ) {
     this.#stateStore = stateStore;
     this.#journalStore = journalStore;
     this.#now = options?.now ?? (() => new Date());
+    this.#runtime = options?.runtime ?? makeKernelRuntime();
   }
 
-  async reconcileOrphans(
+  reconcileOrphansEffect(
     options: ReconcileOrphansOptions,
-  ): Promise<OrphanReconciliationSummary> {
+  ): Effect.Effect<OrphanReconciliationSummary, unknown> {
     const strategy = options.strategy ?? "cancel_all";
     const reattachedRuns: string[] = [];
     const cancelledBackgroundRuns: string[] = [];
     const failedUnrecoverableRuns: string[] = [];
 
-    // 1. Reconcile orphaned Resident Bot epochs (including leftover inflight.json with activeTurnId == NULL)
-    for (const epoch of this.#stateStore.listEpochs()) {
-      if (options.isBotRunning(epoch.botId)) continue;
-      const epochDir = this.#journalStore.epochDirectory(
-        epoch.botId,
-        epoch.epochId,
-      );
-      const hasInflight =
-        epoch.activeTurnId !== undefined || (await hasInflightOnDisk(epochDir));
-      if (!hasInflight) continue;
+    const reconcileTarget = (target: {
+      readonly binding: SessionBinding;
+      readonly canReattach: boolean;
+      readonly directory: string;
+      readonly failMessage: string;
+      readonly hasActiveMarker: boolean;
+      readonly onCancelled: () => void;
+      readonly onFailed: () => void;
+      readonly onMissingInflight: () => void;
+      readonly reattach?: (snapshot: StoredSessionSnapshot) => Promise<void>;
+      readonly runId: string;
+    }): Effect.Effect<void, unknown> =>
+      Effect.gen({ self: this }, function* () {
+        const isCandidate =
+          target.hasActiveMarker ||
+          (yield* hasInflightOnDiskEffect(target.directory));
+        if (!isCandidate) return;
 
-      let snapshot: StoredSessionSnapshot | undefined;
-      try {
-        snapshot = await this.#journalStore.inspectRun(epoch.epochId);
-      } catch {
-        snapshot = undefined;
-      }
+        const snapOpt = yield* tryPromiseEffect(() =>
+          this.#journalStore.inspectRun(target.runId),
+        ).pipe(Effect.option);
+        const snapshot =
+          snapOpt._tag === "Some" ? snapOpt.value : undefined;
 
-      if (!snapshot?.inflight) {
-        if (epoch.activeTurnId !== undefined) {
-          this.#stateStore.updateEpoch(epoch.epochId, { activeTurnId: null });
+        if (!snapshot?.inflight) {
+          target.onMissingInflight();
+          return;
         }
-        this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
-        continue;
-      }
 
-      const isAttachableBg =
-        snapshot.inflight.responseId !== undefined &&
-        snapshot.inflight.configuration.background === true;
+        const isAttachableBg =
+          snapshot.inflight.responseId !== undefined &&
+          snapshot.inflight.configuration.background === true;
 
-      let backend: RunBackend | undefined;
-      if (isAttachableBg) {
-        try {
-          backend = options.resolveBackend(epoch.binding);
-        } catch {
-          backend = undefined;
+        const backendOpt = isAttachableBg
+          ? yield* trySyncEffect(() =>
+              options.resolveBackend(target.binding),
+            ).pipe(Effect.option)
+          : { _tag: "None" as const };
+        const backend =
+          backendOpt._tag === "Some" ? backendOpt.value : undefined;
+
+        if (
+          target.canReattach &&
+          isAttachableBg &&
+          strategy === "attach_or_cancel" &&
+          target.reattach &&
+          backend?.attach
+        ) {
+          const reattached = yield* tryPromiseEffect(() =>
+            target.reattach!(snapshot),
+          ).pipe(Effect.option);
+          if (reattached._tag === "Some") {
+            reattachedRuns.push(target.runId);
+            return;
+          }
         }
-      }
 
-      if (
-        epoch.status === "active" &&
-        isAttachableBg &&
-        strategy === "attach_or_cancel" &&
-        options.reattachEpoch &&
-        backend?.attach
-      ) {
-        try {
-          await options.reattachEpoch(epoch.botId, epoch.epochId, snapshot);
-          reattachedRuns.push(epoch.epochId);
-          continue;
-        } catch {
-          // Fall through to remote cancel / local fail if reattach fails.
+        if (isAttachableBg && backend?.cancelOrphaned) {
+          const cancelled = yield* tryPromiseEffect(() =>
+            backend.cancelOrphaned!(snapshot),
+          ).pipe(Effect.option);
+          if (cancelled._tag === "Some") {
+            target.onCancelled();
+            cancelledBackgroundRuns.push(target.runId);
+            return;
+          }
         }
-      }
 
-      if (isAttachableBg && backend?.cancelOrphaned) {
-        try {
-          await backend.cancelOrphaned(snapshot);
-          this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
-          cancelledBackgroundRuns.push(epoch.epochId);
-          continue;
-        } catch {
-          // Fall through to local failTurnIfActive if remote orphan cancel fails.
-        }
-      }
-
-      await this.#journalStore.failTurnIfActive(
-        epoch.epochId,
-        snapshot.inflight.turnId,
-        {
-          code: "orphan_reconciled",
-          message: "Orphaned turn reconciled on daemon startup",
-        },
-      );
-      this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
-      failedUnrecoverableRuns.push(epoch.epochId);
-    }
-
-    // 2. Reconcile orphaned Background Worker jobs (CAS state transitions + leftover inflight.json)
-    for (const job of this.#stateStore.listAllJobsForExport()) {
-      if (options.isJobRunning(job.jobId)) continue;
-      const jobDir = this.#journalStore.jobDirectory(job.jobId);
-      const isOrphanCandidate =
-        job.status === "running" ||
-        job.activeTurnId !== undefined ||
-        (await hasInflightOnDisk(jobDir));
-      if (!isOrphanCandidate) continue;
-
-      let snapshot: StoredSessionSnapshot | undefined;
-      try {
-        snapshot = await this.#journalStore.inspectRun(job.jobId);
-      } catch {
-        snapshot = undefined;
-      }
-
-      if (!snapshot?.inflight) {
-        this.#settleOrphanedJobFailed(
-          job,
-          "Orphaned worker job had no inflight checkpoint",
+        yield* tryPromiseEffect(() =>
+          this.#journalStore.failTurnIfActive(
+            target.runId,
+            snapshot.inflight!.turnId,
+            {
+              code: "orphan_reconciled",
+              message: target.failMessage,
+            },
+          ),
         );
-        failedUnrecoverableRuns.push(job.jobId);
-        continue;
+        target.onFailed();
+        failedUnrecoverableRuns.push(target.runId);
+      });
+
+    return Effect.gen({ self: this }, function* () {
+      for (const epoch of this.#stateStore.listEpochs()) {
+        if (options.isBotRunning(epoch.botId)) continue;
+        yield* reconcileTarget({
+          runId: epoch.epochId,
+          binding: epoch.binding,
+          directory: this.#journalStore.epochDirectory(
+            epoch.botId,
+            epoch.epochId,
+          ),
+          hasActiveMarker: epoch.activeTurnId !== undefined,
+          canReattach: epoch.status === "active",
+          failMessage: "Orphaned turn reconciled on daemon startup",
+          ...(options.reattachEpoch
+            ? {
+                reattach: (snap) =>
+                  options.reattachEpoch!(epoch.botId, epoch.epochId, snap),
+              }
+            : {}),
+          onMissingInflight: () => {
+            if (epoch.activeTurnId !== undefined) {
+              this.#stateStore.updateEpoch(epoch.epochId, {
+                activeTurnId: null,
+              });
+            }
+            this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
+          },
+          onCancelled: () => {
+            this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
+          },
+          onFailed: () => {
+            this.#stateStore.updateBotState(epoch.botId, { status: "idle" });
+          },
+        });
       }
 
-      const isAttachableBg =
-        snapshot.inflight.responseId !== undefined &&
-        snapshot.inflight.configuration.background === true;
-
-      let backend: RunBackend | undefined;
-      if (isAttachableBg) {
-        try {
-          backend = options.resolveBackend(job.binding);
-        } catch {
-          backend = undefined;
-        }
+      for (const job of this.#stateStore.listAllJobsForExport()) {
+        if (options.isJobRunning(job.jobId)) continue;
+        yield* reconcileTarget({
+          runId: job.jobId,
+          binding: job.binding,
+          directory: this.#journalStore.jobDirectory(job.jobId),
+          hasActiveMarker:
+            job.status === "running" || job.activeTurnId !== undefined,
+          canReattach: job.status === "running" || job.status === "queued",
+          failMessage: "Orphaned worker job reconciled on daemon startup",
+          ...(options.reattachJob
+            ? { reattach: (snap) => options.reattachJob!(job.jobId, snap) }
+            : {}),
+          onMissingInflight: () => {
+            this.#settleOrphanedJobFailed(
+              job,
+              "Orphaned worker job had no inflight checkpoint",
+            );
+            failedUnrecoverableRuns.push(job.jobId);
+          },
+          onCancelled: () => {
+            this.#settleOrphanedJobCancelled(job);
+          },
+          onFailed: () => {
+            this.#settleOrphanedJobFailed(
+              job,
+              "Orphaned worker job reconciled on daemon startup",
+            );
+          },
+        });
       }
 
-      if (
-        (job.status === "running" || job.status === "queued") &&
-        isAttachableBg &&
-        strategy === "attach_or_cancel" &&
-        options.reattachJob &&
-        backend?.attach
-      ) {
-        try {
-          await options.reattachJob(job.jobId, snapshot);
-          reattachedRuns.push(job.jobId);
-          continue;
-        } catch {
-          // Fall through to remote cancel / local fail if reattach fails.
-        }
+      if (this.#stateStore.isOpen) {
+        this.#stateStore.sweepOrphanedJobSubscriptions();
       }
 
-      if (isAttachableBg && backend?.cancelOrphaned) {
-        try {
-          await backend.cancelOrphaned(snapshot);
-          this.#settleOrphanedJobCancelled(job);
-          cancelledBackgroundRuns.push(job.jobId);
-          continue;
-        } catch {
-          // Fall through to local failTurnIfActive.
-        }
-      }
-
-      await this.#journalStore.failTurnIfActive(
-        job.jobId,
-        snapshot.inflight.turnId,
-        {
-          code: "orphan_reconciled",
-          message: "Orphaned worker job reconciled on daemon startup",
-        },
-      );
-      this.#settleOrphanedJobFailed(
-        job,
-        "Orphaned worker job reconciled on daemon startup",
-      );
-      failedUnrecoverableRuns.push(job.jobId);
-    }
-
-    if (this.#stateStore.isOpen) {
-      this.#stateStore.sweepOrphanedJobSubscriptions();
-    }
-
-    return {
-      reattachedRuns,
-      cancelledBackgroundRuns,
-      failedUnrecoverableRuns,
-    };
+      return {
+        reattachedRuns,
+        cancelledBackgroundRuns,
+        failedUnrecoverableRuns,
+      };
+    });
   }
 
-  /**
-   * Creates a provider-neutral `ToolInvocationHook` bound to a live Worker run:
-   * hashes `(attempt.toolName, attempt.canonicalArgs)`, deduplicates identical `callId` retries,
-   * steers a warning at `streak === 3`, and aborts the looping turn at `streak >= 4`.
-   */
+  reconcileOrphans(
+    options: ReconcileOrphansOptions,
+  ): Promise<OrphanReconciliationSummary> {
+    return this.#runtime.runPromise(this.reconcileOrphansEffect(options));
+  }
+
   createToolInvocationHook(options: {
     readonly getExecution: () => TurnExecution | undefined;
     readonly provider: BackendProvider;
@@ -323,13 +321,12 @@ export class KernelWatchdog {
     state.streak += 1;
     if (state.streak === 3 && !state.warned) {
       state.warned = true;
-      if (execution) {
-        const warning = steerTextItems(
+      execution?.steer(
+        steerTextItems(
           `Watchdog loop guard: tool '${attempt.toolName}' was called 3 consecutive times with identical parameters. Do not repeat this call; synthesize from existing evidence or report [BLOCKED: <reason>].`,
           provider,
-        );
-        execution.steer(warning);
-      }
+        ),
+      );
       return undefined;
     }
 

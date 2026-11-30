@@ -114,6 +114,35 @@ function mapJobRow(row: Record<string, unknown>): WorkerJobRecord {
   };
 }
 
+function buildJobWhereSql(filter: {
+  groupId?: string | undefined;
+  ownerBotId?: string | undefined;
+  status?: WorkerJobStatus | undefined;
+  statuses?: readonly WorkerJobStatus[] | undefined;
+}): { params: Array<number | string>; where: string } {
+  const clauses: string[] = [];
+  const params: Array<number | string> = [];
+  if (filter.status !== undefined) {
+    clauses.push("status = ?");
+    params.push(filter.status);
+  } else if (filter.statuses !== undefined) {
+    clauses.push(`status IN (${filter.statuses.map(() => "?").join(", ")})`);
+    params.push(...filter.statuses);
+  }
+  if (filter.ownerBotId !== undefined) {
+    clauses.push("owner_bot_id = ?");
+    params.push(filter.ownerBotId);
+  }
+  if (filter.groupId !== undefined) {
+    clauses.push("group_id = ?");
+    params.push(filter.groupId);
+  }
+  return {
+    where: clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "",
+    params,
+  };
+}
+
 export class JobsRepo {
   readonly #kernelDb: SqliteKernelDb;
   readonly #now: () => Date;
@@ -471,25 +500,12 @@ export class JobsRepo {
     const db = this.#kernelDb.openReadable();
     if (!db) return [];
 
-    const clauses: string[] = [];
-    const params: Array<number | string> = [];
-    if (status !== undefined) {
-      clauses.push("status = ?");
-      params.push(status);
-    } else if (statuses !== undefined) {
-      clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
-      params.push(...statuses);
-    }
-    if (ownerBotId !== undefined) {
-      clauses.push("owner_bot_id = ?");
-      params.push(ownerBotId);
-    }
-    if (groupId !== undefined) {
-      clauses.push("group_id = ?");
-      params.push(groupId);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-
+    const { where, params } = buildJobWhereSql({
+      status,
+      statuses,
+      ownerBotId,
+      groupId,
+    });
     const fifoQueuedOnly =
       status === "queued" ||
       (statuses !== undefined &&
@@ -523,21 +539,11 @@ export class JobsRepo {
     );
     const db = this.#kernelDb.openReadable();
     if (!db) return [];
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (status) {
-      clauses.push("status = ?");
-      params.push(status);
-    }
-    if (ownerBotId) {
-      clauses.push("owner_bot_id = ?");
-      params.push(ownerBotId);
-    }
-    if (groupId) {
-      clauses.push("group_id = ?");
-      params.push(groupId);
-    }
-    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const { where, params } = buildJobWhereSql({
+      status,
+      ownerBotId,
+      groupId,
+    });
     const rows = db
       .prepare(`SELECT * FROM jobs ${where} ORDER BY created_at ASC, rowid ASC`)
       .all(...params) as Array<Record<string, unknown>>;

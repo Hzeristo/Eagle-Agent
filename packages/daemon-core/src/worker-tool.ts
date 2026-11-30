@@ -12,10 +12,11 @@ import {
 import {
   DELIVERABLE_DISPOSITIONS,
   WORKER_JOB_STATUSES,
+  type JobRecord,
   type StateStore,
 } from "@mas-chat/storage";
+import type { AgentCell } from "./agent-cell.js";
 import { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
-import type { WorkerPoolScheduler } from "./worker-pool.js";
 
 const NonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const DeliveryPolicySchema = Schema.Literals(["notify", "stage_silent"]);
@@ -32,6 +33,19 @@ const WorkerStatusItemSchema = Schema.Struct({
   spilled_chars: NonNegInt,
   disposition: Schema.optionalKey(Schema.Literals(DELIVERABLE_DISPOSITIONS)),
 });
+
+function toWorkerStatusItem(job: JobRecord) {
+  return {
+    job_id: job.jobId,
+    ref: `job:${job.jobId}`,
+    status: job.status,
+    model: job.binding.model,
+    ...(job.deliverableSummary ? { summary: job.deliverableSummary } : {}),
+    ...(job.blockedReason ? { blocked_reason: job.blockedReason } : {}),
+    spilled_chars: job.deliverableSpilledChars,
+    disposition: job.disposition,
+  };
+}
 
 export const workerToolDefinition: LocalToolDefinition = defineTool({
   name: "worker",
@@ -181,9 +195,7 @@ export const workerToolOperations: readonly ToolOperationSpec[] = [
     mutability: "state_mutating",
     exposure: "top_level",
     summary: "Cancel a queued or running background Worker job.",
-    parameters: Schema.Struct({
-      job_id: Schema.NonEmptyString,
-    }),
+    parameters: Schema.Struct({ job_id: Schema.NonEmptyString }),
     returns: Schema.Struct({
       ok: Schema.Boolean,
       job_id: Schema.String,
@@ -193,7 +205,7 @@ export const workerToolOperations: readonly ToolOperationSpec[] = [
 ];
 
 export function createWorkerToolPack(
-  scheduler: WorkerPoolScheduler,
+  cells: AgentCell,
   stateStore: StateStore,
 ): ToolPack {
   return {
@@ -216,22 +228,6 @@ export function createWorkerToolPack(
       const action = typeof args.action === "string" ? args.action.trim() : "";
       try {
         if (action === "spawn") {
-          const objective =
-            typeof args.objective === "string" ? args.objective : "";
-          const refs = Array.isArray(args.refs)
-            ? args.refs.filter((r): r is string => typeof r === "string")
-            : [];
-          const rubricRefs = Array.isArray(args.rubric_refs)
-            ? args.rubric_refs.filter((r): r is string => typeof r === "string")
-            : [];
-          const deliveryPolicy =
-            args.delivery_policy === "stage_silent"
-              ? ("stage_silent" as const)
-              : ("notify" as const);
-          const visibility =
-            args.visibility === "isolated"
-              ? ("isolated" as const)
-              : ("standard" as const);
           const groupId =
             typeof args.group_id === "string" && args.group_id.trim()
               ? args.group_id.trim()
@@ -241,12 +237,20 @@ export function createWorkerToolPack(
               ? (`turn:${context.actorId}/${context.turnId}` as EntityRef)
               : undefined;
 
-          const created = await scheduler.dispatchJob({
-            objective,
-            refs,
-            rubricRefs,
-            deliveryPolicy,
-            visibility,
+          const created = await cells.dispatchJob({
+            objective: typeof args.objective === "string" ? args.objective : "",
+            refs: Array.isArray(args.refs)
+              ? args.refs.filter((r): r is string => typeof r === "string")
+              : [],
+            rubricRefs: Array.isArray(args.rubric_refs)
+              ? args.rubric_refs.filter((r): r is string => typeof r === "string")
+              : [],
+            deliveryPolicy:
+              args.delivery_policy === "stage_silent"
+                ? "stage_silent"
+                : "notify",
+            visibility:
+              args.visibility === "isolated" ? "isolated" : "standard",
             ...(groupId ? { groupId } : {}),
             ...(context.actorId ? { ownerBotId: context.actorId } : {}),
             ...(sourceTurnRef ? { sourceTurnRef } : {}),
@@ -265,10 +269,11 @@ export function createWorkerToolPack(
         if (action === "steer") {
           const jobId =
             typeof args.job_id === "string" ? args.job_id.trim() : "";
-          const message = typeof args.message === "string" ? args.message : "";
-          const mode =
-            args.mode === "preempt_step" ? "preempt_step" : "steer";
-          const res = await scheduler.steerJob(jobId, message, mode);
+          const res = await cells.steerJob(
+            jobId,
+            typeof args.message === "string" ? args.message : "",
+            args.mode === "preempt_step" ? "preempt_step" : "steer",
+          );
           return {
             ok: true,
             job_id: jobId,
@@ -278,9 +283,9 @@ export function createWorkerToolPack(
         }
 
         if (action === "cancel") {
-          const jobId =
-            typeof args.job_id === "string" ? args.job_id.trim() : "";
-          const cancelled = await scheduler.cancelJob(jobId);
+          const cancelled = await cells.cancelJob(
+            typeof args.job_id === "string" ? args.job_id.trim() : "",
+          );
           return {
             ok: true,
             job_id: cancelled.jobId,
@@ -302,41 +307,18 @@ export function createWorkerToolPack(
                 },
               };
             }
-            return {
-              ok: true,
-              job_id: job.jobId,
-              ref: `job:${job.jobId}`,
-              status: job.status,
-              model: job.binding.model,
-              ...(job.deliverableSummary
-                ? { summary: job.deliverableSummary }
-                : {}),
-              ...(job.blockedReason
-                ? { blocked_reason: job.blockedReason }
-                : {}),
-              spilled_chars: job.deliverableSpilledChars,
-              disposition: job.disposition,
-            };
+            return { ok: true, ...toWorkerStatusItem(job) };
           }
 
-          const jobs = stateStore
-            .listJobs({
-              limit: 16,
-              ...(context.actorId ? { ownerBotId: context.actorId } : {}),
-            })
-            .map((j) => ({
-              job_id: j.jobId,
-              ref: `job:${j.jobId}`,
-              status: j.status,
-              model: j.binding.model,
-              ...(j.deliverableSummary
-                ? { summary: j.deliverableSummary }
-                : {}),
-              ...(j.blockedReason ? { blocked_reason: j.blockedReason } : {}),
-              spilled_chars: j.deliverableSpilledChars,
-              disposition: j.disposition,
-            }));
-          return { ok: true, jobs };
+          return {
+            ok: true,
+            jobs: stateStore
+              .listJobs({
+                limit: 16,
+                ...(context.actorId ? { ownerBotId: context.actorId } : {}),
+              })
+              .map(toWorkerStatusItem),
+          };
         }
 
         return {
@@ -347,11 +329,10 @@ export function createWorkerToolPack(
           },
         };
       } catch (error) {
-        const code = isCodedDomainError(error) ? error.code : "worker_error";
         return {
           ok: false,
           error: {
-            code,
+            code: isCodedDomainError(error) ? error.code : "worker_error",
             message: error instanceof Error ? error.message : String(error),
           },
         };

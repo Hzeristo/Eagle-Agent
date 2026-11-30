@@ -73,18 +73,10 @@ export interface RecallToolPackDependencies {
   readonly stateStore: StateStore;
 }
 
-interface RecallResolverRoots {
+interface RecallResolverRoots extends RecallToolPackDependencies {
   readonly archiveRoot: string;
   readonly artifactsRoot: string;
-  readonly boardStore: BoardStore;
   readonly jobsRoot: string;
-  readonly journalStore: RunJournalStore;
-  readonly memoryStore: MemoryStore;
-  readonly resolveCustomSpecs?: (
-    provider: BackendProvider,
-  ) => Readonly<Record<string, ProtocolToolSpec>> | undefined;
-  readonly snapshotStore: SnapshotStore;
-  readonly stateStore: StateStore;
 }
 
 function recallFailure(
@@ -92,14 +84,7 @@ function recallFailure(
   category: DomainErrorCategory,
   message: string,
 ): { readonly error: JsonObject; readonly ok: false } {
-  return {
-    ok: false,
-    error: {
-      code,
-      category,
-      message,
-    },
-  };
+  return { ok: false, error: { code, category, message } };
 }
 
 type ResolvedRecallTarget =
@@ -112,6 +97,28 @@ type ResolvedRecallTarget =
   | { readonly error: JsonObject; readonly ok: false };
 
 const RecallNonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
+const RecallArgsSchema = Schema.Struct({
+  ref: Schema.NonEmptyString.annotate({
+    description:
+      "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
+  }),
+  offset: Schema.optionalKey(
+    RecallNonNegInt.annotate({
+      description:
+        "Optional character offset from a prior spilled recall cursor (default 0).",
+    }),
+  ),
+  limit: Schema.optionalKey(
+    Schema.Int.check(
+      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isLessThanOrEqualTo(12_000),
+    ).annotate({
+      description:
+        "Optional character budget for this slice (default 2400, max 12000).",
+    }),
+  ),
+});
+const decodeRecallArgsSync = Schema.decodeUnknownSync(RecallArgsSchema);
 
 export const recallToolDefinition: LocalToolDefinition = defineTool({
   name: "recall",
@@ -119,27 +126,7 @@ export const recallToolDefinition: LocalToolDefinition = defineTool({
   mutability: "read_only",
   description:
     "Chain-of-recall reader for portable EntityRefs (`job:<id>`, `turn:<bot>/<turn>`, `epoch:<id>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<owner>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
-  parameters: Schema.Struct({
-    ref: Schema.NonEmptyString.annotate({
-      description:
-        "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
-    }),
-    offset: Schema.optionalKey(
-      RecallNonNegInt.annotate({
-        description:
-          "Optional character offset from a prior spilled recall cursor (default 0).",
-      }),
-    ),
-    limit: Schema.optionalKey(
-      Schema.Int.check(
-        Schema.isGreaterThanOrEqualTo(1),
-        Schema.isLessThanOrEqualTo(12_000),
-      ).annotate({
-        description:
-          "Optional character budget for this slice (default 2400, max 12000).",
-      }),
-    ),
-  }),
+  parameters: RecallArgsSchema,
   returns: Schema.Struct({
     ok: Schema.Boolean,
     ref: Schema.String,
@@ -155,12 +142,39 @@ export const recallToolDefinition: LocalToolDefinition = defineTool({
   }),
 });
 
-function tryParseStrictAnchor(anchor: string): ParsedLineAnchor | undefined {
+function parseOptionalAnchor(
+  anchor: string | undefined,
+):
+  | { readonly ok: true; readonly span?: ParsedLineAnchor }
+  | { readonly error: ResolvedRecallTarget; readonly ok: false } {
+  if (anchor === undefined) return { ok: true };
   try {
-    return parseStrictLineAnchor(anchor);
-  } catch {
-    return undefined;
+    return { ok: true, span: parseStrictLineAnchor(anchor) };
+  } catch (error) {
+    return {
+      ok: false,
+      error: recallFailure(
+        "invalid_ref",
+        "bad_request",
+        error instanceof Error ? error.message : String(error),
+      ),
+    };
   }
+}
+
+function sliceNumberedLines(
+  lines: readonly string[],
+  span: ParsedLineAnchor | undefined,
+): { readonly endIdx: number; readonly startIdx: number; readonly text: string } {
+  const startIdx = span ? Math.max(0, span.startLine - 1) : 0;
+  const endIdx = span
+    ? Math.min(lines.length, span.endLine ?? span.startLine)
+    : lines.length;
+  const text = lines
+    .slice(startIdx, endIdx)
+    .map((line, idx) => `${startIdx + idx + 1}: ${line}`)
+    .join("\n");
+  return { startIdx, endIdx, text };
 }
 
 function isWorkerRefAuthorized(
@@ -169,16 +183,14 @@ function isWorkerRefAuthorized(
 ): boolean {
   if (!allowedRefs || allowedRefs.size === 0) return false;
   if (allowedRefs.has(parsed.raw)) return true;
-
   if (
     parsed.anchor !== undefined &&
     (parsed.namespace === "doc" ||
       parsed.namespace === "mem" ||
       parsed.namespace === "artifact") &&
-    tryParseStrictAnchor(parsed.anchor) !== undefined
+    parseOptionalAnchor(parsed.anchor).ok
   ) {
-    const baseRef = `${parsed.namespace}:${parsed.target}`;
-    return allowedRefs.has(baseRef);
+    return allowedRefs.has(`${parsed.namespace}:${parsed.target}`);
   }
   return false;
 }
@@ -212,14 +224,6 @@ function formatDehydratedTurnForRecall(
   };
 }
 
-function invalidAnchorResult(error: unknown): ResolvedRecallTarget {
-  return recallFailure(
-    "invalid_ref",
-    "bad_request",
-    error instanceof Error ? error.message : String(error),
-  );
-}
-
 async function resolveRecallEntity(
   roots: RecallResolverRoots,
   parsed: ParsedEntityRef,
@@ -227,23 +231,17 @@ async function resolveRecallEntity(
 ): Promise<ResolvedRecallTarget> {
   switch (parsed.namespace) {
     case "mem": {
-      let lineSpan: ParsedLineAnchor | undefined;
-      if (parsed.anchor !== undefined) {
-        try {
-          lineSpan = parseStrictLineAnchor(parsed.anchor);
-        } catch (error) {
-          return invalidAnchorResult(error);
-        }
-      }
+      const anchorRes = parseOptionalAnchor(parsed.anchor);
+      if (!anchorRes.ok) return anchorRes.error;
       const allowedRefSet = context.allowedRefs
         ? new Set([...context.allowedRefs].map((r) => r as EntityRef))
         : undefined;
       const span = await roots.memoryStore.readSpan(parsed.target, {
         actor: context.actor,
-        ...(lineSpan !== undefined
+        ...(anchorRes.span
           ? {
-              startLine: lineSpan.startLine,
-              endLine: lineSpan.endLine ?? lineSpan.startLine,
+              startLine: anchorRes.span.startLine,
+              endLine: anchorRes.span.endLine ?? anchorRes.span.startLine,
             }
           : {}),
         ...(context.actor === "worker" && allowedRefSet
@@ -282,9 +280,9 @@ async function resolveRecallEntity(
       ]);
       const rawArchive = await readFile(archiveFile, "utf8");
       if (parsed.anchor) {
-        const marker = `{#${parsed.anchor}}`;
-        const blocks = rawArchive.split(/\n---\n/);
-        const matched = blocks.find((b) => b.includes(marker));
+        const matched = rawArchive
+          .split(/\n---\n/)
+          .find((b) => b.includes(`{#${parsed.anchor}}`));
         if (!matched) {
           return recallFailure(
             "not_found",
@@ -336,14 +334,8 @@ async function resolveRecallEntity(
     }
 
     case "doc": {
-      let span: ParsedLineAnchor | undefined;
-      if (parsed.anchor !== undefined) {
-        try {
-          span = parseStrictLineAnchor(parsed.anchor);
-        } catch (error) {
-          return invalidAnchorResult(error);
-        }
-      }
+      const anchorRes = parseOptionalAnchor(parsed.anchor);
+      if (!anchorRes.ok) return anchorRes.error;
       const cached = await roots.snapshotStore.tryLoad(parsed.target);
       if (!cached) {
         return recallFailure(
@@ -352,52 +344,34 @@ async function resolveRecallEntity(
           `Cached document snapshot '${parsed.target}' not found in web-documents`,
         );
       }
-      const startIdx = span ? Math.max(0, span.startLine - 1) : 0;
-      const endIdx = span
-        ? Math.min(cached.lines.length, span.endLine ?? span.startLine)
-        : cached.lines.length;
-      const sliceLines = cached.lines
-        .slice(startIdx, endIdx)
-        .map((line, idx) => `${startIdx + idx + 1}: ${line.text}`);
+      const sliced = sliceNumberedLines(
+        cached.lines.map((l) => l.text),
+        anchorRes.span,
+      );
       return {
         ok: true,
         canonicalGraphRef: `doc:${parsed.target}`,
-        summary: `${cached.title} (${cached.source_url}, lines ${startIdx + 1}-${endIdx} of ${cached.lines.length})`,
-        content: sliceLines.join("\n"),
+        summary: `${cached.title} (${cached.source_url}, lines ${sliced.startIdx + 1}-${sliced.endIdx} of ${cached.lines.length})`,
+        content: sliced.text,
       };
     }
 
     case "artifact": {
-      let span: ParsedLineAnchor | undefined;
-      if (parsed.anchor !== undefined) {
-        try {
-          span = parseStrictLineAnchor(parsed.anchor);
-        } catch (error) {
-          return invalidAnchorResult(error);
-        }
-      }
-      const segments = parsed.target.split("/").filter((s) => s.length > 0);
+      const anchorRes = parseOptionalAnchor(parsed.anchor);
+      if (!anchorRes.ok) return anchorRes.error;
       const artifactPath = await resolveContainedSandboxPath(
         roots.artifactsRoot,
-        segments,
+        parsed.target.split("/").filter((s) => s.length > 0),
       );
       const rawArtifact = await readFile(artifactPath, "utf8");
       const allLines = rawArtifact.split(/\r?\n/);
-      if (span) {
-        const startIdx = Math.max(0, span.startLine - 1);
-        const endIdx = Math.min(
-          allLines.length,
-          span.endLine ?? span.startLine,
-        );
-        const content = allLines
-          .slice(startIdx, endIdx)
-          .map((line, idx) => `${startIdx + idx + 1}: ${line}`)
-          .join("\n");
+      if (anchorRes.span) {
+        const sliced = sliceNumberedLines(allLines, anchorRes.span);
         return {
           ok: true,
           canonicalGraphRef: `artifact:${parsed.target}`,
-          summary: `Artifact ${parsed.target} (lines ${startIdx + 1}-${endIdx} of ${allLines.length})`,
-          content,
+          summary: `Artifact ${parsed.target} (lines ${sliced.startIdx + 1}-${sliced.endIdx} of ${allLines.length})`,
+          content: sliced.text,
         };
       }
       return {
@@ -410,42 +384,32 @@ async function resolveRecallEntity(
 
     case "turn": {
       if (parsed.anchor !== undefined) {
-        return invalidAnchorResult(
+        return recallFailure(
+          "invalid_ref",
+          "bad_request",
           new EntityRefError(
             `turn EntityRef does not accept anchor '#${parsed.anchor}'`,
-          ),
+          ).message,
         );
       }
       const slash = parsed.target.indexOf("/");
       const botId = parsed.target.slice(0, slash);
       const turnId = parsed.target.slice(slash + 1);
-
-      // O(1) indexed lookup via epoch_turns table (`P1-10`)
       const indexedEpochId = roots.stateStore.findEpochIdForTurn(botId, turnId);
-      const candidateEpochs = indexedEpochId
-        ? [roots.stateStore.getEpoch(indexedEpochId)].filter(
-            (e): e is NonNullable<typeof e> => e !== undefined,
-          )
-        : [];
+      const epoch = indexedEpochId
+        ? roots.stateStore.getEpoch(indexedEpochId)
+        : undefined;
 
       let foundTurn: ResolvedTurn | undefined;
-      let foundProvider: BackendProvider = "openai";
-      for (const ep of candidateEpochs) {
+      if (epoch) {
         try {
-          const records = await roots.journalStore.readJournal(ep.epochId);
-          const turns = resolveTurns(records);
-          const hit = turns.find((t) => t.turnId === turnId);
-          if (hit) {
-            foundTurn = hit;
-            foundProvider = ep.binding.provider;
-            break;
-          }
+          const records = await roots.journalStore.readJournal(epoch.epochId);
+          foundTurn = resolveTurns(records).find((t) => t.turnId === turnId);
         } catch (error) {
           if (!isErrnoCode(error, "ENOENT")) throw error;
         }
       }
-
-      if (!foundTurn) {
+      if (!foundTurn || !epoch) {
         return recallFailure(
           "not_found",
           "not_found",
@@ -454,8 +418,8 @@ async function resolveRecallEntity(
       }
       const formatted = formatDehydratedTurnForRecall(
         foundTurn,
-        foundProvider,
-        roots.resolveCustomSpecs?.(foundProvider),
+        epoch.binding.provider,
+        roots.resolveCustomSpecs?.(epoch.binding.provider),
       );
       return {
         ok: true,
@@ -484,23 +448,19 @@ async function resolveRecallEntity(
         content: turns
           .map(
             (t) =>
-              formatDehydratedTurnForRecall(
-                t,
-                epoch.binding.provider,
-                epochSpecs,
-              ).content,
+              formatDehydratedTurnForRecall(t, epoch.binding.provider, epochSpecs)
+                .content,
           )
           .join("\n\n---\n\n"),
       };
     }
 
-    default: {
+    default:
       return recallFailure(
         "unsupported_namespace",
         "bad_request",
         `EntityRef namespace '${parsed.namespace}' is a reserved extension slot without a mounted connector`,
       );
-    }
   }
 }
 
@@ -519,42 +479,22 @@ export function createRecallToolPack(
     definitions: [recallToolDefinition],
     specs: { recall: DAEMON_TOOL_SPECS.recall },
     async execute(_name, args, context: ToolInvocationContext) {
-      if (typeof args.ref !== "string" || args.ref.trim().length === 0) {
+      let decoded: Schema.Schema.Type<typeof RecallArgsSchema>;
+      try {
+        decoded = decodeRecallArgsSync(args);
+      } catch (error) {
         return recallFailure(
-          "invalid_ref",
+          typeof args.ref !== "string" || args.ref.trim().length === 0
+            ? "invalid_ref"
+            : "invalid_arguments",
           "bad_request",
-          "ref must be a non-empty string",
-        );
-      }
-      if (
-        args.offset !== undefined &&
-        (typeof args.offset !== "number" ||
-          !Number.isSafeInteger(args.offset) ||
-          args.offset < 0)
-      ) {
-        return recallFailure(
-          "invalid_arguments",
-          "bad_request",
-          "offset must be a non-negative integer",
-        );
-      }
-      if (
-        args.limit !== undefined &&
-        (typeof args.limit !== "number" ||
-          !Number.isSafeInteger(args.limit) ||
-          args.limit < 1 ||
-          args.limit > 12_000)
-      ) {
-        return recallFailure(
-          "invalid_arguments",
-          "bad_request",
-          "limit must be an integer between 1 and 12000",
+          error instanceof Error ? error.message : String(error),
         );
       }
 
       let parsed: ParsedEntityRef;
       try {
-        parsed = parseEntityRef(args.ref);
+        parsed = parseEntityRef(decoded.ref);
       } catch (error) {
         return recallFailure(
           "invalid_ref",
@@ -574,17 +514,15 @@ export function createRecallToolPack(
         );
       }
 
-      const offset = args.offset ?? 0;
+      const offset = decoded.offset ?? 0;
       const limit =
-        args.limit !== undefined
-          ? Math.min(12_000, Math.max(128, args.limit))
+        decoded.limit !== undefined
+          ? Math.min(12_000, Math.max(128, decoded.limit))
           : DEFAULT_RECALL_INLINE_BUDGET_CHARS;
 
       try {
         const resolved = await resolveRecallEntity(roots, parsed, context);
-        if (!resolved.ok) {
-          return { ok: false, error: resolved.error };
-        }
+        if (!resolved.ok) return { ok: false, error: resolved.error };
 
         if (
           parsed.namespace !== "mem" &&
@@ -648,7 +586,7 @@ export function createRecallToolPack(
           return recallFailure(error.code, error.domainCategory, error.message);
         }
         return recallFailure(
-          "recall_failed",
+          "recall_error",
           "bad_request",
           error instanceof Error ? error.message : String(error),
         );

@@ -12,7 +12,6 @@ import {
   loadConfig,
   requireApiKey,
   sessionBinding,
-  conversationPolicy,
   publicConfig,
 } from "./index.js";
 const directories: string[] = [];
@@ -243,11 +242,6 @@ describe("peer backend configuration", () => {
       'kind: "rubric"',
     );
     expect(config.foldTriggerChars).toBe(180_000);
-    expect(conversationPolicy(config)).toEqual({
-      developerPrompt: prompt.developerPrompt,
-      sessionFollowingInstruction: prompt.sessionFollowingInstruction,
-      foldTriggerChars: 180_000,
-    });
   });
 
   it("loads versioned prompt markdown, ignores legacy env prompt vars, and hot-reloads on file edits", async () => {
@@ -302,11 +296,6 @@ describe("peer backend configuration", () => {
       developerPrompt: "Updated literary critic prompt with sharper focus.",
       sessionFollowingInstruction: null,
     });
-    expect(conversationPolicy(config)).toEqual({
-      developerPrompt: "Updated literary critic prompt with sharper focus.",
-      sessionFollowingInstruction: null,
-      foldTriggerChars: 180_000,
-    });
 
     const disabledFolding = loadConfig({
       cwd: dir,
@@ -314,7 +303,6 @@ describe("peer backend configuration", () => {
       env: { MAS_CHAT_FOLD_TRIGGER_CHARS: "off" },
     });
     expect(disabledFolding.foldTriggerChars).toBeNull();
-    expect(conversationPolicy(disabledFolding).foldTriggerChars).toBeNull();
 
     const customFolding = loadConfig({
       cwd: dir,

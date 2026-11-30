@@ -23,7 +23,7 @@ import {
   type DaemonEndpointMetadata,
 } from "./lease.js";
 import { startDaemonServer, type DaemonServerHandle } from "./server.js";
-import { createBoundedSseSink } from "./sse-sink.js";
+import { runScopedSseEffect } from "./turn-stream.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(
@@ -522,7 +522,7 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
 
     const woke = await daemon.sleepMonitor.tickOnce(Date.now() + 60_000);
     expect(woke).toBe(true);
-    await daemon.kernel.botSupervisor.flushSidecars();
+    await daemon.kernel.cells.flushSidecars();
     expect(resumedResponseIds).toEqual(["resp-sleep-77"]);
     const postWakeMeta = await daemon.kernel.journalStore.getMetadata(activeEpochId);
     expect(postWakeMeta.status).toBe("completed");
@@ -1073,9 +1073,10 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     });
     expect(badRefRecall.status).toBe(400);
 
-    // 6. `createBoundedSseSink` evicts slow consumers exceeding `maxBufferedBytes`
+    // 6. `runScopedSseEffect` evicts slow consumers exceeding `maxBufferedBytes`
     let closeReason: string | undefined;
     let destroyed = false;
+    let wroteOk = true;
     const rawFakeRes = {
       headersSent: false,
       destroyed: false,
@@ -1101,21 +1102,27 @@ describe("Slice 4 — apps/daemon single-writer server & lock-free apps/cli", ()
     };
     const fakeRes = rawFakeRes as unknown as http.ServerResponse;
 
-    const sink = createBoundedSseSink({
-      res: fakeRes,
-      keepaliveMs: 0,
-      maxBufferedBytes: 64,
-      onClose: (reason) => {
-        closeReason = reason;
-      },
-    });
-    expect(
-      sink.writeFrame({
-        event: "bot_turn_event",
-        data: { payload: "x".repeat(128) },
-      }),
-    ).toBe(false);
-    expect(sink.isClosed).toBe(true);
+    const reason = await daemon.runtime.runPromise(
+      runScopedSseEffect(
+        {
+          res: fakeRes,
+          keepaliveMs: 0,
+          maxBufferedBytes: 64,
+          onClose: (r) => {
+            closeReason = r;
+          },
+        },
+        (writer) => {
+          wroteOk = writer.writeFrame({
+            event: "bot_turn_event",
+            data: { payload: "x".repeat(128) },
+          });
+          return daemon.kernel.resetTransportsEffect();
+        },
+      ),
+    );
+    expect(wroteOk).toBe(false);
+    expect(reason).toBe("evicted");
     expect(destroyed).toBe(true);
     expect(closeReason).toBe("evicted");
   });

@@ -400,7 +400,7 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
   return cachedSnapshotsPromise;
 }
 
-describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 5-Gate Enforcement)", () => {
+describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 6-Gate Enforcement)", () => {
   it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     expect(workspaces.length).toBeGreaterThanOrEqual(13);
@@ -726,5 +726,193 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         ).toBe(false);
       }
     }
+  });
+
+  it("Gate 6: enforces anti-dual-stack Effect invariants (zero Effect.run* escapes outside Layer 2 SDK bridges, zero raw AbortController in server/kernel layers, zero raw new Promise in protocol/daemon-core, and retired legacy files deleted)", async () => {
+    const effectRunRunners = new Set([
+      "runPromise",
+      "runSync",
+      "runFork",
+      "runCallback",
+      "runPromiseExit",
+      "runSyncExit",
+    ]);
+
+    const scanAntiDualStack = (
+      source: string,
+      fileName: string,
+      options: {
+        readonly checkAbortController: boolean;
+        readonly checkEffectRun: boolean;
+        readonly checkNewPromise: boolean;
+      },
+    ): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const effectNamespaceAliases = new Set<string>(["Effect"]);
+      const directEffectRunnerAliases = new Set<string>();
+
+      sf.forEachChild((top) => {
+        if (
+          isImportDeclaration(top) &&
+          top.moduleSpecifier &&
+          isStringLiteralLikeNode(top.moduleSpecifier)
+        ) {
+          const spec = top.moduleSpecifier.text;
+          if (spec === "effect" || spec === "effect/Effect") {
+            const collectImportIds = (n: Node): void => {
+              if (isIdentifier(n) && effectRunRunners.has(n.text)) {
+                directEffectRunnerAliases.add(n.text);
+              }
+              n.forEachChild(collectImportIds);
+            };
+            top.importClause?.forEachChild(collectImportIds);
+            if (
+              spec === "effect/Effect" &&
+              top.importClause?.namedBindings &&
+              !directEffectRunnerAliases.size
+            ) {
+              top.importClause.namedBindings.forEachChild((child) => {
+                if (isIdentifier(child)) {
+                  effectNamespaceAliases.add(child.text);
+                }
+              });
+            }
+          }
+        }
+      });
+
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const visit = (node: Node): void => {
+        if (isTypeNode(node) || isTypeAliasDeclaration(node) || isInterfaceDeclaration(node)) {
+          return;
+        }
+        if (options.checkEffectRun) {
+          // Catch both `Effect.runPromise(...)` calls AND passed references like `foo(Effect.runPromise)`
+          if (
+            isPropertyAccessExpression(node) &&
+            isIdentifier(node.expression) &&
+            effectNamespaceAliases.has(node.expression.text) &&
+            effectRunRunners.has(node.name.text)
+          ) {
+            hits.push(
+              `L${lineOf(node)}: forbidden '${node.expression.text}.${node.name.text}' escape`,
+            );
+          } else if (
+            isCallExpression(node) &&
+            isIdentifier(node.expression) &&
+            directEffectRunnerAliases.has(node.expression.text)
+          ) {
+            hits.push(
+              `L${lineOf(node)}: forbidden direct '${node.expression.text}(...)' escape`,
+            );
+          }
+        }
+        if (options.checkAbortController && isNewExpression(node)) {
+          const expr = node.expression;
+          const isAbortCtor =
+            (isIdentifier(expr) && expr.text === "AbortController") ||
+            (isPropertyAccessExpression(expr) &&
+              expr.name.text === "AbortController");
+          if (isAbortCtor) {
+            hits.push(`L${lineOf(node)}: forbidden 'new AbortController()'`);
+          }
+        }
+        if (options.checkNewPromise && isNewExpression(node)) {
+          const expr = node.expression;
+          const isPromiseCtor =
+            (isIdentifier(expr) && expr.text === "Promise") ||
+            (isPropertyAccessExpression(expr) && expr.name.text === "Promise");
+          if (isPromiseCtor) {
+            hits.push(
+              `L${lineOf(node)}: forbidden raw 'new Promise(...)' waiter (use Deferred/Queue/Semaphore)`,
+            );
+          }
+        }
+        node.forEachChild(visit);
+      };
+
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    // Synthetic AST self-verification for Gate 6:
+    expect(
+      scanAntiDualStack(
+        [
+          'import { Effect } from "effect";',
+          "const a = Effect.runPromise(Effect.void);",
+          "const b = passRef(Effect.runSync);",
+          "const c = new AbortController();",
+          "const d = new Promise((r) => r(1));",
+          "const ok = runtime.runPromise(Effect.void);",
+        ].join("\n"),
+        "synthetic-gate6.ts",
+        {
+          checkEffectRun: true,
+          checkAbortController: true,
+          checkNewPromise: true,
+        },
+      ),
+    ).toHaveLength(4);
+
+    const retiredPaths = [
+      "packages/protocol/src/optics.ts",
+      "packages/protocol/src/boundary.ts",
+      "packages/protocol/src/tool-schema-gate.ts",
+      "packages/protocol/src/sidecar.ts",
+      "packages/storage/src/journal-turn-engine.ts",
+      "packages/runtime-openai/src/projection.ts",
+      "packages/daemon-core/src/keyed-mutex.ts",
+      "packages/daemon-core/src/bot-supervisor.ts",
+      "packages/daemon-core/src/worker-pool.ts",
+      "apps/daemon/src/sse-sink.ts",
+    ];
+    for (const rel of retiredPaths) {
+      expect(
+        await pathExists(path.join(REPO_ROOT, rel)),
+        `Retired legacy file '${rel}' must remain physically deleted`,
+      ).toBe(false);
+    }
+
+    const workspaces = await loadWorkspaceSnapshots();
+    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
+    const violations: string[] = [];
+
+    const sanctionedSdkRunPackages = new Set([
+      "@mas-chat/runtime-openai",
+      "@mas-chat/runtime-gemini",
+    ]);
+    const clientUiPackages = new Set(["@mas-chat/cli", "@mas-chat/web"]);
+    const strictZeroRawPromisePackages = new Set([
+      "@mas-chat/protocol",
+      "@mas-chat/storage",
+      "@mas-chat/daemon-core",
+    ]);
+
+    for (const { manifest, prodFiles } of workspaces) {
+      const checkEffectRun =
+        !sanctionedSdkRunPackages.has(manifest.name) &&
+        !clientUiPackages.has(manifest.name);
+      const checkAbortController = !clientUiPackages.has(manifest.name);
+      const checkNewPromise = strictZeroRawPromisePackages.has(manifest.name);
+
+      for (const file of prodFiles) {
+        for (const hit of scanAntiDualStack(file.content, file.absPath, {
+          checkEffectRun,
+          checkAbortController,
+          checkNewPromise,
+        })) {
+          violations.push(`${file.relPath}:${hit}`);
+        }
+      }
+    }
+
+    expect(
+      violations,
+      "Anti-dual-stack Gate 6 violation: use ManagedRuntime at Layer 5, Scope/Deferred/Queue/Semaphore for concurrency, and never spawn raw AbortController or Effect.run* in Layers 0, 1, 3, 4, or apps/daemon",
+    ).toEqual([]);
   });
 });

@@ -187,51 +187,13 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
           };
         }
 
-        const baseRevision = memoryBoundary.optSafeInt(
-          args.base_revision,
-          "base_revision",
-          { min: 0 },
-        );
-
         if (action === "patch") {
-          const content = memoryBoundary.optNonEmptyString(
-            args.content,
-            "content",
-            { trim: false },
-          );
-          const section = memoryBoundary.optNonEmptyString(
-            args.section,
-            "section",
-          );
-          const sectionContent = memoryBoundary.optString(
-            args.section_content,
-            "section_content",
-          );
-          const deleteSection = memoryBoundary.optNonEmptyString(
-            args.delete_section,
-            "delete_section",
-          );
-          const mode = memoryBoundary.exclusiveMode(
-            {
-              content: content !== undefined,
-              section: section !== undefined,
-              deleteSection: deleteSection !== undefined,
-            },
-            { label: "board.patch" },
-          );
-          if (mode !== "section" && sectionContent !== undefined) {
-            throw new MemorySandboxError(
-              "invalid_arguments",
-              "board.patch: 'section_content' is only valid when 'section' is specified",
-            );
-          }
-
           const outcome = await board.patch({
-            ...(baseRevision === undefined ? {} : { baseRevision }),
-            ...(content === undefined ? {} : { content }),
-            ...(section === undefined ? {} : { section }),
-            ...(sectionContent === undefined ? {} : { sectionContent }),
-            ...(deleteSection === undefined ? {} : { deleteSection }),
+            ...(args.base_revision === undefined ? {} : { baseRevision: args.base_revision as number }),
+            ...(args.content === undefined ? {} : { content: args.content as string }),
+            ...(args.section === undefined ? {} : { section: args.section as string }),
+            ...(args.section_content === undefined ? {} : { sectionContent: args.section_content as string }),
+            ...(args.delete_section === undefined ? {} : { deleteSection: args.delete_section as string }),
             author: context.actorId ? context.actorId : context.actor,
           });
 
@@ -257,19 +219,10 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
           };
         }
 
-        const section = memoryBoundary.reqNonEmptyString(
-          args.section,
-          "section",
-        );
-        const summaryNote = memoryBoundary.optString(
-          args.summary_note,
-          "summary_note",
-        );
-
         const archived = await board.archiveSection({
-          section,
-          ...(baseRevision === undefined ? {} : { baseRevision }),
-          ...(summaryNote === undefined ? {} : { summaryNote }),
+          section: args.section as string,
+          ...(args.base_revision === undefined ? {} : { baseRevision: args.base_revision as number }),
+          ...(args.summary_note === undefined ? {} : { summaryNote: args.summary_note as string }),
           author: context.actorId ? context.actorId : context.actor,
         });
         return {

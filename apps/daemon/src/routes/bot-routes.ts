@@ -30,7 +30,7 @@ export const handleBotRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { activeTurnDrains, config, kernel, sseCleanups } = deps;
+  const { activeTurnFibers, config, kernel, runtime, sseCleanups } = deps;
 
   if (method === "GET" && pathname === "/api/bots") {
     sendJson(res, 200, { ok: true, bots: kernel.stateStore.listBots() });
@@ -67,7 +67,7 @@ export const handleBotRoutes: SubRouteHandler = async (
       { min: 1 },
     );
 
-    const bot = await kernel.botSupervisor.ensureBot({
+    const bot = await kernel.cells.ensureBot({
       botId,
       binding,
       ...(displayName !== undefined ? { displayName } : {}),
@@ -91,8 +91,8 @@ export const handleBotRoutes: SubRouteHandler = async (
         targetKind: "bot",
         targetId: botId,
       });
-      const isRunning = kernel.botSupervisor.isBotRunning(botId);
-      const liveState = kernel.botSupervisor.inspectLiveBotState(botId);
+      const isRunning = kernel.cells.isBotRunning(botId);
+      const liveState = kernel.cells.inspectLiveBotState(botId);
       sendJson(res, 200, {
         ok: true,
         bot,
@@ -124,8 +124,8 @@ export const handleBotRoutes: SubRouteHandler = async (
         targetKind: "bot",
         targetId: botId,
       });
-      const isRunning = kernel.botSupervisor.isBotRunning(botId);
-      const liveState = kernel.botSupervisor.inspectLiveBotState(botId);
+      const isRunning = kernel.cells.isBotRunning(botId);
+      const liveState = kernel.cells.inspectLiveBotState(botId);
       sendJson(res, 200, {
         ok: true,
         bot,
@@ -150,7 +150,7 @@ export const handleBotRoutes: SubRouteHandler = async (
     }
 
     if (method === "POST" && subAction === "rollover") {
-      const epoch = await kernel.botSupervisor.rolloverEpoch(botId, "manual");
+      const epoch = await kernel.cells.rolloverEpoch(botId, "manual");
       sendJson(res, 200, { ok: true, epoch });
       return true;
     }
@@ -166,7 +166,7 @@ export const handleBotRoutes: SubRouteHandler = async (
       const existingBot = kernel.stateStore.getBot(botId);
       if (existingBot) {
         if (body.backend !== undefined || body.model !== undefined) {
-          if (kernel.botSupervisor.isBotRunning(botId)) {
+          if (kernel.cells.isBotRunning(botId)) {
             throw new DaemonKernelError(
               "bot_busy",
               `Bot '${botId}' already has an active turn`,
@@ -179,7 +179,7 @@ export const handleBotRoutes: SubRouteHandler = async (
             existingBot.binding.provider,
           );
           kernel.backends.get(binding);
-          await kernel.botSupervisor.ensureBot({ botId, binding });
+          await kernel.cells.ensureBot({ botId, binding });
         }
       } else if (
         body.backend !== undefined ||
@@ -199,15 +199,16 @@ export const handleBotRoutes: SubRouteHandler = async (
           fallbackProvider,
         );
         kernel.backends.get(binding);
-        await kernel.botSupervisor.ensureBot({ botId, binding });
+        await kernel.cells.ensureBot({ botId, binding });
       }
 
-      const started = await kernel.botSupervisor.say(botId, prompt);
+      const started = await kernel.cells.say(botId, prompt);
       await driveBotTurnStream(
+        runtime,
         req,
         res,
         url,
-        activeTurnDrains,
+        activeTurnFibers,
         { botId, ...started },
         sseCleanups,
       );
@@ -220,7 +221,7 @@ export const handleBotRoutes: SubRouteHandler = async (
       const text = bodyDecoders.reqNonEmptyString(rawText, "text", {
         trim: false,
       });
-      const receipt = kernel.botSupervisor.steer(botId, text);
+      const receipt = kernel.cells.steer(botId, text);
       sendJson(res, 200, { ok: true, ...receipt });
       return true;
     }
@@ -234,7 +235,7 @@ export const handleBotRoutes: SubRouteHandler = async (
           "mergedPrompt",
           { trim: false },
         );
-        const outcome = await kernel.botSupervisor.interrupt(botId, {
+        const outcome = await kernel.cells.interrupt(botId, {
           kind: "coalesce",
           mergedPrompt,
         });
@@ -247,7 +248,7 @@ export const handleBotRoutes: SubRouteHandler = async (
           "steerPrompt",
           { trim: false },
         );
-        const outcome = await kernel.botSupervisor.interrupt(botId, {
+        const outcome = await kernel.cells.interrupt(botId, {
           kind: "preempt_step",
           steerPrompt,
         });
@@ -255,7 +256,7 @@ export const handleBotRoutes: SubRouteHandler = async (
         return true;
       }
       const reason = bodyDecoders.optString(body.reason, "reason");
-      const outcome = await kernel.botSupervisor.interrupt(botId, {
+      const outcome = await kernel.cells.interrupt(botId, {
         kind: "abort_turn",
         ...(reason !== undefined ? { reason } : {}),
       });
@@ -276,17 +277,18 @@ export const handleBotRoutes: SubRouteHandler = async (
           nonEmptyItems: true,
         }) ?? [];
       const groupId = bodyDecoders.optNonEmptyString(body.groupId, "groupId");
-      const started = await kernel.botSupervisor.sayNeutralReview({
+      const started = await kernel.cells.sayNeutralReview({
         reviewerBotId: botId,
         question,
         refs,
         ...(groupId ? { groupId } : {}),
       });
       await driveBotTurnStream(
+        runtime,
         req,
         res,
         url,
-        activeTurnDrains,
+        activeTurnFibers,
         { botId, ...started },
         sseCleanups,
       );

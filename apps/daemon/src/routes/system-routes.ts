@@ -1,3 +1,4 @@
+import { Effect, PubSub } from "effect";
 import {
   parseBackend,
   publicConfig,
@@ -21,7 +22,7 @@ import {
   STUB_LANGUAGES,
   type SubRouteHandler,
 } from "../route-decoders.js";
-import { createBoundedSseSink } from "../sse-sink.js";
+import { runScopedSseEffect } from "../turn-stream.js";
 
 export const handleSystemRoutes: SubRouteHandler = async (
   deps,
@@ -31,7 +32,7 @@ export const handleSystemRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { config, kernel, sseCleanups, startedAt } = deps;
+  const { config, kernel, runtime, sseCleanups, startedAt } = deps;
 
   if (method === "GET" && pathname === "/api/status") {
     const prompt = config.readPrompt();
@@ -46,8 +47,6 @@ export const handleSystemRoutes: SubRouteHandler = async (
         staged: 0,
       };
     }
-    const unconsumedFrictionCount =
-      kernel.stateStore.countUnconsumedFrictionEvents();
 
     sendJson(res, 200, {
       ok: true,
@@ -60,7 +59,8 @@ export const handleSystemRoutes: SubRouteHandler = async (
       dailyWorkerBudgetUsd: config.daemon.dailyWorkerBudgetUsd,
       foldTriggerChars: config.foldTriggerChars,
       epochCeilingChars: config.daemon.epochCeilingChars,
-      unconsumedFrictionCount,
+      unconsumedFrictionCount:
+        kernel.stateStore.countUnconsumedFrictionEvents(),
       botSignalCounts,
       ...status,
     });
@@ -91,14 +91,11 @@ export const handleSystemRoutes: SubRouteHandler = async (
     const filterKindsRaw = queryOptNonEmptyString(url, "kinds");
     const filterKinds: ReadonlySet<KernelEventKind> | undefined = filterKindsRaw
       ? new Set(
-          filterKindsRaw.split(",").map((part) => {
-            const trimmed = part.trim();
-            return bodyDecoders.reqEnum(
-              trimmed,
-              "kinds[]",
-              KERNEL_EVENT_KINDS,
-            );
-          }),
+          filterKindsRaw
+            .split(",")
+            .map((part) =>
+              bodyDecoders.reqEnum(part.trim(), "kinds[]", KERNEL_EVENT_KINDS),
+            ),
         )
       : undefined;
 
@@ -108,33 +105,6 @@ export const handleSystemRoutes: SubRouteHandler = async (
       afterSeq > handshake.latestSeq ||
       (afterSeq > 0 && afterSeq + 1 < handshake.oldestBufferedSeq);
 
-    let unsubscribe: (() => void) | undefined;
-    const sink = createBoundedSseSink({
-      req,
-      res,
-      sseCleanups,
-      extraHeaders: {
-        "X-Mas-Boot-Id": handshake.bootId,
-        "X-Mas-Oldest-Seq": String(handshake.oldestBufferedSeq),
-        "X-Mas-Latest-Seq": String(handshake.latestSeq),
-      },
-      onClose: () => {
-        unsubscribe?.();
-      },
-    });
-
-    if (wantHandshake && !sink.isClosed) {
-      sink.writeFrame({
-        event: "stream_handshake",
-        data: {
-          ...handshake,
-          afterSeq,
-          resetRequired,
-        },
-      });
-    }
-
-    let lastSentSeq = afterSeq;
     const matchesFilter = (ev: KernelStreamEvent): boolean => {
       if (filterBotId && ev.botId !== filterBotId) return false;
       if (filterJobId && ev.jobId !== filterJobId) return false;
@@ -142,21 +112,50 @@ export const handleSystemRoutes: SubRouteHandler = async (
       return true;
     };
 
-    const listener = (ev: KernelStreamEvent) => {
-      if (sink.isClosed || ev.seq <= lastSentSeq) return;
-      lastSentSeq = ev.seq;
-      if (!matchesFilter(ev)) return;
-      sink.writeFrame({
-        id: ev.seq,
-        event: ev.kind,
-        data: ev,
-      });
-    };
-
-    unsubscribe = kernel.subscribeEvents(listener, afterSeq);
-    if (sink.isClosed) {
-      unsubscribe();
-    }
+    await runtime.runPromise(
+      runScopedSseEffect(
+        {
+          req,
+          res,
+          sseCleanups,
+          extraHeaders: {
+            "X-Mas-Boot-Id": handshake.bootId,
+            "X-Mas-Oldest-Seq": String(handshake.oldestBufferedSeq),
+            "X-Mas-Latest-Seq": String(handshake.latestSeq),
+          },
+        },
+        (writer) =>
+          Effect.gen(function* () {
+            const sub = yield* kernel.eventBus.subscribeScoped();
+            if (wantHandshake && !writer.isClosed) {
+              if (
+                !writer.writeFrame({
+                  event: "stream_handshake",
+                  data: { ...handshake, afterSeq, resetRequired },
+                })
+              ) {
+                return;
+              }
+            }
+            let lastSentSeq = afterSeq;
+            while (!writer.isClosed) {
+              const ev = yield* PubSub.take(sub);
+              if (ev.seq <= lastSentSeq) continue;
+              lastSentSeq = ev.seq;
+              if (!matchesFilter(ev)) continue;
+              if (
+                !writer.writeFrame({
+                  id: ev.seq,
+                  event: ev.kind,
+                  data: ev,
+                })
+              ) {
+                return;
+              }
+            }
+          }),
+      ),
+    );
     return true;
   }
 

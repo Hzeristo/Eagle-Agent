@@ -168,6 +168,15 @@ export class FtsUsageRepo {
       turn_id: string;
       user_text: string;
     };
+    const mapSearchRow = (r: SearchRow): SessionSearchHit => ({
+      sessionId: r.bot_id ?? r.owner_id,
+      turnId: r.turn_id,
+      userText: r.user_text,
+      assistantText: r.assistant_text,
+      binding: toSessionBinding(r.provider, r.api, r.model),
+      archived: r.archived === 1,
+      updatedAt: r.created_at,
+    });
 
     if ([...trimmed].length < 3) {
       const needle = escapeLikeSubstring(trimmed);
@@ -190,16 +199,7 @@ export class FtsUsageRepo {
           needle,
           limit,
         ) as SearchRow[];
-
-      return rows.map((r) => ({
-        sessionId: r.bot_id ?? r.owner_id,
-        turnId: r.turn_id,
-        userText: r.user_text,
-        assistantText: r.assistant_text,
-        binding: toSessionBinding(r.provider, r.api, r.model),
-        archived: r.archived === 1,
-        updatedAt: r.created_at,
-      }));
+      return rows.map(mapSearchRow);
     }
 
     const ftsRows = db
@@ -223,16 +223,7 @@ export class FtsUsageRepo {
         targetOwnerId ?? null,
         limit,
       ) as SearchRow[];
-
-    return ftsRows.map((r) => ({
-      sessionId: r.bot_id ?? r.owner_id,
-      turnId: r.turn_id,
-      userText: r.user_text,
-      assistantText: r.assistant_text,
-      binding: toSessionBinding(r.provider, r.api, r.model),
-      archived: r.archived === 1,
-      updatedAt: r.created_at,
-    }));
+    return ftsRows.map(mapSearchRow);
   }
 
   recordUsage(input: RecordUsageInput): UsageLedgerEntry {

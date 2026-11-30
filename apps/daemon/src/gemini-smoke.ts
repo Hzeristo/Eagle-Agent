@@ -104,7 +104,7 @@ async function main() {
   await kernel.initialize();
 
   try {
-    const bot = await kernel.botSupervisor.ensureBot({
+    const bot = await kernel.cells.ensureBot({
       botId: "argon-smoke",
       binding: sessionBinding(effectiveApp, "gemini"),
     });
@@ -127,11 +127,11 @@ async function main() {
           ];
 
       for (const prompt of prompts) {
-        const started = await kernel.botSupervisor.say(bot.botId, prompt);
+        const started = await kernel.cells.say(bot.botId, prompt);
         for await (const _ev of started.events) {
           /* consume */
         }
-        await kernel.botSupervisor.flushSidecars();
+        await kernel.cells.flushSidecars();
         if ((await kernel.journalStore.getMetadata(epochId)).status !== "completed") {
           throw new Error("Gemini folding/billing smoke turn did not complete");
         }
@@ -180,7 +180,7 @@ async function main() {
 
     let resumed = false;
     for (const prompt of prompts) {
-      const started = await kernel.botSupervisor.say(bot.botId, prompt);
+      const started = await kernel.cells.say(bot.botId, prompt);
       let stream = started.events;
       if (testDisconnect && !resumed) {
         const iterator = stream[Symbol.asyncIterator]();
@@ -192,7 +192,7 @@ async function main() {
             "No persisted background task available after disconnect",
           );
         }
-        stream = await kernel.botSupervisor.reattachOrphanedEpoch(
+        stream = await kernel.cells.reattachOrphanedEpoch(
           bot.botId,
           epochId,
           snap,

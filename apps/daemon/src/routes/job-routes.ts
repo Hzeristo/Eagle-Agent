@@ -138,7 +138,7 @@ export const handleJobRoutes: SubRouteHandler = async (
       fallbackProvider,
     );
 
-    const created = await kernel.workerPool.dispatchJob({
+    const created = await kernel.cells.dispatchJob({
       objective,
       refs,
       rubricRefs,
@@ -155,7 +155,7 @@ export const handleJobRoutes: SubRouteHandler = async (
     });
 
     const job = wait
-      ? await kernel.workerPool.waitForJob(created.jobId)
+      ? await kernel.cells.waitForJob(created.jobId)
       : created;
     sendJson(res, 200, { ok: true, job });
     return true;
@@ -171,7 +171,7 @@ export const handleJobRoutes: SubRouteHandler = async (
       const wait = queryOptBoolean(url, "wait") === true;
       const includeTurns = queryOptBoolean(url, "includeTurns") === true;
       const job = wait
-        ? await kernel.workerPool.waitForJob(jobId)
+        ? await kernel.cells.waitForJob(jobId)
         : kernel.stateStore.getJob(jobId);
       if (!job) throw new NotFoundError(`Unknown job '${jobId}'`);
 
@@ -192,7 +192,7 @@ export const handleJobRoutes: SubRouteHandler = async (
       sendJson(res, 200, {
         ok: true,
         job,
-        isRunning: kernel.workerPool.isJobRunning(jobId),
+        isRunning: kernel.cells.isJobRunning(jobId),
         ...(deliverable === undefined ? {} : { deliverable }),
         ...(turns === undefined ? {} : { turns }),
         relatedRefs,
@@ -207,13 +207,13 @@ export const handleJobRoutes: SubRouteHandler = async (
       });
       const mode =
         bodyDecoders.optEnum(body.mode, "mode", WORKER_STEER_MODES) ?? "steer";
-      const outcome = await kernel.workerPool.steerJob(jobId, message, mode);
+      const outcome = await kernel.cells.steerJob(jobId, message, mode);
       sendJson(res, 200, { ok: true, jobId, ...outcome });
       return true;
     }
 
     if (method === "POST" && subAction === "cancel") {
-      const job = await kernel.workerPool.cancelJob(jobId);
+      const job = await kernel.cells.cancelJob(jobId);
       sendJson(res, 200, { ok: true, job });
       return true;
     }
@@ -225,7 +225,7 @@ export const handleJobRoutes: SubRouteHandler = async (
         "disposition",
         TERMINAL_DELIVERABLE_DISPOSITIONS,
       );
-      const job = kernel.workerPool.recordDeliverableDisposition(
+      const job = kernel.cells.recordDeliverableDisposition(
         jobId,
         disposition,
       );

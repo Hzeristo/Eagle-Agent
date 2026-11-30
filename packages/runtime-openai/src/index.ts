@@ -16,9 +16,8 @@ export type {
 } from "./factory.js";
 export {
   createOpenAIDigestGenerator,
-  createOpenAITitleGenerator,
+  type OpenAIDigestGeneratorConfig,
 } from "./title.js";
-export type { OpenAITitleGeneratorConfig } from "./title.js";
 export { buildOpenAIInput, derivePromptCacheKey } from "./request.js";
 export type { BuildOpenAIInputOptions } from "./request.js";
 export type { ResponsesTransport } from "./transport.js";

@@ -9,7 +9,7 @@
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–5，历史过渡包 `@mas-chat/application` 已物理删除），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用或越权直连厂商 SDK 均由 `architecture-dag.test.ts` 红灯拦截。
+实线节点为当前已落地包（Slice 1–5.6，历史过渡包 `@mas-chat/application` 及 10 个手搓/v3 遗留模块已物理删除），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用、越权直连厂商 SDK 或双栈并发逃逸均由 `architecture-dag.test.ts`（6 道 AST 门禁）红灯拦截。
 
 ```mermaid
 flowchart TB
@@ -92,11 +92,11 @@ flowchart TB
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` AST 门禁实时锁死）：
-1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（当前 Slice 5.5 `dependencies` 为空；**Slice 5.6 Batch A 起唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`**，同步清退手搓 `optics.ts`/`boundary.ts`/`tool-schema-gate.ts`）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
-2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config`（及 `effect`）（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
+**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 6 道 AST 门禁实时锁死）：
+1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`，手搓 `optics.ts` / `boundary.ts` / `tool-schema-gate.ts` / `sidecar.ts` 已物理删除）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
+2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config` 与 `effect`（零 SQLite、零厂商 SDK）；薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时包，且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
 3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
-4. **反双栈逃逸棘轮（Slice 5.6 Batch C 启用 Gate 6）**：`Layer 1–4` 生产源码严禁调用 `Effect.runPromise` / `Effect.runSync`（执行权统一收口至 `Layer 5` `ManagedRuntime` 与 Layer 2 原生流边界桥），且业务与内核层严禁新建裸 `new AbortController()`。
+4. **反双栈逃逸棘轮（Gate 6 已在线）**：`Layer 0 / 0.5 / 1 / 3 / 4` 与 `apps/daemon` 生产源码严禁出现 `Effect.run*` 逃逸（执行权统一收口至 `apps/daemon` 全进程唯一 `ManagedRuntime` 与 Layer 2 原生流边界桥），服务端与内核各层严禁新建裸 `new AbortController()`，`@mas-chat/{protocol,storage,daemon-core}` 严禁新建裸 `new Promise(...)` Waiter，且 10 个已退役历史文件路径永久禁止复活。
 
 ---
 
@@ -151,7 +151,7 @@ stateDiagram-v2
 
 ## 3. 单轮异步背压、只读并发批处理与落盘里程碑时序图
 
-展示内存中流式增量零 `fsync` 归约、5 个关键恢复里程碑落盘点（`inflight.json`）、只读工具 `Promise.all` 并发执行以及 `turns.jsonl` 单行封存的完整闭环：
+展示内存中流式增量零 `fsync` 归约、5 个关键恢复里程碑落盘点（`inflight.json`）、只读工具 `Effect.forEach(..., { concurrency: "unbounded" })` 并发执行以及 `turns.jsonl` 单行封存的完整闭环：
 
 ```mermaid
 sequenceDiagram
@@ -220,8 +220,8 @@ flowchart LR
     ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron)"]
   end
 
-  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live -> Slice 5.6 AgentCell 合流]"]
-    ROUTER["TriggerBatcher & SubscriptionRouter & PubSub [5.6]"]
+  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Live: Unified AgentCell & PubSub]"]
+    ROUTER["TriggerBatcher & SubscriptionRouter & PubSub (ReplayWindow) [Live]"]
     BOT_A["Resident Bot Cell A (e.g. gpt-6-astra, maxToolRounds=6)"]
     BOT_B["Resident Bot Cell B (e.g. gemini-4-argon, maxToolRounds=6)"]
     WPOOL["Scoped Worker Cell Pool (Zero-Persona, Multi-Turn [5.6/7], maxSteps=24)"]

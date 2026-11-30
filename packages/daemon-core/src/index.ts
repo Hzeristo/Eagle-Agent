@@ -1,10 +1,5 @@
 export * from "./effect-kernel.js";
 export {
-  KeyedMutex,
-  sameSessionBinding,
-  TurnStreamTap,
-} from "./keyed-mutex.js";
-export {
   estimateUsageCostUsd,
   type ModelRateCard,
 } from "./pricing.js";
@@ -20,6 +15,7 @@ export {
   SubscriptionRouter,
   TriggerBatcher,
   type ActiveExecutionBinding,
+  type BotSignalInput,
   type ExternalTriggerCandidate,
   type FastPathRouteOutcome,
   type KernelEventKind,
@@ -40,20 +36,17 @@ export {
   type ReconcileOrphansOptions,
 } from "./watchdog.js";
 export {
+  AgentCell,
+  buildNeutralReviewPrompt,
   createWorkerToolPack,
-  WorkerPoolScheduler,
+  sameSessionBinding,
   workerToolDefinition,
   workerToolOperations,
+  type AgentCellDependencies,
   type DispatchWorkerJobInput,
-  type WorkerPoolDependencies,
-} from "./worker-pool.js";
-export {
-  BotSupervisor,
-  buildNeutralReviewPrompt,
-  type BotSupervisorDependencies,
   type NeutralReviewRequest,
   type RegisterBotInput,
-} from "./bot-supervisor.js";
+} from "./agent-cell.js";
 export {
   DreamRunner,
   readUtf8ByteTail,

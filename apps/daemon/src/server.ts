@@ -1,6 +1,12 @@
 import http from "node:http";
+import { Effect, Fiber, Layer, ManagedRuntime } from "effect";
 import type { AppConfig } from "@mas-chat/config";
-import { DaemonKernel, type DaemonKernelOptions } from "@mas-chat/daemon-core";
+import {
+  DaemonKernel,
+  type DaemonKernelOptions,
+  type KernelRuntime,
+} from "@mas-chat/daemon-core";
+import { tryPromiseEffect } from "@mas-chat/protocol";
 import {
   assertLoopbackBindHost,
   enforceLoopbackZeroTrust,
@@ -27,6 +33,7 @@ export interface DaemonServerHandle {
   close(): Promise<void>;
   readonly endpoint: DaemonEndpointMetadata;
   readonly kernel: DaemonKernel;
+  readonly runtime: KernelRuntime;
   readonly sleepMonitor: SleepWakeMonitor;
 }
 
@@ -46,12 +53,18 @@ export async function startDaemonServer(
     ...(tokenOverride ? { tokenOverride } : {}),
   });
 
+  // Single process-wide ManagedRuntime boundary (`docs/personal-agent-v5-design.md` §1.6)
+  const ownsRuntime = options.runtime === undefined;
+  const runtime: KernelRuntime =
+    options.runtime ?? ManagedRuntime.make(Layer.empty);
+
   const kernel = new DaemonKernel(config, {
     ...options,
+    runtime,
     orphanStrategy: options.orphanStrategy ?? "attach_or_cancel",
   });
 
-  const activeTurnDrains = new Set<Promise<void>>();
+  const activeTurnFibers = new Set<Fiber.Fiber<void, never>>();
   const sseCleanups = new Set<() => void>();
   let closed = false;
   let closingPromise: Promise<void> | undefined;
@@ -63,44 +76,53 @@ export async function startDaemonServer(
     ...(options.sleepDriftThresholdMs === undefined
       ? {}
       : { driftThresholdMs: options.sleepDriftThresholdMs }),
-    onWakeDetected: async () => {
+    onWakeDetected: () => {
       if (closed) return;
-      await lease.touch();
-      await kernel.resetTransports();
-      await kernel.reconcileOrphans("attach_or_cancel");
+      return runtime.runPromise(
+        Effect.gen(function* () {
+          yield* tryPromiseEffect(() => lease.touch());
+          yield* kernel.resetTransportsEffect();
+          yield* kernel.reconcileOrphansEffect("attach_or_cancel");
+        }),
+      );
     },
   });
 
   let server: http.Server | undefined;
 
-  async function closeServer(): Promise<void> {
+  function closeServer(): Promise<void> {
     if (closingPromise) return closingPromise;
     closed = true;
-    closingPromise = (async () => {
-      await sleepMonitor.stop();
-      for (const cleanup of [...sseCleanups]) {
-        cleanup();
-      }
-      await kernel.close();
-      while (activeTurnDrains.size > 0) {
-        await Promise.allSettled([...activeTurnDrains]);
-      }
-      if (server) {
-        server.closeAllConnections();
-        await new Promise<void>((resolve) => {
-          server!.close(() => resolve());
-        });
-      }
-      await lease.release();
-    })();
+    closingPromise = runtime
+      .runPromise(
+        Effect.gen(function* () {
+          yield* tryPromiseEffect(() => sleepMonitor.stop());
+          for (const cleanup of [...sseCleanups]) {
+            cleanup();
+          }
+          yield* kernel.closeEffect();
+          while (activeTurnFibers.size > 0) {
+            yield* Fiber.awaitAll([...activeTurnFibers]);
+          }
+          if (server) {
+            server.closeAllConnections();
+            yield* Effect.callback<void>((resume) => {
+              server!.close(() => resume(Effect.void));
+            });
+          }
+          yield* tryPromiseEffect(() => lease.release());
+        }),
+      )
+      .finally(() => (ownsRuntime ? runtime.dispose() : undefined));
     return closingPromise;
   }
 
   const dispatchRoute = createDaemonRouteHandler({
-    activeTurnDrains,
+    activeTurnFibers,
     closeServer,
     config,
     kernel,
+    runtime,
     ...(options.onShutdownRequested
       ? { onShutdownRequested: options.onShutdownRequested }
       : {}),
@@ -113,7 +135,6 @@ export async function startDaemonServer(
     res: http.ServerResponse,
   ): Promise<void> {
     const url = enforceLoopbackZeroTrust(req, lease.token);
-
     if ((req.method ?? "GET") === "GET" && url.pathname === "/api/ping") {
       sendJson(res, 200, {
         ok: true,
@@ -123,12 +144,11 @@ export async function startDaemonServer(
       });
       return;
     }
-
     await dispatchRoute(req, res, url);
   }
 
   try {
-    await kernel.initialize();
+    await runtime.runPromise(kernel.initializeEffect());
 
     server = http.createServer((req, res) => {
       void handleRequest(req, res).catch((error: unknown) => {
@@ -140,13 +160,18 @@ export async function startDaemonServer(
       });
     });
 
-    await new Promise<void>((resolve, reject) => {
-      server!.once("error", reject);
-      server!.listen(requestedPort, host, () => {
-        server!.removeListener("error", reject);
-        resolve();
-      });
-    });
+    await runtime.runPromise(
+      Effect.callback<void, unknown>((resume) => {
+        const onError = (err: unknown): void => {
+          resume(Effect.fail(err));
+        };
+        server!.once("error", onError);
+        server!.listen(requestedPort, host, () => {
+          server!.removeListener("error", onError);
+          resume(Effect.void);
+        });
+      }),
+    );
 
     const address = server.address();
     if (!address || typeof address === "string") {
@@ -168,6 +193,7 @@ export async function startDaemonServer(
 
     return {
       kernel,
+      runtime,
       endpoint,
       sleepMonitor,
       close: closeServer,

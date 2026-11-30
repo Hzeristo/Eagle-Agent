@@ -303,31 +303,15 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
         }
 
         if (action === "read") {
-          const pathArg = memoryBoundary.reqNonEmptyString(args.path, "path");
-          const startLine = memoryBoundary.optSafeInt(
-            args.start_line,
-            "start_line",
-            { min: 1 },
-          );
-          const endLine = memoryBoundary.optSafeInt(args.end_line, "end_line", {
-            min: 1,
-          });
-          return await store.readSpan(pathArg, {
-            ...(startLine === undefined ? {} : { startLine }),
-            ...(endLine === undefined ? {} : { endLine }),
+          return await store.readSpan(args.path as string, {
+            ...(args.start_line === undefined ? {} : { startLine: args.start_line as number }),
+            ...(args.end_line === undefined ? {} : { endLine: args.end_line as number }),
           });
         }
 
         if (action === "search") {
-          const queries = memoryBoundary.reqStringArray(
-            args.queries,
-            "queries",
-            { minItems: 1, maxItems: 8, nonEmptyItems: true },
-          );
-          const scope =
-            memoryBoundary.optEnum(args.scope, "scope", MEMORY_SEARCH_SCOPES) ??
-            "all";
-          const result = await store.search(queries, { scope });
+          const scope = memoryBoundary.optEnum(args.scope, "scope", MEMORY_SEARCH_SCOPES) ?? "all";
+          const result = await store.search(args.queries as readonly string[], { scope });
           return {
             ok: true,
             scope,
@@ -337,21 +321,10 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
           };
         }
 
-        const category = memoryBoundary.reqEnum(
-          args.category,
-          "category",
-          INBOX_CATEGORIES,
-        );
-        const slug = memoryBoundary.reqNonEmptyString(args.slug, "slug");
-        const content = memoryBoundary.reqNonEmptyString(
-          args.content,
-          "content",
-          { trim: false },
-        );
         const written = await store.appendInboxNote({
-          category,
-          slug,
-          content,
+          category: args.category as (typeof INBOX_CATEGORIES)[number],
+          slug: args.slug as string,
+          content: args.content as string,
           ...(context.sessionId ? { sourceSessionId: context.sessionId } : {}),
           ...(context.turnId ? { sourceTurnId: context.turnId } : {}),
         });

@@ -11,7 +11,6 @@ import {
   type RunBackend,
   type SessionBinding,
   type SessionSearchHit,
-  type SessionTitlePromptSlice,
   type SidecarGeneratedText,
   type ToolCapabilityScope,
   type ToolHubCatalogSnapshot,
@@ -44,7 +43,6 @@ import {
 import {
   createOpenAIBackend,
   createOpenAIDigestGenerator,
-  createOpenAITitleGenerator,
   inspectOpenAIModels,
   type OpenAIBackendConfig,
   type OpenAIBackendDependencies,
@@ -52,7 +50,6 @@ import {
 import {
   createGeminiBackend,
   createGeminiDigestGenerator,
-  createGeminiTitleGenerator,
   type GeminiBackendConfig,
   type GeminiBackendDependencies,
 } from "@mas-chat/runtime-gemini";
@@ -73,11 +70,6 @@ export interface BackendRequestObservers {
 
 export type SidecarGeneratorReturn = string | SidecarGeneratedText | undefined;
 
-export type TitleGeneratorFn = (
-  slice: SessionTitlePromptSlice,
-  signal?: AbortSignal,
-) => Promise<SidecarGeneratorReturn>;
-
 export type DigestGeneratorFn = (
   slice: TurnDigestPromptSlice,
   signal?: AbortSignal,
@@ -93,11 +85,6 @@ export interface BackendFactories {
     baseURL: string;
     model: string;
   }): DigestGeneratorFn;
-  geminiTitle?(config: {
-    apiKey: string;
-    baseURL: string;
-    model: string;
-  }): TitleGeneratorFn;
   openai(
     config: OpenAIBackendConfig,
     dependencies: OpenAIBackendDependencies,
@@ -107,11 +94,6 @@ export interface BackendFactories {
     baseURL: string;
     model: string;
   }): DigestGeneratorFn;
-  openaiTitle?(config: {
-    apiKey: string;
-    baseURL: string;
-    model: string;
-  }): TitleGeneratorFn;
 }
 
 export interface RoleToolHostOptions extends ComposeLocalToolHostOptions {
@@ -138,11 +120,6 @@ export interface BackendRegistry {
   ): string;
   createToolHostForRole(options: RoleToolHostOptions): RoleToolHubHost | undefined;
   describeToolCatalogForRole(options: RoleToolHostOptions): ToolHubCatalogSnapshot;
-  generateTitle(
-    provider: BackendProvider,
-    slice: SessionTitlePromptSlice,
-    signal?: AbortSignal,
-  ): Promise<SidecarGeneratorReturn>;
   generateTurnDigest(
     provider: BackendProvider,
     slice: TurnDigestPromptSlice,
@@ -163,8 +140,6 @@ const DEFAULT_WORKER_CAPABILITIES: readonly ToolCapabilityScope[] = [
 const factories: BackendFactories = {
   openai: createOpenAIBackend,
   gemini: createGeminiBackend,
-  openaiTitle: createOpenAITitleGenerator,
-  geminiTitle: createGeminiTitleGenerator,
   openaiDigest: createOpenAIDigestGenerator,
   geminiDigest: createGeminiDigestGenerator,
 };
@@ -225,7 +200,6 @@ export function createBackendRegistry(
 
   let openai: (OpenAIConfig & { apiKey: string }) | undefined;
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
-  const titlers: Partial<Record<BackendProvider, TitleGeneratorFn>> = {};
   const digesters: Partial<Record<BackendProvider, DigestGeneratorFn>> = {};
 
   function resolveWebPack(provider: BackendProvider): ToolPack | undefined {
@@ -286,40 +260,6 @@ export function createBackendRegistry(
         ...(host.specs ?? {}),
       },
     };
-  }
-
-  function runSidecar<TSlice>(
-    provider: BackendProvider,
-    cache: Partial<
-      Record<
-        BackendProvider,
-        (slice: TSlice, signal?: AbortSignal) => Promise<SidecarGeneratorReturn>
-      >
-    >,
-    builders: Record<
-      BackendProvider,
-      (cfg: {
-        apiKey: string;
-        baseURL: string;
-        model: string;
-      }) => (
-        slice: TSlice,
-        signal?: AbortSignal,
-      ) => Promise<SidecarGeneratorReturn>
-    >,
-    slice: TSlice,
-    signal?: AbortSignal,
-  ): Promise<SidecarGeneratorReturn> {
-    const profile = profiles[provider];
-    if (!profile.titleModel || profile.apiKeySource === "missing") {
-      return Promise.resolve(undefined);
-    }
-    cache[provider] ??= builders[provider]({
-      apiKey: requireApiKey(profile),
-      baseURL: profile.baseURL,
-      model: profile.titleModel,
-    });
-    return cache[provider]!(slice, signal);
   }
 
   const resetConnectionsEffect = (): Effect.Effect<void> =>
@@ -434,38 +374,25 @@ export function createBackendRegistry(
       return backend;
     },
 
-    generateTitle(
-      provider: BackendProvider,
-      slice: SessionTitlePromptSlice,
-      signal?: AbortSignal,
-    ): Promise<SidecarGeneratorReturn> {
-      return runSidecar(
-        provider,
-        titlers,
-        {
-          openai: implementations.openaiTitle ?? createOpenAITitleGenerator,
-          gemini: implementations.geminiTitle ?? createGeminiTitleGenerator,
-        },
-        slice,
-        signal,
-      );
-    },
-
     generateTurnDigest(
       provider: BackendProvider,
       slice: TurnDigestPromptSlice,
       signal?: AbortSignal,
     ): Promise<SidecarGeneratorReturn> {
-      return runSidecar(
-        provider,
-        digesters,
-        {
-          openai: implementations.openaiDigest ?? createOpenAIDigestGenerator,
-          gemini: implementations.geminiDigest ?? createGeminiDigestGenerator,
-        },
-        slice,
-        signal,
-      );
+      const profile = profiles[provider];
+      if (!profile.titleModel || profile.apiKeySource === "missing") {
+        return Promise.resolve(undefined);
+      }
+      const build =
+        provider === "openai"
+          ? (implementations.openaiDigest ?? createOpenAIDigestGenerator)
+          : (implementations.geminiDigest ?? createGeminiDigestGenerator);
+      digesters[provider] ??= build({
+        apiKey: requireApiKey(profile),
+        baseURL: profile.baseURL,
+        model: profile.titleModel,
+      });
+      return digesters[provider]!(slice, signal);
     },
 
     inspectOpenAIModels() {

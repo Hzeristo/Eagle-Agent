@@ -4,13 +4,10 @@ import {
   buildFoldedHistoryFromTurns,
   buildSessionInstructions,
   classifyActiveTurn,
-  deriveSessionPreview,
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnIdFromTurns,
-  normalizeSessionTitle,
   resolveTurns,
-  sanitizeGeneratedTitle,
   TurnHistoryError,
   turnPathFromTurns,
   type BackendProvider,
@@ -492,15 +489,5 @@ describe("stateless history replay and turn classification", () => {
       userText: "Hi",
       assistantText: "Hello",
     });
-    expect(deriveSessionPreview(turns, "gemini")).toBe("Hi");
-  });
-
-  it("sanitizes sidecar titles and normalizes session title bounds once", () => {
-    expect(
-      sanitizeGeneratedTitle('标题：「冬马曜子与三年流放。」\n多余解释'),
-    ).toBe("冬马曜子与三年流放");
-    expect(normalizeSessionTitle("  冬马   曜子  ")).toBe("冬马 曜子");
-    expect(normalizeSessionTitle("   ")).toBeUndefined();
-    expect(normalizeSessionTitle("x".repeat(121))).toBeUndefined();
   });
 });

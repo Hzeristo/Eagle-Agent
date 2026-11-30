@@ -1,12 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rename } from "node:fs/promises";
-import path from "node:path";
-import {
-  isErrnoCode,
-  JOURNAL_SCHEMA_VERSION,
-  type JournalRecord,
-} from "@mas-chat/protocol";
-import { InvalidSessionIdError, SessionStateError } from "./state-types.js";
+import { open, rename } from "node:fs/promises";
+import type { JournalRecord } from "@mas-chat/protocol";
+import { InvalidSessionIdError } from "./state-types.js";
 
 export { isErrnoCode as isErrorCode } from "@mas-chat/protocol";
 
@@ -46,78 +41,4 @@ export async function writeJsonAtomically(
     await file.close();
   }
   await rename(temporaryPath, filePath);
-}
-
-export async function verifyDataDirectoryFormat(
-  rootDirectory: string,
-  sessionsDirectory: string,
-  archivedDirectory: string,
-): Promise<"ready" | "empty"> {
-  const marker = path.join(rootDirectory, "format.json");
-  try {
-    const format = JSON.parse(await readFile(marker, "utf8")) as {
-      schemaVersion?: number;
-    };
-    if (format.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
-      throw new SessionStateError(
-        "Unsupported data format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
-        "migration_required",
-      );
-    }
-    return "ready";
-  } catch (error) {
-    if (!isErrnoCode(error, "ENOENT")) throw error;
-  }
-
-  for (const directory of [sessionsDirectory, archivedDirectory]) {
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (isErrnoCode(error, "ENOENT")) continue;
-      throw error;
-    }
-    if (entries.some((entry) => entry.isDirectory())) {
-      throw new SessionStateError(
-        "Unmarked data directory; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
-        "migration_required",
-      );
-    }
-  }
-
-  return "empty";
-}
-
-export async function ensureDataDirectoryFormat(
-  rootDirectory: string,
-  sessionsDirectory: string,
-  archivedDirectory: string,
-): Promise<void> {
-  const state = await verifyDataDirectoryFormat(
-    rootDirectory,
-    sessionsDirectory,
-    archivedDirectory,
-  );
-  if (state === "ready") return;
-
-  await mkdir(rootDirectory, { recursive: true });
-  const marker = path.join(rootDirectory, "format.json");
-  try {
-    const file = await open(marker, "wx");
-    try {
-      await file.writeFile(
-        JSON.stringify({ schemaVersion: JOURNAL_SCHEMA_VERSION }) + "\n",
-      );
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (!isErrnoCode(error, "EEXIST")) throw error;
-    return ensureDataDirectoryFormat(
-      rootDirectory,
-      sessionsDirectory,
-      archivedDirectory,
-    );
-  }
 }

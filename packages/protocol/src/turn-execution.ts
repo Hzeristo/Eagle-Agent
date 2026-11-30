@@ -91,7 +91,7 @@ export function sleepWithSignal(
 
 export function forEachStream<T>(
   stream: AsyncIterable<T>,
-  onItem: (item: T) => Effect.Effect<"continue" | "stop", unknown>,
+  onItem: (item: T) => Effect.Effect<"continue" | "stop" | void, unknown>,
   shouldCloseOnStop: () => boolean = () => true,
 ): Effect.Effect<void, unknown> {
   return Effect.gen(function* () {
