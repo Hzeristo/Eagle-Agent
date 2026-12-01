@@ -34,6 +34,7 @@ import {
   omitUndefined,
   projectSanitizedTurns,
   ThreadCommand,
+  ToolOutcome,
   tryPromiseEffect,
   type BackendProvider,
   type BoardSnapshotDto,
@@ -413,6 +414,46 @@ export class DaemonKernel {
 
   searchTurns(query: string, filter?: TurnSearchFilter): ThreadSearchHit[] {
     return this.stateStore.searchTurns(query, filter);
+  }
+
+  async recall(input: {
+    readonly limit?: number;
+    readonly offset?: number;
+    readonly ref: string;
+  }): Promise<JsonObject> {
+    const pack = createRecallToolPack({
+      boardStore: this.boardStore,
+      dataDirectory: this.config.dataDirectory,
+      journalStore: this.journalStore,
+      memoryStore: this.memoryStore,
+      snapshotStore: this.snapshotStore,
+      stateStore: this.stateStore,
+    });
+    const out = await pack.execute(
+      "recall",
+      omitUndefined({
+        ref: input.ref,
+        offset: input.offset,
+        limit: input.limit,
+      }),
+      {
+        threadId: "system",
+        turnId: "system",
+        invocationId: `recall_${randomUUID().slice(0, 8)}`,
+      },
+    );
+    if ("_tag" in out) {
+      return ToolOutcome.$is("Immediate")(out)
+        ? (out.output as JsonObject)
+        : {
+            ok: false,
+            error: {
+              code: "deferred_not_supported",
+              message: "Recall cannot defer",
+            },
+          };
+    }
+    return out;
   }
 
   getUsageSummary(dayUtc?: string): UsageSummaryDto {

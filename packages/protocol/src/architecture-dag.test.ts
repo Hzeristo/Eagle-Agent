@@ -454,6 +454,13 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         ]);
       }
 
+      if (manifest.name === "@mas-chat/daemon") {
+        expect(
+          runtimeDeps,
+          "@mas-chat/daemon must not depend directly on '@mas-chat/memory' (access via DaemonKernel)",
+        ).not.toContain("@mas-chat/memory");
+      }
+
       const depFields = [
         ["dependencies", manifest.dependencies ?? {}],
         ["devDependencies", manifest.devDependencies ?? {}],
@@ -470,14 +477,17 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           ).not.toContain(sdk);
         }
         if (
-          manifest.name === "@mas-chat/runtime-openai" ||
-          manifest.name === "@mas-chat/runtime-gemini" ||
-          manifest.name === "@mas-chat/backends"
+          manifest.name !== "@mas-chat/daemon-core" &&
+          manifest.name !== "@mas-chat/daemon"
         ) {
           expect(
             deps,
-            `Layer 2/3 transport package ${manifest.name} (${fieldName}) must not depend on '@mas-chat/storage'`,
+            `Only @mas-chat/daemon-core and @mas-chat/daemon may depend on '@mas-chat/storage' (${manifest.name} ${fieldName})`,
           ).not.toContain("@mas-chat/storage");
+        }
+        if (manifest.name === "@mas-chat/daemon") {
+          expect(deps).not.toContain("@mas-chat/runtime-openai");
+          expect(deps).not.toContain("@mas-chat/runtime-gemini");
         }
         if (
           manifest.name === "@mas-chat/cli" ||
@@ -633,7 +643,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "apps/web/src/workbench-client.ts",
       "apps/web/src/workbench-store.ts",
       "apps/web/src/process-format.ts",
-      "apps/web/src/turn-envelope.ts",
     ]);
     const browserTargetFiles = [
       ...protocolPkg!.prodFiles,
@@ -920,6 +929,15 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "packages/daemon-core/src/dream-runner.ts",
       "packages/daemon-core/src/watchdog.ts",
       "apps/daemon/src/sse-sink.ts",
+      "apps/daemon/src/routes/bot-routes.ts",
+      "apps/daemon/src/routes/job-routes.ts",
+      "apps/daemon/src/turn-projection.ts",
+      "apps/daemon/src/api-smoke.ts",
+      "apps/daemon/src/gemini-smoke.ts",
+      "apps/cli/src/commands/bot-cmd.ts",
+      "apps/cli/src/commands/job-cmd.ts",
+      "apps/web/src/turn-envelope.ts",
+      "apps/web/src/turn-envelope.test.ts",
     ];
     for (const rel of retiredPaths) {
       expect(
@@ -1265,7 +1283,13 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     }
 
     const legacyEventViolations: string[] = [];
-    for (const pkgName of ["@mas-chat/storage", "@mas-chat/daemon-core"]) {
+    for (const pkgName of [
+      "@mas-chat/storage",
+      "@mas-chat/daemon-core",
+      "@mas-chat/daemon",
+      "@mas-chat/cli",
+      "@mas-chat/web",
+    ]) {
       const pkg = workspaces.find((w) => w.manifest.name === pkgName);
       for (const file of pkg?.prodFiles ?? []) {
         if (/\b(?:TriggerBus|DaemonEvent|event_log)\b/.test(file.content)) {

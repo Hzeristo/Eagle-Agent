@@ -21,13 +21,8 @@
     "@mas-chat/config": "workspace:*",
     "@mas-chat/daemon-core": "workspace:*",
     "@mas-chat/loopback": "workspace:*",
-    "@mas-chat/memory": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
     "@mas-chat/storage": "workspace:*",
     "effect": "^4.1.7"
-  },
-  "devDependencies": {
-    "@mas-chat/runtime-gemini": "workspace:*",
-    "@mas-chat/runtime-openai": "workspace:*"
   }
 }

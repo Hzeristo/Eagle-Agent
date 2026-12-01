@@ -5,6 +5,7 @@ import * as Data from "effect/Data";
 import {
   assertNever,
   exhaustiveTuple,
+  omitUndefined,
   type CodedDomainError,
   type DomainErrorCategory,
 } from "@mas-chat/protocol";
@@ -12,7 +13,6 @@ import {
   acquirePidSafeFileLock,
   inspectDataDirectoryVersion,
   PidSafeFileLockError,
-  type DataDirectoryFormatState,
 } from "@mas-chat/storage";
 
 export const DAEMON_LOCK_FILE = "daemon.lock";
@@ -20,13 +20,11 @@ export const DAEMON_META_FILE = "daemon.json";
 
 export type DaemonLeaseErrorCode =
   | "daemon_already_running"
-  | "legacy_v3_migration_required"
   | "unsupported_data_format";
 
 export const DAEMON_LEASE_ERROR_CODES =
   exhaustiveTuple<DaemonLeaseErrorCode>()([
     "daemon_already_running",
-    "legacy_v3_migration_required",
     "unsupported_data_format",
   ]);
 
@@ -35,7 +33,6 @@ function classifyDaemonLeaseError(
 ): DomainErrorCategory {
   switch (code) {
     case "daemon_already_running":
-    case "legacy_v3_migration_required":
       return "conflict";
     case "unsupported_data_format":
       return "unprocessable";
@@ -58,12 +55,14 @@ export class DaemonLeaseError
     message: string,
     options?: ErrorOptions,
   ) {
-    super({
-      code,
-      domainCategory: classifyDaemonLeaseError(code),
-      message,
-      ...(options?.cause !== undefined ? { cause: options.cause } : {}),
-    });
+    super(
+      omitUndefined({
+        code,
+        domainCategory: classifyDaemonLeaseError(code),
+        message,
+        cause: options?.cause,
+      }),
+    );
   }
 }
 
@@ -92,20 +91,13 @@ export async function acquireDaemonLease(options: {
   readonly tokenOverride?: string;
 }): Promise<DaemonLeaseHandle> {
   const dataDir = path.resolve(options.dataDirectory);
-  let formatState: DataDirectoryFormatState;
   try {
-    formatState = await inspectDataDirectoryVersion(dataDir);
+    await inspectDataDirectoryVersion(dataDir);
   } catch (error) {
     throw new DaemonLeaseError(
       "unsupported_data_format",
       error instanceof Error ? error.message : String(error),
       { cause: error },
-    );
-  }
-  if (formatState === 3) {
-    throw new DaemonLeaseError(
-      "legacy_v3_migration_required",
-      `Data directory '${dataDir}' uses legacy Schema v3. Run 'mas-chat migrate' explicitly before starting the v4 daemon.`,
     );
   }
 
@@ -136,10 +128,7 @@ export async function acquireDaemonLease(options: {
     metaPath,
     touch: () => fileLock.touch(),
     async publishEndpoint(endpoint) {
-      const full: DaemonEndpointMetadata = {
-        ...endpoint,
-        token,
-      };
+      const full: DaemonEndpointMetadata = { ...endpoint, token };
       const tmpPath = `${metaPath}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
       await writeFile(tmpPath, `${JSON.stringify(full, null, 2)}\n`, {
         encoding: "utf8",
@@ -155,7 +144,7 @@ export async function acquireDaemonLease(options: {
       if (released) return;
       released = true;
       await rm(metaPath, { force: true }).catch(() => undefined);
-      await fileLock.release();
+      await fileLock.release().catch(() => undefined);
     },
   };
 }

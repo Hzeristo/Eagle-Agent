@@ -2,9 +2,9 @@ import {
   isJsonObject,
   parseSseStream,
   type JsonObject,
-  type NormalizedEvent,
+  type ThreadCommand,
+  type WorkspaceEvent,
 } from "@mas-chat/protocol";
-import type { KernelSseEnvelope } from "./workbench-store.js";
 
 export const WORKBENCH_TOKEN_HEADER = "x-mas-workbench-token";
 
@@ -13,21 +13,11 @@ export interface WorkbenchClientOptions {
   readonly getToken?: () => string;
 }
 
-export interface TurnStreamCallbacks {
-  readonly onEvent?: (event: NormalizedEvent) => void;
-  readonly onStarted?: (meta: {
-    botId: string;
-    epochId: string;
-    turnId: string;
-  }) => void;
-  readonly signal?: AbortSignal;
-}
-
 export interface StreamHandshakePayload {
   readonly afterSeq: number;
   readonly bootId: string;
   readonly latestSeq: number;
-  readonly oldestBufferedSeq: number;
+  readonly oldestReplaySeq: number | null;
   readonly resetRequired: boolean;
 }
 
@@ -61,14 +51,18 @@ async function iterableFromReadableStream(
 }
 
 export interface WorkbenchApiClient {
-  connectMultiplexedEvents(options: {
+  connectWorkspaceEvents(options: {
     readonly getKnownBootId?: () => string | null;
     readonly getLastSeq: () => number;
     readonly onConnectionState?: (state: "live" | "reconnecting") => void;
-    readonly onEvent: (event: KernelSseEnvelope) => void;
+    readonly onEvent: (event: WorkspaceEvent) => void;
     readonly onHandshake?: (handshake: StreamHandshakePayload) => void;
     readonly onResyncRequired?: (handshake: StreamHandshakePayload) => void;
   }): () => void;
+  dispatchThreadCommand(
+    threadId: string,
+    command: ThreadCommand,
+  ): Promise<JsonObject>;
   requestJson<T = JsonObject>(
     url: string,
     init?: {
@@ -77,12 +71,14 @@ export interface WorkbenchApiClient {
       readonly signal?: AbortSignal;
     },
   ): Promise<T>;
-  streamBotTurn(
-    url: string,
-    body: JsonObject,
-    callbacks?: TurnStreamCallbacks,
-  ): Promise<{ terminal: boolean; terminalStatus?: string }>;
 }
+
+const VALID_WORKSPACE_EVENT_TAGS = new Set([
+  "ThreadStateChanged",
+  "TurnStreamDelta",
+  "TurnCommitted",
+  "WorkspaceResourceChanged",
+]);
 
 export function createWorkbenchApiClient(
   options: WorkbenchClientOptions = {},
@@ -134,92 +130,21 @@ export function createWorkbenchApiClient(
     return parsed as T;
   }
 
-  async function streamBotTurn(
-    url: string,
-    body: JsonObject,
-    callbacks: TurnStreamCallbacks = {},
-  ): Promise<{ terminal: boolean; terminalStatus?: string }> {
-    let response: Response;
-    try {
-      response = await fetchImpl(url, {
-        method: "POST",
-        headers: authHeaders({
-          "Content-Type": "application/json",
-          Accept: "text/event-stream",
-        }),
-        body: JSON.stringify(body),
-        ...(callbacks.signal ? { signal: callbacks.signal } : {}),
-      });
-    } catch (error) {
-      callbacks.signal?.throwIfAborted();
-      if (error instanceof TypeError) {
-        throw new Error(`无法建立本地服务的生成连接：${error.message}`, {
-          cause: error,
-        });
-      }
-      throw error;
-    }
-
-    if (!response.ok) {
-      const parsed = (await response.json().catch(() => ({}))) as JsonObject;
-      const errObj = isJsonObject(parsed.error) ? parsed.error : undefined;
-      throw new Error(
-        typeof errObj?.message === "string"
-          ? errObj.message
-          : `Stream failed: HTTP ${response.status}`,
-      );
-    }
-    if (!response.body) {
-      throw new Error("Stream failed: response has no body");
-    }
-
-    const chunks = await iterableFromReadableStream(
-      response.body,
-      callbacks.signal,
+  function dispatchThreadCommand(
+    threadId: string,
+    command: ThreadCommand,
+  ): Promise<JsonObject> {
+    return requestJson(
+      `/api/threads/${encodeURIComponent(threadId)}/commands`,
+      { method: "POST", body: command },
     );
-    let terminal = false;
-    let terminalStatus: string | undefined;
-
-    for await (const frame of parseSseStream(chunks)) {
-      callbacks.signal?.throwIfAborted();
-      if (!frame.data) continue;
-      const parsed = JSON.parse(frame.data) as JsonObject;
-
-      if (frame.event === "turn_started") {
-        callbacks.onStarted?.({
-          botId: String(parsed.botId ?? ""),
-          epochId: String(parsed.epochId ?? ""),
-          turnId: String(parsed.turnId ?? ""),
-        });
-        continue;
-      }
-
-      const ev = parsed as unknown as NormalizedEvent;
-      if (ev.kind === "error") {
-        const msg =
-          typeof ev.error.message === "string"
-            ? ev.error.message
-            : "stream error";
-        throw new Error(msg);
-      }
-      callbacks.onEvent?.(ev);
-      if (ev.kind === "terminal") {
-        terminal = true;
-        terminalStatus = ev.status;
-      }
-    }
-
-    return {
-      terminal,
-      ...(terminalStatus ? { terminalStatus } : {}),
-    };
   }
 
-  function connectMultiplexedEvents(options: {
+  function connectWorkspaceEvents(options: {
     readonly getKnownBootId?: () => string | null;
     readonly getLastSeq: () => number;
     readonly onConnectionState?: (state: "live" | "reconnecting") => void;
-    readonly onEvent: (event: KernelSseEnvelope) => void;
+    readonly onEvent: (event: WorkspaceEvent) => void;
     readonly onHandshake?: (handshake: StreamHandshakePayload) => void;
     readonly onResyncRequired?: (handshake: StreamHandshakePayload) => void;
   }): () => void {
@@ -259,21 +184,30 @@ export function createWorkbenchApiClient(
               const hs: StreamHandshakePayload = {
                 bootId: String(parsed.bootId ?? ""),
                 latestSeq: Number(parsed.latestSeq ?? 0),
-                oldestBufferedSeq: Number(parsed.oldestBufferedSeq ?? 1),
+                oldestReplaySeq:
+                  typeof parsed.oldestReplaySeq === "number"
+                    ? parsed.oldestReplaySeq
+                    : null,
                 afterSeq: Number(parsed.afterSeq ?? afterSeq),
                 resetRequired: parsed.resetRequired === true,
               };
               const knownBootId = options.getKnownBootId?.() ?? null;
               const bootChanged =
-                Boolean(knownBootId) && Boolean(hs.bootId) && knownBootId !== hs.bootId;
+                Boolean(knownBootId) &&
+                Boolean(hs.bootId) &&
+                knownBootId !== hs.bootId;
               options.onHandshake?.(hs);
               if (bootChanged || hs.resetRequired) {
                 options.onResyncRequired?.(hs);
               }
               continue;
             }
-            if (isJsonObject(parsed) && typeof parsed.seq === "number") {
-              options.onEvent(parsed as unknown as KernelSseEnvelope);
+            if (
+              isJsonObject(parsed) &&
+              typeof parsed._tag === "string" &&
+              VALID_WORKSPACE_EVENT_TAGS.has(parsed._tag)
+            ) {
+              options.onEvent(parsed as unknown as WorkspaceEvent);
             }
           }
         } catch {
@@ -295,7 +229,7 @@ export function createWorkbenchApiClient(
 
   return {
     requestJson,
-    streamBotTurn,
-    connectMultiplexedEvents,
+    dispatchThreadCommand,
+    connectWorkspaceEvents,
   };
 }

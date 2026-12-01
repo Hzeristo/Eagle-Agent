@@ -49,6 +49,7 @@ export {
   type StaticWorkflowPlanAnalysis,
   type SubagentCapabilityEnv,
 } from "./effect-kernel.js";
+export { MEMORY_SEARCH_SCOPES, type MemorySearchScope } from "@mas-chat/memory";
 export {
   DaemonKernel,
   type CreateThreadOptions,

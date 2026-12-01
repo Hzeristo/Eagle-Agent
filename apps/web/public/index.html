@@ -14,7 +14,7 @@
   <body>
     <div class="shell">
       <div id="app-frame" class="app-frame">
-        <!-- Left Pane: Resident Multi-Bot Seats & Signal Tray -->
+        <!-- Left Pane: Unified Threads (Root + Subagent tree) -->
         <aside id="sidebar" class="sidebar">
           <div class="sidebar-inner">
             <div class="sidebar-header">
@@ -49,7 +49,7 @@
                   id="sidebar-toggle"
                   class="icon-ghost-button"
                   type="button"
-                  aria-label="收起左侧席位栏"
+                  aria-label="收起左侧执行串栏"
                   data-tooltip="收起左侧栏"
                   data-tooltip-pos="bottom"
                 >
@@ -62,48 +62,52 @@
             </div>
 
             <div class="sidebar-controls">
-              <button id="new-bot-btn" class="sidebar-tool-btn sidebar-new-session" type="button">
+              <button id="new-thread-btn" class="sidebar-tool-btn sidebar-new-session" type="button">
                 <svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M12 5v14" />
                   <path d="M5 12h14" />
                 </svg>
-                <span>新建常驻席位</span>
+                <span>新建执行串</span>
               </button>
             </div>
 
             <div class="session-history">
-              <div class="sidebar-section-label">常驻多模席位 (Resident Bots)</div>
-              <div id="bot-list" class="session-list" role="listbox" aria-label="常驻席位列表"></div>
+              <div class="sidebar-section-label">执行串 (Threads)</div>
+              <div id="thread-list" class="session-list" role="listbox" aria-label="执行串列表"></div>
             </div>
 
-            <div id="selected-bot-tools" class="wb-rail-footer" hidden>
-              <div id="signal-tray-wrap" class="wb-signal-tray-wrap" hidden>
-                <div id="signal-tray-title" class="sidebar-section-label">未决信号</div>
-                <div id="signal-tray" class="wb-signal-tray"></div>
-              </div>
+            <div id="selected-thread-tools" class="wb-rail-footer" hidden>
               <div class="wb-rail-quick-actions">
                 <button
                   id="rollover-btn"
                   type="button"
                   class="sidebar-tool-btn wb-flex-btn"
-                  data-tooltip="手动归档当前物理帧并开启新 Epoch"
+                  data-tooltip="下一条提交刷新冻结指令并切换新上下文帧"
                 >
-                  手动换帧
+                  换帧提交
                 </button>
                 <button
-                  id="inspect-bot-btn"
+                  id="inspect-thread-btn"
                   type="button"
                   class="sidebar-tool-btn wb-flex-btn"
                   data-tooltip="检视 180k 上下文冷热折叠水位"
                 >
                   180k 水位
                 </button>
+                <button
+                  id="archive-thread-btn"
+                  type="button"
+                  class="sidebar-tool-btn wb-flex-btn"
+                  data-tooltip="归档当前执行串"
+                >
+                  归档
+                </button>
               </div>
             </div>
           </div>
         </aside>
 
-        <!-- Center Pane: Cross-Epoch Stream + Inline & Spill + 4-Gear Full-Duplex Composer -->
+        <!-- Center Pane: Unified Thread Stream + 4-Gear Full-Duplex Composer -->
         <div class="main-column">
           <div id="sidebar-backdrop" class="sidebar-backdrop" data-open="false"></div>
 
@@ -113,7 +117,7 @@
                 id="sidebar-open"
                 class="icon-ghost-button wb-topbar-expand"
                 type="button"
-                aria-label="展开左侧席位栏"
+                aria-label="展开左侧栏"
                 data-tooltip="展开左侧栏"
                 data-tooltip-pos="bottom"
                 data-visible="false"
@@ -124,27 +128,17 @@
                 </svg>
               </button>
               <div class="wb-topbar-identity">
-                <strong id="top-bot-title" class="wb-topbar-title">常驻书斋</strong>
-                <span id="top-bot-meta" class="wb-topbar-meta">连接初始化中…</span>
+                <strong id="top-thread-title" class="wb-topbar-title">常驻书斋</strong>
+                <span id="top-thread-meta" class="wb-topbar-meta">连接初始化中…</span>
               </div>
             </div>
 
             <div class="wb-topbar-right">
               <button
-                id="top-review-btn"
-                type="button"
-                class="wb-mini-btn"
-                data-tooltip="一键打包交另一常驻 Bot 独立无偏二审"
-                data-tooltip-pos="bottom"
-                hidden
-              >
-                独立二审
-              </button>
-              <button
                 id="top-waterlevel-btn"
                 type="button"
                 class="wb-mini-btn"
-                data-tooltip="检视当前席位上下文折叠水位"
+                data-tooltip="检视当前执行串上下文折叠水位"
                 data-tooltip-pos="bottom"
                 hidden
               >
@@ -264,7 +258,7 @@
           </main>
         </div>
 
-        <!-- Right Pane: 4-Tab Workbench Inspector -->
+        <!-- Right Pane: 3-Tab Workbench Inspector (Board / Memory / Billing) -->
         <aside id="right-workbench" class="wb-right-pane" aria-label="右侧协同工作台">
           <div class="wb-right-inner">
             <div class="wb-right-header">
@@ -272,11 +266,8 @@
                 <button type="button" class="wb-tab-btn active" role="tab" aria-selected="true" data-tab="board">
                   白板
                 </button>
-                <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="jobs">
-                  任务台
-                </button>
                 <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="memory">
-                  记忆与反刍
+                  记忆
                 </button>
                 <button type="button" class="wb-tab-btn" role="tab" aria-selected="false" data-tab="billing">
                   账单与水位
@@ -299,7 +290,6 @@
 
             <div class="wb-right-body">
               <section id="wb-pane-board" class="wb-tab-pane" role="tabpanel"></section>
-              <section id="wb-pane-jobs" class="wb-tab-pane" role="tabpanel" hidden></section>
               <section id="wb-pane-memory" class="wb-tab-pane" role="tabpanel" hidden></section>
               <section id="wb-pane-billing" class="wb-tab-pane" role="tabpanel" hidden></section>
             </div>
@@ -308,7 +298,7 @@
       </div>
     </div>
 
-    <!-- Modal Overlay (Create Bot / Neutral Cross-Bot Review) -->
+    <!-- Modal Overlay (Create Thread) -->
     <div id="wb-modal-backdrop" class="wb-modal-backdrop" data-open="false">
       <div id="wb-modal-host" class="wb-modal-host"></div>
     </div>

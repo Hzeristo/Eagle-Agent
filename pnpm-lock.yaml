@@ -29,9 +29,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../../packages/storage
       effect:
         specifier: ^4.1.7
         version: 4.1.7
@@ -47,9 +44,6 @@ importers:
       '@mas-chat/loopback':
         specifier: workspace:*
         version: link:../../packages/loopback
-      '@mas-chat/memory':
-        specifier: workspace:*
-        version: link:../../packages/memory
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
@@ -59,13 +53,6 @@ importers:
       effect:
         specifier: ^4.1.7
         version: 4.1.7
-    devDependencies:
-      '@mas-chat/runtime-gemini':
-        specifier: workspace:*
-        version: link:../../packages/runtime-gemini
-      '@mas-chat/runtime-openai':
-        specifier: workspace:*
-        version: link:../../packages/runtime-openai
 
   apps/web:
     dependencies:
@@ -84,9 +71,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../../packages/storage
       '@tiptap/core':
         specifier: ^3.31.3
         version: 3.31.3(@tiptap/pm@3.31.3)

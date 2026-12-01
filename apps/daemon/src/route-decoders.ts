@@ -1,5 +1,4 @@
 import type http from "node:http";
-import type { Fiber } from "effect";
 import {
   parseBackend,
   sessionBinding,
@@ -13,31 +12,9 @@ import {
   type SchemaBoundaryDecoders,
   type SessionBinding,
 } from "@mas-chat/protocol";
-import type {
-  TriggerDeliveryPolicy,
-  WorkerVisibility,
-} from "@mas-chat/storage";
 import { BadRequestError } from "./http-utils.js";
 
-export const RECONCILE_STRATEGIES = ["attach_or_cancel", "cancel_all"] as const;
-export const STUB_LANGUAGES = ["python", "typescript"] as const;
-export const DELIVERY_POLICIES = [
-  "notify",
-  "stage_silent",
-] as const satisfies readonly TriggerDeliveryPolicy[];
-export const WORKER_VISIBILITIES = [
-  "standard",
-  "isolated",
-] as const satisfies readonly WorkerVisibility[];
-export const WORKER_STEER_MODES = ["steer", "preempt_step"] as const;
-export const BOT_INTERRUPT_KINDS = [
-  "coalesce",
-  "preempt_step",
-  "abort_turn",
-] as const;
-
 export interface DaemonRouteDependencies {
-  readonly activeTurnFibers: Set<Fiber.Fiber<void, never>>;
   readonly closeServer: () => Promise<void>;
   readonly config: AppConfig;
   readonly kernel: DaemonKernel;
@@ -120,54 +97,20 @@ export function queryOptSafeInt(
   return parseSafeIntText(raw, name, options);
 }
 
-export function queryOptEnum<const T extends string>(
-  url: URL,
-  name: string,
-  allowed: readonly T[],
-): T | undefined {
-  const raw = queryRawParam(url, name);
-  if (raw === undefined) return undefined;
-  return bodyDecoders.reqEnum(raw, name, allowed);
-}
-
-/**
- * Resolves a `SessionBinding` from untrusted `{ backend, model }` inputs (`P1-6`):
- * when `rawModel` is supplied WITHOUT `rawProvider`, resolves `base` from
- * `fallbackProvider ?? config.selectedBackend` and applies `model` rather than dropping it.
- */
-export function resolveBindingInput(
-  config: AppConfig,
-  rawProvider: unknown,
-  rawModel?: unknown,
-  fallbackProvider?: BackendProvider,
-  fieldPrefix = "",
-): SessionBinding {
-  const backendLabel = fieldPrefix ? `${fieldPrefix}Backend` : "backend";
-  const modelLabel = fieldPrefix ? `${fieldPrefix}Model` : "model";
-  const providerStr = bodyDecoders.optNonEmptyString(rawProvider, backendLabel);
-  const modelStr = bodyDecoders.optNonEmptyString(rawModel, modelLabel);
-  const provider = providerStr
-    ? parseBackend(providerStr)
-    : (fallbackProvider ?? config.selectedBackend);
-  const base = sessionBinding(config, provider);
-  return modelStr ? { ...base, model: modelStr } : base;
-}
-
 export function resolveOptionalBindingInput(
   config: AppConfig,
   rawProvider: unknown,
   rawModel?: unknown,
   fallbackProvider?: BackendProvider,
-  fieldPrefix = "",
 ): SessionBinding | undefined {
   if (rawProvider === undefined && rawModel === undefined) {
     return undefined;
   }
-  return resolveBindingInput(
-    config,
-    rawProvider,
-    rawModel,
-    fallbackProvider,
-    fieldPrefix,
-  );
+  const providerStr = bodyDecoders.optNonEmptyString(rawProvider, "backend");
+  const modelStr = bodyDecoders.optNonEmptyString(rawModel, "model");
+  const provider = providerStr
+    ? parseBackend(providerStr)
+    : (fallbackProvider ?? config.selectedBackend);
+  const base = sessionBinding(config, provider);
+  return modelStr ? { ...base, model: modelStr } : base;
 }

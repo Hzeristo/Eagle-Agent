@@ -1,5 +1,5 @@
-import { parseBackend, type AppConfig } from "@mas-chat/config";
-import { INBOX_CATEGORIES } from "@mas-chat/protocol";
+import type { AppConfig } from "@mas-chat/config";
+import { INBOX_CATEGORIES, omitUndefined } from "@mas-chat/protocol";
 import { runWithCliArgs, splitCliSubcommand } from "../args.js";
 import { connectDaemonClient } from "../daemon-client.js";
 
@@ -57,19 +57,17 @@ export async function runBoardCommand(
     const client = await connectDaemonClient(config, {
       autoStart: !parsed.noAutoStart,
     });
-    const res = await client.requestJson("POST", "/api/board/patch", {
-      ...(parsed.baseRevision !== undefined
-        ? { baseRevision: parsed.baseRevision }
-        : {}),
-      ...(parsed.section ? { section: parsed.section } : {}),
-      ...(parsed.sectionContent !== undefined
-        ? { sectionContent: parsed.sectionContent }
-        : {}),
-      ...(parsed.deleteSection ? { deleteSection: parsed.deleteSection } : {}),
-      ...(parsed.fullContent !== undefined
-        ? { content: parsed.fullContent }
-        : {}),
-    });
+    const res = await client.requestJson(
+      "POST",
+      "/api/board/patch",
+      omitUndefined({
+        baseRevision: parsed.baseRevision,
+        section: parsed.section,
+        sectionContent: parsed.sectionContent,
+        deleteSection: parsed.deleteSection,
+        content: parsed.fullContent,
+      }),
+    );
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return;
   }
@@ -78,10 +76,7 @@ export async function runBoardCommand(
     const parsed = runWithCliArgs(rest, (cli) => {
       cli.flag("--json");
       const noAutoStart = cli.flag("--no-autostart");
-      const section = cli.optString("--section");
-      if (!section) {
-        throw new Error("--section is required for board archive");
-      }
+      const section = cli.reqString("--section");
       const summaryNote = cli.optString("--summary");
       const baseRevision = cli.optInt("--base-rev", { min: 0 });
       cli.noPositionals();
@@ -91,13 +86,15 @@ export async function runBoardCommand(
     const client = await connectDaemonClient(config, {
       autoStart: !parsed.noAutoStart,
     });
-    const res = await client.requestJson("POST", "/api/board/archive", {
-      section: parsed.section,
-      ...(parsed.summaryNote ? { summaryNote: parsed.summaryNote } : {}),
-      ...(parsed.baseRevision !== undefined
-        ? { baseRevision: parsed.baseRevision }
-        : {}),
-    });
+    const res = await client.requestJson(
+      "POST",
+      "/api/board/archive",
+      omitUndefined({
+        section: parsed.section,
+        summaryNote: parsed.summaryNote,
+        baseRevision: parsed.baseRevision,
+      }),
+    );
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return;
   }
@@ -142,21 +139,15 @@ export async function runMemoryCommand(
       autoStart: !parsed.noAutoStart,
     });
     const params = new URLSearchParams({ path: parsed.relPath });
-    if (parsed.startLine !== undefined) {
-      params.set("startLine", String(parsed.startLine));
-    }
-    if (parsed.endLine !== undefined) {
-      params.set("endLine", String(parsed.endLine));
-    }
+    if (parsed.startLine !== undefined) params.set("startLine", String(parsed.startLine));
+    if (parsed.endLine !== undefined) params.set("endLine", String(parsed.endLine));
     const res = await client.requestJson(
       "GET",
       `/api/memory/read?${params.toString()}`,
     );
-    if (parsed.asJson) {
-      process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-    } else {
-      process.stdout.write(`${String(res.content ?? "")}\n`);
-    }
+    process.stdout.write(
+      parsed.asJson ? `${JSON.stringify(res, null, 2)}\n` : `${String(res.content ?? "")}\n`,
+    );
     return;
   }
 
@@ -179,22 +170,14 @@ export async function runMemoryCommand(
   }
 
   if (sub === "note") {
-    const { category, content, noAutoStart, slug } = runWithCliArgs(
-      rest,
-      (cli) => {
-        cli.flag("--json");
-        const noAuto = cli.flag("--no-autostart");
-        const cat = cli.optEnum("--category", INBOX_CATEGORIES) ?? "project";
-        const sl = cli.optString("--slug") ?? "cli-note";
-        const body = cli.restText("note content");
-        return {
-          noAutoStart: noAuto,
-          category: cat,
-          slug: sl,
-          content: body,
-        };
-      },
-    );
+    const { category, content, noAutoStart, slug } = runWithCliArgs(rest, (cli) => {
+      cli.flag("--json");
+      const noAuto = cli.flag("--no-autostart");
+      const cat = cli.optEnum("--category", INBOX_CATEGORIES) ?? "project";
+      const sl = cli.optString("--slug") ?? "cli-note";
+      const body = cli.restText("note content");
+      return { noAutoStart: noAuto, category: cat, slug: sl, content: body };
+    });
 
     const client = await connectDaemonClient(config, { autoStart: !noAutoStart });
     const res = await client.requestJson("POST", "/api/memory/note", {
@@ -224,41 +207,4 @@ export async function runMemoryCommand(
   }
 
   throw new Error(`Unknown memory subcommand '${sub}'`);
-}
-
-export async function runDreamCommand(
-  config: AppConfig,
-  rawArgs: readonly string[],
-): Promise<void> {
-  const parsed = runWithCliArgs(rawArgs, (cli) => {
-    const asJson = cli.flag("--json");
-    const noAutoStart = cli.flag("--no-autostart");
-    const force = cli.flag("--force");
-    const backendRaw = cli.optString("--backend");
-    const model = cli.optString("--model");
-    cli.noPositionals();
-    return {
-      asJson,
-      noAutoStart,
-      force,
-      backend: backendRaw ? parseBackend(backendRaw) : undefined,
-      model,
-    };
-  });
-
-  const client = await connectDaemonClient(config, {
-    autoStart: !parsed.noAutoStart,
-  });
-  const res = await client.requestJson("POST", "/api/dream", {
-    force: parsed.force,
-    ...(parsed.backend ? { backend: parsed.backend } : {}),
-    ...(parsed.model ? { model: parsed.model } : {}),
-  });
-  if (parsed.asJson) {
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `Dream ${String(res.dreamId)} completed (snapshot=${String(res.snapshotId)}, modified=${((res.modifiedFiles as string[]) ?? []).join(",") || "none"}, removedInbox=${((res.removedInboxNotes as string[]) ?? []).length})\n`,
-    );
-  }
 }

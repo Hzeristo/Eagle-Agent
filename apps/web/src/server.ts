@@ -42,13 +42,13 @@ export interface StartWorkbenchServerOptions {
 
 function buildPublicConfigSummary(config: AppConfig) {
   const prompt = config.readPrompt();
-  const workerPrompt = config.readWorkerPrompt();
+  const subagentPrompt = config.readSubagentPrompt();
   return {
     ...publicConfig(config),
     promptVersion: prompt.version,
-    workerPromptVersion: workerPrompt.version,
-    dailyWorkerBudgetUsd: config.daemon.dailyWorkerBudgetUsd,
-    epochCeilingChars: config.daemon.epochCeilingChars,
+    subagentPromptVersion: subagentPrompt.version,
+    dailySubagentBudgetUsd: config.daemon.dailySubagentBudgetUsd,
+    frameCeilingChars: config.daemon.frameCeilingChars,
   };
 }
 
@@ -92,10 +92,7 @@ export async function startWorkbenchServer(
     options.workbenchToken?.trim() || randomBytes(32).toString("hex");
   const bridge = new DaemonBridge(config, env);
 
-  // Warm up the resident daemon eagerly if the workspace is already v4 or empty.
-  if (!(await bridge.isLegacyV3Workspace())) {
-    await bridge.ensureDaemon();
-  }
+  await bridge.ensureDaemon();
 
   const server = http.createServer((request, response) => {
     void (async () => {
@@ -108,41 +105,18 @@ export async function startWorkbenchServer(
           verifyWorkbenchApiAuth(request, workbenchToken, bridge.cachedToken);
 
           if (method === "GET" && pathname === "/api/health") {
-            const migrationRequired = await bridge.isLegacyV3Workspace();
             sendJson(response, 200, {
               ok: true,
-              migrationRequired,
               ...buildPublicConfigSummary(config),
             });
             return;
           }
 
           if (method === "GET" && pathname === "/api/workbench/bootstrap") {
-            const migrationRequired = await bridge.isLegacyV3Workspace();
-            if (migrationRequired) {
-              sendJson(response, 200, {
-                ok: true,
-                migrationRequired: true,
-                ...buildPublicConfigSummary(config),
-              });
-              return;
-            }
             const daemonStatus = await bridge.fetchDaemonJson("/api/status");
             sendJson(response, 200, {
               ok: true,
-              migrationRequired: false,
               ...buildPublicConfigSummary(config),
-              daemon: daemonStatus,
-            });
-            return;
-          }
-
-          if (method === "POST" && pathname === "/api/workbench/migrate") {
-            const migration = await bridge.migrateLegacyWorkspace();
-            const daemonStatus = await bridge.fetchDaemonJson("/api/status");
-            sendJson(response, 200, {
-              ok: true,
-              migration,
               daemon: daemonStatus,
             });
             return;

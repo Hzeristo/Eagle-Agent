@@ -1,25 +1,16 @@
-import { Effect, PubSub } from "effect";
+import { Effect, Stream } from "effect";
+import { publicConfig } from "@mas-chat/config";
 import {
-  parseBackend,
-  publicConfig,
-  resolveAmbientProvider,
-} from "@mas-chat/config";
+  assertSafeId,
+  omitUndefined,
+  workspaceEventSeq,
+} from "@mas-chat/protocol";
+import { BadRequestError, sendJson } from "../http-utils.js";
 import {
-  KERNEL_EVENT_KINDS,
-  type KernelEventKind,
-  type KernelStreamEvent,
-} from "@mas-chat/daemon-core";
-import { TOOL_ACTOR_KINDS } from "@mas-chat/protocol";
-import { BadRequestError, readJsonBody, sendJson } from "../http-utils.js";
-import {
-  bodyDecoders,
   parseSafeIntText,
   queryOptBoolean,
-  queryOptEnum,
   queryOptNonEmptyString,
   queryOptSafeInt,
-  RECONCILE_STRATEGIES,
-  STUB_LANGUAGES,
   type SubRouteHandler,
 } from "../route-decoders.js";
 import { runScopedSseEffect } from "../turn-stream.js";
@@ -36,17 +27,11 @@ export const handleSystemRoutes: SubRouteHandler = async (
 
   if (method === "GET" && pathname === "/api/status") {
     const prompt = config.readPrompt();
-    const workerPrompt = config.readWorkerPrompt();
-    const status = kernel.inspectStatus();
-    const groupedSignalCounts = kernel.stateStore.getBotSignalCounts();
-    const botSignalCounts: Record<string, { pending: number; staged: number }> =
-      {};
-    for (const bot of status.bots) {
-      botSignalCounts[bot.botId] = groupedSignalCounts[bot.botId] ?? {
-        pending: 0,
-        staged: 0,
-      };
-    }
+    const subagentPrompt = config.readSubagentPrompt();
+    const threads = kernel.listThreads({ includeArchived: true });
+    const usage = kernel.getUsageSummary();
+    const cursor = kernel.getEventStreamCursor();
+    const activeFibers = await kernel.activeFiberCount();
 
     sendJson(res, 200, {
       ok: true,
@@ -54,22 +39,25 @@ export const handleSystemRoutes: SubRouteHandler = async (
       startedAt,
       dataDirectory: config.dataDirectory,
       promptVersion: prompt.version,
-      workerPromptVersion: workerPrompt.version,
+      subagentPromptVersion: subagentPrompt.version,
       config: publicConfig(config),
-      dailyWorkerBudgetUsd: config.daemon.dailyWorkerBudgetUsd,
+      dailySubagentBudgetUsd: config.daemon.dailySubagentBudgetUsd,
       foldTriggerChars: config.foldTriggerChars,
-      epochCeilingChars: config.daemon.epochCeilingChars,
+      frameCeilingChars: config.daemon.frameCeilingChars,
+      activeFibers,
+      activeQueues: kernel.activeQueueCount(),
       unconsumedFrictionCount:
         kernel.stateStore.countUnconsumedFrictionEvents(),
-      botSignalCounts,
-      ...status,
+      threads,
+      usage,
+      cursor,
     });
     return true;
   }
 
   if (method === "GET" && pathname === "/api/events") {
     const lastEventIdHeader = req.headers["last-event-id"];
-    let afterSeq: number;
+    let afterSeq: number | undefined;
     if (lastEventIdHeader !== undefined) {
       if (
         typeof lastEventIdHeader !== "string" ||
@@ -83,34 +71,18 @@ export const handleSystemRoutes: SubRouteHandler = async (
         min: 0,
       });
     } else {
-      afterSeq = queryOptSafeInt(url, "afterSeq", { min: 0 }) ?? 0;
+      afterSeq = queryOptSafeInt(url, "afterSeq", { min: 0 });
     }
 
-    const filterBotId = queryOptNonEmptyString(url, "botId");
-    const filterJobId = queryOptNonEmptyString(url, "jobId");
-    const filterKindsRaw = queryOptNonEmptyString(url, "kinds");
-    const filterKinds: ReadonlySet<KernelEventKind> | undefined = filterKindsRaw
-      ? new Set(
-          filterKindsRaw
-            .split(",")
-            .map((part) =>
-              bodyDecoders.reqEnum(part.trim(), "kinds[]", KERNEL_EVENT_KINDS),
-            ),
-        )
-      : undefined;
-
+    const threadIdRaw = queryOptNonEmptyString(url, "threadId");
+    const threadId = threadIdRaw ? assertSafeId(threadIdRaw) : undefined;
     const wantHandshake = queryOptBoolean(url, "handshake") === true;
-    const handshake = kernel.eventBus.snapshotHandshake();
-    const resetRequired =
-      afterSeq > handshake.latestSeq ||
-      (afterSeq > 0 && afterSeq + 1 < handshake.oldestBufferedSeq);
 
-    const matchesFilter = (ev: KernelStreamEvent): boolean => {
-      if (filterBotId && ev.botId !== filterBotId) return false;
-      if (filterJobId && ev.jobId !== filterJobId) return false;
-      if (filterKinds && !filterKinds.has(ev.kind)) return false;
-      return true;
-    };
+    const cursor = kernel.getEventStreamCursor();
+    const oldest = cursor.oldestReplaySeq ?? cursor.latestSeq + 1;
+    const resetRequired =
+      afterSeq !== undefined &&
+      (afterSeq > cursor.latestSeq || (afterSeq > 0 && afterSeq + 1 < oldest));
 
     await runtime.runPromise(
       runScopedSseEffect(
@@ -119,53 +91,44 @@ export const handleSystemRoutes: SubRouteHandler = async (
           res,
           sseCleanups,
           extraHeaders: {
-            "X-Mas-Boot-Id": handshake.bootId,
-            "X-Mas-Oldest-Seq": String(handshake.oldestBufferedSeq),
-            "X-Mas-Latest-Seq": String(handshake.latestSeq),
+            "X-Mas-Boot-Id": cursor.bootId,
+            "X-Mas-Oldest-Seq": String(cursor.oldestReplaySeq ?? 0),
+            "X-Mas-Latest-Seq": String(cursor.latestSeq),
           },
         },
         (writer) =>
           Effect.gen(function* () {
-            const sub = yield* kernel.eventBus.subscribeScoped();
             if (wantHandshake && !writer.isClosed) {
               if (
                 !writer.writeFrame({
                   event: "stream_handshake",
-                  data: { ...handshake, afterSeq, resetRequired },
+                  data: { ...cursor, afterSeq: afterSeq ?? cursor.latestSeq, resetRequired },
                 })
               ) {
                 return;
               }
             }
-            let lastSentSeq = afterSeq;
-            while (!writer.isClosed) {
-              const ev = yield* PubSub.take(sub);
-              if (ev.seq <= lastSentSeq) continue;
-              lastSentSeq = ev.seq;
-              if (!matchesFilter(ev)) continue;
-              if (
-                !writer.writeFrame({
-                  id: ev.seq,
-                  event: ev.kind,
-                  data: ev,
-                })
-              ) {
-                return;
-              }
-            }
+            const stream = kernel.subscribeEvents(
+              omitUndefined({ afterSeq, threadId }),
+            );
+            yield* stream.pipe(
+              Stream.takeWhile(() => !writer.isClosed),
+              Stream.runForEach((ev) =>
+                Effect.sync(() => {
+                  const seq = workspaceEventSeq(ev);
+                  writer.writeFrame(
+                    omitUndefined({
+                      id: seq,
+                      event: ev._tag,
+                      data: ev,
+                    }),
+                  );
+                }),
+              ),
+            );
           }),
       ),
     );
-    return true;
-  }
-
-  if (method === "POST" && pathname === "/api/reconcile") {
-    const body = await readJsonBody(req);
-    const strategy =
-      bodyDecoders.optEnum(body.strategy, "strategy", RECONCILE_STRATEGIES) ??
-      "attach_or_cancel";
-    const summary = await kernel.reconcileOrphans(strategy);
-    sendJson(res, 200, { ok: true, ...summary });
     return true;
   }
 
@@ -174,32 +137,6 @@ export const handleSystemRoutes: SubRouteHandler = async (
     setImmediate(() => {
       deps.onShutdownRequested?.();
       void deps.closeServer();
-    });
-    return true;
-  }
-
-  if (method === "GET" && pathname === "/api/tools/catalog") {
-    const rawProvider = queryOptNonEmptyString(url, "provider");
-    const provider = resolveAmbientProvider(config, {
-      ...(rawProvider ? { explicitProvider: parseBackend(rawProvider) } : {}),
-      activeBots: kernel.stateStore.listBots(),
-      allowUnconfiguredFallback: true,
-    });
-    const actor = queryOptEnum(url, "actor", TOOL_ACTOR_KINDS) ?? "bot";
-    const stubsLang = queryOptEnum(url, "stubs", STUB_LANGUAGES);
-    const catalog = kernel.backends.describeToolCatalogForRole({
-      provider,
-      actor,
-    });
-    const stubs = stubsLang
-      ? kernel.backends.compileSdkStubsForRole({ provider, actor }, stubsLang)
-      : undefined;
-    sendJson(res, 200, {
-      ok: true,
-      provider,
-      actor,
-      ...catalog,
-      ...(stubs === undefined ? {} : { stubs }),
     });
     return true;
   }

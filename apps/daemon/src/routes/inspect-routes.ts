@@ -1,13 +1,14 @@
 import {
   assertNever,
+  assertSafeId,
   inspectSessionContext,
   isErrnoCode,
   isJsonObject,
+  omitUndefined,
   type DomainErrorCategory,
   type JsonObject,
 } from "@mas-chat/protocol";
 import {
-  BadRequestError,
   NotFoundError,
   readJsonBody,
   safeDecodePathParam,
@@ -16,7 +17,9 @@ import {
 import {
   bodyDecoders,
   parseSafeIntText,
+  queryOptBoolean,
   queryOptNonEmptyString,
+  queryOptSafeInt,
   queryRawParam,
   queryReqNonEmptyString,
   type SubRouteHandler,
@@ -68,11 +71,7 @@ export const handleInspectRoutes: SubRouteHandler = async (
       min: 1,
       max: 12_000,
     });
-    const result = await kernel.recall({
-      ref,
-      ...(offset === undefined ? {} : { offset }),
-      ...(limit === undefined ? {} : { limit }),
-    });
+    const result = await kernel.recall(omitUndefined({ ref, offset, limit }));
     sendJson(
       res,
       result.ok === false ? statusForRecallFailure(result) : 200,
@@ -83,14 +82,14 @@ export const handleInspectRoutes: SubRouteHandler = async (
 
   const inspectMatch = /^\/api\/inspect\/([^/]+)$/.exec(pathname);
   if (method === "GET" && inspectMatch) {
-    const rawTarget = safeDecodePathParam(inspectMatch[1]!, "target");
-    const bot = kernel.stateStore.getBot(rawTarget);
-    if (bot && !bot.activeEpochId) {
-      throw new BadRequestError(
-        `Bot '${rawTarget}' has no active epoch to inspect`,
-      );
+    const threadId = assertSafeId(
+      safeDecodePathParam(inspectMatch[1]!, "threadId"),
+    );
+    const thread = kernel.stateStore.getThread(threadId);
+    if (!thread) {
+      throw new NotFoundError(`Unknown thread '${threadId}'`);
     }
-    const runId = bot ? bot.activeEpochId! : rawTarget;
+
     const headTurnId = queryOptNonEmptyString(url, "head");
     const rawFold = queryRawParam(url, "foldTrigger");
     let foldTriggerChars: number | null | undefined = config.foldTriggerChars;
@@ -105,41 +104,31 @@ export const handleInspectRoutes: SubRouteHandler = async (
 
     let snapshot;
     try {
-      snapshot = await kernel.journalStore.inspectRun(runId);
+      snapshot = await kernel.journalStore.getSession(threadId);
     } catch (error) {
       if (isErrnoCode(error, "ENOENT")) {
-        throw new NotFoundError(`Unknown bot, epoch, or job '${rawTarget}'`);
+        throw new NotFoundError(`Thread '${threadId}' has no journal yet`);
       }
       throw error;
     }
 
-    const epoch = kernel.stateStore.getEpoch(runId);
-    const isJob = !epoch && kernel.stateStore.getJob(runId) !== undefined;
-    const activePrompt = isJob
-      ? config.readWorkerPrompt()
-      : config.readPrompt();
+    const activePrompt =
+      thread.parentThreadId === null
+        ? config.readPrompt()
+        : config.readSubagentPrompt();
     const systemInstructions =
-      epoch?.frozenInstructions ?? activePrompt.developerPrompt;
-    const customSpecs = kernel.backends.createToolHostForRole({
-      provider: snapshot.metadata.binding.provider,
-      actor: isJob ? "worker" : "bot",
-    })?.specs;
+      thread.frozenInstructions ?? activePrompt.developerPrompt;
+    const customSpecs = kernel.composeToolHostForThread(thread).specs;
 
     const report = inspectSessionContext(
       snapshot.records,
       snapshot.metadata.binding,
-      {
-        ...(headTurnId ? { headTurnId } : {}),
-        ...(customSpecs ? { customSpecs } : {}),
+      omitUndefined({
+        headTurnId,
+        customSpecs,
         foldTriggerChars,
         developerPrompt: systemInstructions,
-        ...(activePrompt.sessionFollowingInstruction
-          ? {
-              sessionFollowingInstruction:
-                activePrompt.sessionFollowingInstruction,
-            }
-          : {}),
-      },
+      }),
     );
     sendJson(res, 200, { ok: true, report });
     return true;
@@ -147,11 +136,22 @@ export const handleInspectRoutes: SubRouteHandler = async (
 
   if (method === "GET" && pathname === "/api/search") {
     const q = queryReqNonEmptyString(url, "q");
-    const sessionId = queryOptNonEmptyString(url, "sessionId");
-    const hits = await kernel.journalStore.searchTurns(q, {
-      ...(sessionId ? { sessionId } : {}),
-    });
+    const threadIdRaw = queryOptNonEmptyString(url, "threadId");
+    const threadId = threadIdRaw ? assertSafeId(threadIdRaw) : undefined;
+    const includeArchived = queryOptBoolean(url, "includeArchived");
+    const limit = queryOptSafeInt(url, "limit", { min: 1, max: 200 });
+    const hits = kernel.searchTurns(
+      q,
+      omitUndefined({ threadId, includeArchived, limit }),
+    );
     sendJson(res, 200, { ok: true, hits });
+    return true;
+  }
+
+  if (method === "GET" && pathname === "/api/usage") {
+    const day = queryOptNonEmptyString(url, "day");
+    const usage = kernel.getUsageSummary(day);
+    sendJson(res, 200, { ok: true, usage });
     return true;
   }
 

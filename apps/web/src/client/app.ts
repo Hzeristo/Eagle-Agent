@@ -1,14 +1,15 @@
 import {
   isJsonObject,
-  type LiveTurnState,
-  type NormalizedEvent,
+  ThreadCommand,
+  WorkspaceEvent,
+  type ProjectedTurn,
+  type SessionContextInspection,
+  type ThreadSummarySnapshot,
 } from "@mas-chat/protocol";
-import type { BotRecord, SignalRecord } from "@mas-chat/storage";
 import { createWorkbenchApiClient } from "../workbench-client.js";
 import {
   createInitialWorkbenchState,
   createWorkbenchStore,
-  type EpochTimelineBlock,
   type WorkbenchState,
 } from "../workbench-store.js";
 import { createCenterPaneController } from "./center-pane.js";
@@ -18,8 +19,8 @@ import { createRecallDrawerController } from "./recall-drawer.js";
 import { createRightWorkbenchController } from "./right-workbench.js";
 import { createTooltipController } from "./tooltip.js";
 
-const SELECTED_BOT_KEY = "mas-chat.v4.selected-bot";
-const RIGHT_COLLAPSED_KEY = "mas-chat.v4.right-collapsed";
+const SELECTED_THREAD_KEY = "mas-chat.v5.selected-thread";
+const RIGHT_COLLAPSED_KEY = "mas-chat.v5.right-collapsed";
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -55,18 +56,15 @@ const elements: WorkbenchElements = {
   sidebarToggle: reqEl<HTMLButtonElement>("#sidebar-toggle"),
   sidebarOpen: reqEl<HTMLButtonElement>("#sidebar-open"),
   sidebarBackdrop: reqEl("#sidebar-backdrop"),
-  newBotBtn: reqEl<HTMLButtonElement>("#new-bot-btn"),
-  botList: reqEl("#bot-list"),
-  selectedBotTools: reqEl("#selected-bot-tools"),
-  signalTrayWrap: reqEl("#signal-tray-wrap"),
-  signalTrayTitle: reqEl("#signal-tray-title"),
-  signalTray: reqEl("#signal-tray"),
+  newThreadBtn: reqEl<HTMLButtonElement>("#new-thread-btn"),
+  threadList: reqEl("#thread-list"),
+  selectedThreadTools: reqEl("#selected-thread-tools"),
   rolloverBtn: reqEl<HTMLButtonElement>("#rollover-btn"),
-  inspectBotBtn: reqEl<HTMLButtonElement>("#inspect-bot-btn"),
+  inspectThreadBtn: reqEl<HTMLButtonElement>("#inspect-thread-btn"),
+  archiveThreadBtn: reqEl<HTMLButtonElement>("#archive-thread-btn"),
 
-  topBotTitle: reqEl("#top-bot-title"),
-  topBotMeta: reqEl("#top-bot-meta"),
-  topReviewBtn: reqEl<HTMLButtonElement>("#top-review-btn"),
+  topThreadTitle: reqEl("#top-thread-title"),
+  topThreadMeta: reqEl("#top-thread-meta"),
   topWaterLevelBtn: reqEl<HTMLButtonElement>("#top-waterlevel-btn"),
   rightToggleBtn: reqEl<HTMLButtonElement>("#right-toggle-btn"),
 
@@ -90,7 +88,6 @@ const elements: WorkbenchElements = {
     ...document.querySelectorAll<HTMLButtonElement>(".wb-tab-btn[data-tab]"),
   ],
   boardPane: reqEl("#wb-pane-board"),
-  jobsPane: reqEl("#wb-pane-jobs"),
   memoryPane: reqEl("#wb-pane-memory"),
   billingPane: reqEl("#wb-pane-billing"),
 
@@ -102,7 +99,7 @@ const tooltip = createTooltipController(document);
 const api = createWorkbenchApiClient();
 const store = createWorkbenchStore(
   createInitialWorkbenchState({
-    selectedBotId: readStoredString(SELECTED_BOT_KEY),
+    selectedThreadId: readStoredString(SELECTED_THREAD_KEY),
     rightCollapsed: readStoredBool(
       RIGHT_COLLAPSED_KEY,
       window.innerWidth < 1180,
@@ -120,273 +117,187 @@ function reportError(message: string): void {
   }, 7_000);
 }
 
-elements.bannerErrorClose.addEventListener("click", () => {
-  if (bannerTimer !== null) clearTimeout(bannerTimer);
-  store.dispatch({ type: "SET_BANNER_ERROR", message: null });
-});
+const recallDrawer = createRecallDrawerController({ api, store, tooltip });
 
-const recallDrawer = createRecallDrawerController({ store, api, tooltip });
-
-async function refreshStatus(): Promise<void> {
-  if (store.getState().connection === "migration_required") return;
-  const status = await api.requestJson("/api/status");
-  store.dispatch({ type: "STATUS_REFRESHED", payload: status });
-}
-
-async function loadBotTimeline(botId: string): Promise<void> {
-  if (!botId || store.getState().connection === "migration_required") return;
+async function loadThreadDetail(threadId: string): Promise<void> {
   try {
     const res = await api.requestJson(
-      `/api/bots/${encodeURIComponent(botId)}/timeline`,
+      `/api/threads/${encodeURIComponent(threadId)}`,
     );
-    if (isJsonObject(res.bot)) {
-      store.dispatch({
-        type: "BOT_TIMELINE_LOADED",
-        timeline: {
-          bot: res.bot as unknown as BotRecord,
-          isRunning: res.isRunning === true,
-          ...(isJsonObject(res.liveState)
-            ? { liveState: res.liveState as unknown as LiveTurnState }
-            : {}),
-          totalEpochCount: Number(res.totalEpochCount ?? 0),
-          epochs: Array.isArray(res.epochs)
-            ? (res.epochs as unknown as EpochTimelineBlock[])
-            : [],
-          signals: Array.isArray(res.signals)
-            ? (res.signals as unknown as SignalRecord[])
-            : [],
-          loadedAt: Date.now(),
-        },
-      });
-    }
+    if (!isJsonObject(res.thread)) return;
+    store.dispatch({
+      type: "THREAD_DETAIL_LOADED",
+      thread: res.thread as unknown as ThreadSummarySnapshot,
+      turns: Array.isArray(res.turns) ? (res.turns as unknown as ProjectedTurn[]) : [],
+      ...(typeof res.activeTurnId === "string"
+        ? { activeTurnId: res.activeTurnId }
+        : {}),
+    });
   } catch (error) {
-    if ((error as { status?: number } | null)?.status === 404) {
-      store.dispatch({ type: "SELECT_BOT", botId: null });
-      return;
-    }
     reportError(error instanceof Error ? error.message : String(error));
   }
 }
 
-async function selectBot(botId: string | null): Promise<void> {
-  store.dispatch({ type: "SELECT_BOT", botId });
+async function selectThread(threadId: string): Promise<void> {
+  store.dispatch({ type: "SELECT_THREAD", threadId });
   try {
-    if (botId) localStorage.setItem(SELECTED_BOT_KEY, botId);
-    else localStorage.removeItem(SELECTED_BOT_KEY);
+    localStorage.setItem(SELECTED_THREAD_KEY, threadId);
   } catch {
-    /* ignore storage restrictions */
+    /* ignore */
   }
-  if (botId) {
-    await loadBotTimeline(botId);
+  await loadThreadDetail(threadId);
+}
+
+async function inspectThread(threadId: string): Promise<void> {
+  try {
+    const res = await api.requestJson(
+      `/api/inspect/${encodeURIComponent(threadId)}`,
+    );
+    store.dispatch({
+      type: "CONTEXT_REPORT_LOADED",
+      targetId: threadId,
+      report: (res.report as unknown as SessionContextInspection) ?? null,
+    });
+    store.dispatch({ type: "SET_RIGHT_TAB", tab: "billing" });
+    store.dispatch({ type: "SET_RIGHT_COLLAPSED", collapsed: false });
+  } catch (error) {
+    reportError(error instanceof Error ? error.message : String(error));
   }
 }
 
-const rightWorkbench = createRightWorkbenchController({
-  elements,
-  store,
-  api,
-  onOpenRef: (ref) => void recallDrawer.openRef(ref),
-  onRefreshStatus: refreshStatus,
-  reportError,
-});
+async function archiveThread(threadId: string): Promise<void> {
+  try {
+    await api.dispatchThreadCommand(
+      threadId,
+      ThreadCommand.Archive({
+        commandId: `cmd_arch_${Date.now().toString(36)}`,
+        exitKind: "completed",
+      }),
+    );
+  } catch (error) {
+    reportError(error instanceof Error ? error.message : String(error));
+  }
+}
 
 const leftRail = createLeftRailController({
+  api,
   elements,
   store,
-  api,
-  onSelectBot: selectBot,
-  onOpenRef: (ref) => void recallDrawer.openRef(ref),
-  onInspectBotContext: (botId) =>
-    void rightWorkbench.inspectContextTarget(botId),
-  reportError,
+  onSelectThread: selectThread,
+  onInspectThread: inspectThread,
+  onArchiveThread: archiveThread,
+  onReportError: reportError,
 });
-
-let stopMultiplexedSse: (() => void) | null = null;
-
-async function handleRunMigration(): Promise<void> {
-  const res = await api.requestJson("/api/workbench/migrate", {
-    method: "POST",
-    body: {},
-  });
-  store.dispatch({
-    type: "BOOTSTRAP_LOADED",
-    payload: {
-      migrationRequired: false,
-      ...(isJsonObject(res.daemon) ? { daemon: res.daemon } : {}),
-    },
-  });
-  await activateLiveWorkbench();
-}
 
 const centerPane = createCenterPaneController({
+  api,
   elements,
   store,
+  onInspectThread: inspectThread,
+  onRecallRef: (ref) => void recallDrawer.openRef(ref),
+  onReportError: reportError,
+});
+
+const rightWorkbench = createRightWorkbenchController({
   api,
-  tooltip,
-  onSelectBot: selectBot,
-  onReloadBotTimeline: async (botId) => {
-    await Promise.all([loadBotTimeline(botId), refreshStatus()]);
-  },
-  onOpenRef: (ref) => void recallDrawer.openRef(ref),
-  onDispositionJob: async (jobId, disposition) => {
-    try {
-      await api.requestJson(
-        `/api/jobs/${encodeURIComponent(jobId)}/disposition`,
-        { method: "POST", body: { disposition } },
-      );
-      const selectedBotId = store.getState().selectedBotId;
-      await Promise.all([
-        rightWorkbench.loadJobs(),
-        selectedBotId ? loadBotTimeline(selectedBotId) : Promise.resolve(),
-      ]);
-    } catch (error) {
-      reportError(error instanceof Error ? error.message : String(error));
-    }
-  },
-  onInspectBotContext: (botId) =>
-    void rightWorkbench.inspectContextTarget(botId),
-  onRunMigration: handleRunMigration,
-  reportError,
+  elements,
+  store,
+  onReportError: reportError,
 });
 
-let lastModal: WorkbenchState["activeModal"] = null;
-store.subscribe((state) => {
-  try {
-    localStorage.setItem(RIGHT_COLLAPSED_KEY, String(state.rightCollapsed));
-  } catch {
-    /* ignore storage restrictions */
-  }
-
+function syncChrome(state: WorkbenchState): void {
+  elements.appFrame.dataset.leftCollapsed = String(state.leftCollapsed);
+  elements.appFrame.dataset.rightCollapsed = String(state.rightCollapsed);
+  elements.sidebarOpen.dataset.visible = String(state.leftCollapsed);
   elements.bannerError.hidden = !state.bannerError;
-  if (state.bannerError) {
-    elements.bannerErrorText.textContent = state.bannerError;
-  }
-
-  if (state.activeModal !== lastModal) {
-    lastModal = state.activeModal;
-    const isOpen = state.activeModal !== null;
-    elements.modalBackdrop.dataset.open = String(isOpen);
-    if (!state.activeModal) {
-      elements.modalHost.replaceChildren();
-    } else if (state.activeModal.kind === "create_bot") {
-      leftRail.renderCreateBotModal(elements.modalHost);
-    } else if (state.activeModal.kind === "neutral_review") {
-      centerPane.renderNeutralReviewModal(
-        elements.modalHost,
-        state.activeModal,
-      );
-    }
-  }
-});
-
-elements.modalBackdrop.addEventListener("click", (ev) => {
-  if (ev.target === elements.modalBackdrop) {
-    store.dispatch({ type: "SET_MODAL", modal: null });
-  }
-});
-
-document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && store.getState().activeModal !== null) {
-    store.dispatch({ type: "SET_MODAL", modal: null });
-  }
-});
-
-async function resyncAllSnapshots(): Promise<void> {
-  try {
-    await refreshStatus();
-    const selectedBotId = store.getState().selectedBotId;
-    await Promise.all([
-      selectedBotId ? loadBotTimeline(selectedBotId) : Promise.resolve(),
-      rightWorkbench.loadBoard(),
-      rightWorkbench.loadJobs(),
-      store.getState().rightTab === "memory"
-        ? rightWorkbench.loadMemoryIndex()
-        : Promise.resolve(),
-    ]);
-  } catch (error) {
-    reportError(error instanceof Error ? error.message : String(error));
-  }
+  elements.bannerErrorText.textContent = state.bannerError ?? "";
 }
 
-async function activateLiveWorkbench(): Promise<void> {
-  stopMultiplexedSse?.();
-  stopMultiplexedSse = api.connectMultiplexedEvents({
-    getKnownBootId: () => store.getState().bootId,
-    getLastSeq: () => store.getState().lastEventSeq,
-    onConnectionState: (connState) => {
-      store.dispatch({ type: "CONNECTION_CHANGED", status: connState });
-    },
-    onHandshake: (hs) => {
-      const knownBootId = store.getState().bootId;
-      const bootChanged =
-        Boolean(knownBootId) && Boolean(hs.bootId) && knownBootId !== hs.bootId;
-      store.dispatch({
-        type: "STREAM_HANDSHAKE_RECEIVED",
-        bootId: hs.bootId,
-        latestSeq: hs.latestSeq,
-        resetSeq: bootChanged || hs.resetRequired,
-      });
-    },
-    onResyncRequired: () => {
-      void resyncAllSnapshots();
-    },
-    onEvent: (ev) => {
-      store.dispatch({ type: "KERNEL_EVENT_RECEIVED", event: ev });
+store.subscribe((next) => {
+  syncChrome(next);
+  leftRail.render(next);
+  centerPane.render(next);
+  rightWorkbench.render(next);
+});
 
-      if (ev.kind === "epoch_rolled_over" && ev.botId) {
-        if (ev.botId === store.getState().selectedBotId) {
-          void loadBotTimeline(ev.botId);
-        }
-        return;
-      }
+elements.bannerErrorClose.addEventListener("click", () => {
+  store.dispatch({ type: "SET_BANNER_ERROR", message: null });
+});
+elements.sidebarToggle.addEventListener("click", () => {
+  store.dispatch({ type: "SET_LEFT_COLLAPSED", collapsed: true });
+});
+elements.sidebarOpen.addEventListener("click", () => {
+  store.dispatch({ type: "SET_LEFT_COLLAPSED", collapsed: false });
+});
+elements.rightToggleBtn.addEventListener("click", () => {
+  const next = !store.getState().rightCollapsed;
+  store.dispatch({ type: "SET_RIGHT_COLLAPSED", collapsed: next });
+  try {
+    localStorage.setItem(RIGHT_COLLAPSED_KEY, String(next));
+  } catch {
+    /* ignore */
+  }
+});
+elements.rightCloseBtn.addEventListener("click", () => {
+  store.dispatch({ type: "SET_RIGHT_COLLAPSED", collapsed: true });
+});
 
-      if (ev.kind === "signal_enqueued" && ev.botId) {
-        const sigStatus = isJsonObject(ev.payload)
-          ? ev.payload.status
-          : undefined;
-        if (
-          sigStatus !== "consumed" &&
-          ev.botId === store.getState().selectedBotId
-        ) {
-          void loadBotTimeline(ev.botId);
-        }
-        return;
-      }
+elements.themeToggle.addEventListener("click", () => {
+  const cur = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = cur;
+  try {
+    localStorage.setItem("mas-chat-theme", cur);
+  } catch {
+    /* ignore */
+  }
+});
 
-      // Refresh background non-selected Bot timeline & ledger when its turn finishes (`P1-3`)!
-      if (ev.kind === "bot_turn_event" && ev.botId) {
-        const payload = ev.payload as NormalizedEvent;
-        if (payload.kind === "terminal" || payload.kind === "error") {
-          const isSelected = ev.botId === store.getState().selectedBotId;
-          if (!isSelected && !centerPane.hasActiveDirectStream(ev.botId)) {
-            void Promise.all([loadBotTimeline(ev.botId), refreshStatus()]);
-          }
-        }
-      }
-    },
-  });
-
-  const currentBotId = store.getState().selectedBotId;
-  await Promise.all([
-    currentBotId ? loadBotTimeline(currentBotId) : Promise.resolve(),
-    rightWorkbench.loadBoard(),
-    rightWorkbench.loadJobs(),
-  ]);
-  centerPane.focusPrompt();
+async function refreshAll(): Promise<void> {
+  const status = await api.requestJson("/api/status");
+  store.dispatch({ type: "STATUS_REFRESHED", payload: status });
+  const selected = store.getState().selectedThreadId;
+  if (selected) await loadThreadDetail(selected);
+  await rightWorkbench.loadBoard();
 }
 
-async function bootWorkbench(): Promise<void> {
+async function boot(): Promise<void> {
   try {
-    const bootstrap = await api.requestJson("/api/workbench/bootstrap");
-    store.dispatch({ type: "BOOTSTRAP_LOADED", payload: bootstrap });
-    if (bootstrap.migrationRequired === true) {
-      return;
-    }
-    await activateLiveWorkbench();
+    const payload = await api.requestJson("/api/workbench/bootstrap");
+    store.dispatch({ type: "BOOTSTRAP_LOADED", payload });
+    const selected = store.getState().selectedThreadId;
+    if (selected) await loadThreadDetail(selected);
+    await rightWorkbench.loadBoard();
+
+    api.connectWorkspaceEvents({
+      getKnownBootId: () => store.getState().bootId,
+      getLastSeq: () => store.getState().lastEventSeq,
+      onConnectionState: (status) => {
+        store.dispatch({ type: "CONNECTION_CHANGED", status });
+      },
+      onHandshake: (hs) => {
+        store.dispatch({
+          type: "STREAM_HANDSHAKE_RECEIVED",
+          bootId: hs.bootId,
+          latestSeq: hs.latestSeq,
+          resetSeq: hs.resetRequired,
+        });
+      },
+      onResyncRequired: () => {
+        void refreshAll();
+      },
+      onEvent: (event) => {
+        store.dispatch({ type: "WORKSPACE_EVENT_RECEIVED", event });
+        if (WorkspaceEvent.$is("WorkspaceResourceChanged")(event)) {
+          if (event.resource === "board") void rightWorkbench.loadBoard();
+          if (event.resource === "memory") void rightWorkbench.loadMemoryIndex();
+        }
+      },
+    });
   } catch (error) {
     store.dispatch({ type: "CONNECTION_CHANGED", status: "error" });
     reportError(error instanceof Error ? error.message : String(error));
   }
 }
 
-void bootWorkbench();
+syncChrome(store.getState());
+void boot();

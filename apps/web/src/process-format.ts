@@ -728,20 +728,20 @@ function describeBoardTool(
   };
 }
 
-function describeWorkerTool(
+function describeSubagentTool(
   d: ToolActivityDescriptor | undefined,
   phase: ToolDisplayPhase,
 ): ToolDisplayDescription {
   const action = d?.action ? ` (${d.action})` : "";
-  const jobSuffix = d?.jobId ? ` · ${clampText(d.jobId, 24)}` : "";
+  const threadSuffix = d?.threadId ? ` · ${clampText(d.threadId, 24)}` : "";
   return {
     icon: "tool",
     title:
       phase === "active"
-        ? `正在调度后台任务${action}${jobSuffix}…`
+        ? `正在调度子执行串${action}${threadSuffix}…`
         : phase === "failed"
-          ? `调度后台任务${action}${jobSuffix}受阻`
-          : `已调度后台任务${action}${jobSuffix}`,
+          ? `调度子执行串${action}${threadSuffix}受阻`
+          : `已调度子执行串${action}${threadSuffix}`,
     ...(phase === "failed" ? summarizeFailure(d) : {}),
   };
 }
@@ -752,7 +752,9 @@ const WEB_TOOL_RENDERERS: Readonly<Record<string, ToolActivityRenderer>> = {
   memory: describeMemoryTool,
   recall: describeRecallTool,
   board: describeBoardTool,
-  worker: describeWorkerTool,
+  subagent: describeSubagentTool,
+  await_threads: describeSubagentTool,
+  ask_parent: describeSubagentTool,
   web_search: renderExternalSearch,
   google_search: renderExternalSearch,
   url_context: renderUrlContext,

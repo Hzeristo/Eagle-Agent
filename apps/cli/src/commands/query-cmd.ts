@@ -1,5 +1,9 @@
 import type { AppConfig } from "@mas-chat/config";
-import type { SessionContextInspection } from "@mas-chat/protocol";
+import {
+  assertSafeId,
+  omitUndefined,
+  type SessionContextInspection,
+} from "@mas-chat/protocol";
 import { runWithCliArgs } from "../args.js";
 import { connectDaemonClient } from "../daemon-client.js";
 import { formatContextInspectionReport } from "../format.js";
@@ -20,16 +24,18 @@ export async function runRecallCommand(
   const client = await connectDaemonClient(config, {
     autoStart: !parsed.noAutoStart,
   });
-  const res = await client.requestJson("POST", "/api/recall", {
-    ref: parsed.ref,
-    ...(parsed.offset !== undefined ? { offset: parsed.offset } : {}),
-    ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
-  });
-  if (parsed.asJson) {
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-  } else {
-    process.stdout.write(`${String(res.content ?? "")}\n`);
-  }
+  const res = await client.requestJson(
+    "POST",
+    "/api/recall",
+    omitUndefined({
+      ref: parsed.ref,
+      offset: parsed.offset,
+      limit: parsed.limit,
+    }),
+  );
+  process.stdout.write(
+    parsed.asJson ? `${JSON.stringify(res, null, 2)}\n` : `${String(res.content ?? "")}\n`,
+  );
 }
 
 export async function runInspectCommand(
@@ -41,8 +47,8 @@ export async function runInspectCommand(
     const noAutoStart = cli.flag("--no-autostart");
     const head = cli.optString("--head");
     const foldTrigger = cli.optString("--fold-trigger");
-    const target = cli.onePositional("target-id");
-    return { asJson, noAutoStart, head, foldTrigger, target };
+    const threadId = assertSafeId(cli.onePositional("thread-id"));
+    return { asJson, noAutoStart, head, foldTrigger, threadId };
   });
 
   const client = await connectDaemonClient(config, {
@@ -54,7 +60,7 @@ export async function runInspectCommand(
   const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await client.requestJson(
     "GET",
-    `/api/inspect/${encodeURIComponent(parsed.target)}${qs}`,
+    `/api/inspect/${encodeURIComponent(parsed.threadId)}${qs}`,
   );
   const report = res.report as unknown as SessionContextInspection;
   process.stdout.write(
@@ -71,16 +77,27 @@ export async function runSearchCommand(
   const parsed = runWithCliArgs(rawArgs, (cli) => {
     const asJson = cli.flag("--json");
     const noAutoStart = cli.flag("--no-autostart");
-    const sessionId = cli.optString("--session");
+    const threadRaw = cli.optString("--thread");
+    const includeArchived = cli.flag("--all");
+    const limit = cli.optInt("--limit", { min: 1, max: 200 });
     const query = cli.restText("query");
-    return { asJson, noAutoStart, sessionId, query };
+    return {
+      asJson,
+      noAutoStart,
+      threadId: threadRaw ? assertSafeId(threadRaw) : undefined,
+      includeArchived,
+      limit,
+      query,
+    };
   });
 
   const client = await connectDaemonClient(config, {
     autoStart: !parsed.noAutoStart,
   });
   const params = new URLSearchParams({ q: parsed.query });
-  if (parsed.sessionId) params.set("sessionId", parsed.sessionId);
+  if (parsed.threadId) params.set("threadId", parsed.threadId);
+  if (parsed.includeArchived) params.set("includeArchived", "1");
+  if (parsed.limit !== undefined) params.set("limit", String(parsed.limit));
   const res = await client.requestJson(
     "GET",
     `/api/search?${params.toString()}`,
@@ -93,10 +110,30 @@ export async function runSearchCommand(
         .replace(/\s+/g, " ")
         .slice(0, 96);
       process.stdout.write(
-        `${String(hit.sessionId)}  turn=${String(hit.turnId)}  ${snippet}\n`,
+        `${String(hit.threadId)}  turn=${String(hit.turnId)}  ${snippet}\n`,
       );
     }
   }
+}
+
+export async function runUsageCommand(
+  config: AppConfig,
+  rawArgs: readonly string[],
+): Promise<void> {
+  const parsed = runWithCliArgs(rawArgs, (cli) => {
+    cli.flag("--json");
+    const noAutoStart = cli.flag("--no-autostart");
+    const day = cli.optString("--day");
+    cli.noPositionals();
+    return { noAutoStart, day };
+  });
+
+  const client = await connectDaemonClient(config, {
+    autoStart: !parsed.noAutoStart,
+  });
+  const qs = parsed.day ? `?day=${encodeURIComponent(parsed.day)}` : "";
+  const res = await client.requestJson("GET", `/api/usage${qs}`);
+  process.stdout.write(`${JSON.stringify(res.usage, null, 2)}\n`);
 }
 
 export async function runEventsCommand(
@@ -106,21 +143,22 @@ export async function runEventsCommand(
   const parsed = runWithCliArgs(rawArgs, (cli) => {
     const noAutoStart = cli.flag("--no-autostart");
     const afterSeq = cli.optInt("--after", { min: 0 }) ?? 0;
-    const botId = cli.optString("--bot");
-    const jobId = cli.optString("--job");
-    const kinds = cli.optString("--kinds");
+    const threadRaw = cli.optString("--thread");
     const limit = cli.optInt("--limit", { min: 1 }) ?? Infinity;
     cli.noPositionals();
-    return { noAutoStart, afterSeq, botId, jobId, kinds, limit };
+    return {
+      noAutoStart,
+      afterSeq,
+      threadId: threadRaw ? assertSafeId(threadRaw) : undefined,
+      limit,
+    };
   });
 
   const client = await connectDaemonClient(config, {
     autoStart: !parsed.noAutoStart,
   });
   const params = new URLSearchParams({ afterSeq: String(parsed.afterSeq) });
-  if (parsed.botId) params.set("botId", parsed.botId);
-  if (parsed.jobId) params.set("jobId", parsed.jobId);
-  if (parsed.kinds) params.set("kinds", parsed.kinds);
+  if (parsed.threadId) params.set("threadId", parsed.threadId);
 
   let count = 0;
   for await (const frame of client.streamSse(

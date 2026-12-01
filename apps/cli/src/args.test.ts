@@ -182,10 +182,22 @@ describe("Self-sealing CLI argument scope (`apps/cli/src/args.ts`)", () => {
 
     await expect(
       runCliMain(
-        ["job", "spawn", "对比 Q4 报表", "--typo", "--no-autostart"],
+        ["thread", "submit", "thr-1", "对比 Q4 报表", "--typo", "--no-autostart"],
         DUMMY_CONFIG,
       ),
     ).rejects.toThrow(/Unknown option '--typo'/);
+
+    await expect(
+      runCliMain(["bot", "list"], DUMMY_CONFIG),
+    ).rejects.toThrow(/Unknown command 'bot'/);
+
+    await expect(
+      runCliMain(["job", "list"], DUMMY_CONFIG),
+    ).rejects.toThrow(/Unknown command 'job'/);
+
+    await expect(
+      runCliMain(["migrate"], DUMMY_CONFIG),
+    ).rejects.toThrow(/Unknown command 'migrate'/);
 
     await expect(
       runCliMain(

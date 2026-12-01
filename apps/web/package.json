@@ -15,7 +15,6 @@
     "@mas-chat/config": "workspace:*",
     "@mas-chat/loopback": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/storage": "workspace:*",
     "@tiptap/core": "^3.31.3",
     "@tiptap/extension-mathematics": "^3.31.3",
     "@tiptap/extension-placeholder": "^3.31.3",

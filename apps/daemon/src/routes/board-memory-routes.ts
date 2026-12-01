@@ -1,13 +1,10 @@
-import { resolveAmbientProvider } from "@mas-chat/config";
-import { buildLiveStateXml } from "@mas-chat/daemon-core";
-import { MEMORY_SEARCH_SCOPES } from "@mas-chat/memory";
-import { INBOX_CATEGORIES } from "@mas-chat/protocol";
+import { MEMORY_SEARCH_SCOPES } from "@mas-chat/daemon-core";
+import { INBOX_CATEGORIES, omitUndefined } from "@mas-chat/protocol";
 import { readJsonBody, sendJson } from "../http-utils.js";
 import {
   bodyDecoders,
   queryOptSafeInt,
   queryReqNonEmptyString,
-  resolveOptionalBindingInput,
   type SubRouteHandler,
 } from "../route-decoders.js";
 
@@ -19,12 +16,11 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { config, kernel } = deps;
+  const { kernel } = deps;
 
   if (method === "GET" && pathname === "/api/board") {
-    const board = await kernel.boardStore.read();
-    const liveStateXml = buildLiveStateXml(kernel.stateStore);
-    sendJson(res, 200, { ok: true, board, liveStateXml });
+    const board = await kernel.readBoard();
+    sendJson(res, 200, { ok: true, board });
     return true;
   }
 
@@ -45,16 +41,19 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
       body.deleteSection,
       "deleteSection",
     );
-    const author = bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
+    const author =
+      bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
 
-    const outcome = await kernel.boardStore.patch({
-      ...(baseRevision === undefined ? {} : { baseRevision }),
-      ...(content !== undefined ? { content } : {}),
-      ...(section !== undefined ? { section } : {}),
-      ...(sectionContent !== undefined ? { sectionContent } : {}),
-      ...(deleteSection !== undefined ? { deleteSection } : {}),
-      author,
-    });
+    const outcome = await kernel.patchBoard(
+      omitUndefined({
+        baseRevision,
+        content,
+        section,
+        sectionContent,
+        deleteSection,
+        author,
+      }),
+    );
     if (!outcome.ok) {
       sendJson(res, 409, {
         ...outcome,
@@ -78,26 +77,24 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
       { min: 0 },
     );
     const summaryNote = bodyDecoders.optString(body.summaryNote, "summaryNote");
-    const author = bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
-    const archived = await kernel.boardStore.archiveSection({
-      section,
-      ...(baseRevision === undefined ? {} : { baseRevision }),
-      ...(summaryNote !== undefined ? { summaryNote } : {}),
-      author,
-    });
+    const author =
+      bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
+    const archived = await kernel.archiveBoardSection(
+      omitUndefined({ section, baseRevision, summaryNote, author }),
+    );
     sendJson(res, 200, archived);
     return true;
   }
 
   if (method === "GET" && pathname === "/api/memory/index") {
-    const index = await kernel.memoryStore.inspectIndex();
+    const index = await kernel.inspectMemory();
     sendJson(res, 200, { ok: true, ...index });
     return true;
   }
 
   if (method === "GET" && pathname === "/api/memory/file") {
     const relPath = queryReqNonEmptyString(url, "path");
-    const doc = await kernel.memoryStore.readRawDocument(relPath);
+    const doc = await kernel.readMemoryDocument(relPath);
     sendJson(res, 200, { ok: true, ...doc });
     return true;
   }
@@ -106,11 +103,10 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const relPath = queryReqNonEmptyString(url, "path");
     const startLine = queryOptSafeInt(url, "startLine", { min: 1 });
     const endLine = queryOptSafeInt(url, "endLine", { min: 1 });
-    const span = await kernel.memoryStore.readSpan(relPath, {
-      actor: "user",
-      ...(startLine !== undefined ? { startLine } : {}),
-      ...(endLine !== undefined ? { endLine } : {}),
-    });
+    const span = await kernel.readMemorySpan(
+      relPath,
+      omitUndefined({ startLine, endLine }),
+    );
     sendJson(res, 200, span);
     return true;
   }
@@ -123,7 +119,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     });
     const scope =
       bodyDecoders.optEnum(body.scope, "scope", MEMORY_SEARCH_SCOPES) ?? "all";
-    const result = await kernel.memoryStore.search(queries, { scope });
+    const result = await kernel.searchMemory(queries, { scope });
     sendJson(res, 200, { ok: true, scope, ...result });
     return true;
   }
@@ -139,10 +135,13 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const content = bodyDecoders.reqNonEmptyString(body.content, "content", {
       trim: false,
     });
-    const note = await kernel.memoryStore.appendInboxNote({
+    const author =
+      bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
+    const note = await kernel.appendMemoryInboxNote({
       category,
       slug,
       content,
+      author,
     });
     sendJson(res, 200, { ok: true, ...note });
     return true;
@@ -152,31 +151,22 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const body = await readJsonBody(req);
     const relPath = bodyDecoders.reqNonEmptyString(body.path, "path");
     const content = bodyDecoders.reqString(body.content, "content");
-    const written = await kernel.memoryStore.writeManagedFile(relPath, content);
+    const author =
+      bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
+    const written = await kernel.writeMemoryFile(relPath, content, author);
     sendJson(res, 200, { ok: true, ...written });
     return true;
   }
 
   if (method === "POST" && pathname === "/api/dream") {
-    const body = await readJsonBody(req);
-    const force = bodyDecoders.optBoolean(body.force, "force");
-    const fallbackProvider =
-      body.backend === undefined && body.model !== undefined
-        ? resolveAmbientProvider(config, {
-            activeBots: kernel.stateStore.listBots(),
-          })
-        : undefined;
-    const binding = resolveOptionalBindingInput(
-      config,
-      body.backend,
-      body.model,
-      fallbackProvider,
-    );
-    const outcome = await kernel.dreamRunner.runDream({
-      ...(binding ? { binding } : {}),
-      ...(force !== undefined ? { force } : {}),
+    sendJson(res, 501, {
+      ok: false,
+      error: {
+        code: "not_implemented",
+        message:
+          "Dream consolidation is scheduled for re-mounting as a standard system Thread in Slice 7.",
+      },
     });
-    sendJson(res, 200, { ok: true, ...outcome });
     return true;
   }
 

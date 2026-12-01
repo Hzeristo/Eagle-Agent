@@ -1,205 +1,123 @@
-import type { ReadableStreamReadResult } from "node:stream/web";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import {
+  TurnStreamDeltaPayload,
+  WorkspaceEvent,
+} from "@mas-chat/protocol";
 import {
   createWorkbenchApiClient,
   WORKBENCH_TOKEN_HEADER,
+  type StreamHandshakePayload,
 } from "./workbench-client.js";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
+function makeSseResponse(frames: string[]): Response {
+  const enc = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const frame of frames) {
+        controller.enqueue(enc.encode(frame));
+      }
+      controller.close();
+    },
   });
-  return { promise, resolve, reject };
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
 }
 
-describe("WorkbenchApiClient SSE & zero-trust header lifecycle", () => {
-  it("attaches X-Mas-Workbench-Token automatically and surfaces structured daemon errors", async () => {
-    const fetchMock = vi
-      .fn<typeof globalThis.fetch>()
-      .mockResolvedValueOnce(
-        Response.json({ ok: true, bots: [] }, { status: 200 }),
-      )
-      .mockResolvedValueOnce(
-        Response.json(
-          { ok: false, error: { code: "bot_busy", message: "Bot is busy" } },
-          { status: 409 },
-        ),
-      );
-
-    const api = createWorkbenchApiClient({
-      fetchImpl: fetchMock,
+describe("WorkbenchApiClient (Schema v5 Pure WorkspaceEvent SSE)", () => {
+  it("attaches x-mas-workbench-token header on JSON & command requests", async () => {
+    let seenHeaders: HeadersInit | undefined;
+    let seenUrl = "";
+    const client = createWorkbenchApiClient({
       getToken: () => "wb-secret-token",
+      fetchImpl: async (input, init) => {
+        seenUrl = String(input);
+        seenHeaders = init?.headers;
+        return new Response(JSON.stringify({ ok: true, accepted: true }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
     });
 
-    const okRes = await api.requestJson("/api/bots");
-    expect(okRes).toEqual({ ok: true, bots: [] });
-    expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
-      [WORKBENCH_TOKEN_HEADER]: "wb-secret-token",
+    const res = await client.dispatchThreadCommand("thr_1", {
+      _tag: "Submit",
+      commandId: "cmd_1",
+      prompt: "Hello",
+      source: "user",
+      busyPolicy: "queue",
     });
-
-    await expect(
-      api.requestJson("/api/bots/astra/rollover", { method: "POST", body: {} }),
-    ).rejects.toMatchObject({
-      message: "Bot is busy",
-      status: 409,
-      code: "bot_busy",
-    });
-  });
-
-  it("reports connection failure once without automatically resending mutating POST", async () => {
-    const fetchMock = vi
-      .fn<typeof globalThis.fetch>()
-      .mockRejectedValueOnce(new TypeError("Failed to fetch"));
-
-    const api = createWorkbenchApiClient({
-      fetchImpl: fetchMock,
-      getToken: () => "wb-token",
-    });
-
-    await expect(
-      api.streamBotTurn("/api/bots/astra/say", { prompt: "Hello" }),
-    ).rejects.toThrow("无法建立本地服务的生成连接：Failed to fetch");
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("preserves provider SSE error frame over subsequent socket close and releases reader lock", async () => {
-    const reader = {
-      read: vi
-        .fn()
-        .mockResolvedValueOnce({
-          done: false,
-          value: new TextEncoder().encode(
-            'event: turn_event\ndata: {"kind":"error","sourceType":"server.error","error":{"message":"Gemini stream ended without a terminal event [stream]"}}\n\n',
-          ),
-        })
-        .mockRejectedValueOnce(new TypeError("Failed to fetch")),
-      cancel: vi.fn(async () => {}),
-      releaseLock: vi.fn(),
-    };
-
-    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      body: { getReader: () => reader },
-    } as unknown as Response);
-
-    const api = createWorkbenchApiClient({
-      fetchImpl: fetchMock,
-      getToken: () => "wb-token",
-    });
-
-    await expect(
-      api.streamBotTurn("/api/bots/argon/say", { prompt: "Test" }),
-    ).rejects.toThrow("Gemini stream ended without a terminal event [stream]");
-    expect(reader.read).toHaveBeenCalledOnce();
-    expect(reader.releaseLock).toHaveBeenCalledOnce();
-  });
-
-  it("does not emit events delivered after AbortSignal is aborted", async () => {
-    const chunk = deferred<ReadableStreamReadResult<Uint8Array>>();
-    const reader = {
-      read: vi
-        .fn()
-        .mockImplementationOnce(() => chunk.promise)
-        .mockResolvedValue({ done: true }),
-      cancel: vi.fn(async () => {}),
-      releaseLock: vi.fn(),
-    };
-
-    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      body: { getReader: () => reader },
-    } as unknown as Response);
-
-    const api = createWorkbenchApiClient({
-      fetchImpl: fetchMock,
-      getToken: () => "wb-token",
-    });
-
-    const onEvent = vi.fn();
-    const controller = new AbortController();
-    const promise = api.streamBotTurn(
-      "/api/bots/astra/say",
-      { prompt: "Hi" },
-      { signal: controller.signal, onEvent },
+    expect(res.ok).toBe(true);
+    expect(seenUrl).toBe("/api/threads/thr_1/commands");
+    expect((seenHeaders as Record<string, string>)[WORKBENCH_TOKEN_HEADER]).toBe(
+      "wb-secret-token",
     );
-    const rejected = expect(promise).rejects.toMatchObject({
-      name: "AbortError",
-    });
-
-    controller.abort();
-    chunk.resolve({
-      done: false,
-      value: new TextEncoder().encode(
-        'event: turn_event\ndata: {"kind":"assistant_text","itemId":"m1","phase":"final_answer","delta":"stale","sourceType":"x"}\n\n',
-      ),
-    });
-
-    await rejected;
-    expect(onEvent).not.toHaveBeenCalled();
-    expect(reader.releaseLock).toHaveBeenCalledOnce();
   });
 
-  it("handles stream_handshake bootId & resetRequired in connectMultiplexedEvents", async () => {
-    const done = deferred<void>();
-    const onHandshake = vi.fn();
-    let disconnect!: () => void;
-    const onResyncRequired = vi.fn(() => {
-      disconnect();
-      done.resolve();
+  it("delivers handshake, boot-change resync trigger, and unsequenced TurnStreamDelta + sequenced WorkspaceEvents", async () => {
+    const events: WorkspaceEvent[] = [];
+    const handshakes: StreamHandshakePayload[] = [];
+    let resyncCount = 0;
+    let stop: (() => void) | undefined;
+
+    const deltaEv = WorkspaceEvent.TurnStreamDelta({
+      at: "2026-12-01T00:00:00.000Z",
+      threadId: "thr_1",
+      turnId: "t_1",
+      delta: TurnStreamDeltaPayload.AssistantText({
+        stepIndex: 0,
+        itemId: "m1",
+        phase: "final_answer",
+        text: "chunk",
+      }),
     });
-    const onEvent = vi.fn();
-
-    const reader = {
-      read: vi
-        .fn()
-        .mockResolvedValueOnce({
-          done: false,
-          value: new TextEncoder().encode(
-            'event: stream_handshake\ndata: {"bootId":"boot-new","latestSeq":25,"oldestBufferedSeq":10,"afterSeq":5,"resetRequired":true}\n\n',
-          ),
-        })
-        .mockResolvedValue({ done: true }),
-      cancel: vi.fn(async () => {}),
-      releaseLock: vi.fn(),
-    };
-
-    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: new Headers({ "X-Mas-Boot-Id": "boot-new" }),
-      body: { getReader: () => reader },
-    } as unknown as Response);
-
-    const api = createWorkbenchApiClient({
-      fetchImpl: fetchMock,
-      getToken: () => "wb-token",
+    const resEv = WorkspaceEvent.WorkspaceResourceChanged({
+      seq: 12,
+      at: "2026-12-01T00:00:01.000Z",
+      resource: "board",
+      revisionOrId: 3,
     });
 
-    disconnect = api.connectMultiplexedEvents({
-      getLastSeq: () => 5,
-      getKnownBootId: () => "boot-old",
-      onHandshake,
-      onResyncRequired,
-      onEvent,
+    const client = createWorkbenchApiClient({
+      getToken: () => "tok",
+      fetchImpl: async () =>
+        makeSseResponse([
+          `event: stream_handshake\ndata: ${JSON.stringify({
+            bootId: "boot_new",
+            latestSeq: 12,
+            oldestReplaySeq: 1,
+            afterSeq: 5,
+            resetRequired: false,
+          })}\n\n`,
+          `event: TurnStreamDelta\ndata: ${JSON.stringify(deltaEv)}\n\n`,
+          `id: 12\nevent: WorkspaceResourceChanged\ndata: ${JSON.stringify(resEv)}\n\n`,
+        ]),
     });
 
-    await done.promise;
-
-    expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
-      "/api/events?afterSeq=5&handshake=1",
-    );
-    expect(onHandshake).toHaveBeenCalledWith({
-      bootId: "boot-new",
-      latestSeq: 25,
-      oldestBufferedSeq: 10,
-      afterSeq: 5,
-      resetRequired: true,
+    await new Promise<void>((resolve) => {
+      stop = client.connectWorkspaceEvents({
+        getKnownBootId: () => "boot_old",
+        getLastSeq: () => 5,
+        onHandshake: (hs) => handshakes.push(hs),
+        onResyncRequired: () => {
+          resyncCount += 1;
+        },
+        onEvent: (ev) => {
+          events.push(ev);
+          if (events.length === 2) {
+            stop?.();
+            resolve();
+          }
+        },
+      });
     });
-    expect(onResyncRequired).toHaveBeenCalledOnce();
+
+    expect(handshakes.length).toBe(1);
+    expect(resyncCount).toBe(1);
+    expect(events.map((e) => e._tag)).toEqual([
+      "TurnStreamDelta",
+      "WorkspaceResourceChanged",
+    ]);
   });
 });

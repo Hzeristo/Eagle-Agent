@@ -118,31 +118,31 @@ describe("Web presentation process-format", () => {
         descriptor: extractToolActivityDescriptor({
           toolType: "function_result",
           name: "recall",
-          arguments: { refs: ["job:j_1", "doc:3907"] },
+          arguments: { refs: ["thread:sub_1", "doc:3907"] },
           result: { ok: true, spilled_chars: 1800 },
         }),
       }),
     ).toEqual({
       icon: "book",
-      title: "召回了〈job:j_1 等 2 项〉",
+      title: "召回了〈thread:sub_1 等 2 项〉",
       detail: "尚余 1800 字可续读",
     });
 
     expect(
       describeToolActivity({
         toolType: "function_result",
-        name: "worker",
+        name: "subagent",
         phase: "done",
         descriptor: extractToolActivityDescriptor({
           toolType: "function_result",
-          name: "worker",
+          name: "subagent",
           arguments: { action: "spawn" },
-          result: { ok: true, job_id: "job_42" },
+          result: { ok: true, thread_id: "sub_42" },
         }),
       }),
     ).toEqual({
       icon: "tool",
-      title: "已调度后台任务 (spawn) · job_42",
+      title: "已调度子执行串 (spawn) · sub_42",
     });
 
     expect(

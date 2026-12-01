@@ -1,12 +1,12 @@
 import http from "node:http";
-import { Effect, Fiber, Layer, ManagedRuntime } from "effect";
+import { Effect, Layer, ManagedRuntime } from "effect";
 import type { AppConfig } from "@mas-chat/config";
 import {
   DaemonKernel,
   type DaemonKernelOptions,
   type KernelRuntime,
 } from "@mas-chat/daemon-core";
-import { tryPromiseEffect } from "@mas-chat/protocol";
+import { omitUndefined, tryPromiseEffect } from "@mas-chat/protocol";
 import {
   assertLoopbackBindHost,
   enforceLoopbackZeroTrust,
@@ -20,7 +20,8 @@ import {
 import { createDaemonRouteHandler } from "./routes.js";
 import { SleepWakeMonitor } from "./sleep-monitor.js";
 
-export interface StartDaemonServerOptions extends DaemonKernelOptions {
+export interface StartDaemonServerOptions
+  extends Omit<DaemonKernelOptions, "config"> {
   readonly host?: string;
   readonly onShutdownRequested?: () => void;
   readonly port?: number;
@@ -48,45 +49,44 @@ export async function startDaemonServer(
   const tokenOverride = (
     options.token ?? process.env.MAS_CHAT_DAEMON_TOKEN
   )?.trim();
-  const lease = await acquireDaemonLease({
-    dataDirectory: config.dataDirectory,
-    ...(tokenOverride ? { tokenOverride } : {}),
-  });
+  const lease = await acquireDaemonLease(
+    omitUndefined({
+      dataDirectory: config.dataDirectory,
+      tokenOverride: tokenOverride || undefined,
+    }),
+  );
 
-  // Single process-wide ManagedRuntime boundary (`docs/personal-agent-v5-design.md` §1.6)
   const ownsRuntime = options.runtime === undefined;
   const runtime: KernelRuntime =
     options.runtime ?? ManagedRuntime.make(Layer.empty);
 
-  const kernel = new DaemonKernel(config, {
+  const kernel = new DaemonKernel({
     ...options,
+    config,
     runtime,
-    orphanStrategy: options.orphanStrategy ?? "attach_or_cancel",
+    enableFsWatcher: options.enableFsWatcher ?? true,
   });
 
-  const activeTurnFibers = new Set<Fiber.Fiber<void, never>>();
   const sseCleanups = new Set<() => void>();
   let closed = false;
   let closingPromise: Promise<void> | undefined;
 
-  const sleepMonitor = new SleepWakeMonitor({
-    ...(options.sleepCheckIntervalMs === undefined
-      ? {}
-      : { intervalMs: options.sleepCheckIntervalMs }),
-    ...(options.sleepDriftThresholdMs === undefined
-      ? {}
-      : { driftThresholdMs: options.sleepDriftThresholdMs }),
-    onWakeDetected: () => {
-      if (closed) return;
-      return runtime.runPromise(
-        Effect.gen(function* () {
-          yield* tryPromiseEffect(() => lease.touch());
-          yield* kernel.resetTransportsEffect();
-          yield* kernel.reconcileOrphansEffect("attach_or_cancel");
-        }),
-      );
-    },
-  });
+  const sleepMonitor = new SleepWakeMonitor(
+    omitUndefined({
+      intervalMs: options.sleepCheckIntervalMs,
+      driftThresholdMs: options.sleepDriftThresholdMs,
+      onWakeDetected: () => {
+        if (closed) return;
+        return runtime.runPromise(
+          Effect.gen(function* () {
+            yield* tryPromiseEffect(() => lease.touch());
+            yield* tryPromiseEffect(() => kernel.resetProviderConnections());
+            yield* tryPromiseEffect(() => kernel.reconcileOnStartup());
+          }),
+        );
+      },
+    }),
+  );
 
   let server: http.Server | undefined;
 
@@ -100,10 +100,7 @@ export async function startDaemonServer(
           for (const cleanup of [...sseCleanups]) {
             cleanup();
           }
-          yield* kernel.closeEffect();
-          while (activeTurnFibers.size > 0) {
-            yield* Fiber.awaitAll([...activeTurnFibers]);
-          }
+          yield* tryPromiseEffect(() => kernel.close());
           if (server) {
             server.closeAllConnections();
             yield* Effect.callback<void>((resume) => {
@@ -117,18 +114,17 @@ export async function startDaemonServer(
     return closingPromise;
   }
 
-  const dispatchRoute = createDaemonRouteHandler({
-    activeTurnFibers,
-    closeServer,
-    config,
-    kernel,
-    runtime,
-    ...(options.onShutdownRequested
-      ? { onShutdownRequested: options.onShutdownRequested }
-      : {}),
-    sseCleanups,
-    startedAt,
-  });
+  const dispatchRoute = createDaemonRouteHandler(
+    omitUndefined({
+      closeServer,
+      config,
+      kernel,
+      runtime,
+      onShutdownRequested: options.onShutdownRequested,
+      sseCleanups,
+      startedAt,
+    }),
+  );
 
   async function handleRequest(
     req: http.IncomingMessage,
@@ -148,7 +144,8 @@ export async function startDaemonServer(
   }
 
   try {
-    await runtime.runPromise(kernel.initializeEffect());
+    await kernel.initialize();
+    await kernel.reconcileOnStartup();
 
     server = http.createServer((req, res) => {
       void handleRequest(req, res).catch((error: unknown) => {

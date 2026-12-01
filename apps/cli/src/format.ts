@@ -1,25 +1,19 @@
 import { publicConfig, type AppConfig } from "@mas-chat/config";
 import type { SessionContextInspection, TokenUsage } from "@mas-chat/protocol";
 
-export const USAGE = `MAS Chat — Lock-Free Thin Client (Schema v4 Daemon Architecture)
+export const USAGE = `MAS Chat — Lock-Free Thin Client (Schema v5 Pure CQRS Daemon)
 
 Usage:
-  mas-chat daemon <start|stop|status|reconcile> [--foreground] [--strategy attach_or_cancel|cancel_all] [--json]
-  mas-chat bot list [--json]
-  mas-chat bot ensure <bot-id> [--backend openai|gemini] [--model <model>] [--worker-backend openai|gemini] [--worker-model <model>] [--name <title>] [--json]
-  mas-chat bot show <bot-id> [--json]
-  mas-chat bot rollover <bot-id> [--json]
-  mas-chat bot signals <bot-id> [--status pending|staged|consumed] [--json]
-  mas-chat bot promote <signal-id> [--json]
-  mas-chat say <bot-id> [--backend openai|gemini] [--model <model>] <prompt>
-  mas-chat steer <bot-id> [--mode steer|preempt|coalesce|abort] [text...]
-  mas-chat review <reviewer-bot-id> --question <text> [--ref <entity-ref>...] [--group <group-id>]
-  mas-chat job spawn <objective> [--bot <owner-bot-id>] [--backend openai|gemini] [--ref <ref>...] [--rubric <rubric-ref>...] [--policy notify|stage_silent] [--visibility standard|isolated] [--group <id>] [--wait] [--json]
-  mas-chat job list [--status queued|running|blocked|completed|failed|cancelled] [--bot <owner-bot-id>] [--json]
-  mas-chat job show <job-id> [--wait] [--json]
-  mas-chat job steer <job-id> [--mode steer|preempt_step] <message>
-  mas-chat job cancel <job-id> [--json]
-  mas-chat job disposition <job-id> <adopted|dismissed|archived> [--json]
+  mas-chat daemon <start|stop|status> [--foreground] [--json]
+  mas-chat thread list [--all] [--roots] [--parent <thread-id>] [--json]
+  mas-chat thread create [--title <title>] [--objective <text>] [--parent <thread-id>] [--backend openai|gemini] [--model <model>] [--json]
+  mas-chat thread show <thread-id> [--json]
+  mas-chat thread submit <thread-id> [--rollover] [--busy queue|steer|preempt|coalesce_or_steer] [--ref <entity-ref>...] [--wait] [--json] <prompt...>
+  mas-chat say <thread-id> [--rollover] [--busy queue|steer|preempt|coalesce_or_steer] [--ref <entity-ref>...] [--no-wait] [--json] <prompt...>
+  mas-chat thread interrupt <thread-id> [--mode coalesce|preempt_step|abort_turn] [text...]
+  mas-chat thread resolve <thread-id> --call <call-id> <answer...>
+  mas-chat thread rewind <thread-id> <turn-id> [--reset-frame] [--json]
+  mas-chat thread archive <thread-id> [--exit completed|cancelled|failed] [--json]
   mas-chat board show [--json]
   mas-chat board patch [--section <heading>] [--content <markdown>] [--delete <heading>] [--full <markdown>] [--base-rev <n>] [--json]
   mas-chat board archive --section <heading> [--summary <note>] [--base-rev <n>] [--json]
@@ -28,18 +22,17 @@ Usage:
   mas-chat memory search <query...> [--scope all|memory|transcripts] [--json]
   mas-chat memory note --category <user|feedback|project|reference> --slug <slug> <content...> [--json]
   mas-chat memory write <path> <content...> [--json]
-  mas-chat dream [--backend openai|gemini] [--model <model>] [--force] [--json]
   mas-chat recall <entity-ref> [--offset <chars>] [--limit <chars>] [--json]
-  mas-chat inspect <bot-or-epoch-or-job-id> [--head <turn-id>] [--fold-trigger <chars|off>] [--json]
-  mas-chat search <query...> [--session <run-id>] [--json]
-  mas-chat events [--after <seq>] [--bot <bot-id>] [--job <job-id>] [--limit <count>]
-  mas-chat migrate [--json]
+  mas-chat inspect <thread-id> [--head <turn-id>] [--fold-trigger <chars|off>] [--json]
+  mas-chat search <query...> [--thread <thread-id>] [--all] [--limit <n>] [--json]
+  mas-chat usage [--day YYYY-MM-DD] [--json]
+  mas-chat events [--after <seq>] [--thread <thread-id>] [--limit <count>]
   mas-chat config
 `;
 
 export function printableConfig(config: AppConfig) {
   const prompt = config.readPrompt();
-  const workerPrompt = config.readWorkerPrompt();
+  const subagentPrompt = config.readSubagentPrompt();
   return {
     ...publicConfig(config),
     envFile: config.envFilePath,
@@ -49,9 +42,8 @@ export function printableConfig(config: AppConfig) {
     promptFile: config.promptFilePath,
     promptVersion: prompt.version,
     developerPrompt: prompt.developerPrompt,
-    sessionFollowingInstruction: prompt.sessionFollowingInstruction,
-    workerPromptFile: config.workerPromptFilePath,
-    workerPromptVersion: workerPrompt.version,
+    subagentPromptFile: config.subagentPromptFilePath,
+    subagentPromptVersion: subagentPrompt.version,
     locked: {
       stream: true,
       openai: { store: false },
@@ -78,7 +70,7 @@ export function formatContextInspectionReport(
 ): string {
   const { billing } = report;
   const lines: string[] = [
-    `Run:          ${report.sessionId} (${report.binding.provider}/${report.binding.api} · ${report.binding.model})`,
+    `Thread:       ${report.sessionId} (${report.binding.provider}/${report.binding.api} · ${report.binding.model})`,
     `Head Turn:    ${report.headTurnId ?? "(empty)"}`,
     `Instructions: ${report.systemInstructionChars.toLocaleString()} chars`,
     `Watermark:    persisted=${report.watermark.persistedFoldedThroughTurnId ?? "none"} -> next=${report.watermark.nextFoldedThroughTurnId ?? "none"} (candidateCold=${report.watermark.candidateColdScaffoldingChars.toLocaleString()} / trigger=${report.watermark.foldTriggerChars === null ? "off" : report.watermark.foldTriggerChars.toLocaleString()})`,
@@ -87,11 +79,6 @@ export function formatContextInspectionReport(
     ...(billing.abandoned.callCount > 0
       ? [
           `              abandoned(${billing.abandoned.callCount} calls): ${formatTokenUsageInline(billing.abandoned)}`,
-        ]
-      : []),
-    ...(billing.sidecars.callCount > 0
-      ? [
-          `              sidecars(${billing.sidecars.callCount} calls): ${formatTokenUsageInline(billing.sidecars)}`,
         ]
       : []),
     `              sessionTotal: ${formatTokenUsageInline(billing.sessionTotal)}`,
@@ -115,16 +102,8 @@ export function formatContextInspectionReport(
         `   usage: calls=${calls}, peakWindowIn=${windowIn.toLocaleString()} | ${formatTokenUsageInline(turn.usage.totals)}`,
       );
     }
-    if (turn.mechanicalToolStubs.length > 0) {
-      for (const stub of turn.mechanicalToolStubs) {
-        lines.push(`   tool:  ${stub}`);
-      }
-    }
-    if (turn.digest) {
-      const digUsage = turn.digestUsage
-        ? ` [sidecar: ${turn.digestUsage.totalTokens.toLocaleString()} tok]`
-        : "";
-      lines.push(`   digest${digUsage}: ${turn.digest.replace(/\s+/g, " ")}`);
+    for (const stub of turn.mechanicalToolStubs) {
+      lines.push(`   tool:  ${stub}`);
     }
   }
 
