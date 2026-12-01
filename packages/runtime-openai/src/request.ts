@@ -9,11 +9,9 @@ import type {
 
 import {
   buildFoldedHistoryFromTurns,
-  buildSessionInstructions,
   isJsonObject,
   latestCompletedTurnIdFromTurns,
   renderHistoryAtWatermark,
-  type BackendRunPolicy,
   type JsonObject,
   type ProtocolToolSpec,
   type ResolvedTurn,
@@ -45,22 +43,23 @@ export interface OpenAIRequestSettings {
   webSearch?: boolean;
 }
 
-export interface StatelessRequestOptions
-  extends OpenAIRequestSettings,
-    BackendRunPolicy {
+export interface StatelessRequestOptions extends OpenAIRequestSettings {
+  developerPrompt?: string | null;
   foldedThroughTurnId?: string | null;
   sessionId?: string;
+  threadId?: string;
 }
 
 export interface BuildOpenAIInputOptions {
+  readonly contextStartTurnId?: string | null;
   readonly customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
   readonly foldTriggerChars?: number | null;
   readonly parentTurnId?: string | null;
 }
 
-export function derivePromptCacheKey(sessionId: string): string {
+export function derivePromptCacheKey(threadOrSessionId: string): string {
   return createHash("sha256")
-    .update(`mas-chat-cache:${sessionId}`)
+    .update(`mas-chat-cache:${threadOrSessionId}`)
     .digest("hex")
     .slice(0, 32);
 }
@@ -82,6 +81,7 @@ export function buildOpenAIInput(
     parentTurnId,
     options.foldTriggerChars,
     options.customSpecs,
+    options.contextStartTurnId,
   );
   return {
     foldedThroughTurnId: folded.foldedThroughTurnId,
@@ -94,6 +94,7 @@ export function renderOpenAIHistoryAtWatermark(
   parentTurnId: string | null,
   foldedThroughTurnId: string | null | undefined,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): ResponseInputItem[] {
   return renderHistoryAtWatermark(
     turns,
@@ -101,6 +102,7 @@ export function renderOpenAIHistoryAtWatermark(
     parentTurnId,
     foldedThroughTurnId,
     customSpecs,
+    contextStartTurnId,
   ) as ResponseInputItem[];
 }
 
@@ -135,7 +137,7 @@ export function buildStatelessResponseRequest(
   options: StatelessRequestOptions = {},
   background = true,
 ): ResponseCreateParamsStreaming {
-  const instructions = buildSessionInstructions(options);
+  const instructions = options.developerPrompt?.trim() || undefined;
   const localDefs = options.localToolDefinitions ?? [];
   const tools = buildTools(
     localDefs,
@@ -154,14 +156,15 @@ export function buildStatelessResponseRequest(
   if (tools.some((tool) => tool.type === "code_interpreter")) {
     include.push("code_interpreter_call.outputs");
   }
+  const cacheKeyOwner = options.threadId ?? options.sessionId;
   return {
     model: options.model ?? "gpt-6-astra",
     ...(background ? { background: true as const } : {}),
     stream: true,
     store: false,
     input: [...history, ...newItems],
-    ...(options.sessionId
-      ? { prompt_cache_key: derivePromptCacheKey(options.sessionId) }
+    ...(cacheKeyOwner
+      ? { prompt_cache_key: derivePromptCacheKey(cacheKeyOwner) }
       : {}),
     ...(instructions === undefined ? {} : { instructions }),
     ...(options.maxOutputTokens === undefined

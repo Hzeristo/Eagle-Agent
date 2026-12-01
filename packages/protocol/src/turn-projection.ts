@@ -15,6 +15,7 @@ import type {
   InflightTurnSnapshot,
   JournalRecord,
   JsonObject,
+  ResolvedTurn,
   RunStatus,
   ToolStatus,
 } from "./types.js";
@@ -60,14 +61,13 @@ export type SanitizedTurnPartDto = SanitizedTurnPart;
 
 export interface ProjectedTurn {
   readonly at: string;
-  readonly digest?: string;
-  readonly epochOrRunId: string;
   readonly error?: JsonObject;
   readonly localTermination?: string;
   readonly parts: readonly SanitizedTurnPart[];
   readonly provider: BackendProvider;
   readonly startedAt: string;
   readonly status: RunStatus;
+  readonly threadId: string;
   readonly turnId: string;
   readonly usage?: TurnUsage;
   readonly userText: string;
@@ -131,41 +131,50 @@ export function sanitizeTurnPartsForClient(
   return out;
 }
 
+export function projectSingleTurn(
+  threadId: string,
+  provider: BackendProvider,
+  turn: ResolvedTurn,
+): ProjectedTurn {
+  const anatomy = analyzeTurn(turn, provider);
+  const localTermination =
+    typeof turn.response?.localTermination === "string"
+      ? turn.response.localTermination
+      : undefined;
+  return {
+    turnId: turn.turnId,
+    threadId,
+    provider,
+    startedAt: turn.startedAt,
+    at: turn.at,
+    status: turn.status,
+    ...(turn.error ? { error: turn.error } : {}),
+    ...(localTermination ? { localTermination } : {}),
+    userText: anatomy.userInput.text,
+    parts: sanitizeTurnPartsForClient(anatomy.parts),
+    ...(turn.usage ? { usage: turn.usage } : {}),
+  };
+}
+
 export function projectSanitizedTurns(
-  epochOrRunId: string,
+  threadId: string,
   provider: BackendProvider,
   records: readonly JournalRecord[],
   inflight?: InflightTurnSnapshot,
+  headTurnId?: string | null,
 ): ProjectedTurn[] {
   const turns = resolveTurns(records, inflight);
   const hidden = hiddenTransportAttempts(turns);
   const visibleTurns = turns.filter((t) => !hidden.has(t.turnId));
-  const headTurnId = visibleTurns.at(-1)?.turnId ?? null;
-  if (headTurnId === null) return [];
+  const resolvedHead =
+    headTurnId === undefined
+      ? (visibleTurns.at(-1)?.turnId ?? null)
+      : headTurnId;
+  if (resolvedHead === null) return [];
 
-  const activePath = turnPathFromTurns(turns, headTurnId).filter(
+  const activePath = turnPathFromTurns(turns, resolvedHead).filter(
     (t) => !hidden.has(t.turnId),
   );
 
-  return activePath.map((turn) => {
-    const anatomy = analyzeTurn(turn, provider);
-    const localTermination =
-      typeof turn.response?.localTermination === "string"
-        ? turn.response.localTermination
-        : undefined;
-    return {
-      turnId: turn.turnId,
-      epochOrRunId,
-      provider,
-      startedAt: turn.startedAt,
-      at: turn.at,
-      status: turn.status,
-      ...(turn.error ? { error: turn.error } : {}),
-      ...(localTermination ? { localTermination } : {}),
-      userText: anatomy.userInput.text,
-      parts: sanitizeTurnPartsForClient(anatomy.parts),
-      ...(turn.usage ? { usage: turn.usage } : {}),
-      ...(turn.digest ? { digest: turn.digest } : {}),
-    };
-  });
+  return activePath.map((turn) => projectSingleTurn(threadId, provider, turn));
 }

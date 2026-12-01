@@ -1,13 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   buildFoldedHistoryFromTurns,
-  buildTurnDigestPromptSlice,
   foldColdTurn,
   HEAVY_WORKING_SET_CHARS,
   measureTurnScaffolding,
   renderHistoryAtWatermark,
-  sanitizeGeneratedDigest,
-  shouldPrewarmTurnDigest,
   type ResolvedTurn,
   type RunConfigurationSnapshot,
 } from "./index.js";
@@ -33,7 +30,6 @@ function makeOpenAITurn(
   parentTurnId: string | null,
   options: {
     commentary?: string;
-    digest?: string;
     encryptedLen?: number;
     finalText?: string;
     foldedThroughTurnId?: string | null;
@@ -109,7 +105,6 @@ function makeOpenAITurn(
     },
     inputItems: [{ role: "user", content: options.userText ?? `Ask ${turnId}` }],
     outputItems,
-    ...(options.digest === undefined ? {} : { digest: options.digest }),
   };
 }
 
@@ -117,7 +112,6 @@ function makeGeminiTurn(
   turnId: string,
   parentTurnId: string | null,
   options: {
-    digest?: string;
     finalText?: string;
     foldedThroughTurnId?: string | null;
     signatureLen?: number;
@@ -196,11 +190,10 @@ function makeGeminiTurn(
       },
     ],
     outputItems,
-    ...(options.digest === undefined ? {} : { digest: options.digest }),
   };
 }
 
-describe("Context Folding core (protocol/folding)", () => {
+describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)", () => {
   it("excludes base64 cryptographic signatures and encrypted_content from scaffolding metrics", () => {
     const geminiChat = makeGeminiTurn("t1", null, {
       signatureLen: 60_000,
@@ -290,9 +283,6 @@ describe("Context Folding core (protocol/folding)", () => {
       }),
     ]);
     expect(JSON.stringify(oaFolded)).not.toContain("雪".repeat(100));
-    expect(
-      buildTurnDigestPromptSlice(oaSteered, "openai").steerUpdates,
-    ).toEqual(["改查 3908 第 797 行"]);
 
     const gmSteered: ResolvedTurn = {
       ...makeGeminiTurn("gm-steered", null, { userText: "先看 3907" }),
@@ -341,10 +331,7 @@ describe("Context Folding core (protocol/folding)", () => {
     expect(gmFolded).toHaveLength(3);
     expect(gmFolded[0]).toEqual({
       type: "user_input",
-      content: [{ type: "text", text: "Ask gm-steered" }].map(() => ({
-        type: "text",
-        text: "先看 3907",
-      })),
+      content: [{ type: "text", text: "先看 3907" }],
     });
     expect(JSON.stringify(gmFolded[1])).toContain("改查 3908 第 797 行");
     expect(JSON.stringify(gmFolded[1])).toContain("<folded_tool_trace>");
@@ -355,7 +342,6 @@ describe("Context Folding core (protocol/folding)", () => {
   });
 
   it("protects a heavy working-set anchor turn across subsequent chat and lightweight index turns", () => {
-    // T1: old 30k survey turn
     const t1 = makeOpenAITurn("t1", null, {
       toolCalls: [
         {
@@ -372,7 +358,6 @@ describe("Context Folding core (protocol/folding)", () => {
         },
       ],
     });
-    // T2: 40k main chapter under active close reading (>= HEAVY_WORKING_SET_CHARS = 20k)
     const t2 = makeOpenAITurn("t2", "t1", {
       toolCalls: [
         {
@@ -393,7 +378,6 @@ describe("Context Folding core (protocol/folding)", () => {
       HEAVY_WORKING_SET_CHARS,
     );
 
-    // T3, T4: pure text discussion; T5: lightweight 3k directory check (< 20k)
     const t3 = makeOpenAITurn("t3", "t2", { reasoningSummary: "Thinking 3" });
     const t4 = makeOpenAITurn("t4", "t3", { reasoningSummary: "Thinking 4" });
     const t5 = makeOpenAITurn("t5", "t4", {
@@ -408,8 +392,6 @@ describe("Context Folding core (protocol/folding)", () => {
     });
 
     const turns = [t1, t2, t3, t4, t5];
-    // Even with a low trigger of 25_000 chars, T2 MUST remain protected in the hot working set,
-    // so only T1 (before the T2 anchor) gets folded!
     const plan = buildFoldedHistoryFromTurns(turns, "openai", "t5", 25_000);
     expect(plan.foldedThroughTurnId).toBe("t1");
     const serialized = JSON.stringify(plan.history);
@@ -417,9 +399,8 @@ describe("Context Folding core (protocol/folding)", () => {
     expect(serialized).toContain("雪".repeat(100));
   });
 
-  it("advances watermarks monotonically across Epochs while keeping already-cold prefix bytes 100% identical", () => {
+  it("advances watermarks monotonically while keeping already-cold prefix bytes 100% identical and honoring contextStartTurnId", () => {
     const t1 = makeOpenAITurn("t1", null, {
-      digest: "- 核查了 1001 第 1-500 行，排除春希早年支线。",
       toolCalls: [
         {
           callId: "c1",
@@ -451,7 +432,6 @@ describe("Context Folding core (protocol/folding)", () => {
         },
       ],
     });
-    // T3 is a new heavy anchor (>= 20k), T4 is hot tail
     const t3 = makeOpenAITurn("t3", "t2", {
       toolCalls: [
         {
@@ -470,21 +450,19 @@ describe("Context Folding core (protocol/folding)", () => {
     });
     const t4 = makeOpenAITurn("t4", "t3", { reasoningSummary: "Follow-up" });
 
-    // Epoch 1 at start of Turn 5 (trigger = 40_000): folds T1..T2, keeps T3..T4 hot
-    const epoch1 = buildFoldedHistoryFromTurns(
+    const frame1 = buildFoldedHistoryFromTurns(
       [t1, t2, t3, t4],
       "openai",
       "t4",
       40_000,
     );
-    expect(epoch1.foldedThroughTurnId).toBe("t2");
-    const epoch1ColdSliceCount =
+    expect(frame1.foldedThroughTurnId).toBe("t2");
+    const frame1ColdSliceCount =
       foldColdTurn(t1, "openai").length + foldColdTurn(t2, "openai").length;
-    const epoch1ColdPrefix = epoch1.history.slice(0, epoch1ColdSliceCount);
+    const frame1ColdPrefix = frame1.history.slice(0, frame1ColdSliceCount);
 
-    // Turn 5 seals with foldedThroughTurnId = "t2", Turn 6 adds another 25k, Turn 7 is new heavy anchor, Turn 8 hot tail
     const t5 = makeOpenAITurn("t5", "t4", {
-      foldedThroughTurnId: epoch1.foldedThroughTurnId,
+      foldedThroughTurnId: frame1.foldedThroughTurnId,
       toolCalls: [
         {
           callId: "c5",
@@ -522,28 +500,36 @@ describe("Context Folding core (protocol/folding)", () => {
       reasoningSummary: "Latest turn",
     });
 
-    // Epoch 2 at start of Turn 8: candidate cold is T3..T5 (25k + 0 + 25k = 50k >= 40k), T6 is new heavy anchor!
-    const epoch2 = buildFoldedHistoryFromTurns(
+    const frame2 = buildFoldedHistoryFromTurns(
       [t1, t2, t3, t4, t5, t6, t7],
       "openai",
       "t7",
       40_000,
     );
-    expect(epoch2.foldedThroughTurnId).toBe("t5");
+    expect(frame2.foldedThroughTurnId).toBe("t5");
+    expect(frame2.history.slice(0, frame1ColdSliceCount)).toEqual(frame1ColdPrefix);
 
-    // Prefix bytes for T1..T2 in Epoch 2 MUST be 100% identical to Epoch 1!
-    const epoch2FirstSegment = epoch2.history.slice(0, epoch1ColdSliceCount);
-    expect(epoch2FirstSegment).toEqual(epoch1ColdPrefix);
-
-    // And renderHistoryAtWatermark reproduces the exact array on attach/recovery.
     expect(
       renderHistoryAtWatermark(
         [t1, t2, t3, t4, t5, t6, t7],
         "openai",
         "t7",
-        epoch2.foldedThroughTurnId,
+        frame2.foldedThroughTurnId,
       ),
-    ).toEqual(epoch2.history);
+    ).toEqual(frame2.history);
+
+    // Context Frame Rollover starting at t6 drops t1..t5 cleanly
+    const rolledFrame = buildFoldedHistoryFromTurns(
+      [t1, t2, t3, t4, t5, t6, t7],
+      "openai",
+      "t7",
+      40_000,
+      undefined,
+      "t6",
+    );
+    expect(rolledFrame.foldedThroughTurnId).toBeNull();
+    expect(JSON.stringify(rolledFrame.history)).not.toContain("Ask t1");
+    expect(JSON.stringify(rolledFrame.history)).toContain("Ask t6");
   });
 
   it("renders voice-safe cold turns on both OpenAI (commentary phase) and Gemini (user_input tail, pure model_output)", () => {
@@ -551,7 +537,6 @@ describe("Context Folding core (protocol/folding)", () => {
       userText: "请核对 3907 结尾",
       commentary: "先拉取全文",
       finalText: "冬马在雪夜作出了决断。",
-      digest: "- 已核对 Script/3907 第 1-792 行；未引用的第 412 行注记了航班时间。",
       toolCalls: [
         {
           callId: "call_1",
@@ -595,7 +580,6 @@ describe("Context Folding core (protocol/folding)", () => {
     });
     expect(String(oaFolded[1]?.content)).toContain("<folded_tool_trace>");
     expect(String(oaFolded[1]?.content)).toContain("lines 412,780");
-    expect(String(oaFolded[1]?.content)).toContain("航班时间");
     expect(String(oaFolded[1]?.content)).toContain(
       "cached Baka-Tsuki snapshots remain available",
     );
@@ -605,13 +589,11 @@ describe("Context Folding core (protocol/folding)", () => {
       phase: "final_answer",
     });
 
-    // Without customSpecs, generic fold trace contains zero hardcoded local tool names:
     const genericFolded = foldColdTurn(oaToolTurn, "openai");
     expect(String(genericFolded[1]?.content)).toContain(
-      "(Raw tool payloads folded; re-read the referenced source range if exact unquoted lines are needed.)",
+      "(Raw tool payloads folded; re-read the referenced source range via recall if exact unquoted lines are needed.)",
     );
 
-    // Zero-tool OpenAI cold turn omits <folded_tool_trace> completely
     const oaChatTurn = makeOpenAITurn("oa-2", "oa-1", {
       userText: "继续说说",
       reasoningSummary: "Internal",
@@ -619,13 +601,10 @@ describe("Context Folding core (protocol/folding)", () => {
     });
     expect(foldColdTurn(oaChatTurn, "openai")).toHaveLength(2);
 
-    // Gemini cold turn: strips thought + transitional model_output + function_call + function_result,
-    // keeps final model_output 100% pure, and appends <folded_tool_trace> to user_input!
     const gmToolTurn = makeGeminiTurn("gm-1", null, {
       userText: "查一下 3907",
       transitionalText: "我去翻一下原文……",
       finalText: "这一节的台词克制而锋利。",
-      digest: "- 核查了 Script/3907 全篇 792 行。",
       toolCalls: [
         {
           callId: "gcall_1",
@@ -651,12 +630,10 @@ describe("Context Folding core (protocol/folding)", () => {
     });
     expect(JSON.stringify(gmFolded[1])).not.toContain("folded_tool_trace");
     expect(JSON.stringify(gmFolded)).not.toContain("我去翻一下原文");
-    // Original turn must not be mutated
     expect(JSON.stringify(gmToolTurn.inputItems)).not.toContain(
       "folded_tool_trace",
     );
 
-    // Bypass mode: foldTriggerChars = null leaves everything unfolded
     const bypassed = buildFoldedHistoryFromTurns(
       [gmToolTurn],
       "gemini",
@@ -668,36 +645,5 @@ describe("Context Folding core (protocol/folding)", () => {
       ...gmToolTurn.inputItems,
       ...gmToolTurn.outputItems,
     ]);
-  });
-
-  it("identifies prewarm-eligible heavy turns and builds delta-extractive prompt slices", () => {
-    const light = makeGeminiTurn("light", null, {
-      toolCalls: [
-        {
-          callId: "c1",
-          name: "baka_tsuki",
-          args: { action: "search", query: "WA2" },
-          result: { ok: true, results: ["White_Album_2"] },
-        },
-      ],
-    });
-    expect(shouldPrewarmTurnDigest(light, "gemini")).toBe(false);
-
-    const multiCall = makeGeminiTurn("multi", "light", {
-      finalText: "最终回答正文",
-      toolCalls: [1, 2, 3].map((n) => ({
-        callId: `c_${n}`,
-        name: "baka_tsuki",
-        args: { action: "index", page: `Page_${n}` },
-        result: { ok: true, subpages: [`Sub_${n}`] },
-      })),
-    });
-    expect(shouldPrewarmTurnDigest(multiCall, "gemini")).toBe(true);
-    const slice = buildTurnDigestPromptSlice(multiCall, "gemini");
-    expect(slice.mechanicalCalls).toHaveLength(3);
-    expect(slice.finalAnswerText).toBe("最终回答正文");
-    expect(sanitizeGeneratedDigest("```\n- 要点一\n\n- 要点二\n```")).toBe(
-      "- 要点一\n- 要点二",
-    );
   });
 });

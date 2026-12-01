@@ -94,7 +94,7 @@ packages/
   storage/             Layer 1 单写者 state.sqlite 内核仓储（node:sqlite WAL + FTS5）、单轮单行 turns.jsonl 与里程碑 inflight.json
   runtime-openai/      Layer 2 官方 openai SDK 运行时（Responses store:false、WebSocket 热连接池、starting_after 恢复）
   runtime-gemini/      Layer 2 官方 @google/genai SDK 运行时（Interactions 后台流、Keep-Alive 复用、event_id 恢复）
-  backends/            Layer 3 纯双供应商传输实例工厂注册表（SessionBinding -> RunBackend）
+  backends/            Layer 3 纯双供应商传输实例工厂注册表（SessionBinding -> ProviderAdapter）
   daemon-core/         Layer 4 统一 Thread 微内核（AgentCell、按需 FiberMap、SubscriptionRef 汇合、ThreadMountPolicy 工具中台、链式 recall 与可观测性 Layer）
 prompts/
   personal-agent.md    常驻根执行串系统提示词

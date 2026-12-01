@@ -1,12 +1,10 @@
 import type { Interactions } from "@google/genai";
 import {
   buildFoldedHistoryFromTurns,
-  buildSessionInstructions,
   renderHistoryAtWatermark,
-  type BackendRunPolicy,
   type FoldedHistoryPlan,
-  type LocalToolHost,
   type NativeItem,
+  type ProtocolToolSpec,
   type ResolvedTurn,
   type RunConfigurationSnapshot,
   type ToolSchemaDefinition,
@@ -21,28 +19,33 @@ export interface GeminiRequestSettings {
   maxOutputTokens?: number;
   maxToolRounds?: number;
   model?: string;
+  reconnectDelayMs?: number;
   thinkingLevel?: "low" | "medium" | "high";
   thinkingSummaries?: "auto" | "none";
   urlContext?: boolean;
   webSearch?: boolean;
 }
 
-export interface GeminiRequestOptions
-  extends GeminiRequestSettings,
-    BackendRunPolicy {}
+export interface GeminiRequestOptions extends GeminiRequestSettings {
+  background?: boolean;
+  developerPrompt?: string | null;
+  foldTriggerChars?: number | null;
+}
 
 export function buildGeminiContents(
   turns: readonly ResolvedTurn[],
   headTurnId: string | null | undefined,
   foldTriggerChars: number | null | undefined,
-  toolHost?: LocalToolHost,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): FoldedHistoryPlan {
   return buildFoldedHistoryFromTurns(
     turns,
     "gemini",
     headTurnId,
     foldTriggerChars,
-    toolHost?.specs,
+    customSpecs,
+    contextStartTurnId,
   );
 }
 
@@ -51,7 +54,8 @@ export function restoreGeminiBaseInput(
   parentTurnId: string | null,
   foldedThroughTurnId: string | null | undefined,
   inputItems: readonly NativeItem[],
-  toolHost?: LocalToolHost,
+  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): NativeItem[] {
   return [
     ...renderHistoryAtWatermark(
@@ -59,7 +63,8 @@ export function restoreGeminiBaseInput(
       "gemini",
       parentTurnId,
       foldedThroughTurnId,
-      toolHost?.specs,
+      customSpecs,
+      contextStartTurnId,
     ),
     ...inputItems,
   ];
@@ -70,7 +75,7 @@ export function buildGeminiRequest(
   input: NativeItem[],
   options: GeminiRequestOptions = {},
 ) {
-  const instructions = buildSessionInstructions(options);
+  const instructions = options.developerPrompt?.trim() || undefined;
   const localDefs = options.localToolDefinitions ?? [];
   return {
     model: options.model ?? "gemini-4-argon",

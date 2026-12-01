@@ -32,6 +32,9 @@ importers:
       '@mas-chat/storage':
         specifier: workspace:*
         version: link:../../packages/storage
+      effect:
+        specifier: ^4.1.7
+        version: 4.1.7
 
   apps/daemon:
     dependencies:
@@ -219,10 +222,6 @@ importers:
       effect:
         specifier: ^4.1.7
         version: 4.1.7
-    devDependencies:
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../storage
 
   packages/runtime-openai:
     dependencies:
@@ -235,10 +234,6 @@ importers:
       openai:
         specifier: ^7.20.0
         version: 7.20.0(undici@7.30.1)(ws@8.22.0)
-    devDependencies:
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../storage
 
   packages/storage:
     dependencies:

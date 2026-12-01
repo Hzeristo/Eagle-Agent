@@ -1,9 +1,5 @@
 import * as Data from "effect/Data";
-import type {
-  RecallActorKind,
-  ToolActorKind,
-  ToolCapabilityScope,
-} from "./tool-host.js";
+import type { ToolCapabilityScope } from "./tool-host.js";
 import type { JsonObject } from "./types.js";
 
 /**
@@ -76,34 +72,18 @@ export function isCodedDomainError(err: unknown): err is CodedDomainError {
 export const TOOL_CAPABILITY_SCOPES = exhaustiveTuple<ToolCapabilityScope>()([
   "public_web",
   "personal_memory",
+  "working_board_read",
   "working_board",
-  "worker_control",
+  "subagent_control",
   "graph_recall",
   "local_vault_ro",
   "academic_api",
   "sandbox_artifact",
+  "approval_gate",
+  "suspend_gate",
   "state_kg",
   "skill_bank",
 ]);
-
-export const TOOL_ACTOR_KINDS = exhaustiveTuple<ToolActorKind>()([
-  "bot",
-  "worker",
-  "dream",
-]);
-
-export const RECALL_ACTOR_KINDS = exhaustiveTuple<RecallActorKind>()([
-  "user",
-  "dream",
-  "bot",
-  "worker",
-]);
-
-export function shouldRecordRecallHit(
-  actor: RecallActorKind,
-): actor is "bot" | "worker" {
-  return actor === "bot" || actor === "worker";
-}
 
 export type InboxCategory = "user" | "feedback" | "project" | "reference";
 
@@ -114,35 +94,15 @@ export const INBOX_CATEGORIES = exhaustiveTuple<InboxCategory>()([
   "reference",
 ]);
 
-export type EpochRolloverReason =
-  | "idle"
-  | "ceiling"
-  | "manual"
-  | "migrated_v3";
+export type FrameRolloverReason = "idle" | "ceiling" | "manual";
 
-export const EPOCH_ROLLOVER_REASONS = exhaustiveTuple<EpochRolloverReason>()([
+export const FRAME_ROLLOVER_REASONS = exhaustiveTuple<FrameRolloverReason>()([
   "idle",
   "ceiling",
   "manual",
-  "migrated_v3",
 ]);
 
-export type UsageLedgerRole =
-  | "bot"
-  | "worker"
-  | "handover"
-  | "dream"
-  | "sidecar";
-
-export const USAGE_LEDGER_ROLES = exhaustiveTuple<UsageLedgerRole>()([
-  "bot",
-  "worker",
-  "handover",
-  "dream",
-  "sidecar",
-]);
-
-/** Reading stopped, but the remote task still owns this turn and may be attached. */
+/** Reading stopped, but the remote task still owns this turn and may be resumed. */
 export class RunInterruptedError
   extends Data.TaggedError("RunInterruptedError")<{
     readonly code: "run_interrupted";

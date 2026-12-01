@@ -1,3 +1,4 @@
+import { Effect, Fiber } from "effect";
 import { parseBackend, type AppConfig } from "@mas-chat/config";
 import type { JsonObject, NormalizedEvent } from "@mas-chat/protocol";
 import { SIGNAL_STATUSES } from "@mas-chat/storage";
@@ -22,7 +23,7 @@ export async function consumeBotTurnSse(
   const streamAbort = new AbortController();
   let abortRequested = false;
   let abortPromise: Promise<unknown> | undefined;
-  let forceAbortTimer: ReturnType<typeof setTimeout> | undefined;
+  let forceAbortFiber: Fiber.Fiber<void, never> | undefined;
 
   const abortOnSignal = () => {
     if (abortRequested) {
@@ -36,8 +37,11 @@ export async function consumeBotTurnSse(
         reason: "cli_sigint",
       })
       .catch(() => undefined);
-    forceAbortTimer = setTimeout(() => streamAbort.abort(), 3_000);
-    forceAbortTimer.unref();
+    forceAbortFiber = Effect.runFork(
+      Effect.sleep("3 seconds").pipe(
+        Effect.andThen(Effect.sync(() => streamAbort.abort())),
+      ),
+    );
   };
 
   process.on("SIGINT", abortOnSignal);
@@ -70,7 +74,9 @@ export async function consumeBotTurnSse(
   } catch (error) {
     if (!abortRequested) throw error;
   } finally {
-    if (forceAbortTimer) clearTimeout(forceAbortTimer);
+    if (forceAbortFiber) {
+      await Effect.runPromise(Fiber.interrupt(forceAbortFiber));
+    }
     process.removeListener("SIGINT", abortOnSignal);
     process.removeListener("SIGTERM", abortOnSignal);
   }

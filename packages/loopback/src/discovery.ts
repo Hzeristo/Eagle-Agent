@@ -2,8 +2,13 @@ import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import { Clock, Duration, Effect, Layer, ManagedRuntime } from "effect";
 import { parseLoopbackPort, type AppConfig } from "@mas-chat/config";
-import { isJsonObject, type JsonObject } from "@mas-chat/protocol";
+import {
+  isJsonObject,
+  tryPromiseEffect,
+  type JsonObject,
+} from "@mas-chat/protocol";
 import {
   DaemonGatewayError,
   MAX_UPSTREAM_JSON_BYTES,
@@ -19,10 +24,6 @@ export interface DaemonEndpoint {
 }
 
 export type DiscoveredDaemonEndpoint = DaemonEndpoint;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 export function httpRequestRaw(options: {
   readonly body?: Buffer | string;
@@ -185,8 +186,118 @@ export interface DiscoverOrSpawnDaemonOptions {
   readonly config: AppConfig;
   readonly daemonEntryPath: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly pollIntervalMs?: number;
   readonly port?: number;
   readonly timeoutMs?: number;
+}
+
+/**
+ * Pure `Effect` daemon discovery / detached spawn poll driven by `Effect` `Clock` + `Effect.sleep`
+ * (zero raw `setTimeout`, deterministic under `TestClock`).
+ */
+export function discoverOrSpawnDaemonEffect(
+  options: DiscoverOrSpawnDaemonOptions,
+): Effect.Effect<DaemonEndpoint, unknown> {
+  return Effect.gen(function* () {
+    const env = options.env ?? process.env;
+    const existing = yield* tryPromiseEffect(() =>
+      readDiscoveredDaemon(options.config, env),
+    );
+    if (existing) return existing;
+
+    const spawnPort =
+      options.port !== undefined
+        ? options.port
+        : env.MAS_CHAT_DAEMON_PORT?.trim()
+          ? parseLoopbackPort(
+              env.MAS_CHAT_DAEMON_PORT,
+              "MAS_CHAT_DAEMON_PORT",
+              0,
+            )
+          : 0;
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...env,
+      MAS_CHAT_DATA_DIR: options.config.dataDirectory,
+    };
+    delete childEnv.MAS_CHAT_DAEMON_URL;
+
+    const childArgv = [
+      "--use-env-proxy",
+      options.daemonEntryPath,
+      "--data-dir",
+      options.config.dataDirectory,
+      "--host",
+      options.config.daemon.host,
+      "--port",
+      String(spawnPort),
+    ];
+
+    let startupStderr = "";
+    let earlyExitCode: number | null = null;
+    const child = spawn(process.execPath, childArgv, {
+      cwd: path.dirname(options.config.envFilePath),
+      env: childEnv,
+      detached: true,
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+
+    const onStderrData = (chunk: Buffer) => {
+      if (startupStderr.length < 2_048) {
+        startupStderr += chunk.toString("utf8");
+      }
+    };
+    const onEarlyExit = (code: number | null) => {
+      earlyExitCode = code ?? 1;
+    };
+    child.stderr?.on("data", onStderrData);
+    child.once("exit", onEarlyExit);
+
+    const pollDelay = Duration.millis(Math.max(5, options.pollIntervalMs ?? 60));
+    const startMs = yield* Clock.currentTimeMillis;
+    const deadlineMs = startMs + (options.timeoutMs ?? 10_000);
+
+    return yield* Effect.gen(function* () {
+      while ((yield* Clock.currentTimeMillis) < deadlineMs) {
+        const ready = yield* tryPromiseEffect(() =>
+          readDaemonEndpointFromMetaFile(options.config.dataDirectory),
+        );
+        if (ready) {
+          return ready;
+        }
+        if (earlyExitCode !== null) {
+          return yield* Effect.fail(
+            new DaemonGatewayError(
+              "daemon_boot_failed",
+              "upstream_failure",
+              startupStderr.trim() ||
+                `Daemon exited during startup with code ${earlyExitCode}`,
+            ),
+          );
+        }
+        yield* Effect.sleep(pollDelay);
+      }
+      return yield* Effect.fail(
+        new DaemonGatewayError(
+          "daemon_boot_timeout",
+          "upstream_failure",
+          startupStderr.trim() ||
+            "Timed out waiting for mas-chat daemon readiness",
+        ),
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          child.stderr?.off("data", onStderrData);
+          child.off("exit", onEarlyExit);
+          child.stderr?.resume();
+          (child.stderr as { unref?: () => void } | null)?.unref?.();
+          child.unref();
+        }),
+      ),
+    );
+  });
 }
 
 /**
@@ -197,89 +308,10 @@ export interface DiscoverOrSpawnDaemonOptions {
 export async function discoverOrSpawnDaemon(
   options: DiscoverOrSpawnDaemonOptions,
 ): Promise<DaemonEndpoint> {
-  const env = options.env ?? process.env;
-  const existing = await readDiscoveredDaemon(options.config, env);
-  if (existing) return existing;
-
-  const spawnPort =
-    options.port !== undefined
-      ? options.port
-      : env.MAS_CHAT_DAEMON_PORT?.trim()
-        ? parseLoopbackPort(
-            env.MAS_CHAT_DAEMON_PORT,
-            "MAS_CHAT_DAEMON_PORT",
-            0,
-          )
-        : 0;
-
-  const childEnv: NodeJS.ProcessEnv = {
-    ...env,
-    MAS_CHAT_DATA_DIR: options.config.dataDirectory,
-  };
-  delete childEnv.MAS_CHAT_DAEMON_URL;
-
-  const childArgv = [
-    "--use-env-proxy",
-    options.daemonEntryPath,
-    "--data-dir",
-    options.config.dataDirectory,
-    "--host",
-    options.config.daemon.host,
-    "--port",
-    String(spawnPort),
-  ];
-
-  let startupStderr = "";
-  let earlyExitCode: number | null = null;
-  const child = spawn(process.execPath, childArgv, {
-    cwd: path.dirname(options.config.envFilePath),
-    env: childEnv,
-    detached: true,
-    windowsHide: true,
-    stdio: ["ignore", "ignore", "pipe"],
-  });
-
-  const onStderrData = (chunk: Buffer) => {
-    if (startupStderr.length < 2_048) {
-      startupStderr += chunk.toString("utf8");
-    }
-  };
-  const onEarlyExit = (code: number | null) => {
-    earlyExitCode = code ?? 1;
-  };
-  child.stderr?.on("data", onStderrData);
-  child.once("exit", onEarlyExit);
-
-  const deadline = Date.now() + (options.timeoutMs ?? 10_000);
+  const runtime = ManagedRuntime.make(Layer.empty);
   try {
-    while (Date.now() < deadline) {
-      const ready = await readDaemonEndpointFromMetaFile(
-        options.config.dataDirectory,
-      );
-      if (ready) {
-        return ready;
-      }
-      if (earlyExitCode !== null) {
-        throw new DaemonGatewayError(
-          "daemon_boot_failed",
-          "upstream_failure",
-          startupStderr.trim() ||
-            `Daemon exited during startup with code ${earlyExitCode}`,
-        );
-      }
-      await sleep(60);
-    }
-    throw new DaemonGatewayError(
-      "daemon_boot_timeout",
-      "upstream_failure",
-      startupStderr.trim() ||
-        "Timed out waiting for mas-chat daemon readiness",
-    );
+    return await runtime.runPromise(discoverOrSpawnDaemonEffect(options));
   } finally {
-    child.stderr?.off("data", onStderrData);
-    child.off("exit", onEarlyExit);
-    child.stderr?.resume();
-    (child.stderr as { unref?: () => void } | null)?.unref?.();
-    child.unref();
+    await runtime.dispose();
   }
 }

@@ -1,9 +1,5 @@
-import type {
-  LocalToolHost,
-  RunBackend,
-  TurnRunStore,
-} from "@mas-chat/protocol";
-import { GeminiBackend } from "./backend.js";
+import type { ProviderAdapter } from "@mas-chat/protocol";
+import { GeminiProviderAdapter } from "./backend.js";
 import type { GeminiRequestSettings, buildGeminiRequest } from "./request.js";
 import {
   createGoogleInteractionsTransport,
@@ -16,18 +12,19 @@ export interface GeminiBackendConfig extends GeminiRequestSettings {
   model: string;
 }
 
-export interface GeminiBackendDependencies {
-  ids?: () => string;
+export interface GeminiAdapterDependencies {
   onRequest?: (request: ReturnType<typeof buildGeminiRequest>) => void;
-  store: TurnRunStore;
-  toolHost?: LocalToolHost;
   transport?: GeminiTransport;
 }
 
-export function createGeminiBackend(
+/**
+ * Stateless Gemini `ProviderAdapter` factory (`agent-event-architecture.md` §3.3).
+ * Owns SDK client & Keep-Alive transport internally with ZERO `TurnRunStore` dependency.
+ */
+export function createGeminiProviderAdapter(
   config: GeminiBackendConfig,
-  dependencies: GeminiBackendDependencies,
-): RunBackend {
+  dependencies: GeminiAdapterDependencies = {},
+): ProviderAdapter {
   const { apiKey, baseURL, ...requestSettings } = config;
   const nativeTransport =
     dependencies.transport ??
@@ -50,19 +47,5 @@ export function createGeminiBackend(
       }
     : nativeTransport;
 
-  const toolHost = dependencies.toolHost;
-  const settings: GeminiRequestSettings = {
-    ...requestSettings,
-    ...(toolHost && requestSettings.localToolDefinitions === undefined
-      ? { localToolDefinitions: toolHost.definitions }
-      : {}),
-  };
-
-  return new GeminiBackend(
-    dependencies.store,
-    transport,
-    dependencies.ids,
-    settings,
-    toolHost,
-  );
+  return new GeminiProviderAdapter(transport, requestSettings);
 }

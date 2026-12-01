@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildFoldedHistoryFromTurns,
-  buildSessionInstructions,
   classifyActiveTurn,
+  composeTurnInputEnvelope,
+  encodeBoardDeltaXml,
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnIdFromTurns,
+  parseComposedUserEnvelope,
   resolveTurns,
+  SuspendReason,
   TurnHistoryError,
   turnPathFromTurns,
   type BackendProvider,
@@ -48,7 +51,7 @@ const configuration: RunConfigurationSnapshot = {
   include: [],
 };
 
-describe("stateless history replay and turn classification", () => {
+describe("stateless history replay, envelope hygiene, and turn classification", () => {
   it.each(["retry", "edit"] as const)(
     "keeps a completed root %s independent of earlier completed turns",
     (kind) => {
@@ -307,7 +310,7 @@ describe("stateless history replay and turn classification", () => {
     ]);
   });
 
-  it("classifies attachable, unknown continuation, and unrecoverable active turns", () => {
+  it("classifies attachable, suspended, unknown continuation, and unrecoverable active turns", () => {
     const metaBase: SessionMetadata = {
       schemaVersion: JOURNAL_SCHEMA_VERSION,
       sessionId: "session-1",
@@ -356,6 +359,15 @@ describe("stateless history replay and turn classification", () => {
       classifyActiveTurn({ ...metaBase, responseId: "task-1" }, bgTurn),
     ).toBe("attachable");
     expect(
+      classifyActiveTurn(metaBase, bgTurn, {
+        ...baseInflight,
+        pendingDeferredCall: {
+          callId: "call-ask-1",
+          reason: SuspendReason.AskingParent({ question: "Need scope?" }),
+        },
+      }),
+    ).toBe("suspended");
+    expect(
       classifyActiveTurn({ ...metaBase, interactionIndex: 1 }, bgTurn),
     ).toBe("unrecoverable");
     expect(classifyActiveTurn(metaBase, bgTurn)).toBe("unrecoverable");
@@ -366,23 +378,22 @@ describe("stateless history replay and turn classification", () => {
     expect(classifyActiveTurn(idle, bgTurn)).toBeUndefined();
   });
 
-  it("builds byte-identical session instructions across Turn 1 and Turn 2+ for prefix caching", () => {
-    const policy = {
-      developerPrompt: "Base behavior",
-      sessionFollowingInstruction: "Continue this session",
-    };
-    expect(buildSessionInstructions(policy)).toBe(
-      "Base behavior\n\nContinue this session",
+  it("composes and strips minimal <board_delta> and <live_state> envelopes bijectively", () => {
+    const boardDelta = encodeBoardDeltaXml(2, 3, "## Hypothesis\nUpdated.");
+    const composed = composeTurnInputEnvelope({
+      userPrompt: "User mentions <board_delta> literally -> a & b",
+      boardDelta,
+      liveState: '<live_state active_subagents="1"><subagent id="sub-1" state="Running" /></live_state>',
+    });
+
+    const parsed = parseComposedUserEnvelope(composed);
+    expect(parsed.cleanUserText).toBe(
+      "User mentions <board_delta> literally -> a & b",
     );
-    expect(buildSessionInstructions()).toBeUndefined();
-    expect(buildSessionInstructions({})).toBeUndefined();
-    expect(buildSessionInstructions({ developerPrompt: null })).toBeUndefined();
-    expect(
-      buildSessionInstructions({
-        developerPrompt: "Base",
-        sessionFollowingInstruction: null,
-      }),
-    ).toBe("Base");
+    expect(parsed.hasLiveState).toBe(true);
+    expect(parsed.boardDeltaXml).toBe(
+      '<board_delta rev="2->3">\n## Hypothesis\nUpdated.\n</board_delta>',
+    );
   });
 
   it("detects broken parent references and cycles in turnPathFromTurns with coded TurnHistoryError", () => {
@@ -447,7 +458,7 @@ describe("stateless history replay and turn classification", () => {
     );
   });
 
-  it("ignores session.titled records when resolving turns and native history, and extracts plain text", () => {
+  it("resolves sealed turns from session.created + turn.committed records and extracts plain text", () => {
     const records: JournalRecord[] = [
       {
         ...base,
@@ -472,12 +483,6 @@ describe("stateless history replay and turn classification", () => {
         outputItems: [
           { type: "model_output", content: [{ type: "text", text: "Hello" }] },
         ],
-      },
-      {
-        ...base,
-        kind: "session.titled",
-        title: "初识寒暄",
-        source: "auto",
       },
     ];
     const turns = resolveTurns(records);

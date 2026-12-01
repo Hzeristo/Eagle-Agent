@@ -161,7 +161,7 @@ export function formatStandardFieldFallback(
       ? `.${args.action.trim()}`
       : "";
   const kv: string[] = [];
-  for (const key of ["ref", "path", "job_id", "query", "slug"] as const) {
+  for (const key of ["ref", "path", "thread_id", "query", "slug"] as const) {
     const val = args?.[key];
     if (typeof val === "string" && val.trim()) {
       kv.push(`${key}=${JSON.stringify(clampInlineStubText(val, 56))}`);

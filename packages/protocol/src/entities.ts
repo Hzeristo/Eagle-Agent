@@ -1,13 +1,12 @@
 import * as Data from "effect/Data";
+import * as Schema from "effect/Schema";
 import type { CodedDomainError, DomainErrorCategory } from "./domain-errors.js";
 
-export const DEFAULT_INLINE_CHAR_BUDGET = 1_200;
+export const DEFAULT_INLINE_CHAR_BUDGET = 2_400;
 
 export type EntityNamespace =
   | "turn"
-  | "epoch"
-  | "job"
-  | "group"
+  | "thread"
   | "board"
   | "archive"
   | "mem"
@@ -20,9 +19,7 @@ export type EntityNamespace =
 
 export type EntityRef =
   | `turn:${string}`
-  | `epoch:${string}`
-  | `job:${string}`
-  | `group:${string}`
+  | `thread:${string}`
   | `board#${string}`
   | `archive:${string}`
   | `mem:${string}`
@@ -59,9 +56,7 @@ export class EntityRefError
 
 const VALID_NAMESPACES = new Set<EntityNamespace>([
   "turn",
-  "epoch",
-  "job",
-  "group",
+  "thread",
   "board",
   "archive",
   "mem",
@@ -108,9 +103,9 @@ function assertNoHostPathLeak(segment: string, raw: string): void {
 }
 
 /**
- * Validates and parses a portable `EntityRef` (`turn:`, `job:`, `board#`, `mem:`, `doc:`,
- * `vault:`, `artifact:`, `ext:`, `kg:`, `skill:`), rejecting machine-specific host paths
- * across both `target` and `#anchor`.
+ * Validates and parses a portable Schema v5 `EntityRef` (`turn:`, `thread:`, `board#`,
+ * `archive:`, `mem:`, `doc:`, `vault:`, `artifact:`, `ext:`, `kg:`, `skill:`),
+ * rejecting machine-specific host paths across both `target` and `#anchor`.
  */
 export function parseEntityRef(raw: string): ParsedEntityRef {
   if (typeof raw !== "string") {
@@ -179,6 +174,11 @@ export function parseEntityRef(raw: string): ParsedEntityRef {
       `${nsCandidate}: EntityRef requires '<scope>/<id>' relative addressing: ${raw}`,
     );
   }
+  if (nsCandidate === "thread" && target.includes("/")) {
+    throw new EntityRefError(
+      `thread: EntityRef requires a flat '<threadId>' target without '/': ${raw}`,
+    );
+  }
   if (nsCandidate === "ext" && !target.includes(":")) {
     throw new EntityRefError(
       `ext: EntityRef requires 'ext:<provider>:<id>' addressing: ${raw}`,
@@ -207,6 +207,12 @@ export function isValidEntityRef(raw: unknown): raw is EntityRef {
   }
 }
 
+export const EntityRefSchema: Schema.Codec<EntityRef> = Schema.String.check(
+  Schema.makeFilter((value) => isValidEntityRef(value), {
+    message: "Expected valid portable Schema v5 EntityRef",
+  }),
+) as unknown as Schema.Codec<EntityRef>;
+
 const TRAILING_INLINE_REF_PUNCTUATION_RE =
   /[.,;:!?)'"\]，。；：！？、）》」』】]+$/u;
 
@@ -218,7 +224,7 @@ const TRAILING_INLINE_REF_PUNCTUATION_RE =
 export function extractInlineEntityRefs(text: string): EntityRef[] {
   if (!text) return [];
   const candidateRe =
-    /(?:^|[^\p{L}\p{N}_/\\])((?:mem|doc|turn|epoch|job|group|board|archive|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
+    /(?:^|[^\p{L}\p{N}_/\\])((?:mem|doc|turn|thread|board|archive|vault|artifact|ext|kg|skill)(?::[\p{L}\p{N}._:/#-]+|#[\p{L}\p{N}._-]+))/gu;
   const seen = new Set<EntityRef>();
   for (const match of text.matchAll(candidateRe)) {
     const cleaned = match[1]?.replace(TRAILING_INLINE_REF_PUNCTUATION_RE, "");

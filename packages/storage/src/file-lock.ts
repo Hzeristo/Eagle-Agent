@@ -9,10 +9,23 @@ import {
   utimes,
 } from "node:fs/promises";
 import path from "node:path";
-import * as Data from "effect/Data";
 import {
+  Cause,
+  Clock,
+  Data,
+  Effect,
+  Exit,
+  Fiber,
+  Layer,
+  ManagedRuntime,
+  Scope,
+} from "effect";
+import {
+  forkScopedHeartbeat,
   isErrnoCode,
   isJsonObject,
+  omitUndefined,
+  tryPromiseEffect,
   type CodedDomainError,
   type DomainErrorCategory,
 } from "@mas-chat/protocol";
@@ -20,10 +33,16 @@ import {
 const DEFAULT_STALE_AFTER_MS = 15_000;
 const DEFAULT_HEARTBEAT_EVERY_MS = 5_000;
 
+export type FileLockRuntime = Pick<
+  ManagedRuntime.ManagedRuntime<never, never>,
+  "runFork" | "runPromise"
+>;
+
 export interface PidSafeFileLockOptions {
   readonly heartbeatEveryMs?: number;
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly now?: () => Date;
+  readonly runtime?: FileLockRuntime;
   readonly staleAfterMs?: number;
 }
 
@@ -32,6 +51,13 @@ export interface PidSafeFileLockHandle {
   readonly ownerToken: string;
   release(): Promise<void>;
   touch(): Promise<void>;
+}
+
+export interface PidSafeFileLockEffectHandle {
+  readonly lockPath: string;
+  readonly ownerToken: string;
+  readonly release: Effect.Effect<void, unknown>;
+  readonly touch: Effect.Effect<void>;
 }
 
 export class PidSafeFileLockError
@@ -88,12 +114,13 @@ function parseValidLockPayload(rawText: string): ParsedLockPayload | undefined {
   ) {
     return undefined;
   }
-  return {
+  return omitUndefined({
     pid: parsed.pid,
-    ...(typeof parsed.ownerToken === "string" && parsed.ownerToken.length > 0
-      ? { ownerToken: parsed.ownerToken }
-      : {}),
-  };
+    ownerToken:
+      typeof parsed.ownerToken === "string" && parsed.ownerToken.length > 0
+        ? parsed.ownerToken
+        : undefined,
+  });
 }
 
 async function tryWriteExclusiveLock(
@@ -105,29 +132,17 @@ async function tryWriteExclusiveLock(
   try {
     handle = await open(lockPath, "wx", 0o600);
     await handle.writeFile(
-      `${JSON.stringify({
-        pid: process.pid,
-        ownerToken,
-        startedAt,
-      })}\n`,
+      `${JSON.stringify({ pid: process.pid, ownerToken, startedAt })}\n`,
       "utf8",
     );
     await handle.sync();
     return true;
   } catch (error) {
-    if (isErrnoCode(error, "EEXIST")) {
-      return false;
-    }
+    if (isErrnoCode(error, "EEXIST")) return false;
     throw error;
   } finally {
     if (handle) await handle.close();
   }
-}
-
-interface ExistingLockInspection {
-  readonly holderPid?: number;
-  readonly ownerToken?: string;
-  readonly stale: boolean;
 }
 
 async function inspectExistingLock(
@@ -135,39 +150,34 @@ async function inspectExistingLock(
   staleAfterMs: number,
   nowMs: number,
   checkAlive: (pid: number) => boolean,
-): Promise<ExistingLockInspection> {
+): Promise<{
+  readonly holderPid?: number;
+  readonly ownerToken?: string;
+  readonly stale: boolean;
+}> {
   try {
     const [info, rawText] = await Promise.all([
       stat(lockPath),
       readFile(lockPath, "utf8"),
     ]);
-    const ageMs = nowMs - info.mtimeMs;
     const payload = parseValidLockPayload(rawText);
     if (payload !== undefined) {
       if (payload.pid === process.pid || checkAlive(payload.pid)) {
         // Desktop suspend-safe liveness: NEVER evict a live PID's lock regardless of mtimeMs age.
         return { stale: false, holderPid: payload.pid };
       }
-      return {
-        stale: true,
-        ...(payload.ownerToken !== undefined
-          ? { ownerToken: payload.ownerToken }
-          : {}),
-      };
+      return omitUndefined({ stale: true, ownerToken: payload.ownerToken });
     }
-    // Corrupt or half-written lock from an interrupted open("wx") crash.
-    return { stale: ageMs >= staleAfterMs };
+    return { stale: nowMs - info.mtimeMs >= staleAfterMs };
   } catch (error) {
-    if (isErrnoCode(error, "ENOENT")) return { stale: true };
-    return { stale: false };
+    return { stale: isErrnoCode(error, "ENOENT") };
   }
 }
 
 /**
  * Atomically reclaims a stale lock via `rename(lockPath, reclaimTmpPath)` and
  * UNCONDITIONALLY re-reads `reclaimTmpPath` (`P2-6`) so a live contender that won
- * `open("wx")` right before our `rename` (even when `expectedOwnerToken === undefined`)
- * immediately gets its lock restored rather than unlinked.
+ * `open("wx")` right before our `rename` immediately gets its lock restored.
  */
 async function tryReclaimStaleLock(
   lockPath: string,
@@ -178,16 +188,14 @@ async function tryReclaimStaleLock(
   try {
     await rename(lockPath, reclaimTmpPath);
   } catch (error) {
-    if (isErrnoCode(error, "ENOENT")) {
-      return "reclaimed";
-    }
-    return "contended";
+    return isErrnoCode(error, "ENOENT") ? "reclaimed" : "contended";
   }
 
   let restoredLiveWinner = false;
   try {
-    const rawReclaimed = await readFile(reclaimTmpPath, "utf8");
-    const reclaimed = parseValidLockPayload(rawReclaimed);
+    const reclaimed = parseValidLockPayload(
+      await readFile(reclaimTmpPath, "utf8"),
+    );
     if (
       reclaimed !== undefined &&
       reclaimed.ownerToken !== expectedOwnerToken &&
@@ -204,29 +212,18 @@ async function tryReclaimStaleLock(
       await rm(reclaimTmpPath, { force: true }).catch(() => undefined);
     }
   }
-
   return "reclaimed";
 }
 
-/**
- * Suspend-safe PID + `ownerToken` exclusive file lock (`0o600 wx`) shared across
- * `daemon.lock` and `memory/.dream/dream.lock`.
- */
-export async function acquirePidSafeFileLock(
-  lockPath: string,
-  options: PidSafeFileLockOptions = {},
-): Promise<PidSafeFileLockHandle> {
-  const resolvedLockPath = path.resolve(lockPath);
-  const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
-  const heartbeatEveryMs =
-    options.heartbeatEveryMs ?? DEFAULT_HEARTBEAT_EVERY_MS;
-  const nowFn = options.now ?? (() => new Date());
-  const checkAlive = options.isProcessAlive ?? isProcessAlive;
-
+async function acquireRawLockFile(
+  resolvedLockPath: string,
+  staleAfterMs: number,
+  nowMs: number,
+  checkAlive: (pid: number) => boolean,
+): Promise<{ ownerToken: string }> {
   await mkdir(path.dirname(resolvedLockPath), { recursive: true });
-
   const ownerToken = randomUUID();
-  const startedAt = nowFn().toISOString();
+  const startedAt = new Date(nowMs).toISOString();
 
   let acquired = await tryWriteExclusiveLock(
     resolvedLockPath,
@@ -239,68 +236,144 @@ export async function acquirePidSafeFileLock(
     const inspection = await inspectExistingLock(
       resolvedLockPath,
       staleAfterMs,
-      nowFn().getTime(),
+      nowMs,
       checkAlive,
     );
     observedHolderPid = inspection.holderPid;
-    if (inspection.stale) {
-      const outcome = await tryReclaimStaleLock(
+    if (
+      inspection.stale &&
+      (await tryReclaimStaleLock(
         resolvedLockPath,
         inspection.ownerToken,
         checkAlive,
+      )) === "reclaimed"
+    ) {
+      acquired = await tryWriteExclusiveLock(
+        resolvedLockPath,
+        ownerToken,
+        startedAt,
       );
-      if (outcome === "reclaimed") {
-        acquired = await tryWriteExclusiveLock(
-          resolvedLockPath,
-          ownerToken,
-          nowFn().toISOString(),
-        );
-      }
     }
   }
 
   if (!acquired) {
     throw new PidSafeFileLockError(resolvedLockPath, observedHolderPid);
   }
+  return { ownerToken };
+}
 
-  let released = false;
+async function releaseRawLockFile(
+  resolvedLockPath: string,
+  ownerToken: string,
+): Promise<void> {
+  try {
+    const current = parseValidLockPayload(
+      await readFile(resolvedLockPath, "utf8"),
+    );
+    if (current?.ownerToken !== ownerToken) return;
+    await rm(resolvedLockPath, { force: true });
+  } catch (error) {
+    if (!isErrnoCode(error, "ENOENT")) throw error;
+  }
+}
 
-  const touch = async (): Promise<void> => {
-    if (released) return;
-    const now = nowFn();
-    await utimes(resolvedLockPath, now, now).catch(() => undefined);
-  };
+/**
+ * Pure `Effect` `Scope`-managed PID + `ownerToken` exclusive file lock (`0o600 wx`)
+ * with `Schedule.spaced` heartbeat (`TestClock`-deterministic, zero `setInterval`).
+ */
+export function acquirePidSafeFileLockEffect(
+  lockPath: string,
+  options: Omit<PidSafeFileLockOptions, "runtime"> = {},
+): Effect.Effect<PidSafeFileLockEffectHandle, unknown, Scope.Scope> {
+  return Effect.gen(function* () {
+    const resolvedLockPath = path.resolve(lockPath);
+    const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
+    const heartbeatEveryMs =
+      options.heartbeatEveryMs ?? DEFAULT_HEARTBEAT_EVERY_MS;
+    const checkAlive = options.isProcessAlive ?? isProcessAlive;
+    const initialMs = options.now
+      ? options.now().getTime()
+      : yield* Clock.currentTimeMillis;
 
-  const heartbeat =
-    heartbeatEveryMs > 0
-      ? setInterval(() => {
-          void touch();
-        }, heartbeatEveryMs)
-      : undefined;
-  heartbeat?.unref();
+    const { ownerToken } = yield* tryPromiseEffect(() =>
+      acquireRawLockFile(resolvedLockPath, staleAfterMs, initialMs, checkAlive),
+    );
 
-  const release = async (): Promise<void> => {
-    if (released) return;
-    released = true;
-    if (heartbeat !== undefined) {
-      clearInterval(heartbeat);
-    }
-    try {
-      const currentRaw = await readFile(resolvedLockPath, "utf8");
-      const current = parseValidLockPayload(currentRaw);
-      if (current?.ownerToken !== ownerToken) {
-        return;
+    let released = false;
+    let heartbeatFiber: Fiber.Fiber<number, never> | undefined;
+
+    const touch: Effect.Effect<void> = Effect.gen(function* () {
+      if (released) return;
+      const nowDate = options.now
+        ? options.now()
+        : new Date(yield* Clock.currentTimeMillis);
+      yield* Effect.ignore(
+        tryPromiseEffect(() => utimes(resolvedLockPath, nowDate, nowDate)),
+      );
+    });
+
+    const release: Effect.Effect<void, unknown> = Effect.gen(function* () {
+      if (released) return;
+      released = true;
+      if (heartbeatFiber) {
+        const target = heartbeatFiber;
+        heartbeatFiber = undefined;
+        yield* Fiber.interrupt(target);
       }
-      await rm(resolvedLockPath, { force: true });
-    } catch (error) {
-      if (!isErrnoCode(error, "ENOENT")) throw error;
-    }
-  };
+      yield* tryPromiseEffect(() =>
+        releaseRawLockFile(resolvedLockPath, ownerToken),
+      );
+    });
 
+    yield* Effect.addFinalizer(() => Effect.ignore(release));
+    if (heartbeatEveryMs > 0) {
+      heartbeatFiber = yield* forkScopedHeartbeat(heartbeatEveryMs, touch);
+    }
+
+    return { lockPath: resolvedLockPath, ownerToken, touch, release };
+  });
+}
+
+/** Thin Promise facade over `acquirePidSafeFileLockEffect` for non-Effect callers. */
+export async function acquirePidSafeFileLock(
+  lockPath: string,
+  options: PidSafeFileLockOptions = {},
+): Promise<PidSafeFileLockHandle> {
+  const ownedRuntime = options.runtime
+    ? undefined
+    : ManagedRuntime.make(Layer.empty);
+  const runtime = options.runtime ?? ownedRuntime!;
+  const { runtime: _ignored, ...effectOpts } = options;
+  const scope = await runtime.runPromise(Scope.make());
+  const exit = await runtime.runPromise(
+    acquirePidSafeFileLockEffect(lockPath, effectOpts).pipe(
+      Scope.provide(scope),
+      Effect.exit,
+    ),
+  );
+  if (!Exit.isSuccess(exit)) {
+    await runtime.runPromise(Scope.close(scope, Exit.void)).catch(() => undefined);
+    await ownedRuntime?.dispose().catch(() => undefined);
+    throw Cause.squash(exit.cause);
+  }
+
+  const handle = exit.value;
+  let released = false;
   return {
-    lockPath: resolvedLockPath,
-    ownerToken,
-    touch,
-    release,
+    lockPath: handle.lockPath,
+    ownerToken: handle.ownerToken,
+    touch: () => runtime.runPromise(handle.touch),
+    release: async () => {
+      if (released) return;
+      released = true;
+      try {
+        await runtime.runPromise(handle.release);
+      } finally {
+        await runtime
+          .runPromise(Scope.close(scope, Exit.void))
+          .catch(() => undefined);
+        await ownedRuntime?.dispose().catch(() => undefined);
+      }
+    },
   };
 }

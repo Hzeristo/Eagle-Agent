@@ -1,7 +1,7 @@
+import type { SuspendReason } from "./agent-events.js";
 import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
-import type { LocalToolHost, ToolInvocationContext } from "./tool-host.js";
-import type { TurnExecution } from "./turn-execution.js";
+import type { ToolInvocationContext } from "./tool-host.js";
 import type { TokenUsage, TurnUsage } from "./usage.js";
 
 export type JsonPrimitive = boolean | number | string | null;
@@ -17,7 +17,7 @@ export interface NativeItem extends JsonObject {
   type?: string;
 }
 
-export const JOURNAL_SCHEMA_VERSION = 3 as const;
+export const JOURNAL_SCHEMA_VERSION = 5 as const;
 
 export type BackendProvider = "openai" | "gemini";
 export type SessionBinding =
@@ -60,24 +60,9 @@ interface JournalRecordBase {
   sessionId: string;
 }
 
-export type SessionTitleSource = "auto" | "user";
-
-export interface SessionForkMetadata extends JsonObject {
-  sourceSessionId: string;
-  sourceTurnId: string;
-}
-
 export interface SessionCreatedRecord extends JournalRecordBase {
   binding: SessionBinding;
-  fork?: SessionForkMetadata;
   kind: "session.created";
-}
-
-export interface SessionTitledRecord extends JournalRecordBase {
-  kind: "session.titled";
-  source: SessionTitleSource;
-  title: string;
-  usage?: TokenUsage;
 }
 
 export type TurnForkKind =
@@ -96,7 +81,7 @@ export interface TurnLineage extends JsonObject {
   parentTurnId: string | null;
 }
 
-/** Canonical sealed turn record: exactly one JSONL line per finished user turn. */
+/** Canonical sealed turn record: exactly one JSONL line per finished turn. */
 export interface TurnCommittedRecord extends JournalRecordBase {
   aborted?: true;
   configuration: RunConfigurationSnapshot;
@@ -115,25 +100,20 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   usage?: TurnUsage;
 }
 
-export interface TurnDigestRecord extends JournalRecordBase {
-  digest: string;
-  kind: "turn.digest";
-  turnId: string;
-  usage?: TokenUsage;
-}
-
-export type JournalRecord =
-  | SessionCreatedRecord
-  | SessionTitledRecord
-  | TurnCommittedRecord
-  | TurnDigestRecord;
+export type JournalRecord = SessionCreatedRecord | TurnCommittedRecord;
 
 export interface InflightToolResult {
   callId: string;
   item: NativeItem;
 }
 
-/** Ephemeral recovery checkpoint for an active turn (deleted once committed to turns.jsonl). */
+export interface InflightDeferredCall {
+  readonly callId: string;
+  readonly deadlineAt?: string;
+  readonly reason: SuspendReason;
+}
+
+/** Ephemeral recovery checkpoint for an active or suspended turn (unlinked once sealed to turns.jsonl). */
 export interface InflightTurnSnapshot {
   configuration: RunConfigurationSnapshot;
   diagnostic?: JsonObject;
@@ -143,6 +123,7 @@ export interface InflightTurnSnapshot {
   interactionUsages?: (TokenUsage | null)[];
   lastSequenceNumber: number;
   lineage: TurnLineage;
+  pendingDeferredCall?: InflightDeferredCall;
   prefix: NativeItem[];
   providerEventId?: string;
   providerState?: JsonObject;
@@ -161,7 +142,6 @@ export interface SessionMetadata {
   activeTurnId?: string;
   binding: SessionBinding;
   createdAt: string;
-  fork?: SessionForkMetadata;
   interactionIndex?: number;
   lastEventIndex: number;
   lastSequenceNumber: number;
@@ -170,22 +150,20 @@ export interface SessionMetadata {
   schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
   sessionId: string;
   status: RunStatus;
-  title?: string;
-  titleSource?: SessionTitleSource;
   updatedAt: string;
 }
 
 export interface TurnSearchFilter {
   includeArchived?: boolean;
   limit?: number;
-  sessionId?: string;
+  threadId?: string;
 }
 
-export interface SessionSearchHit {
+export interface ThreadSearchHit {
   archived: boolean;
   assistantText: string;
   binding: SessionBinding;
-  sessionId: string;
+  threadId: string;
   title?: string;
   turnId: string;
   updatedAt: string;
@@ -280,45 +258,14 @@ export interface StoredSessionSnapshot extends RunSession {
 }
 
 export type RunScopedToolContext = Partial<
-  Omit<ToolInvocationContext, "invocationId" | "sessionId" | "turnId">
->;
-
-export interface BackendStartOptions {
-  developerPrompt?: string | null;
-  foldTriggerChars?: number | null;
-  fork?: TurnForkMetadata;
-  maxToolRounds?: number;
-  parentTurnId?: string | null;
-  session: RunSession;
-  sessionFollowingInstruction?: string | null;
-  signal?: AbortSignal;
-  toolContext?: RunScopedToolContext;
-  /** Run-scoped local tool host (`null` explicitly disables local tools for this run). */
-  toolHost?: LocalToolHost | null;
-}
-
-export interface BackendAttachOptions {
-  maxToolRounds?: number;
-  signal?: AbortSignal;
-  toolContext?: RunScopedToolContext;
-  toolHost?: LocalToolHost | null;
-}
-
-export type BackendRunPolicy = Omit<
-  BackendStartOptions,
-  | "session"
-  | "signal"
-  | "parentTurnId"
-  | "fork"
-  | "toolHost"
-  | "toolContext"
-  | "maxToolRounds"
+  Omit<ToolInvocationContext, "invocationId" | "threadId" | "turnId">
 >;
 
 export interface TurnCheckpoint {
   diagnostic?: JsonObject;
   flush?: boolean;
   interactionIndex?: number;
+  pendingDeferredCall?: InflightDeferredCall | null;
   providerEventId?: string;
   providerState?: JsonObject;
   reducedItems?: NativeItem[];
@@ -338,77 +285,10 @@ export interface TurnOutputCommit {
   usage?: TokenUsage;
 }
 
-/** Canonical persistence port shared across native runtimes and daemon supervisors. */
-export interface TurnRunStore {
-  abortTurnIfActive?(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata | undefined>;
-  beginInteraction(
-    sessionId: string,
-    turnId: string,
-    interactionIndex: number,
-    prefix: NativeItem[],
-    configuration: RunConfigurationSnapshot,
-  ): Promise<SessionMetadata>;
-  beginTurn(
-    sessionId: string,
-    turnId: string,
-    items: NativeItem[],
-    configuration: RunConfigurationSnapshot,
-    lineage?: TurnLineage,
-  ): Promise<SessionMetadata>;
-  checkpointTurn(
-    sessionId: string,
-    turnId: string,
-    checkpoint: TurnCheckpoint,
-  ): Promise<SessionMetadata>;
-  failTurnIfActive(
-    sessionId: string,
-    turnId: string,
-    error: JsonObject,
-  ): Promise<SessionMetadata | undefined>;
-  flushTurn(
-    sessionId: string,
-    turnId: string,
-  ): Promise<SessionMetadata | undefined>;
-  getMetadata(sessionId: string): Promise<SessionMetadata>;
-  recordToolResult(
-    sessionId: string,
-    turnId: string,
-    interactionIndex: number,
-    callId: string,
-    item: NativeItem,
-  ): Promise<SessionMetadata>;
-  recordTurnOutput(
-    sessionId: string,
-    turnId: string,
-    output: TurnOutputCommit,
-  ): Promise<SessionMetadata>;
-  stopTurn(sessionId: string, turnId: string): Promise<SessionMetadata>;
-}
-
-/** Only native protocol implementations depend on vendor SDKs. */
-export interface RunBackend {
-  attach?(
-    session: RunSession,
-    options?: AbortSignal | BackendAttachOptions,
-  ): TurnExecution;
-  /** Post-crash orphan recovery cancellation (live active runs use `TurnExecution.interrupt`). */
-  cancelOrphaned(session: RunSession): Promise<NormalizedEvent>;
-  promptInput(prompt: string): NativeItem[];
-  /** Drains or rotates warm persistent sockets (e.g. upon OS wake from sleep or daemon shutdown). */
-  resetConnections?(): Promise<void> | void;
-  start(items: NativeItem[], options: BackendStartOptions): TurnExecution;
-}
-
 export interface ResolvedTurn {
   aborted?: true;
   at: string;
   configuration: RunConfigurationSnapshot;
-  digest?: string;
-  digestUsage?: TokenUsage;
   error?: JsonObject;
   inputItems: NativeItem[];
   lineage: TurnLineage;

@@ -3,8 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isArrowFunction,
+  isBinaryExpression,
   isCallExpression,
   isConstructorDeclaration,
+  isDefaultClause,
   isExportDeclaration,
   isFunctionDeclaration,
   isFunctionExpression,
@@ -21,6 +23,7 @@ import {
   isRegularExpressionLiteral,
   isSetAccessorDeclaration,
   isStringLiteral,
+  isSwitchStatement,
   isTypeAliasDeclaration,
   isTypeNode,
   SyntaxKind,
@@ -106,6 +109,7 @@ const FORBIDDEN_PROTOCOL_TOOL_LITERALS = [
   "read_web",
   "memory_note",
   "board_patch",
+  "subagent",
   "worker_spawn",
 ] as const;
 
@@ -400,8 +404,8 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
   return cachedSnapshotsPromise;
 }
 
-describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 6-Gate Enforcement)", () => {
-  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
+describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 8-Gate Enforcement)", () => {
+  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, Layer 2 zero-storage purity, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     expect(workspaces.length).toBeGreaterThanOrEqual(13);
 
@@ -448,6 +452,15 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
             deps,
             `${manifest.name} (${dir} ${fieldName}) must not depend on '${sdk}'`,
           ).not.toContain(sdk);
+        }
+        if (
+          manifest.name === "@mas-chat/runtime-openai" ||
+          manifest.name === "@mas-chat/runtime-gemini"
+        ) {
+          expect(
+            deps,
+            `Layer 2 runtime ${manifest.name} (${fieldName}) must not depend on '@mas-chat/storage'`,
+          ).not.toContain("@mas-chat/storage");
         }
         if (
           manifest.name === "@mas-chat/cli" ||
@@ -859,12 +872,23 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     ).toHaveLength(4);
 
     const retiredPaths = [
+      "prompts/worker-executor.md",
       "packages/protocol/src/optics.ts",
       "packages/protocol/src/boundary.ts",
       "packages/protocol/src/tool-schema-gate.ts",
       "packages/protocol/src/sidecar.ts",
+      "packages/protocol/src/turn-execution.ts",
+      "packages/protocol/src/turn-driver.ts",
       "packages/storage/src/journal-turn-engine.ts",
       "packages/runtime-openai/src/projection.ts",
+      "packages/runtime-openai/src/title.ts",
+      "packages/runtime-openai/src/local-tool-runner.ts",
+      "packages/runtime-openai/src/stream-consumer.ts",
+      "packages/runtime-openai/src/turn-cancel.ts",
+      "packages/runtime-gemini/src/title.ts",
+      "packages/runtime-gemini/src/local-tool-runner.ts",
+      "packages/runtime-gemini/src/stream-consumer.ts",
+      "packages/runtime-gemini/src/turn-cancel.ts",
       "packages/daemon-core/src/keyed-mutex.ts",
       "packages/daemon-core/src/bot-supervisor.ts",
       "packages/daemon-core/src/worker-pool.ts",
@@ -913,6 +937,201 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     expect(
       violations,
       "Anti-dual-stack Gate 6 violation: use ManagedRuntime at Layer 5, Scope/Deferred/Queue/Semaphore for concurrency, and never spawn raw AbortController or Effect.run* in Layers 0, 1, 3, 4, or apps/daemon",
+    ).toEqual([]);
+  });
+
+  it("Gate 7: enforces exhaustive pattern matching (Match.tagsExhaustive / $match) over Data.TaggedEnum _tag discriminants without ad-hoc if/else or switch(_tag) chains", async () => {
+    const equalityKinds = new Set([
+      SyntaxKind.EqualsEqualsEqualsToken,
+      SyntaxKind.ExclamationEqualsEqualsToken,
+      SyntaxKind.EqualsEqualsToken,
+      SyntaxKind.ExclamationEqualsToken,
+    ]);
+
+    const unwrapParens = (node: Node): Node => {
+      let cur = node;
+      while (isParenthesizedExpression(cur)) {
+        cur = cur.expression;
+      }
+      return cur;
+    };
+
+    const isTagPropertyAccess = (node: Node): boolean => {
+      const unwrapped = unwrapParens(node);
+      return (
+        isPropertyAccessExpression(unwrapped) && unwrapped.name.text === "_tag"
+      );
+    };
+
+    const scanNonExhaustiveTagDispatch = (
+      source: string,
+      fileName: string,
+    ): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const visit = (node: Node): void => {
+        if (
+          isTypeNode(node) ||
+          isTypeAliasDeclaration(node) ||
+          isInterfaceDeclaration(node)
+        ) {
+          return;
+        }
+        if (
+          isBinaryExpression(node) &&
+          equalityKinds.has(node.operatorToken.kind) &&
+          (isTagPropertyAccess(node.left) || isTagPropertyAccess(node.right))
+        ) {
+          hits.push(
+            `L${lineOf(node)}: forbidden ad-hoc '_tag' comparison '${node.getText(sf).replace(/\s+/g, " ").trim()}' (use Match.tagsExhaustive or TaggedEnum.$match / $is)`,
+          );
+        } else if (
+          isSwitchStatement(node) &&
+          isTagPropertyAccess(node.expression)
+        ) {
+          const hasDefault = node.caseBlock.clauses.some(isDefaultClause);
+          hits.push(
+            `L${lineOf(node)}: forbidden 'switch (${node.expression.getText(sf)})'${hasDefault ? " with default branch" : ""} (use Match.tagsExhaustive)`,
+          );
+        }
+        node.forEachChild(visit);
+      };
+
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    // Synthetic AST self-verification for Gate 7:
+    expect(
+      scanNonExhaustiveTagDispatch(
+        [
+          'if (cmd._tag === "Submit") {}',
+          'const x = ("Idle" !== (state._tag)) ? 1 : 0;',
+          'switch (ev._tag) { case "A": break; default: break; }',
+          "const ok1 = Match.value(cmd).pipe(Match.tagsExhaustive({ Submit: () => 1 }));",
+          "const ok2 = `reason=${reason._tag}`;",
+        ].join("\n"),
+        "synthetic-gate7.ts",
+      ),
+    ).toHaveLength(3);
+
+    // Pending Batch B legacy files scheduled for rewrite/deletion in Slice 5.7 Batch B:
+    const pendingBatchBExemptions = new Set([
+      "packages/daemon-core/src/agent-cell.ts",
+      "packages/daemon-core/src/watchdog.ts",
+    ]);
+
+    const workspaces = await loadWorkspaceSnapshots();
+    const targetFiles = workspaces
+      .filter((w) => w.manifest.name !== "@mas-chat/web")
+      .flatMap((w) => w.prodFiles)
+      .filter((f) => !pendingBatchBExemptions.has(f.relPath));
+
+    primeWorkspaceSourceFiles(targetFiles);
+    const violations: string[] = [];
+    for (const file of targetFiles) {
+      for (const hit of scanNonExhaustiveTagDispatch(
+        file.content,
+        file.absPath,
+      )) {
+        violations.push(`${file.relPath}:${hit}`);
+      }
+    }
+
+    expect(
+      violations,
+      "Gate 7 violation: dispatch Data.TaggedEnum ADTs via Match.tagsExhaustive / $match instead of cascading _tag comparisons or switch(_tag)",
+    ).toEqual([]);
+  });
+
+  it("Gate 8: enforces virtualized Effect Clock + Schedule sovereignty (zero raw setTimeout / setInterval across Layer 0–4, apps/daemon, and apps/cli outside SleepWakeMonitor)", async () => {
+    const rawTimerNames = new Set(["setTimeout", "setInterval"]);
+    const globalReceivers = new Set(["globalThis", "global", "window", "self"]);
+
+    const scanRawWallClockTimers = (
+      source: string,
+      fileName: string,
+    ): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const visit = (node: Node): void => {
+        if (
+          isTypeNode(node) ||
+          isTypeAliasDeclaration(node) ||
+          isInterfaceDeclaration(node)
+        ) {
+          return;
+        }
+        if (isPropertyAccessExpression(node) && rawTimerNames.has(node.name.text)) {
+          if (
+            isIdentifier(node.expression) &&
+            globalReceivers.has(node.expression.text)
+          ) {
+            hits.push(
+              `L${lineOf(node)}: forbidden raw '${node.expression.text}.${node.name.text}' (use Effect.sleep / Schedule + Clock)`,
+            );
+          }
+          node.expression.forEachChild(visit);
+          return;
+        }
+        if (isIdentifier(node) && rawTimerNames.has(node.text)) {
+          const parent = node.parent;
+          const isPropName =
+            (isPropertyAccessExpression(parent) && parent.name === node) ||
+            (isPropertyAssignment(parent) && parent.name === node);
+          if (!isPropName) {
+            hits.push(
+              `L${lineOf(node)}: forbidden raw '${node.text}' (use Effect.sleep / Schedule + Clock)`,
+            );
+          }
+        }
+        node.forEachChild(visit);
+      };
+
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    // Synthetic AST self-verification for Gate 8:
+    expect(
+      scanRawWallClockTimers(
+        [
+          "setTimeout(() => {}, 50);",
+          "globalThis.setInterval(() => {}, 100);",
+          "const leak = setTimeout;",
+          'const safe = Effect.sleep("50 millis");',
+        ].join("\n"),
+        "synthetic-gate8.ts",
+      ),
+    ).toHaveLength(3);
+
+    const sanctionedWallClockProbeFiles = new Set([
+      "apps/daemon/src/sleep-monitor.ts",
+    ]);
+
+    const workspaces = await loadWorkspaceSnapshots();
+    const targetFiles = workspaces
+      .filter((w) => w.manifest.name !== "@mas-chat/web")
+      .flatMap((w) => w.prodFiles)
+      .filter((f) => !sanctionedWallClockProbeFiles.has(f.relPath));
+
+    primeWorkspaceSourceFiles(targetFiles);
+    const violations: string[] = [];
+    for (const file of targetFiles) {
+      for (const hit of scanRawWallClockTimers(file.content, file.absPath)) {
+        violations.push(`${file.relPath}:${hit}`);
+      }
+    }
+
+    expect(
+      violations,
+      "Gate 8 violation: raw setTimeout/setInterval forbidden in server, kernel, runtime, and CLI modules (exempting only SleepWakeMonitor)",
     ).toEqual([]);
   });
 });

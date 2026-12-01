@@ -1,26 +1,35 @@
-import { Effect } from "effect";
+import { Effect, Stream } from "effect";
 import * as Schema from "effect/Schema";
 import { describe, expect, it, vi } from "vitest";
 import {
   compilePythonToolStubs,
   compileTypeScriptToolStubs,
   composeLocalToolHost,
-  createTurnExecutionController,
   defineTool,
   defineToolOperation,
-  executeSandboxedToolBatches,
   formatPtcFailureResult,
+  InterruptOutcome,
+  InterruptRequest,
+  JOURNAL_SCHEMA_VERSION,
+  makeTurnChannelController,
   partitionToolCallsByMutability,
+  ProviderFrame,
   renderCompactToolSdkBlock,
+  runScopedCellBurst,
+  runTurnChannel,
+  TOOL_BUDGET_EXCEEDED_CODE,
   ToolPreemptedError,
-  TurnStateMachine,
+  TurnChannelMode,
   type EntityRef,
   type JsonObject,
   type NativeItem,
   type NormalizedEvent,
+  type ProviderAdapter,
+  type RunConfigurationSnapshot,
+  type SessionMetadata,
   type ToolOperationSpec,
   type ToolPack,
-  type TurnRunStore,
+  type TurnJournalPort,
 } from "./index.js";
 
 function buildMockMultiActionPacks(): readonly ToolPack[] {
@@ -108,7 +117,11 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
         return { ok: true, hits: ["mem:topics/reading-craft.md"] };
       }
       if (args.action === "note") {
-        return { ok: true, ref: `mem:inbox/${String(args.slug)}.md`, actor: context.actor };
+        return {
+          ok: true,
+          ref: `mem:inbox/${String(args.slug)}.md`,
+          threadId: context.threadId,
+        };
       }
       return { ok: false, error: { code: "bad_action", message: "bad" } };
     },
@@ -155,10 +168,145 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
   return [memoryPack, bakaPack];
 }
 
-describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
+function makeTestJournal(threadId: string) {
+  let eventIndex = 0;
+  let activeTurnId: string | undefined;
+  let status: SessionMetadata["status"] = "idle";
+  const recordedToolResults: NativeItem[] = [];
+  const committedOutputs: NativeItem[][] = [];
+
+  const meta = (): SessionMetadata => ({
+    schemaVersion: JOURNAL_SCHEMA_VERSION,
+    sessionId: threadId,
+    binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    status,
+    ...(activeTurnId ? { activeTurnId } : {}),
+    lastEventIndex: eventIndex,
+    lastSequenceNumber: -1,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:01.000Z",
+  });
+
+  const journal: TurnJournalPort = {
+    beginTurn: vi.fn(async (_tid, turnId) => {
+      activeTurnId = turnId;
+      status = "queued";
+      eventIndex += 1;
+      return meta();
+    }),
+    checkpointTurn: vi.fn(async (_tid, _turnId, cp) => {
+      status = cp.status;
+      eventIndex += 1;
+      return meta();
+    }),
+    flushTurn: vi.fn(async () => meta()),
+    beginInteraction: vi.fn(async () => {
+      status = "in_progress";
+      eventIndex += 1;
+      return meta();
+    }),
+    recordToolResult: vi.fn(async (_tid, _turnId, _idx, _cid, item) => {
+      recordedToolResults.push(item);
+      eventIndex += 1;
+      return meta();
+    }),
+    recordTurnOutput: vi.fn(async (_tid, _turnId, out) => {
+      status = out.status;
+      activeTurnId = undefined;
+      committedOutputs.push(out.items);
+      eventIndex += 1;
+      return meta();
+    }),
+    failTurnIfActive: vi.fn(async () => {
+      status = "failed";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    abortTurnIfActive: vi.fn(async () => {
+      status = "cancelled";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    stopTurn: vi.fn(async () => {
+      status = "cancelled";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    getMetadata: vi.fn(async () => meta()),
+  };
+
+  return { journal, recordedToolResults, committedOutputs };
+}
+
+function makeSyntheticAdapter(
+  steps: ReadonlyArray<(prefix: readonly NativeItem[]) => Stream.Stream<ProviderFrame, unknown>>,
+): ProviderAdapter {
+  const cfg: RunConfigurationSnapshot = {
+    model: "gpt-6-astra",
+    background: true,
+    stream: true,
+    store: false,
+    tools: [],
+  };
+  return {
+    provider: "openai",
+    promptInput: (prompt) => [{ role: "user", content: prompt }],
+    countVisibleChars: (items) =>
+      items.filter((i) => i.type === "message").length,
+    prepareInitialStep: ({ inputItems }) => ({
+      background: true,
+      baseInput: inputItems,
+      configuration: cfg,
+      supportsForegroundFallback: false,
+    }),
+    prepareContinuationStep: ({ baseInput, configuration }) => ({
+      background: true,
+      baseInput,
+      configuration,
+      supportsForegroundFallback: false,
+    }),
+    restoreStepFromInflight: ({ inflight }) => ({
+      background: inflight.configuration.background,
+      baseInput: inflight.inputItems,
+      configuration: inflight.configuration,
+      pendingCalls: [],
+      reducedItems: inflight.reducedItems,
+      stepItems: inflight.reducedItems,
+    }),
+    parseToolCallArguments: (call) => ({
+      ok: true,
+      args: isRecord(call.rawArguments)
+        ? call.rawArguments
+        : (JSON.parse(String(call.rawArguments)) as JsonObject),
+    }),
+    formatToolResultItem: (call, result) => ({
+      type: "function_call_output",
+      call_id: call.callId,
+      output: result,
+    }),
+    isToolBudgetExceededItem: (item) =>
+      isRecord(item.output) &&
+      isRecord(item.output.error) &&
+      item.output.error.code === TOOL_BUDGET_EXCEEDED_CODE,
+    formatErrorDiagnostic: (err) => ({
+      message: err instanceof Error ? err.message : String(err),
+    }),
+    isTransientContinuationCreateError: () => false,
+    openStep: ({ interactionIndex, prefix }) =>
+      steps[interactionIndex]!(prefix),
+    resumeStep: () => Stream.empty,
+    cancelStep: () => Effect.succeed({ status: "cancelled" as const }),
+  };
+}
+
+function isRecord(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+describe("LLM-Transparent Tool Hub, Stub Compiler & TurnChannel Tool Execution", () => {
   it("resolves per-action mutability so read_only sub-actions batch concurrently while mutating sub-actions stay serial", () => {
     const host = composeLocalToolHost(buildMockMultiActionPacks(), {
-      actor: "bot",
+      threadId: "root-1",
       allowedCapabilities: ["personal_memory", "public_web"],
     });
 
@@ -208,7 +356,7 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     const allowedRefs = new Set<string>(["mem:topics/reading-craft.md"]);
 
     const host = composeLocalToolHost(buildMockMultiActionPacks(), {
-      actor: "bot",
+      threadId: "root-1",
       allowedCapabilities: ["personal_memory", "public_web"],
       allowedRefs,
       exposureOverrides: {
@@ -217,16 +365,13 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       onMintRef: (ref) => mintedLog.push(ref),
     });
 
-    // `baka_tsuki` is folded out of top-level JSON tools, saving Token-0 prefix budget!
     expect(host.definitions.map((d) => d.name)).toEqual(["memory"]);
-    // Yet `baka_tsuki_read` + read-only memory operations remain live in the typed SDK!
     expect(host.sdkOperations.map((op) => op.id)).toEqual([
       "memory_read",
       "memory_search",
       "baka_tsuki_read",
     ]);
 
-    // CQS gate blocks mutating `memory_note` from programmatic execution:
     const rejected = await host.executeSdkOperation(
       "memory_note",
       { slug: "leak", content: "nope" },
@@ -237,7 +382,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       error: { code: "mutating_tool_forbidden_in_sdk" },
     });
 
-    // Top-level execute rejects sdk_only tools strictly:
     const topLevelBlocked = await host.execute(
       "baka_tsuki",
       { action: "read", pages: ["White Album 2"] },
@@ -248,8 +392,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       error: { code: "tool_not_exposed_top_level" },
     });
 
-    // Read-only SDK dispatch injects `action: "read"` transparently and mints `doc:` refs live
-    // into host's private Set WITHOUT mutating caller's `allowedRefs` Set (P2-3):
     const progressEvents: string[] = [];
     let hostSawMintedRef = false;
     const btRes = await host.executeSdkOperation(
@@ -305,10 +447,10 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     expect(sdkBlock).toContain("def baka_tsuki_read");
   });
 
-  it("streams local.tool.subcall telemetry and preserves partial workbench output on Gear 3 preempt_step", async () => {
-    let triggerPreempt!: () => void;
+  it("streams local.tool.subcall telemetry and preserves partial workbench output on Gear 3 PreemptStep inside TurnChannel", async () => {
+    let notifyWorkbenchRunning!: () => void;
     const workbenchStarted = new Promise<void>((resolve) => {
-      triggerPreempt = resolve;
+      notifyWorkbenchRunning = resolve;
     });
 
     const workbenchPack: ToolPack = {
@@ -338,7 +480,7 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
           result: { ok: true, spilled_chars: 0 },
           status: "completed",
         });
-        triggerPreempt();
+        notifyWorkbenchRunning();
         await new Promise<void>((_resolve, reject) => {
           if (signal?.aborted) {
             reject(signal.reason);
@@ -359,114 +501,96 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     };
 
     const host = composeLocalToolHost([workbenchPack], {
-      actor: "worker",
+      threadId: "sub-1",
       allowedCapabilities: ["sandbox_artifact"],
     });
+    const { journal, recordedToolResults, committedOutputs } =
+      makeTestJournal("sub-1");
+    const ctrl = makeTurnChannelController();
+    const collectedEvents: NormalizedEvent[] = [];
 
-    const recordedResults: JsonObject[] = [];
-    const mockStore: TurnRunStore = {
-      beginTurn: vi.fn(),
-      checkpointTurn: vi.fn(),
-      flushTurn: vi.fn(),
-      beginInteraction: vi.fn(),
-      recordToolResult: vi.fn(async (_sid, _tid, _idx, _cid, outputItem) => {
-        recordedResults.push(outputItem as JsonObject);
-        return {
-          sessionId: "s1",
-          activeTurnId: "turn-1",
-          status: "in_progress",
-          lastEventIndex: 3,
-        } as Awaited<ReturnType<TurnRunStore["recordToolResult"]>>;
-      }),
-      recordTurnOutput: vi.fn(),
-      failTurnIfActive: vi.fn(),
-      abortTurnIfActive: vi.fn(),
-      stopTurn: vi.fn(),
-      getMetadata: vi.fn(async () => ({
-        sessionId: "s1",
-        activeTurnId: "turn-1",
-        status: "in_progress",
-        lastEventIndex: 1,
-      })) as unknown as TurnRunStore["getMetadata"],
-    };
-
-    const machine = new TurnStateMachine({ turnId: "turn-1" });
-    let batchOutcome: "completed" | "terminated" | undefined;
-
-    const { execution } = createTurnExecutionController(
-      machine,
-      undefined,
-      (controller) =>
-        Effect.gen(function* () {
-          machine.turnStarted("turn-1", 0);
-          machine.enterLocalTools();
-          batchOutcome = yield* executeSandboxedToolBatches({
-            budgetExceeded: false,
+    const adapter = makeSyntheticAdapter([
+      () =>
+        Stream.make(
+          ProviderFrame.Created({
+            responseId: "resp-0",
+            status: "in_progress",
+          }),
+          ProviderFrame.FunctionCalls({
+            responseId: "resp-0",
+            stepItems: [
+              {
+                id: "item-call-wb-1",
+                type: "function_call",
+                call_id: "call-wb-1",
+                name: "workbench_exec",
+              },
+            ],
             calls: [
               {
                 callId: "call-wb-1",
+                itemId: "item-call-wb-1",
                 name: "workbench_exec",
-                rawArgs: '{"code":"print(42)"}',
+                rawArguments: { code: "print(42)" },
+                nativeCallItem: { id: "item-call-wb-1" },
               },
             ],
-            ctx: controller,
-            interactionIndex: 0,
-            sessionId: "s1",
-            store: mockStore,
-            toolContext: { actor: "worker", actorId: "job-1" },
-            toolHost: host,
-            toolResults: new Map<string, NativeItem>(),
+          }),
+        ),
+      () =>
+        Stream.make(
+          ProviderFrame.Created({
+            responseId: "resp-1",
+            status: "in_progress",
+          }),
+          ProviderFrame.StepCompleted({
+            responseId: "resp-1",
+            status: "completed",
+            items: [{ type: "message", role: "assistant", content: "Steered answer" }],
+          }),
+        ),
+    ]);
+
+    const runPromise = Effect.runPromise(
+      runScopedCellBurst(
+        runTurnChannel({
+          threadId: "sub-1",
+          adapter,
+          journal,
+          controller: ctrl,
+          mode: TurnChannelMode.Start({
             turnId: "turn-1",
-            getCallId: (c) => c.callId,
-            getToolName: (c) => c.name,
-            parseArguments: (c) => ({
-              ok: true,
-              args: JSON.parse(c.rawArgs) as JsonObject,
-            }),
-            buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
-            buildOutputItem: (c, result) =>
-              ({
-                type: "function_call_output",
-                call_id: c.callId,
-                output: result,
-              }) as unknown as NativeItem,
-            onEventIndex: () => undefined,
-            onCancelTurn: () => Effect.void,
-            onCallerAborted: () => Effect.void,
-          });
-          machine.enterStepBoundary();
-          controller.resolvePreemptedStep(0);
-          machine.markTerminal("completed");
+            turns: [],
+            inputItems: [{ role: "user", content: "Run script" }],
+            toolHost: host,
+          }),
+          onProgress: (upd) => {
+            if (upd._tag === "Event") collectedEvents.push(upd.event);
+          },
         }),
-      Effect.runPromise,
+      ),
     );
 
-    const collectedEvents: NormalizedEvent[] = [];
-    const drainPromise = (async () => {
-      for await (const ev of execution) {
-        collectedEvents.push(ev);
-      }
-    })();
-
     await workbenchStarted;
-    // Trigger Gear 3 surgical step preemption while workbench is mid-execution!
-    const interruptPromise = execution.interrupt({
-      kind: "preempt_step",
-      steerItems: [
-        { role: "user", content: "Switch column filter" } as unknown as NativeItem,
-      ],
+    const preemptOutcome = await Effect.runPromise(
+      ctrl.interrupt(
+        InterruptRequest.PreemptStep({
+          steerItems: [{ role: "user", content: "Switch column filter" }],
+        }),
+      ),
+    );
+    expect(preemptOutcome).toEqual(
+      InterruptOutcome.PreemptedStep({ interactionIndex: 0 }),
+    );
+
+    const burst = await runPromise;
+    expect(burst).toMatchObject({
+      _tag: "Completed",
+      value: { turnId: "turn-1", status: "completed" },
     });
 
-    await expect(interruptPromise).resolves.toEqual({
-      kind: "preempted_step",
-      interactionIndex: 0,
-    });
-    await drainPromise;
-    expect(batchOutcome).toBe("completed");
-
-    // Partial output is preserved intact in the persisted tool result!
-    expect(recordedResults).toHaveLength(1);
-    expect(recordedResults[0]).toMatchObject({
+    expect(recordedToolResults).toHaveLength(1);
+    expect(recordedToolResults[0]).toMatchObject({
       call_id: "call-wb-1",
       output: {
         ok: false,
@@ -479,8 +603,15 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
         },
       },
     });
+    expect(committedOutputs[0]).toEqual(
+      expect.arrayContaining([
+        {
+          role: "user",
+          content: "<steer_update>\nSwitch column filter\n</steer_update>",
+        },
+      ]),
+    );
 
-    // Sub-call events were streamed live with `parentCallId: "call-wb-1"`!
     const subEvents = collectedEvents.filter(
       (e) =>
         e.kind === "tool" &&
@@ -496,7 +627,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       status: "in_progress",
     });
 
-    // Also verify DSH 6-kind PtcRunFailure formatter:
     expect(
       formatPtcFailureResult({
         kind: "thrown_exception",
@@ -504,7 +634,7 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
         capturedStdout: "parsed 10 rows\n",
         bridgeCalls: 2,
         workspaceFiles: ["draft.json"],
-        artifacts: ["artifact:job-1/table.csv"],
+        artifacts: ["artifact:sub-1/table.csv"],
       }),
     ).toEqual({
       ok: false,
@@ -516,11 +646,11 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       captured_stdout: "parsed 10 rows\n",
       bridge_calls: 2,
       workspace_files: ["draft.json"],
-      artifacts: ["artifact:job-1/table.csv"],
+      artifacts: ["artifact:sub-1/table.csv"],
     });
   });
 
-  it("enforces single-source-of-truth Effect.Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
+  it("enforces single-source Effect.Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
     const attempts: string[] = [];
     const strictPack: ToolPack = {
       name: "strict",
@@ -560,7 +690,7 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     let streak = 0;
     let lastFingerprint = "";
     const host = composeLocalToolHost([strictPack], {
-      actor: "worker",
+      threadId: "sub-1",
       allowedCapabilities: ["public_web"],
       validateReturns: true,
       onToolInvocationAttempt: ({ toolName, canonicalArgs }) => {
@@ -574,7 +704,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       },
     });
 
-    // Invalid inputs fail closed BEFORE pack.execute, and key order canonicalizes identically:
     expect(
       await host.execute(
         "search_docs",
@@ -589,7 +718,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
         "bad-2",
       ),
     ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
-    // 3rd identical invalid call triggers loop blocker before schema check:
     expect(
       await host.execute(
         "search_docs",
@@ -599,7 +727,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
     ).toMatchObject({ ok: false, error: { code: "tool_loop_blocked" } });
     expect(attempts[0]).toBe(attempts[1]);
 
-    // Additional strict rejections: unknown prop, null optional, float int, empty array, enum mismatch
     for (const badArgs of [
       { queries: ["x"], extra: true },
       { queries: ["x"], limit: null },
@@ -618,12 +745,10 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
     }
 
-    // Valid call passes both input and return schema gates:
     expect(
       await host.execute("search_docs", { queries: ["ok"], limit: 5 }, "ok-1"),
     ).toEqual({ ok: true, count: 1 });
 
-    // Return schema violation throws when validateReturns: true:
     await expect(
       host.execute(
         "search_docs",
@@ -632,7 +757,6 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       ),
     ).rejects.toThrow(/return payload violated schema/);
 
-    // Subcall thrown exception emits status: "failed" subresult, and distinct sub.callIds map to :sub:1, :sub:2:
     const throwingPack: ToolPack = {
       name: "throwing",
       definitions: [
@@ -678,65 +802,57 @@ describe("LLM-Transparent Tool Hub & Deterministic Stub Compiler", () => {
       },
     };
     const subHost = composeLocalToolHost([throwingPack]);
-    const machine = new TurnStateMachine({ turnId: "t-sub" });
-    const mockStore: TurnRunStore = {
-      beginTurn: vi.fn(),
-      checkpointTurn: vi.fn(),
-      flushTurn: vi.fn(),
-      beginInteraction: vi.fn(),
-      recordToolResult: vi.fn(async () => ({
-        sessionId: "s",
-        activeTurnId: "t-sub",
-        status: "in_progress",
-        lastEventIndex: 2,
-      })) as unknown as TurnRunStore["recordToolResult"],
-      recordTurnOutput: vi.fn(),
-      failTurnIfActive: vi.fn(),
-      abortTurnIfActive: vi.fn(),
-      stopTurn: vi.fn(),
-      getMetadata: vi.fn(async () => ({
-        sessionId: "s",
-        activeTurnId: "t-sub",
-        status: "in_progress",
-        lastEventIndex: 1,
-      })) as unknown as TurnRunStore["getMetadata"],
-    };
+    const { journal } = makeTestJournal("s-sub");
+    const events: NormalizedEvent[] = [];
 
-    const { execution } = createTurnExecutionController(
-      machine,
-      undefined,
-      (controller) =>
-        Effect.gen(function* () {
-          machine.turnStarted("t-sub", 0);
-          machine.enterLocalTools();
-          yield* executeSandboxedToolBatches({
-            budgetExceeded: false,
-            calls: [{ callId: "parent-1", name: "orchestrator" }],
-            ctx: controller,
-            interactionIndex: 0,
-            sessionId: "s",
-            store: mockStore,
-            toolContext: undefined,
-            toolHost: subHost,
-            toolResults: new Map(),
+    const adapter = makeSyntheticAdapter([
+      () =>
+        Stream.make(
+          ProviderFrame.Created({ responseId: "r-sub-0", status: "in_progress" }),
+          ProviderFrame.FunctionCalls({
+            responseId: "r-sub-0",
+            stepItems: [{ id: "item-parent-1", type: "function_call", call_id: "parent-1" }],
+            calls: [
+              {
+                callId: "parent-1",
+                itemId: "item-parent-1",
+                name: "orchestrator",
+                rawArguments: {},
+                nativeCallItem: { id: "item-parent-1" },
+              },
+            ],
+          }),
+        ),
+      () =>
+        Stream.make(
+          ProviderFrame.Created({ responseId: "r-sub-1", status: "in_progress" }),
+          ProviderFrame.StepCompleted({
+            responseId: "r-sub-1",
+            status: "completed",
+            items: [{ type: "message", role: "assistant", content: "Done" }],
+          }),
+        ),
+    ]);
+
+    await Effect.runPromise(
+      runScopedCellBurst(
+        runTurnChannel({
+          threadId: "s-sub",
+          adapter,
+          journal,
+          mode: TurnChannelMode.Start({
             turnId: "t-sub",
-            getCallId: (c) => c.callId,
-            getToolName: (c) => c.name,
-            parseArguments: () => ({ ok: true, args: {} }),
-            buildEventIds: (_c, cid) => ({ callId: cid, itemId: `item-${cid}` }),
-            buildOutputItem: (c, res) =>
-              ({ type: "function_call_output", call_id: c.callId, output: res }) as unknown as NativeItem,
-            onEventIndex: () => undefined,
-            onCancelTurn: () => Effect.void,
-            onCallerAborted: () => Effect.void,
-          });
-          machine.markTerminal("completed");
+            turns: [],
+            inputItems: [{ role: "user", content: "Go" }],
+            toolHost: subHost,
+          }),
+          onProgress: (u) => {
+            if (u._tag === "Event") events.push(u.event);
+          },
         }),
-      Effect.runPromise,
+      ),
     );
 
-    const events: NormalizedEvent[] = [];
-    for await (const ev of execution) events.push(ev);
     const subItems = events
       .filter(
         (e): e is Extract<NormalizedEvent, { kind: "tool" }> =>

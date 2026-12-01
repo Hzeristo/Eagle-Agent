@@ -12,7 +12,7 @@ import type {
   ResolvedTurn,
   SessionMetadata,
 } from "./types.js";
-import { summarizeTurnUsage, type TokenUsage } from "./usage.js";
+import { summarizeTurnUsage } from "./usage.js";
 
 export type TurnHistoryErrorCode =
   | "active_turn_conflict"
@@ -53,7 +53,7 @@ export class TurnHistoryError
   }
 }
 
-export type ActiveTurnDisposition = "attachable" | "unrecoverable";
+export type ActiveTurnDisposition = "attachable" | "suspended" | "unrecoverable";
 
 /** Provider-agnostic plain text extractor backed by canonical `analyzeTurn`. */
 export function extractPlainTurnText(
@@ -84,31 +84,17 @@ export function hiddenTransportAttempts(
   );
 }
 
-/** Projects validated sealed turns plus optional active inflight turn. */
+/** Projects validated sealed turns (`turn.committed`) plus optional active/suspended inflight turn. */
 export function resolveTurns(
   records: readonly JournalRecord[],
   inflight?: InflightTurnSnapshot,
 ): ResolvedTurn[] {
-  const digestsByTurnId = new Map<
-    string,
-    { digest: string; usage?: TokenUsage }
-  >();
-  for (const record of records) {
-    if (record.kind === "turn.digest") {
-      digestsByTurnId.set(record.turnId, {
-        digest: record.digest,
-        ...(record.usage === undefined ? {} : { usage: record.usage }),
-      });
-    }
-  }
-
   const turns: ResolvedTurn[] = [];
   const seenIds = new Set<string>();
 
   for (const record of records) {
     if (record.kind !== "turn.committed") continue;
     seenIds.add(record.turnId);
-    const digestEntry = digestsByTurnId.get(record.turnId);
     turns.push({
       turnId: record.turnId,
       startedAt: record.startedAt,
@@ -119,14 +105,6 @@ export function resolveTurns(
       inputItems: record.inputItems,
       status: record.status,
       outputItems: record.outputItems,
-      ...(digestEntry === undefined
-        ? {}
-        : {
-            digest: digestEntry.digest,
-            ...(digestEntry.usage === undefined
-              ? {}
-              : { digestUsage: digestEntry.usage }),
-          }),
       ...(record.usage === undefined ? {} : { usage: record.usage }),
       ...(record.responseId === undefined
         ? {}
@@ -211,15 +189,31 @@ export function turnPathFromTurns(
   return reversePath.reverse();
 }
 
+export function sliceTurnPathFromContextStart(
+  pathTurns: readonly ResolvedTurn[],
+  contextStartTurnId?: string | null,
+): ResolvedTurn[] {
+  if (!contextStartTurnId) return [...pathTurns];
+  const startIdx = pathTurns.findIndex(
+    (turn) => turn.turnId === contextStartTurnId,
+  );
+  return startIdx >= 0 ? pathTurns.slice(startIdx) : [...pathTurns];
+}
+
 /**
- * Classifies a persisted active turn that is not currently owned in-process:
- * - `attachable`: background task has a persisted provider ID and can be attached/cancelled.
+ * Classifies a persisted active/inflight turn that is not currently owned in-process:
+ * - `suspended`: awaiting an external `ResolveCall` (`pendingDeferredCall` persisted in `inflight.json`).
+ * - `attachable`: background task has a persisted provider ID and can be resumed/cancelled.
  * - `unrecoverable`: foreground turn or background turn/continuation without a provider ID.
  */
 export function classifyActiveTurn(
   metadata: SessionMetadata,
   turns: readonly ResolvedTurn[],
+  inflight?: InflightTurnSnapshot,
 ): ActiveTurnDisposition | undefined {
+  if (inflight?.pendingDeferredCall !== undefined) {
+    return "suspended";
+  }
   if (metadata.activeTurnId === undefined) return undefined;
   const active = turns.find((turn) => turn.turnId === metadata.activeTurnId);
   if (!active || !active.configuration.background) {

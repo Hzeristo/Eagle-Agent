@@ -1,7 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { Cause, Data, Deferred, Effect, Exit, Queue } from "effect";
+import {
+  Cause,
+  Data,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Queue,
+} from "effect";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
-import { awaitAbortSignal, isJsonObject, type JsonObject } from "@mas-chat/protocol";
+import {
+  awaitAbortSignal,
+  isJsonObject,
+  type JsonObject,
+} from "@mas-chat/protocol";
 
 const DEFAULT_WS_IDLE_LEASE_MS = 120_000;
 const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
@@ -20,6 +33,16 @@ interface NodeWebSocketConstructor {
     options?: { readonly headers?: Readonly<Record<string, string>> },
   ): WebSocket;
 }
+
+export interface OpenAIWebSocketRuntimeRunner {
+  readonly runFork: <A, E>(effect: Effect.Effect<A, E>) => Fiber.Fiber<A, E>;
+  readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
+}
+
+const DEFAULT_WS_RUNTIME_RUNNER: OpenAIWebSocketRuntimeRunner = {
+  runFork: Effect.runFork,
+  runPromise: Effect.runPromise,
+};
 
 export class WebSocketHandshakeError extends Data.TaggedError(
   "WebSocketHandshakeError",
@@ -40,6 +63,7 @@ export interface OpenAIWarmWebSocketPoolOptions {
   readonly extraHeaders?: Readonly<Record<string, string>>;
   readonly idleLeaseMs?: number;
   readonly laneIdFactory?: () => string;
+  readonly runtime?: OpenAIWebSocketRuntimeRunner;
 }
 
 export interface OpenAIWebSocketPrewarmParams {
@@ -86,12 +110,17 @@ function buildWebSocketCreateEvent(
     background: _bg,
     ...rest
   } = request as unknown as Record<string, unknown>;
-  return { ...(rest as JsonObject), type: "response.create", stream_id: streamId };
+  return {
+    ...(rest as JsonObject),
+    type: "response.create",
+    stream_id: streamId,
+  };
 }
 
 /**
  * Persistent `/v1/responses` WebSocket lease pool (`docs/personal-agent-v5-design.md` §3.1)
- * backed by `Effect` `Deferred` single-flight handshakes and `Queue`-multiplexed `stream_id` lanes.
+ * backed by `Effect` `Deferred` single-flight handshakes, `Queue`-multiplexed `stream_id` lanes,
+ * and `Effect.sleep` virtualized-clock idle eviction (zero raw `setTimeout`).
  */
 export class OpenAIWarmWebSocketPool {
   readonly #wsUrl: string;
@@ -99,10 +128,11 @@ export class OpenAIWarmWebSocketPool {
   readonly #idleLeaseMs: number;
   readonly #connectTimeoutMs: number;
   readonly #laneIdFactory: () => string;
+  readonly #runtime: OpenAIWebSocketRuntimeRunner;
 
   #socket: WebSocket | undefined;
   #openDeferred: Deferred.Deferred<WebSocket, Error> | undefined;
-  #idleTimer: ReturnType<typeof setTimeout> | undefined;
+  #idleFiber: Fiber.Fiber<void, never> | undefined;
   readonly #lanes = new Map<string, ActiveLaneConsumer>();
 
   constructor(options: OpenAIWarmWebSocketPoolOptions) {
@@ -114,7 +144,9 @@ export class OpenAIWarmWebSocketPool {
     this.#idleLeaseMs = options.idleLeaseMs ?? DEFAULT_WS_IDLE_LEASE_MS;
     this.#connectTimeoutMs =
       options.connectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS;
-    this.#laneIdFactory = options.laneIdFactory ?? (() => `lane-${randomUUID()}`);
+    this.#laneIdFactory =
+      options.laneIdFactory ?? (() => `lane-${randomUUID()}`);
+    this.#runtime = options.runtime ?? DEFAULT_WS_RUNTIME_RUNNER;
   }
 
   get endpointUrl(): string {
@@ -122,14 +154,16 @@ export class OpenAIWarmWebSocketPool {
   }
 
   get hasOpenSocket(): boolean {
-    return this.#socket !== undefined && this.#socket.readyState === WebSocket.OPEN;
+    return (
+      this.#socket !== undefined && this.#socket.readyState === WebSocket.OPEN
+    );
   }
 
   prewarm(
     params: OpenAIWebSocketPrewarmParams,
     signal?: AbortSignal,
   ): Promise<void> {
-    return Effect.runPromise(
+    return this.#runtime.runPromise(
       Effect.gen({ self: this }, function* () {
         const ws = yield* this.#ensureConnectedEffect(signal);
         ws.send(
@@ -138,14 +172,16 @@ export class OpenAIWarmWebSocketPool {
             generate: false,
             store: false,
             model: params.model,
-            ...(params.instructions ? { instructions: params.instructions } : {}),
+            ...(params.instructions
+              ? { instructions: params.instructions }
+              : {}),
             ...(params.promptCacheKey
               ? { prompt_cache_key: params.promptCacheKey }
               : {}),
             ...(params.tools ? { tools: [...params.tools] } : {}),
           }),
         );
-        this.#refreshIdleTimer();
+        this.#refreshIdleFiber();
       }),
     );
   }
@@ -154,7 +190,7 @@ export class OpenAIWarmWebSocketPool {
     request: ResponseCreateParamsStreaming,
     signal?: AbortSignal,
   ): Promise<AsyncIterable<JsonObject>> {
-    return Effect.runPromise(
+    return this.#runtime.runPromise(
       Effect.gen({ self: this }, function* () {
         if (signal?.aborted) {
           return yield* Effect.fail(
@@ -163,7 +199,7 @@ export class OpenAIWarmWebSocketPool {
         }
 
         const ws = yield* this.#ensureConnectedEffect(signal);
-        this.#clearIdleTimer();
+        this.#clearIdleFiber();
 
         const streamId = this.#laneIdFactory();
         const payload = buildWebSocketCreateEvent(request, streamId);
@@ -172,7 +208,7 @@ export class OpenAIWarmWebSocketPool {
 
         const detachLane = (): void => {
           if (this.#lanes.delete(streamId) && this.#lanes.size === 0) {
-            this.#refreshIdleTimer();
+            this.#refreshIdleFiber();
           }
           signal?.removeEventListener("abort", onAbort);
         };
@@ -228,7 +264,7 @@ export class OpenAIWarmWebSocketPool {
         const iterator: AsyncIterableIterator<JsonObject> = {
           [Symbol.asyncIterator]: () => iterator,
           next: () =>
-            Effect.runPromise(
+            this.#runtime.runPromise(
               Effect.matchEffect(Queue.take(queue), {
                 onSuccess: (value) =>
                   Effect.succeed({ value, done: false } as const),
@@ -254,7 +290,7 @@ export class OpenAIWarmWebSocketPool {
   }
 
   resetConnections(): void {
-    this.#clearIdleTimer();
+    this.#clearIdleFiber();
     const sock = this.#socket;
     this.#socket = undefined;
     const inflightOpen = this.#openDeferred;
@@ -279,7 +315,9 @@ export class OpenAIWarmWebSocketPool {
     }
   }
 
-  #ensureConnectedEffect(signal?: AbortSignal): Effect.Effect<WebSocket, Error> {
+  #ensureConnectedEffect(
+    signal?: AbortSignal,
+  ): Effect.Effect<WebSocket, Error> {
     return Effect.gen({ self: this }, function* () {
       if (this.#socket && this.#socket.readyState === WebSocket.OPEN) {
         return this.#socket;
@@ -287,23 +325,29 @@ export class OpenAIWarmWebSocketPool {
       if (!this.#openDeferred) {
         const openCell = Deferred.makeUnsafe<WebSocket, Error>();
         this.#openDeferred = openCell;
-        void Effect.runPromise(
-          this.#openFreshSocketEffect().pipe(
-            Effect.onExit((exit) =>
-              Effect.sync(() => {
-                if (this.#openDeferred === openCell) this.#openDeferred = undefined;
-                Deferred.doneUnsafe(openCell, exit);
-              }),
+        void this.#runtime
+          .runPromise(
+            this.#openFreshSocketEffect().pipe(
+              Effect.onExit((exit) =>
+                Effect.sync(() => {
+                  if (this.#openDeferred === openCell) {
+                    this.#openDeferred = undefined;
+                  }
+                  Deferred.doneUnsafe(openCell, exit);
+                }),
+              ),
             ),
-          ),
-        ).catch(() => undefined);
+          )
+          .catch(() => undefined);
       }
       const waitSocket = Deferred.await(this.#openDeferred);
       return signal
         ? yield* Effect.raceFirst(
             waitSocket,
             awaitAbortSignal(signal).pipe(
-              Effect.mapError((r) => asError(r, "Aborted during WebSocket connect")),
+              Effect.mapError((r) =>
+                asError(r, "Aborted during WebSocket connect"),
+              ),
             ),
           )
         : yield* waitSocket;
@@ -333,15 +377,18 @@ export class OpenAIWarmWebSocketPool {
         opened = true;
         this.#socket = ws;
         this.#attachSocketListeners(ws);
-        this.#refreshIdleTimer();
+        this.#refreshIdleFiber();
         resume(Effect.succeed(ws));
       });
       ws.addEventListener("error", (ev) => {
         if (opened) return;
-        const rawErr = (ev as unknown as { error?: unknown; message?: string }).error;
+        const rawErr = (ev as unknown as { error?: unknown; message?: string })
+          .error;
         const msg =
           (ev as unknown as { message?: string }).message ??
-          (rawErr instanceof Error ? rawErr.message : "WebSocket handshake failed");
+          (rawErr instanceof Error
+            ? rawErr.message
+            : "WebSocket handshake failed");
         resume(
           Effect.fail(new WebSocketHandshakeError(msg, { cause: rawErr ?? ev })),
         );
@@ -368,7 +415,7 @@ export class OpenAIWarmWebSocketPool {
       });
     }).pipe(
       Effect.timeoutOrElse({
-        duration: this.#connectTimeoutMs,
+        duration: Duration.millis(this.#connectTimeoutMs),
         orElse: () =>
           Effect.fail(
             new WebSocketHandshakeError(
@@ -389,7 +436,11 @@ export class OpenAIWarmWebSocketPool {
             ? new TextDecoder().decode(ev.data)
             : ArrayBuffer.isView(ev.data)
               ? new TextDecoder().decode(
-                  new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength),
+                  new Uint8Array(
+                    ev.data.buffer,
+                    ev.data.byteOffset,
+                    ev.data.byteLength,
+                  ),
                 )
               : String(ev.data);
 
@@ -432,7 +483,7 @@ export class OpenAIWarmWebSocketPool {
     ws.addEventListener("close", (ev) => {
       if (this.#socket !== ws) return;
       this.#socket = undefined;
-      this.#clearIdleTimer();
+      this.#clearIdleFiber();
       this.#failAllLanes(
         new Error(
           `OpenAI Responses WebSocket closed (code=${ev.code}${ev.reason ? `, reason=${ev.reason}` : ""})`,
@@ -442,7 +493,8 @@ export class OpenAIWarmWebSocketPool {
 
     ws.addEventListener("error", (ev) => {
       if (this.#socket !== ws) return;
-      const rawErr = (ev as unknown as { error?: unknown; message?: string }).error;
+      const rawErr = (ev as unknown as { error?: unknown; message?: string })
+        .error;
       this.#failAllLanes(
         rawErr instanceof Error
           ? rawErr
@@ -460,19 +512,33 @@ export class OpenAIWarmWebSocketPool {
     for (const lane of active) lane.fail(error);
   }
 
-  #clearIdleTimer(): void {
-    if (this.#idleTimer) {
-      clearTimeout(this.#idleTimer);
-      this.#idleTimer = undefined;
+  #clearIdleFiber(): void {
+    const fiber = this.#idleFiber;
+    this.#idleFiber = undefined;
+    if (fiber) {
+      void this.#runtime
+        .runPromise(Fiber.interrupt(fiber))
+        .catch(() => undefined);
     }
   }
 
-  #refreshIdleTimer(): void {
-    this.#clearIdleTimer();
+  #refreshIdleFiber(): void {
+    this.#clearIdleFiber();
     if (this.#lanes.size > 0 || !this.#socket) return;
-    this.#idleTimer = setTimeout(() => {
-      if (this.#lanes.size === 0) this.resetConnections();
-    }, this.#idleLeaseMs);
-    this.#idleTimer.unref?.();
+    const fiber = this.#runtime.runFork(
+      Effect.sleep(Duration.millis(this.#idleLeaseMs)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (this.#idleFiber === fiber) {
+              this.#idleFiber = undefined;
+            }
+            if (this.#lanes.size === 0) {
+              this.resetConnections();
+            }
+          }),
+        ),
+      ),
+    );
+    this.#idleFiber = fiber;
   }
 }

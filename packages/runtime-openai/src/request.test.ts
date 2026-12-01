@@ -10,7 +10,7 @@ import {
 } from "./request.js";
 
 describe("stateless Responses request", () => {
-  it("hard-codes local replay semantics and never chains a stored response", () => {
+  it("hard-codes local replay semantics with single-body instructions and never chains a stored response", () => {
     const history = [
       { role: "user", content: "First question" },
       {
@@ -23,8 +23,7 @@ describe("stateless Responses request", () => {
     const next = [{ role: "user", content: "Follow-up" }] as ResponseInputItem[];
 
     const request = buildStatelessResponseRequest(history, next, {
-      developerPrompt: "Base behavior",
-      sessionFollowingInstruction: "Continue this session",
+      developerPrompt: "Frozen frame instructions",
     });
 
     expect(request.store).toBe(false);
@@ -39,11 +38,11 @@ describe("stateless Responses request", () => {
     });
     expect(request.text).toEqual({ verbosity: "medium" });
     expect(request.include).toContain("reasoning.encrypted_content");
-    expect(request.instructions).toBe("Base behavior\n\nContinue this session");
+    expect(request.instructions).toBe("Frozen frame instructions");
     expect(snapshotRunConfiguration(request)).toMatchObject({
       model: "gpt-6-astra",
       store: false,
-      instructions: "Base behavior\n\nContinue this session",
+      instructions: "Frozen frame instructions",
     });
   });
 
@@ -94,7 +93,7 @@ describe("stateless Responses request", () => {
     expect(snapshotRunConfiguration(request).background).toBe(false);
   });
 
-  it("can omit both prompt layers for a native model baseline", () => {
+  it("can omit developerPrompt for a native model baseline", () => {
     const request = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "Question" }] as ResponseInputItem[],
@@ -108,22 +107,21 @@ describe("stateless Responses request", () => {
     );
   });
 
-  it("sends constant combined instructions from Turn 1 onward and derives a stable prompt_cache_key", () => {
+  it("sends frozen instructions from Turn 1 onward and derives a stable thread prompt_cache_key", () => {
     const request = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "Question" }] as ResponseInputItem[],
       {
-        sessionId: "session-abc",
+        threadId: "thread-abc",
         foldedThroughTurnId: null,
-        developerPrompt: "Base behavior",
-        sessionFollowingInstruction: "Continue this session",
+        developerPrompt: "Frozen frame instructions",
       },
     );
 
-    expect(request.instructions).toBe("Base behavior\n\nContinue this session");
+    expect(request.instructions).toBe("Frozen frame instructions");
     expect(request.prompt_cache_key).toMatch(/^[0-9a-f]{32}$/);
     expect(snapshotRunConfiguration(request, null)).toMatchObject({
-      instructions: "Base behavior\n\nContinue this session",
+      instructions: "Frozen frame instructions",
       foldedThroughTurnId: null,
       prompt_cache_key: request.prompt_cache_key,
     });
@@ -170,7 +168,7 @@ describe("stateless Responses request", () => {
     });
   });
 
-  it("threads customSpecs into buildOpenAIInput cold-turn folding", () => {
+  it("threads customSpecs and contextStartTurnId into buildOpenAIInput cold-turn folding", () => {
     const makeTurn = (
       turnId: string,
       parentTurnId: string | null,
@@ -252,5 +250,12 @@ describe("stateless Responses request", () => {
     const raw = JSON.stringify(folded.history);
     expect(raw).toContain("pack_tool(alpha) -> custom-stub");
     expect(raw).toContain("use pack_tool(alpha) to reload");
+
+    const rolled = buildOpenAIInput(turns, {
+      contextStartTurnId: "t2",
+      foldTriggerChars: null,
+    });
+    expect(JSON.stringify(rolled.history)).not.toContain("Q t1");
+    expect(JSON.stringify(rolled.history)).toContain("Q t2");
   });
 });

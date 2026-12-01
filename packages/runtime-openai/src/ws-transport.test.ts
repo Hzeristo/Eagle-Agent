@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
+import { ManagedRuntime } from "effect";
+import { TestClock } from "effect/testing";
 import type OpenAI from "openai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { JsonObject } from "@mas-chat/protocol";
@@ -174,7 +176,7 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
     ).toBe("wss://gateway.example.com/openai/v1/responses");
   });
 
-  it("reuses one persistent WebSocket across prewarm + multiple foreground streams, multiplexes stream_id lanes, and rotates on resetConnections()", async () => {
+  it("reuses one persistent WebSocket across prewarm + multiple foreground streams, multiplexes stream_id lanes, and evicts idle sockets via Effect Clock", async () => {
     const receivedFrames: JsonObject[] = [];
     const srv = await startMockResponsesWsServer({
       onClientEvent(msg, send) {
@@ -206,28 +208,35 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
       },
     });
 
+    const testRuntime = ManagedRuntime.make(TestClock.layer());
+    cleanups.push(async () => {
+      await testRuntime.dispose();
+    });
+
     const pool = new OpenAIWarmWebSocketPool({
       apiKey: "sk-test-ws",
       baseURL: srv.baseURL,
+      idleLeaseMs: 120_000,
+      runtime: testRuntime,
     });
     cleanups.push(async () => pool.resetConnections());
 
     await pool.prewarm({
       model: "gpt-6-astra",
-      instructions: "Frozen epoch system prompt",
+      instructions: "Frozen frame system prompt",
       promptCacheKey: "cache-1",
     });
 
     const req1 = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "first" }],
-      { sessionId: "s1" },
+      { threadId: "s1" },
       false,
     );
     const req2 = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "second" }],
-      { sessionId: "s1" },
+      { threadId: "s1" },
       false,
     );
 
@@ -252,12 +261,10 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
       generate: false,
       store: false,
     });
-    // HTTP-only `stream` and `background` stripped per WebSocket protocol spec, `store: false` preserved:
     expect(receivedFrames[1]).not.toHaveProperty("stream");
     expect(receivedFrames[1]).not.toHaveProperty("background");
     expect(receivedFrames[1]?.store).toBe(false);
 
-    // Multiplexed responses routed strictly to their matching lane without `stream_id` leaking into reducer events:
     expect(events1.map((e) => (e.response as JsonObject)?.id)).toEqual([
       "resp-one",
       "resp-one",
@@ -268,8 +275,11 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
       "resp-two",
     ]);
 
-    // Simulate OS wake-from-sleep socket rotation:
-    pool.resetConnections();
+    // Advance virtual TestClock by 119s -> socket still open; at 120s -> evicted cleanly!
+    expect(pool.hasOpenSocket).toBe(true);
+    await testRuntime.runPromise(TestClock.adjust("119 seconds"));
+    expect(pool.hasOpenSocket).toBe(true);
+    await testRuntime.runPromise(TestClock.adjust("1 second"));
     expect(pool.hasOpenSocket).toBe(false);
 
     const s3 = await pool.createStream(req1);
@@ -310,7 +320,6 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
       wsPool: pool,
     });
 
-    // 1. background: true bypasses WebSocket completely (0 WS upgrades) to preserve durable server-detached SSE
     const bgReq = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "durable bg" }],
@@ -322,7 +331,6 @@ describe("OpenAI `/v1/responses` Warm WebSocket Transport", () => {
     expect(blockedWs.upgradeCount()).toBe(0);
     expect(httpCalls).toEqual([{ background: true }]);
 
-    // 2. background: false attempts WS first, hits 502 handshake rejection before frame 0, and falls back to HTTP SSE
     const fgReq = buildStatelessResponseRequest(
       [],
       [{ role: "user", content: "foreground burst" }],

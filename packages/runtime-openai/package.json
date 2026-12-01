@@ -18,8 +18,5 @@
     "@mas-chat/protocol": "workspace:*",
     "effect": "^4.1.7",
     "openai": "^7.20.0"
-  },
-  "devDependencies": {
-    "@mas-chat/storage": "workspace:*"
   }
 }

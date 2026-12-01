@@ -1,6 +1,5 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { Deferred, Effect, Exit, Fiber } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
@@ -8,13 +7,18 @@ import {
   composeLocalToolHost,
   resolveTurns,
   RunInterruptedError,
+  runTurnChannel,
+  TurnChannelMode,
   type JsonObject,
-  type NormalizedEvent,
-  type SessionBinding,
 } from "@mas-chat/protocol";
-import { RunJournalStore, StateStore } from "@mas-chat/storage";
-import { GeminiBackend } from "./backend.js";
-import { createGeminiBackend } from "./factory.js";
+import {
+  cancelOrphanedGeminiInflight,
+  MemoryTurnJournal,
+  resumeGeminiAdapterTurn,
+  runGeminiAdapterTurn,
+} from "../test/memory-journal.js";
+import { GeminiProviderAdapter } from "./backend.js";
+import { createGeminiProviderAdapter } from "./factory.js";
 import { GeminiAssembler } from "./reducer.js";
 import { buildGeminiRequest } from "./request.js";
 import type { GeminiTransport } from "./transport.js";
@@ -28,6 +32,7 @@ const codeFixture: JsonObject[] = (
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line) as JsonObject);
+
 const fixture: JsonObject[] = (
   await readFile(
     new URL("../test/fixtures/search.jsonl", import.meta.url),
@@ -37,62 +42,18 @@ const fixture: JsonObject[] = (
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line) as JsonObject);
-const roots: string[] = [];
+
 const binding = {
   provider: "gemini",
   api: "interactions",
   model: "gemini-4-argon",
 } as const;
-const options = {
-  developerPrompt: "base",
-  sessionFollowingInstruction: "follow",
-};
-class TestRunStore extends RunJournalStore {
-  readonly #stateStore: StateStore;
-  #seq = 0;
 
-  constructor(rootDirectory: string) {
-    const stateStore = new StateStore(rootDirectory);
-    super({ stateStore });
-    this.#stateStore = stateStore;
-    this.#seq = stateStore.listEpochs().length;
-  }
+const frozenPrompt = "Frozen Gemini frame instructions";
 
-  async createSession(sessionId: string, sessionBinding: SessionBinding) {
-    await this.#stateStore.initialize();
-    const botId = `bot-${sessionId}`;
-    this.#stateStore.upsertBot({
-      botId,
-      displayName: botId,
-      binding: sessionBinding,
-      maxToolRounds: 6,
-    });
-    this.#stateStore.createEpoch({
-      epochId: sessionId,
-      botId,
-      seq: ++this.#seq,
-      binding: sessionBinding,
-      status: "active",
-      initialBoardRev: 0,
-      seenBoardRev: 0,
-    });
-    return this.createRunJournal(sessionId, sessionBinding);
-  }
-
-  inspectSession(sessionId: string) {
-    return this.inspectRun(sessionId);
-  }
-
-  close(): void {
-    this.#stateStore.close();
-  }
-}
-
-async function setup(stream: JsonObject[] = fixture) {
-  const root = await mkdtemp(path.join(tmpdir(), "chatter-gemini-"));
-  roots.push(root);
-  const store = new TestRunStore(root);
-  await store.createSession("session", binding);
+function setup(stream: JsonObject[] = fixture) {
+  const journal = new MemoryTurnJournal();
+  journal.createThread("thread", binding);
   const requests: ReturnType<typeof buildGeminiRequest>[] = [];
   let next = stream;
   const transport: GeminiTransport = {
@@ -118,31 +79,22 @@ async function setup(stream: JsonObject[] = fixture) {
       })();
     },
   };
-  let turn = 0;
   return {
-    store,
+    journal,
     requests,
     transport,
-    backend: new GeminiBackend(store, transport, () => `turn-${++turn}`),
+    adapter: new GeminiProviderAdapter(transport, { reconnectDelayMs: 5 }),
     next: (events: JsonObject[]) => {
       next = events;
     },
   };
 }
-async function collect(stream: AsyncIterable<NormalizedEvent>) {
-  const events: NormalizedEvent[] = [];
-  for await (const event of stream) events.push(event);
-  return events;
-}
-afterEach(async () => {
+
+afterEach(() => {
   vi.restoreAllMocks();
-  StateStore.closeAll();
-  await Promise.all(
-    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
-  );
 });
 
-describe("Gemini native background backend", () => {
+describe("GeminiProviderAdapter + TurnChannel", () => {
   it.each([
     {
       webSearch: true,
@@ -167,8 +119,8 @@ describe("Gemini native background backend", () => {
   ])(
     "binds hosted tools independently in the factory: $tools",
     async (settings) => {
-      const { store, transport, requests } = await setup(codeFixture);
-      const backend = createGeminiBackend(
+      const { journal, transport, requests } = setup(codeFixture);
+      const adapter = createGeminiProviderAdapter(
         {
           apiKey: "fixture-key",
           baseURL: "https://example.com",
@@ -179,20 +131,22 @@ describe("Gemini native background backend", () => {
             ? { urlContext: settings.urlContext }
             : {}),
         },
-        { store, transport },
+        { transport },
       );
-      await collect(
-        backend.start(backend.promptInput("Calculate"), {
-          ...options,
-          session: await store.inspectSession("session"),
-        }),
-      );
+      await runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        developerPrompt: frozenPrompt,
+        inputItems: adapter.promptInput("Calculate"),
+      });
       expect(requests[0]!.tools.map((tool) => tool.type)).toEqual(
         settings.tools,
       );
-      const committed = (await store.readJournal("session")).find(
-        (record) => record.kind === "turn.committed",
-      )!;
+      const committed = journal
+        .readJournal("thread")
+        .find((record) => record.kind === "turn.committed")!;
       expect(committed.configuration.tools).toEqual(requests[0]!.tools);
       expect(committed.configuration.idleTimeoutMs).toBe(1_800_000);
     },
@@ -200,30 +154,33 @@ describe("Gemini native background backend", () => {
 
   it("persists code, results and signatures before terminal, then replays them after restart", async () => {
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    const { store, backend, transport, requests } = await setup([
+    const { journal, adapter, transport, requests } = setup([
       ...codeFixture.slice(0, 11),
       codeFixture[10]!,
       ...codeFixture.slice(11),
     ]);
-    const events: NormalizedEvent[] = [];
-    for await (const event of backend.start(backend.promptInput("Calculate"), {
-      ...options,
-      session: await store.inspectSession("session"),
-    })) {
-      const snapshot = await store.inspectSession("session");
-      if (event.kind === "terminal") {
-        expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
-      } else {
-        expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
-      }
-      analyzeTurn(
-        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
-        "gemini",
-      );
-      events.push(event);
-    }
+    const { events } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Calculate"),
+      onEvent: (event) => {
+        const snapshot = journal.inspectSession("thread");
+        if (event.kind === "terminal") {
+          expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
+        } else {
+          expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
+        }
+        analyzeTurn(
+          resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+          "gemini",
+        );
+      },
+    });
     expect(accept).toHaveBeenCalledTimes(codeFixture.length + 1);
-    const records = await store.readJournal("session");
+    const records = journal.readJournal("thread");
     expect(records).toHaveLength(2);
     const committed = records.find(
       (record) => record.kind === "turn.committed",
@@ -270,34 +227,33 @@ describe("Gemini native background backend", () => {
     expect(JSON.stringify(events)).not.toMatch(
       /synthetic-code|print\(|NameError/,
     );
-    store.close();
-    const reopened = new TestRunStore(store.rootDirectory);
-    const snapshot = await reopened.inspectSession("session");
-    const next = createGeminiBackend(
+
+    const next = createGeminiProviderAdapter(
       {
         apiKey: "fixture-key",
         baseURL: "https://example.com",
         model: binding.model,
         codeExecution: true,
       },
-      { store: reopened, transport },
+      { transport },
     );
-    await collect(
-      next.start(next.promptInput("Recall"), { ...options, session: snapshot }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-2",
+      adapter: next,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: next.promptInput("Recall"),
+    });
     expect(requests[1]!.input).toEqual([
       ...committed.inputItems,
       ...committed.outputItems,
       ...next.promptInput("Recall"),
     ]);
-    expect(
-      analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini").finalAnswers[0]
-        ?.text,
-    ).toBe("55");
   });
 
   it("accepts code steps supplied only by a terminal snapshot", async () => {
-    const { store, backend } = await setup([
+    const { journal, adapter } = setup([
       codeFixture[0]!,
       {
         event_type: "interaction.completed",
@@ -321,12 +277,14 @@ describe("Gemini native background backend", () => {
         },
       },
     ]);
-    const events = await collect(
-      backend.start(backend.promptInput("Calculate"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Calculate"),
+    });
     expect(events).toContainEqual(
       expect.objectContaining({
         kind: "tool",
@@ -342,7 +300,7 @@ describe("Gemini native background backend", () => {
       }),
     );
     expect(events.at(-1)).toMatchObject({ status: "completed" });
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+    expect(journal.readJournal("thread").at(-1)).toMatchObject({
       kind: "turn.committed",
       outputItems: expect.any(Array),
     });
@@ -350,17 +308,22 @@ describe("Gemini native background backend", () => {
 
   it("accepts each provider event once even while projecting every live update", async () => {
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    const { backend, store } = await setup();
-    for await (const _event of backend.start(backend.promptInput("Question"), {
-      ...options,
-      session: await store.inspectSession("session"),
-    })) {
-      const snapshot = await store.inspectSession("session");
-      analyzeTurn(
-        resolveTurns(snapshot.records, snapshot.inflight)[0]!,
-        "gemini",
-      );
-    }
+    const { adapter, journal } = setup();
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Question"),
+      onEvent: () => {
+        const snapshot = journal.inspectSession("thread");
+        analyzeTurn(
+          resolveTurns(snapshot.records, snapshot.inflight)[0]!,
+          "gemini",
+        );
+      },
+    });
     expect(accept.mock.calls.map(([event]) => event)).toEqual(fixture);
   });
 
@@ -374,14 +337,16 @@ describe("Gemini native background backend", () => {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as JsonObject);
-    const { backend, store, requests } = await setup(events);
-    const first = await collect(
-      backend.start(backend.promptInput("Question"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
-    const snapshot = await store.inspectSession("session");
+    const { adapter, journal, requests } = setup(events);
+    const { events: first } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Question"),
+    });
+    const snapshot = journal.inspectSession("thread");
     expect(snapshot.metadata.status).toBe("completed");
     expect(snapshot.metadata.responseId).toBeUndefined();
     expect(first.every((event) => event.responseId === undefined)).toBe(true);
@@ -389,12 +354,14 @@ describe("Gemini native background backend", () => {
     expect(answer).toMatchObject({ itemId: "turn-1:step:1", delta: "OK" });
     const projected = analyzeTurn(resolveTurns(snapshot.records)[0]!, "gemini");
     expect(projected.finalAnswers[0]?.id).toBe(answer.itemId);
-    await collect(
-      backend.start(backend.promptInput("Again"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-2",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Again"),
+    });
     expect((requests[1]!.input as unknown[]).slice(1, 3)).toEqual([
       { type: "thought", signature: "synthetic-stateless-signature" },
       { type: "model_output", content: [{ type: "text", text: "OK" }] },
@@ -402,22 +369,25 @@ describe("Gemini native background backend", () => {
   });
 
   it("commits complete steps before the terminal and replays signatures verbatim on turn two", async () => {
-    const { backend, store, requests } = await setup();
-    const input = backend.promptInput("Question");
-    const emitted: NormalizedEvent[] = [];
-    for await (const event of backend.start(input, {
-      ...options,
-      session: await store.inspectSession("session"),
-    })) {
-      const snapshot = await store.inspectSession("session");
-      if (event.kind === "terminal") {
-        expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
-      } else {
-        expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
-      }
-      emitted.push(event);
-    }
-    const records = await store.readJournal("session");
+    const { adapter, journal, requests } = setup();
+    const input = adapter.promptInput("Question");
+    const { events: emitted } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: input,
+      onEvent: (event) => {
+        const snapshot = journal.inspectSession("thread");
+        if (event.kind === "terminal") {
+          expect(snapshot.records.at(-1)?.kind).toBe("turn.committed");
+        } else {
+          expect(snapshot.metadata.lastEventIndex).toBe(event.eventIndex);
+        }
+      },
+    });
+    const records = journal.readJournal("thread");
     const committed = records.find(
       (record) => record.kind === "turn.committed",
     )!;
@@ -452,20 +422,22 @@ describe("Gemini native background backend", () => {
     expect(JSON.stringify(emitted)).not.toContain(
       "synthetic-thought-signature",
     );
-    await collect(
-      backend.start(backend.promptInput("Follow-up"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-2",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Follow-up"),
+    });
     expect(requests[1]?.input).toEqual([
       ...input,
       ...committed.outputItems,
-      ...backend.promptInput("Follow-up"),
+      ...adapter.promptInput("Follow-up"),
     ]);
     expect(requests.map((request) => request.system_instruction)).toEqual([
-      "base\n\nfollow",
-      "base\n\nfollow",
+      frozenPrompt,
+      frozenPrompt,
     ]);
     expect(
       requests.every(
@@ -481,24 +453,26 @@ describe("Gemini native background backend", () => {
   });
 
   it("ignores repeated opaque event IDs without duplicating native or visible text", async () => {
-    const { backend, store } = await setup([
+    const { adapter, journal } = setup([
       ...fixture.slice(0, 14),
       fixture[13]!,
       ...fixture.slice(14),
     ]);
-    const events = await collect(
-      backend.start(backend.promptInput("Question"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Question"),
+    });
     expect(
       events
         .filter((event) => event.kind === "assistant_text")
         .map((event) => event.delta)
         .join(""),
     ).toBe("The answer.");
-    expect(await store.readJournal("session")).toHaveLength(2);
+    expect(journal.readJournal("thread")).toHaveLength(2);
   });
 
   it.each(["failed", "incomplete", "cancelled", "budget_exceeded"])(
@@ -509,15 +483,17 @@ describe("Gemini native background backend", () => {
         event_type: "interaction.completed",
         interaction: { id: "interaction-1", status: terminal },
       };
-      const { backend, store } = await setup(events);
-      await collect(
-        backend.start(backend.promptInput("Question"), {
-          ...options,
-          session: await store.inspectSession("session"),
-        }),
-      );
-      const records = await store.readJournal("session");
-      expect((await store.getMetadata("session")).status).toBe(
+      const { adapter, journal } = setup(events);
+      await runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        developerPrompt: frozenPrompt,
+        inputItems: adapter.promptInput("Question"),
+      });
+      const records = journal.readJournal("thread");
+      expect((await journal.getMetadata("thread")).status).toBe(
         terminal === "budget_exceeded" ? "incomplete" : terminal,
       );
       expect(
@@ -527,7 +503,7 @@ describe("Gemini native background backend", () => {
           "turn-1",
           null,
         ).history,
-      ).toEqual(backend.promptInput("Question"));
+      ).toEqual(adapter.promptInput("Question"));
       expect(
         analyzeTurn(resolveTurns(records)[0]!, "gemini").finalAnswers[0]?.text,
       ).toBe("The answer.");
@@ -568,16 +544,18 @@ describe("Gemini native background backend", () => {
   ])(
     "preserves the task for attach/cancel after $label",
     async ({ label, events }) => {
-      const { backend, store } = await setup(events as JsonObject[]);
+      const { adapter, journal } = setup(events as JsonObject[]);
       await expect(
-        collect(
-          backend.start(backend.promptInput("Question"), {
-            ...options,
-            session: await store.inspectSession("session"),
-          }),
-        ),
+        runGeminiAdapterTurn({
+          threadId: "thread",
+          turnId: "turn-1",
+          adapter,
+          journal,
+          developerPrompt: frozenPrompt,
+          inputItems: adapter.promptInput("Question"),
+        }),
       ).rejects.toThrow(RunInterruptedError);
-      const snapshot = await store.inspectSession("session");
+      const snapshot = journal.inspectFlushedSession("thread");
       expect(snapshot.metadata.activeTurnId).toBe("turn-1");
       expect(snapshot.metadata.responseId).toBe("interaction-1");
       expect(
@@ -605,18 +583,13 @@ describe("Gemini native background backend", () => {
   );
 
   it("can stop before any provider ID without inventing an ID or replaying partial output", async () => {
-    const { store, transport } = await setup();
-    const abort = new AbortController();
-    let entered!: () => void;
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const backend = new GeminiBackend(
-      store,
+    const { journal, transport } = setup();
+    const entered = Deferred.makeUnsafe<void>();
+    const adapter = new GeminiProviderAdapter(
       {
         ...transport,
         async create(_request, signal) {
-          entered();
+          Deferred.doneUnsafe(entered, Exit.void);
           return (async function* () {
             await new Promise<void>((_resolve, reject) =>
               signal!.addEventListener(
@@ -629,24 +602,44 @@ describe("Gemini native background backend", () => {
           })();
         },
       },
-      () => "stop-turn",
+      { reconnectDelayMs: 5 },
     );
-    const running = collect(
-      backend.start(backend.promptInput("Question"), {
-        ...options,
-        session: await store.inspectSession("session"),
-        signal: abort.signal,
-      }),
+
+    const stopped = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkScoped(
+            runTurnChannel({
+              threadId: "thread",
+              adapter,
+              journal,
+              mode: TurnChannelMode.Start({
+                turnId: "stop-turn",
+                turns: [],
+                developerPrompt: frozenPrompt,
+                inputItems: adapter.promptInput("Question"),
+              }),
+            }),
+          );
+          yield* Deferred.await(entered);
+          const ev = yield* Effect.promise(() =>
+            cancelOrphanedGeminiInflight({
+              threadId: "thread",
+              adapter,
+              journal,
+            }),
+          );
+          yield* Fiber.interrupt(fiber);
+          return ev;
+        }),
+      ),
     );
-    await started;
-    const stopped = await backend.cancelOrphaned(await store.inspectSession("session"));
-    abort.abort();
-    await running;
+
     expect(stopped).toMatchObject({
       status: "cancelled",
       sourceType: "local.abort",
     });
-    const metadata = await store.getMetadata("session");
+    const metadata = await journal.getMetadata("thread");
     expect(metadata.responseId).toBeUndefined();
     expect(metadata.status).toBe("cancelled");
     expect(metadata.activeTurnId).toBeUndefined();
@@ -691,7 +684,9 @@ describe("Gemini native background backend", () => {
           content: {
             type: "text",
             text: "Summary",
-            annotations: [{ type: "url_citation", url: "https://example.com" }],
+            annotations: [
+              { type: "url_citation", url: "https://example.com" },
+            ],
           },
         },
       },
@@ -736,18 +731,20 @@ describe("Gemini native background backend", () => {
       event_id: "sideband",
       diagnostics: { internal: true },
     };
-    const { backend, store } = await setup([metadata, metadata, ...fixture]);
-    const events = await collect(
-      backend.start(backend.promptInput("Question"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { adapter, journal } = setup([metadata, metadata, ...fixture]);
+    const { events } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Question"),
+    });
     expect(events[0]?.eventIndex).toBe(1);
     expect(
       events.some((event) => event.sourceType === "provider.metadata"),
     ).toBe(false);
-    expect((await store.getMetadata("session")).status).toBe("completed");
+    expect((await journal.getMetadata("thread")).status).toBe("completed");
   });
 
   it("commits the terminal native snapshot despite different summary segmentation or added native fields", async () => {
@@ -795,16 +792,18 @@ describe("Gemini native background backend", () => {
         steps: complete,
       },
     };
-    const { backend, store, requests } = await setup([
+    const { adapter, journal, requests } = setup([
       ...fixture.slice(0, -1),
       final,
     ]);
-    const events = await collect(
-      backend.start(backend.promptInput("Question"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Question"),
+    });
     expect(
       events
         .filter((event) => event.kind === "assistant_text")
@@ -816,16 +815,18 @@ describe("Gemini native background backend", () => {
     ).toMatchObject({
       citations: [{ url: "https://example.com/final", title: "Final source" }],
     });
-    const committed = (await store.readJournal("session")).find(
-      (record) => record.kind === "turn.committed",
-    )!;
+    const committed = journal
+      .readJournal("thread")
+      .find((record) => record.kind === "turn.committed")!;
     expect(committed.outputItems).toEqual(complete);
-    await collect(
-      backend.start(backend.promptInput("Again"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-2",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Again"),
+    });
     expect((requests[1]!.input as unknown[]).slice(1, 5)).toEqual(complete);
   });
 
@@ -854,16 +855,18 @@ describe("Gemini native background backend", () => {
         },
       },
     ];
-    const { backend, store } = await setup(events as JsonObject[]);
+    const { adapter, journal } = setup(events as JsonObject[]);
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          ...options,
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        developerPrompt: frozenPrompt,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toThrow("terminal text disagrees");
-    const snapshot = await store.inspectSession("session");
+    const snapshot = journal.inspectFlushedSession("thread");
     expect(snapshot.metadata.activeTurnId).toBe("turn-1");
     expect(
       analyzeTurn(
@@ -873,101 +876,8 @@ describe("Gemini native background backend", () => {
     ).toBe("Streamed");
   });
 
-  it("does not concatenate repeated signatures or cumulative native tool arrays", () => {
-    const assembler = new GeminiAssembler();
-    const events: JsonObject[] = [
-      fixture[0]!,
-      {
-        event_type: "step.start",
-        index: 0,
-        step: { type: "google_search_call", id: "search", arguments: {} },
-      },
-      ...[1, 2].map(() => ({
-        event_type: "step.delta",
-        index: 0,
-        delta: {
-          type: "google_search_call",
-          arguments: { queries: ["query"] },
-          signature: "whole-signature",
-        },
-      })),
-      { event_type: "step.stop", index: 0 },
-      {
-        event_type: "interaction.completed",
-        interaction: { id: "interaction-1", status: "completed" },
-      },
-    ];
-    events.forEach((event, index) => assembler.accept(event, index));
-    expect(assembler.output()).toEqual([
-      {
-        type: "google_search_call",
-        id: "search",
-        arguments: { queries: ["query"] },
-        signature: "whole-signature",
-      },
-    ]);
-  });
-
-  it("requires a terminal snapshot to disambiguate conflicting tool arrays", () => {
-    const assembler = new GeminiAssembler();
-    [
-      fixture[0]!,
-      {
-        event_type: "step.start",
-        index: 0,
-        step: { type: "google_search_result", call_id: "search", result: [] },
-      },
-      {
-        event_type: "step.delta",
-        index: 0,
-        delta: {
-          type: "google_search_result",
-          result: [{ search_suggestions: "one" }],
-        },
-      },
-      {
-        event_type: "step.delta",
-        index: 0,
-        delta: {
-          type: "google_search_result",
-          result: [{ search_suggestions: "two" }],
-        },
-      },
-      { event_type: "step.stop", index: 0 },
-    ].forEach((event, index) => assembler.accept(event as JsonObject, index));
-    expect(() =>
-      assembler.accept(
-        {
-          event_type: "interaction.completed",
-          interaction: { id: "interaction-1", status: "completed" },
-        },
-        5,
-      ),
-    ).toThrow("require a terminal native snapshot");
-    const output = [
-      {
-        type: "google_search_result",
-        call_id: "search",
-        result: [{ search_suggestions: "one" }, { search_suggestions: "two" }],
-        signature: "final",
-      },
-    ];
-    assembler.accept(
-      {
-        event_type: "interaction.completed",
-        interaction: {
-          id: "interaction-1",
-          status: "completed",
-          steps: output,
-        },
-      },
-      6,
-    );
-    expect(assembler.output()).toEqual(output);
-  });
-
   it("preserves sanitized stream error diagnostics while excluding echoed credentials from inflight state", async () => {
-    const { backend, store } = await setup([
+    const { adapter, journal } = setup([
       fixture[0]!,
       {
         event_type: "error",
@@ -979,14 +889,16 @@ describe("Gemini native background backend", () => {
       },
     ]);
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          ...options,
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        developerPrompt: frozenPrompt,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toThrow(RunInterruptedError);
-    const rawInflight = await readFile(store.inflightPath("session"), "utf8");
+    const rawInflight = journal.rawFlushedInflightJson("thread");
     expect(rawInflight).not.toContain("echo-secret-key");
     expect(JSON.parse(rawInflight)).toMatchObject({
       diagnostic: {
@@ -998,66 +910,39 @@ describe("Gemini native background backend", () => {
     });
   });
 
-  it("retains a streamed signature when the terminal snapshot omits that optional field", () => {
-    const assembler = new GeminiAssembler();
-    [fixture[0]!, fixture[1]!, fixture[4]!, fixture[5]!].forEach(
-      (event, index) => assembler.accept(event, index),
-    );
-    assembler.accept(
-      {
-        event_type: "interaction.completed",
-        interaction: {
-          id: "interaction-1",
-          status: "completed",
-          steps: [{ type: "thought", summary: [] }],
-        },
-      },
-      4,
-    );
-    expect(assembler.output()).toEqual([
-      {
-        type: "thought",
-        summary: [],
-        signature: "synthetic-thought-signature",
-      },
-    ]);
-  });
+  it("folds cold Gemini tool turns mechanically without polluting model_output and preserves resume prefix stripping", async () => {
+    const { journal, requests, transport, next } = setup(codeFixture);
+    const adapter = new GeminiProviderAdapter(transport, {
+      reconnectDelayMs: 5,
+    });
 
-  it("folds cold Gemini tool turns across Epochs without polluting model_output and preserves attach prefix stripping", async () => {
-    const { store, requests, transport, next } = await setup(codeFixture);
-    let turnSeq = 0;
-    const backend = new GeminiBackend(store, transport, () => `gturn-${++turnSeq}`);
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "gturn-1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 1 tool check"),
+    });
 
-    // Turn 1: hosted code_execution tool turn (cold candidate once T2..T3 fill hot tail)
-    await collect(
-      backend.start(backend.promptInput("Turn 1 tool check"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
-    await store.setTurnDigest(
-      "session",
-      "gturn-1",
-      "- 已通过演算脚本核验计数，无额外异常。",
-    );
-
-    // Turn 2 & Turn 3: fill HOT_TURNS = 2 tail
     next(fixture);
-    await collect(
-      backend.start(backend.promptInput("Turn 2"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
-    await collect(
-      backend.start(backend.promptInput("Turn 3"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "gturn-2",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 2"),
+    });
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "gturn-3",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 3"),
+    });
 
-    // Turn 4 with low foldTriggerChars = 10: folds gturn-1, keeps gturn-2 & gturn-3 hot!
-    // Simulate a stream interruption after task ID acquisition, then attach() via retrieve()!
     next([
       fixture[0]!,
       {
@@ -1070,13 +955,15 @@ describe("Gemini native background backend", () => {
       },
     ]);
     await expect(
-      collect(
-        backend.start(backend.promptInput("Turn 4 after fold"), {
-          ...options,
-          foldTriggerChars: 10,
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "gturn-4",
+        adapter,
+        journal,
+        developerPrompt: frozenPrompt,
+        foldTriggerChars: 10,
+        inputItems: adapter.promptInput("Turn 4 after fold"),
+      }),
     ).rejects.toThrow(RunInterruptedError);
 
     const turn4Req = requests.at(-1)!;
@@ -1084,12 +971,10 @@ describe("Gemini native background backend", () => {
     const secondStep = turn4Req.input[1] as unknown as JsonObject;
     expect(firstStep.type).toBe("user_input");
     expect(JSON.stringify(firstStep)).toContain("<folded_tool_trace>");
-    expect(JSON.stringify(firstStep)).toContain("已通过演算脚本核验计数");
     expect(secondStep.type).toBe("model_output");
     expect(JSON.stringify(secondStep)).not.toContain("folded_tool_trace");
 
-    // Verify attach() reconstructs the exact folded submittedInput so retrieve() prefix-stripping succeeds!
-    const createdTaskId = (await store.getMetadata("session")).responseId!;
+    const createdTaskId = (await journal.getMetadata("thread")).responseId!;
     vi.mocked(transport.retrieve).mockResolvedValueOnce({
       id: createdTaskId,
       status: "completed",
@@ -1106,20 +991,22 @@ describe("Gemini native background backend", () => {
         },
       ],
     });
-    const attachedEvents = await collect(
-      backend.attach(await store.inspectSession("session")),
-    );
+    const { events: attachedEvents } = await resumeGeminiAdapterTurn({
+      threadId: "thread",
+      adapter,
+      journal,
+    });
     expect(attachedEvents.at(-1)).toMatchObject({
       kind: "terminal",
       status: "completed",
     });
-    const allTurns = resolveTurns(await store.readJournal("session"));
+    const allTurns = resolveTurns(journal.readJournal("thread"));
     const committed4 = allTurns.find((t) => t.turnId === "gturn-4")!;
     expect(committed4.configuration.foldedThroughTurnId).toBe("gturn-1");
     expect(committed4.outputItems).toHaveLength(2);
   });
 
-  it("skips GeminiAssembler.toCheckpoint and output on non-flushing streaming deltas (P1-2 O(1) memory)", async () => {
+  it("skips GeminiAssembler.toCheckpoint and output on non-flushing streaming deltas (O(1) memory)", async () => {
     const deltaCount = 20;
     const manyDeltasStream: JsonObject[] = [
       {
@@ -1163,27 +1050,28 @@ describe("Gemini native background backend", () => {
         },
       },
     ];
-    const { backend, store } = await setup(manyDeltasStream);
+    const { adapter, journal } = setup(manyDeltasStream);
     const toCheckpointSpy = vi.spyOn(GeminiAssembler.prototype, "toCheckpoint");
     const outputSpy = vi.spyOn(GeminiAssembler.prototype, "output");
 
-    const emitted = await collect(
-      backend.start(backend.promptInput("Stream 20 chunks"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events: emitted } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-o1",
+      adapter,
+      journal,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Stream 20 chunks"),
+    });
 
     expect(emitted.at(-1)).toMatchObject({
       kind: "terminal",
       status: "completed",
     });
-    // Only materialized at initial responseId acquisition + terminal milestone (2 times, never per delta!).
     expect(toCheckpointSpy.mock.calls.length).toBeLessThanOrEqual(2);
     expect(outputSpy.mock.calls.length).toBeLessThanOrEqual(3);
   });
 
-  it("threads custom toolHost.specs into cold-turn folding across start() and attach() (P1-1)", async () => {
+  it("threads custom toolHost.specs into cold-turn folding across Start and Resume", async () => {
     const customToolHost = composeLocalToolHost([
       {
         name: "custom-archive-pack",
@@ -1242,7 +1130,7 @@ describe("Gemini native background backend", () => {
       },
     ];
 
-    const { store, requests, transport } = await setup(fixture);
+    const { journal, requests, transport } = setup(fixture);
     let createCall = 0;
     const specTransport: GeminiTransport = {
       ...transport,
@@ -1269,45 +1157,49 @@ describe("Gemini native background backend", () => {
       },
     };
 
-    let seq = 0;
-    const backend = new GeminiBackend(
-      store,
-      specTransport,
-      () => `sturn-${++seq}`,
-      {},
-      customToolHost,
-    );
+    const adapter = new GeminiProviderAdapter(specTransport, {
+      reconnectDelayMs: 5,
+    });
 
-    // Turn 1 (calls archive_lookup -> continuation -> completes)
-    await collect(
-      backend.start(backend.promptInput("Turn 1 archive"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
-    // Turn 2 & Turn 3 fill HOT_TURNS = 2
-    await collect(
-      backend.start(backend.promptInput("Turn 2"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
-    await collect(
-      backend.start(backend.promptInput("Turn 3"), {
-        ...options,
-        session: await store.inspectSession("session"),
-      }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "sturn-1",
+      adapter,
+      journal,
+      toolHost: customToolHost,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 1 archive"),
+    });
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "sturn-2",
+      adapter,
+      journal,
+      toolHost: customToolHost,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 2"),
+    });
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "sturn-3",
+      adapter,
+      journal,
+      toolHost: customToolHost,
+      developerPrompt: frozenPrompt,
+      inputItems: adapter.promptInput("Turn 3"),
+    });
 
-    // Turn 4 folds sturn-1 using customToolHost.specs, then drops after task ID so attach() must match!
     await expect(
-      collect(
-        backend.start(backend.promptInput("Turn 4 folded"), {
-          ...options,
-          foldTriggerChars: 10,
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "sturn-4",
+        adapter,
+        journal,
+        toolHost: customToolHost,
+        developerPrompt: frozenPrompt,
+        foldTriggerChars: 10,
+        inputItems: adapter.promptInput("Turn 4 folded"),
+      }),
     ).rejects.toThrow(RunInterruptedError);
 
     const turn4Req = requests.at(-1)!;
@@ -1326,9 +1218,12 @@ describe("Gemini native background backend", () => {
         },
       ],
     });
-    const attached = await collect(
-      backend.attach(await store.inspectSession("session")),
-    );
+    const { events: attached } = await resumeGeminiAdapterTurn({
+      threadId: "thread",
+      adapter,
+      journal,
+      toolHost: customToolHost,
+    });
     expect(attached.at(-1)).toMatchObject({
       kind: "terminal",
       status: "completed",

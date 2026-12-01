@@ -13,16 +13,15 @@ import type { ProtocolToolSpec } from "./tool-specs.js";
 import {
   hiddenTransportAttempts,
   resolveTurns,
+  sliceTurnPathFromContextStart,
   turnPathFromTurns,
 } from "./turns.js";
 import type {
-  BackendRunPolicy,
   InflightTurnSnapshot,
   JournalRecord,
   SessionBinding,
 } from "./types.js";
 import { sumTokenUsages, type TokenUsage } from "./usage.js";
-import { buildSessionInstructions } from "./utils.js";
 
 export type TurnRetentionReason =
   | "folded"
@@ -40,8 +39,11 @@ export interface InspectedTurnContext extends TurnAnatomy {
   zone: "cold" | "hot";
 }
 
-export interface InspectSessionContextOptions extends BackendRunPolicy {
+export interface InspectSessionContextOptions {
+  contextStartTurnId?: string | null;
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
+  developerPrompt?: string | null;
+  foldTriggerChars?: number | null;
   headTurnId?: string | null;
   inflight?: InflightTurnSnapshot;
 }
@@ -54,12 +56,12 @@ export interface SessionBillingSummary {
   abandoned: SessionLedgerBucket;
   branch: SessionLedgerBucket;
   sessionTotal: TokenUsage;
-  sidecars: SessionLedgerBucket;
 }
 
 export interface SessionContextInspection {
   billing: SessionBillingSummary;
   binding: SessionBinding;
+  contextStartTurnId: string | null;
   headTurnId: string | null;
   sessionId: string;
   systemInstructionChars: number;
@@ -82,7 +84,7 @@ export interface SessionContextInspection {
 }
 
 /**
- * Full session context anatomy & folding watermark inspector (zero I/O, zero SQL),
+ * Full thread context anatomy & folding watermark inspector (zero I/O, zero SQL),
  * sharing the exact `evaluateFoldWatermarkWindow` math used at turn start.
  */
 export function inspectSessionContext(
@@ -99,15 +101,19 @@ export function inspectSessionContext(
   if (head === undefined) {
     head = visibleTurns.at(-1)?.turnId ?? null;
   }
-  const pathTurns =
+  const fullPathTurns =
     head === null
       ? []
       : turnPathFromTurns(allTurns, head).filter(
           (turn) => !hidden.has(turn.turnId),
         );
+  const contextStartTurnId = options.contextStartTurnId ?? null;
+  const pathTurns = sliceTurnPathFromContextStart(
+    fullPathTurns,
+    contextStartTurnId,
+  );
 
-  const instructions = buildSessionInstructions(options);
-  const systemInstructionChars = instructions?.length ?? 0;
+  const systemInstructionChars = options.developerPrompt?.trim().length ?? 0;
 
   const foldTriggerChars =
     options.foldTriggerChars === undefined
@@ -181,14 +187,14 @@ export function inspectSessionContext(
     };
   });
 
-  const pathTurnIds = new Set(pathTurns.map((turn) => turn.turnId));
+  const activeBranchTurnIds = new Set(fullPathTurns.map((turn) => turn.turnId));
   const branchUsages: TokenUsage[] = [];
   let branchCalls = 0;
   const abandonedUsages: TokenUsage[] = [];
   let abandonedCalls = 0;
   for (const turn of allTurns) {
     if (!turn.usage) continue;
-    if (pathTurnIds.has(turn.turnId)) {
+    if (activeBranchTurnIds.has(turn.turnId)) {
       branchUsages.push(turn.usage.totals);
       branchCalls += turn.usage.interactions.length;
     } else {
@@ -196,29 +202,19 @@ export function inspectSessionContext(
       abandonedCalls += turn.usage.interactions.length;
     }
   }
-  const sidecarUsages: TokenUsage[] = [];
-  for (const record of records) {
-    if (
-      (record.kind === "session.titled" || record.kind === "turn.digest") &&
-      record.usage !== undefined
-    ) {
-      sidecarUsages.push(record.usage);
-    }
-  }
   const branchTotals = sumTokenUsages(branchUsages);
   const abandonedTotals = sumTokenUsages(abandonedUsages);
-  const sidecarTotals = sumTokenUsages(sidecarUsages);
   const billing: SessionBillingSummary = {
     branch: { ...branchTotals, callCount: branchCalls },
     abandoned: { ...abandonedTotals, callCount: abandonedCalls },
-    sidecars: { ...sidecarTotals, callCount: sidecarUsages.length },
-    sessionTotal: sumTokenUsages([branchTotals, abandonedTotals, sidecarTotals]),
+    sessionTotal: sumTokenUsages([branchTotals, abandonedTotals]),
   };
 
   return {
     sessionId,
     binding,
     headTurnId: head,
+    contextStartTurnId,
     systemInstructionChars,
     billing,
     watermark: {

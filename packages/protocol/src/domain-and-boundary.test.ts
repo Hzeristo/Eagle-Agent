@@ -1,40 +1,36 @@
-import { Effect } from "effect";
 import * as Optic from "effect/Optic";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   assertNever,
-  buildCancellationRaceTerminalEvent,
+  assertSafeId,
   canonicalJsonStringify,
   coerceCancelledIfNonTerminal,
   ConsumerDetachedError,
   createSchemaDecoders,
   DOMAIN_ERROR_CATEGORIES,
-  ensureTerminalOrStopTurn,
   EntityRefError,
   exhaustiveTuple,
+  FRAME_ROLLOVER_REASONS,
+  InvalidSafeIdError,
   isCodedDomainError,
+  isSafeId,
   isTerminalStatus,
-  JOURNAL_SCHEMA_VERSION,
   parseStrictLineAnchor,
   RunInterruptedError,
-  settleLocalStopTurn,
   TERMINAL_STATUSES,
   toErrorRecord,
-  TOOL_ACTOR_KINDS,
   TOOL_CAPABILITY_SCOPES,
   TurnHistoryError,
-  type SessionMetadata,
-  type TurnRunStore,
 } from "./index.js";
 
-describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", () => {
+describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
   it("carries CodedDomainError metadata across protocol error classes and proves tuple exhaustiveness", () => {
     type DemoUnion = "alpha" | "beta";
     const tuple = exhaustiveTuple<DemoUnion>()(["alpha", "beta"]);
     expect(tuple).toEqual(["alpha", "beta"]);
     expect(DOMAIN_ERROR_CATEGORIES).toHaveLength(9);
-    expect(TOOL_CAPABILITY_SCOPES).toHaveLength(10);
-    expect(TOOL_ACTOR_KINDS).toEqual(["bot", "worker", "dream"]);
+    expect(TOOL_CAPABILITY_SCOPES).toHaveLength(13);
+    expect(FRAME_ROLLOVER_REASONS).toEqual(["idle", "ceiling", "manual"]);
     expect(TERMINAL_STATUSES).toEqual([
       "completed",
       "failed",
@@ -43,6 +39,7 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
     ]);
 
     const entityErr = new EntityRefError("bad ref");
+    const safeIdErr = new InvalidSafeIdError("../bad");
     const conflictErr = new TurnHistoryError("active");
     const lineageErr = new TurnHistoryError("cycle", "turn_lineage_cycle");
     const interruptedErr = new RunInterruptedError({ message: "disconnected" });
@@ -50,6 +47,7 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
 
     for (const [err, code, category] of [
       [entityErr, "invalid_entity_ref", "bad_request"],
+      [safeIdErr, "invalid_id", "bad_request"],
       [conflictErr, "active_turn_conflict", "conflict"],
       [lineageErr, "turn_lineage_cycle", "bad_request"],
       [interruptedErr, "run_interrupted", "conflict"],
@@ -62,6 +60,26 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
 
     expect(isCodedDomainError(new Error("plain"))).toBe(false);
     expect(() => assertNever("boom" as never)).toThrow(/Unhandled/);
+
+    expect(assertSafeId("thread_astra-1.v5")).toBe("thread_astra-1.v5");
+    expect(isSafeId("thread_astra-1.v5")).toBe(true);
+    for (const badId of [
+      "",
+      "-leading-dash",
+      ".leading-dot",
+      "../escape",
+      "has/slash",
+      "has space",
+      "a".repeat(129),
+    ]) {
+      expect(isSafeId(badId)).toBe(false);
+      expect(() => assertSafeId(badId)).toThrow(InvalidSafeIdError);
+    }
+
+    expect(isTerminalStatus("completed")).toBe(true);
+    expect(isTerminalStatus("requires_action")).toBe(false);
+    expect(coerceCancelledIfNonTerminal("requires_action")).toBe("cancelled");
+    expect(coerceCancelledIfNonTerminal("incomplete")).toBe("incomplete");
   });
 
   it("enforces fail-closed Parse-Don't-Coerce semantics on createSchemaDecoders, parseStrictLineAnchor, and effect/Optic", () => {
@@ -96,7 +114,6 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
       ),
     ).toBeUndefined();
 
-    // Every invalid / null / coerced input MUST throw:
     const badCases: Array<() => unknown> = [
       () => d.optString(null, "s"),
       () => d.optNonEmptyString("   ", "s"),
@@ -139,7 +156,6 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
       expect(() => parseStrictLineAnchor(badAnchor)).toThrow(EntityRefError);
     }
 
-    // Verify official effect/Optic nested key / at / optionalKey laws:
     type State = { readonly counts: Readonly<Record<string, { readonly n: number }>> };
     const astraN = Optic.id<State>().key("counts").at("astra").key("n");
     expect(astraN.modify((n) => n + 2)({ counts: { astra: { n: 3 } } })).toEqual({
@@ -178,89 +194,5 @@ describe("Domain error taxonomy, boundary decoders, and turn-driver helpers", ()
     expect(
       canonicalJsonStringify({ b: 2, a: { y: true, x: 1, z: undefined } }),
     ).toBe('{"a":{"x":1,"y":true},"b":2}');
-  });
-
-  it("settles non-terminal remote states (e.g. requires_action) via store.stopTurn without bare casts", async () => {
-    expect(isTerminalStatus("completed")).toBe(true);
-    expect(isTerminalStatus("requires_action")).toBe(false);
-    expect(coerceCancelledIfNonTerminal("requires_action")).toBe("cancelled");
-    expect(coerceCancelledIfNonTerminal("incomplete")).toBe("incomplete");
-
-    const baseMeta: SessionMetadata = {
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      sessionId: "s-1",
-      binding: { provider: "gemini", api: "interactions", model: "m" },
-      status: "cancelled",
-      lastEventIndex: 7,
-      lastSequenceNumber: -1,
-      createdAt: "2026-11-28T00:00:00Z",
-      updatedAt: "2026-11-28T00:00:01Z",
-    };
-
-    const stopTurn = vi.fn(async () => baseMeta);
-    const store = {
-      stopTurn,
-      getMetadata: vi.fn(async () => baseMeta),
-    } as unknown as TurnRunStore;
-
-    const nonTerminal = await Effect.runPromise(
-      ensureTerminalOrStopTurn({
-        store,
-        sessionId: "s-1",
-        turnId: "t-1",
-        responseId: "ix-1",
-        candidateStatus: "requires_action",
-        sourceType: "interaction.cancel",
-      }),
-    );
-    expect(stopTurn).toHaveBeenCalledWith("s-1", "t-1");
-    expect(nonTerminal).toEqual({
-      sealedViaStopTurn: true,
-      status: "cancelled",
-      event: {
-        kind: "terminal",
-        sourceType: "interaction.cancel",
-        responseId: "ix-1",
-        eventIndex: 7,
-        status: "cancelled",
-      },
-    });
-
-    const alreadyTerminal = await Effect.runPromise(
-      ensureTerminalOrStopTurn({
-        store,
-        sessionId: "s-1",
-        turnId: "t-1",
-        candidateStatus: "completed",
-        eventIndex: 9,
-        sourceType: "interaction.cancel",
-      }),
-    );
-    expect(stopTurn).toHaveBeenCalledTimes(1);
-    expect(alreadyTerminal).toMatchObject({
-      sealedViaStopTurn: false,
-      status: "completed",
-    });
-
-    const localStopped = await Effect.runPromise(
-      settleLocalStopTurn({
-        store,
-        sessionId: "s-1",
-        activeTurnId: "t-2",
-      }),
-    );
-    expect(localStopped.status).toBe("cancelled");
-
-    expect(
-      buildCancellationRaceTerminalEvent({
-        metadata: { ...baseMeta, status: "in_progress", lastEventIndex: 11 },
-        sourceType: "interaction.cancel.race",
-      }),
-    ).toEqual({
-      kind: "terminal",
-      sourceType: "interaction.cancel.race",
-      eventIndex: 11,
-      status: "cancelled",
-    });
   });
 });

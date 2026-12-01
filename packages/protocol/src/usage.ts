@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import type { BackendProvider, JsonObject } from "./index.js";
+import type { BackendProvider, JsonObject } from "./types.js";
 import { isJsonObject } from "./utils.js";
 
 const SafeNonNegInt = Schema.Number.check(
@@ -41,11 +41,6 @@ export const TurnUsageSchema: Schema.Codec<TurnUsage> = Schema.Struct({
   interactions: Schema.Array(TokenUsageSchema).check(Schema.isMinLength(1)),
   totals: TokenUsageSchema,
 }) as unknown as Schema.Codec<TurnUsage>;
-
-export interface SidecarGeneratedText {
-  text: string;
-  usage?: TokenUsage;
-}
 
 function nonNegativeInt(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0

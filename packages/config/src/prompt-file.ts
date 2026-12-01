@@ -5,8 +5,8 @@ export const DEFAULT_PROMPT_FILE_PATH = fileURLToPath(
   new URL("../../../prompts/personal-agent.md", import.meta.url),
 );
 
-export const DEFAULT_WORKER_PROMPT_FILE_PATH = fileURLToPath(
-  new URL("../../../prompts/worker-executor.md", import.meta.url),
+export const DEFAULT_SUBAGENT_PROMPT_FILE_PATH = fileURLToPath(
+  new URL("../../../prompts/subagent.md", import.meta.url),
 );
 
 export const SEED_READING_CRAFT_TOPIC_PATH = fileURLToPath(
@@ -16,7 +16,6 @@ export const SEED_READING_CRAFT_TOPIC_PATH = fileURLToPath(
 export interface PromptProfile {
   readonly developerPrompt: string;
   readonly filePath: string;
-  readonly sessionFollowingInstruction: string | null;
   readonly version: string;
 }
 
@@ -79,51 +78,24 @@ export function parsePromptMarkdown(
   createError: (message: string) => Error,
 ): PromptProfile {
   const { body, version } = stripFrontmatter(raw, filePath, createError);
-  const lines = body.split("\n");
-
-  let activeSection: "preamble" | "system" | "following" = "preamble";
-  let sawHeading = false;
-  const buckets: Record<"preamble" | "system" | "following", string[]> = {
-    preamble: [],
-    system: [],
-    following: [],
-  };
-
-  for (const line of lines) {
-    if (/^#\s+system\s*$/i.test(line)) {
-      activeSection = "system";
-      sawHeading = true;
-      continue;
-    }
-    if (/^#\s+following\s*$/i.test(line)) {
-      activeSection = "following";
-      sawHeading = true;
-      continue;
-    }
-    if (/^#(?!#)\s*\S/.test(line)) {
+  for (const line of body.split("\n")) {
+    if (/^#\s+(system|following)\s*$/i.test(line)) {
       throw createError(
-        `Prompt file ${filePath} contains unsupported top-level heading '${line.trim()}'; expected '# System' or '# Following'`,
+        `Prompt file ${filePath} contains removed legacy '${line.trim()}' split heading; prompt files must be a single developerPrompt body`,
       );
     }
-    buckets[activeSection].push(line);
   }
 
-  const developerPrompt = (
-    sawHeading ? buckets.system.join("\n") : buckets.preamble.join("\n")
-  ).trim();
+  const developerPrompt = body.trim();
   if (!developerPrompt) {
     throw createError(
-      `Prompt file ${filePath} must contain non-empty # System instructions`,
+      `Prompt file ${filePath} must contain non-empty developerPrompt instructions`,
     );
   }
-
-  const rawFollowing = buckets.following.join("\n").trim();
-  const sessionFollowingInstruction = sawHeading ? rawFollowing || null : null;
 
   return {
     developerPrompt,
     filePath,
-    sessionFollowingInstruction,
     version,
   };
 }

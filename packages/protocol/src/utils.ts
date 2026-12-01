@@ -1,7 +1,24 @@
-import type { BackendRunPolicy, JsonObject } from "./types.js";
+import type { JsonObject } from "./types.js";
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Strip keys whose value is `undefined` so object literals satisfy `exactOptionalPropertyTypes` without ternary spreads. */
+export type OmitUndefinedValues<T extends Record<string, unknown>> = {
+  [K in keyof T as undefined extends T[K] ? never : K]: T[K];
+} & {
+  [K in keyof T as undefined extends T[K] ? K : never]?: Exclude<T[K], undefined>;
+};
+
+export function omitUndefined<T extends Record<string, unknown>>(
+  obj: T,
+): OmitUndefinedValues<T> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) out[key] = value;
+  }
+  return out as OmitUndefinedValues<T>;
 }
 
 export function isErrnoCode(error: unknown, code: string): boolean {
@@ -100,21 +117,4 @@ export function toErrorRecord(
   maxCauseDepth = 4,
 ): JsonObject {
   return serializeErrorRecordInner(error, maxCauseDepth, new Set<unknown>());
-}
-
-/**
- * Stateless APIs (OpenAI store:false, Gemini without previous_interaction_id)
- * send request-level instructions on every turn without persisting them in
- * replay items. Combining base + following instructions from Turn 1 onward
- * keeps Token-0 prefix bytes identical across Turn 1 and Turn 2+ for KV cache hits.
- */
-export function buildSessionInstructions(
-  policy: BackendRunPolicy = {},
-): string | undefined {
-  const base = policy.developerPrompt?.trim();
-  if (!base) return undefined;
-  const following = policy.sessionFollowingInstruction?.trim();
-  return [base, following]
-    .filter((section): section is string => Boolean(section))
-    .join("\n\n") || undefined;
 }

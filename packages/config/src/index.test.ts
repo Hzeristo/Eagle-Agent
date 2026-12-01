@@ -6,14 +6,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { isCodedDomainError } from "@mas-chat/protocol";
 import {
   ConfigError,
-  DEFAULT_BOT_MAX_TOOL_ROUNDS,
-  DEFAULT_WORKER_MAX_TOOL_ROUNDS,
+  DEFAULT_ROOT_MAX_TOOL_ROUNDS,
+  DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS,
   SEED_READING_CRAFT_TOPIC_PATH,
   loadConfig,
-  requireApiKey,
-  sessionBinding,
   publicConfig,
+  requireApiKey,
+  resolveAmbientProvider,
+  sessionBinding,
 } from "./index.js";
+
 const directories: string[] = [];
 async function cwd() {
   const dir = await mkdtemp(path.join(tmpdir(), "chatter-config-"));
@@ -28,16 +30,11 @@ afterEach(async () => {
   );
 });
 
-describe("peer backend configuration", () => {
-  it("enables local web and Baka-Tsuki tools by default for both peers and allows explicit overrides", async () => {
+describe("peer backend & workspace configuration", () => {
+  it("enables workspace-level local web and Baka-Tsuki tools by default and allows explicit overrides", async () => {
     const dir = await cwd();
-    const defaults = loadConfig({ cwd: dir, env: {} }).providers;
-    expect(defaults.gemini.localWebTools).toEqual({
-      directory: path.join(dir, ".chat-runtime-v2", "web-documents"),
-      generalWeb: true,
-      bakaTsuki: true,
-    });
-    expect(defaults.openai.localWebTools).toEqual({
+    const defaults = loadConfig({ cwd: dir, env: {} });
+    expect(defaults.localWebTools).toEqual({
       directory: path.join(dir, ".chat-runtime-v2", "web-documents"),
       generalWeb: true,
       bakaTsuki: true,
@@ -45,37 +42,17 @@ describe("peer backend configuration", () => {
     expect(
       loadConfig({
         cwd: dir,
-        env: { GEMINI_LOCAL_WEB_TOOLS: "false", OPENAI_LOCAL_WEB_TOOLS: "false" },
-      }).providers.openai.localWebTools,
+        env: { MAS_CHAT_LOCAL_WEB_TOOLS: "false" },
+      }).localWebTools,
     ).toBeUndefined();
     expect(
       loadConfig({
         cwd: dir,
         env: {
-          OPENAI_LOCAL_WEB_TOOLS: "false",
-          OPENAI_BAKA_TSUKI_TOOLS: "true",
+          MAS_CHAT_BAKA_TSUKI_TOOLS: "false",
           MAS_CHAT_DATA_DIR: "state",
         },
-      }).providers.openai.localWebTools,
-    ).toEqual({
-      directory: path.join(dir, "state", "web-documents"),
-      generalWeb: false,
-      bakaTsuki: true,
-    });
-    expect(
-      loadConfig({
-        cwd: dir,
-        env: { GEMINI_LOCAL_WEB_TOOLS: "false" },
-      }).providers.gemini.localWebTools,
-    ).toBeUndefined();
-    expect(
-      loadConfig({
-        cwd: dir,
-        env: {
-          GEMINI_BAKA_TSUKI_TOOLS: "false",
-          MAS_CHAT_DATA_DIR: "state",
-        },
-      }).providers.gemini.localWebTools,
+      }).localWebTools,
     ).toEqual({
       directory: path.join(dir, "state", "web-documents"),
       generalWeb: true,
@@ -85,22 +62,25 @@ describe("peer backend configuration", () => {
       loadConfig({
         cwd: dir,
         env: {
-          GEMINI_LOCAL_WEB_TOOLS: "false",
-          GEMINI_BAKA_TSUKI_TOOLS: "true",
+          MAS_CHAT_LOCAL_WEB_TOOLS: "false",
+          MAS_CHAT_BAKA_TSUKI_TOOLS: "true",
           MAS_CHAT_DATA_DIR: "state",
         },
-      }).providers.gemini.localWebTools,
+      }).localWebTools,
     ).toEqual({
       directory: path.join(dir, "state", "web-documents"),
       generalWeb: false,
       bakaTsuki: true,
     });
-      expect(() => loadConfig({ cwd: dir, env: { GEMINI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
-    expect(() => loadConfig({ cwd: dir, env: { GEMINI_BAKA_TSUKI_TOOLS: "sometimes" } })).toThrow(ConfigError);
-    expect(() => loadConfig({ cwd: dir, env: { OPENAI_LOCAL_WEB_TOOLS: "sometimes" } })).toThrow(ConfigError);
-    expect(() => loadConfig({ cwd: dir, env: { OPENAI_BAKA_TSUKI_TOOLS: "sometimes" } })).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, env: { MAS_CHAT_LOCAL_WEB_TOOLS: "sometimes" } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ cwd: dir, env: { MAS_CHAT_BAKA_TSUKI_TOOLS: "sometimes" } }),
+    ).toThrow(ConfigError);
   });
-  it("loads both providers without choosing a default or requiring credentials", async () => {
+
+  it("loads both providers without choosing a default, requiring credentials, or configuring sidecar title models", async () => {
     const config = loadConfig({ cwd: await cwd(), env: {} });
     expect(config.selectedBackend).toBeUndefined();
     expect(config.providers.openai).toMatchObject({
@@ -113,28 +93,25 @@ describe("peer backend configuration", () => {
       provider: "gemini",
       api: "interactions",
       model: "gemini-4-argon",
-      titleModel: "gemini-4-hydrogen",
       thinkingLevel: "medium",
       maxToolRounds: 24,
       codeExecution: false,
       urlContext: false,
       idleTimeoutMs: 1_800_000,
     });
-    expect(config.providers.openai.titleModel).toBeUndefined();
+    expect("titleModel" in config.providers.openai).toBe(false);
+    expect("titleModel" in config.providers.gemini).toBe(false);
     expect(config.providers.openai.maxOutputTokens).toBeUndefined();
     expect(config.providers.gemini.maxOutputTokens).toBeUndefined();
+
     const overridden = loadConfig({
       cwd: await cwd(),
       env: {
-        GEMINI_TITLE_MODEL: "off",
-        OPENAI_TITLE_MODEL: "gpt-title-mini",
         GEMINI_MAX_OUTPUT_TOKENS: "131072",
         OPENAI_MAX_OUTPUT_TOKENS: "128000",
         GEMINI_MAX_TOOL_ROUNDS: "32",
       },
     }).providers;
-    expect(overridden.gemini.titleModel).toBeUndefined();
-    expect(overridden.openai.titleModel).toBe("gpt-title-mini");
     expect(overridden.gemini.maxOutputTokens).toBe(131_072);
     expect(overridden.openai.maxOutputTokens).toBe(128_000);
     expect(overridden.gemini.maxToolRounds).toBe(32);
@@ -147,6 +124,7 @@ describe("peer backend configuration", () => {
       model: "gemini-4-argon",
     });
   });
+
   it.each(["openai", "gemini"] as const)(
     "records an explicit %s selection without changing the other profile",
     async (provider) => {
@@ -171,7 +149,8 @@ describe("peer backend configuration", () => {
       expect(config.providers.openai.codeInterpreter).toBe(false);
     },
   );
-  it("honors .env precedence and explicit empty credentials independently for each peer", async () => {
+
+  it("honors .env precedence, activeThreads ambient resolution, and explicit empty credentials independently", async () => {
     const dir = await cwd();
     await writeFile(
       path.join(dir, ".env"),
@@ -195,7 +174,22 @@ describe("peer backend configuration", () => {
       "OPENAI_API_KEY",
     );
     expect(requireApiKey(config.providers.gemini)).toBe("file-gemini-key");
+    expect(
+      resolveAmbientProvider(config, {
+        activeThreads: [
+          {
+            binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+            updatedAt: "2026-12-01T01:00:00.000Z",
+          },
+          {
+            binding: { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
+            updatedAt: "2026-12-01T00:00:00.000Z",
+          },
+        ],
+      }),
+    ).toBe("gemini");
   });
+
   it("validates both peers even if only one is selected", async () => {
     const dir = await cwd();
     for (const env of [
@@ -217,7 +211,8 @@ describe("peer backend configuration", () => {
     ])
       expect(() => loadConfig({ cwd: dir, env })).toThrow(ConfigError);
   });
-  it("prints both providers without credentials", async () => {
+
+  it("prints both providers without credentials and loads single-body personal & subagent prompts", async () => {
     const config = loadConfig({
       cwd: await cwd(),
       env: {
@@ -231,12 +226,14 @@ describe("peer backend configuration", () => {
     expect(safe.providers.gemini.apiKeyConfigured).toBe(true);
     expect(JSON.stringify(safe)).not.toMatch(/private-openai|private-gemini/);
     const prompt = config.readPrompt();
-    expect(prompt.version).toBe("2026-11-27.2");
-    const workerPrompt = config.readWorkerPrompt();
-    expect(workerPrompt.version).toBe("2026-11-27.2");
-    expect(workerPrompt.developerPrompt).toContain("JobBrief");
-    expect(DEFAULT_BOT_MAX_TOOL_ROUNDS).toBe(6);
-    expect(DEFAULT_WORKER_MAX_TOOL_ROUNDS).toBe(24);
+    expect(prompt.version).toBe("2026-12-01.1");
+    expect("sessionFollowingInstruction" in prompt).toBe(false);
+    const subagentPrompt = config.readSubagentPrompt();
+    expect(subagentPrompt.version).toBe("2026-12-01.1");
+    expect(subagentPrompt.developerPrompt).toContain("Subagent");
+    expect(subagentPrompt.developerPrompt).toContain("ask_parent");
+    expect(DEFAULT_ROOT_MAX_TOOL_ROUNDS).toBe(6);
+    expect(DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS).toBe(24);
     expect(existsSync(SEED_READING_CRAFT_TOPIC_PATH)).toBe(true);
     expect(readFileSync(SEED_READING_CRAFT_TOPIC_PATH, "utf8")).toContain(
       'kind: "rubric"',
@@ -244,7 +241,7 @@ describe("peer backend configuration", () => {
     expect(config.foldTriggerChars).toBe(180_000);
   });
 
-  it("loads versioned prompt markdown, ignores legacy env prompt vars, and hot-reloads on file edits", async () => {
+  it("loads single-body versioned prompt markdown, rejects removed # System/# Following splits, and hot-reloads on file edits", async () => {
     const dir = await cwd();
     const promptPath = path.join(dir, "reader.md");
     await writeFile(
@@ -254,11 +251,10 @@ describe("peer backend configuration", () => {
         'version: "v1"',
         "---",
         "",
-        "# System",
         "Initial literary critic prompt.",
         "",
-        "# Following",
-        "Initial following cue.",
+        "## Craft",
+        "Stay grounded in primary text.",
       ].join("\n"),
       "utf8",
     );
@@ -268,13 +264,12 @@ describe("peer backend configuration", () => {
       promptFilePath: promptPath,
       env: {
         MAS_CHAT_DEVELOPER_PROMPT: "ignored-env-prompt",
-        MAS_CHAT_SESSION_FOLLOWING_INSTRUCTION: "ignored-env-following",
       },
     });
-    expect(config.readPrompt()).toMatchObject({
+    expect(config.readPrompt()).toEqual({
+      filePath: promptPath,
       version: "v1",
-      developerPrompt: "Initial literary critic prompt.",
-      sessionFollowingInstruction: "Initial following cue.",
+      developerPrompt: "Initial literary critic prompt.\n\n## Craft\nStay grounded in primary text.",
     });
 
     // Update prompt file on disk: picked up live without calling loadConfig again.
@@ -284,17 +279,14 @@ describe("peer backend configuration", () => {
         "---",
         "version: v2",
         "---",
-        "# System",
         "Updated literary critic prompt with sharper focus.",
-        "# Following",
-        "",
       ].join("\n"),
       "utf8",
     );
-    expect(config.readPrompt()).toMatchObject({
+    expect(config.readPrompt()).toEqual({
+      filePath: promptPath,
       version: "v2",
       developerPrompt: "Updated literary critic prompt with sharper focus.",
-      sessionFollowingInstruction: null,
     });
 
     const disabledFolding = loadConfig({
@@ -325,26 +317,24 @@ describe("peer backend configuration", () => {
     await unlink(promptPath);
     expect(config.readPrompt().version).toBe("v2");
 
-    // Non-transient parse errors (missing # System or broken header format) rethrow ConfigError on hot-reload!
+    // Non-transient parse errors (whitespace-only body, unclosed frontmatter, or removed # System/# Following split) rethrow ConfigError on hot-reload!
     await writeFile(
       promptPath,
-      ["---", "version: v3", "---", "# System", "   ", "# Following", "Only following"].join(
-        "\n",
-      ),
+      ["---", "version: v3", "---", "   "].join("\n"),
       "utf8",
     );
     expect(() => config.readPrompt()).toThrow(ConfigError);
 
     await writeFile(
       promptPath,
-      ["---", "version: v3", "# System", "Unclosed frontmatter header."].join("\n"),
+      ["---", "version: v3", "Unclosed frontmatter header."].join("\n"),
       "utf8",
     );
     expect(() => config.readPrompt()).toThrow(ConfigError);
 
     await writeFile(
       promptPath,
-      ["---", "version: v3", "---", "# BrokenHeading", "Typo in # System heading."].join(
+      ["---", "version: v3", "---", "# Following", "Removed split section."].join(
         "\n",
       ),
       "utf8",
@@ -354,12 +344,13 @@ describe("peer backend configuration", () => {
     // Fixing the file on disk recovers cleanly on the next readPrompt() call.
     await writeFile(
       promptPath,
-      ["---", "version: v4", "---", "# System", "Recovered system prompt."].join("\n"),
+      ["---", "version: v4", "---", "Recovered single-body prompt."].join("\n"),
       "utf8",
     );
-    expect(config.readPrompt()).toMatchObject({
+    expect(config.readPrompt()).toEqual({
+      filePath: promptPath,
       version: "v4",
-      developerPrompt: "Recovered system prompt.",
+      developerPrompt: "Recovered single-body prompt.",
     });
 
     // ConfigError carries CodedDomainError taxonomy (invalid_config -> bad_request).
@@ -374,20 +365,20 @@ describe("peer backend configuration", () => {
     ).rejects.toThrow(ConfigError);
   });
 
-  it("loads daemon, worker, rollover, and dream runtime guardrails with strict validation", async () => {
+  it("loads daemon, subagent, frame rollover, and dream runtime guardrails with strict validation", async () => {
     const dir = await cwd();
     const defaults = loadConfig({ cwd: dir, env: {} });
     expect(defaults.daemon).toEqual({
       host: "127.0.0.1",
       port: 4319,
       autoDream: "manual",
-      botMaxToolRounds: DEFAULT_BOT_MAX_TOOL_ROUNDS,
-      workerMaxToolRounds: DEFAULT_WORKER_MAX_TOOL_ROUNDS,
-      maxConcurrentWorkers: 2,
-      dailyWorkerBudgetUsd: 2.0,
-      epochIdleRolloverMs: 7_200_000,
-      epochCeilingChars: 240_000,
-      workerUncachedTokenLimit: 400_000,
+      rootMaxToolRounds: DEFAULT_ROOT_MAX_TOOL_ROUNDS,
+      subagentMaxToolRounds: DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS,
+      maxConcurrentSubagents: 2,
+      dailySubagentBudgetUsd: 2.0,
+      frameIdleRolloverMs: 7_200_000,
+      frameCeilingChars: 240_000,
+      subagentUncachedTokenLimit: 400_000,
     });
 
     const custom = loadConfig({
@@ -396,30 +387,30 @@ describe("peer backend configuration", () => {
         MAS_CHAT_DAEMON_HOST: "localhost",
         MAS_CHAT_DAEMON_PORT: "0",
         MAS_CHAT_AUTO_DREAM: "auto",
-        MAS_CHAT_BOT_MAX_TOOL_ROUNDS: "8",
-        MAS_CHAT_WORKER_MAX_TOOL_ROUNDS: "30",
-        MAS_CHAT_MAX_CONCURRENT_WORKERS: "4",
-        MAS_CHAT_DAILY_WORKER_BUDGET_USD: "off",
-        MAS_CHAT_EPOCH_IDLE_ROLLOVER_MS: "3600000",
-        MAS_CHAT_EPOCH_CEILING_CHARS: "200000",
-        MAS_CHAT_WORKER_UNCACHED_TOKEN_LIMIT: "250000",
+        MAS_CHAT_ROOT_MAX_TOOL_ROUNDS: "8",
+        MAS_CHAT_SUBAGENT_MAX_TOOL_ROUNDS: "30",
+        MAS_CHAT_MAX_CONCURRENT_SUBAGENTS: "4",
+        MAS_CHAT_DAILY_SUBAGENT_BUDGET_USD: "off",
+        MAS_CHAT_FRAME_IDLE_ROLLOVER_MS: "3600000",
+        MAS_CHAT_FRAME_CEILING_CHARS: "200000",
+        MAS_CHAT_SUBAGENT_UNCACHED_TOKEN_LIMIT: "250000",
       },
     });
     expect(custom.daemon).toEqual({
       host: "localhost",
       port: 0,
       autoDream: "auto",
-      botMaxToolRounds: 8,
-      workerMaxToolRounds: 30,
-      maxConcurrentWorkers: 4,
-      dailyWorkerBudgetUsd: null,
-      epochIdleRolloverMs: 3_600_000,
-      epochCeilingChars: 200_000,
-      workerUncachedTokenLimit: 250_000,
+      rootMaxToolRounds: 8,
+      subagentMaxToolRounds: 30,
+      maxConcurrentSubagents: 4,
+      dailySubagentBudgetUsd: null,
+      frameIdleRolloverMs: 3_600_000,
+      frameCeilingChars: 200_000,
+      subagentUncachedTokenLimit: 250_000,
     });
     expect(publicConfig(custom).daemon).toEqual(custom.daemon);
     expect(() =>
-      loadConfig({ cwd: dir, env: { MAS_CHAT_DAILY_WORKER_BUDGET_USD: "-1" } }),
+      loadConfig({ cwd: dir, env: { MAS_CHAT_DAILY_SUBAGENT_BUDGET_USD: "-1" } }),
     ).toThrow(ConfigError);
     expect(() =>
       loadConfig({ cwd: dir, env: { MAS_CHAT_DAEMON_HOST: "0.0.0.0" } }),
@@ -443,7 +434,7 @@ describe("peer backend configuration", () => {
       overrides: { dataDir: "cli-dir", daemonHost: "localhost", daemonPort: 0 },
     });
     expect(cliOverridden.dataDirectory).toBe(path.join(dir, "cli-dir"));
-    expect(cliOverridden.providers.openai.localWebTools?.directory).toBe(
+    expect(cliOverridden.localWebTools?.directory).toBe(
       path.join(dir, "cli-dir", "web-documents"),
     );
     expect(cliOverridden.daemon.host).toBe("localhost");

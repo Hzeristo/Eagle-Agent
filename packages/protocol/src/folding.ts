@@ -1,20 +1,19 @@
-import {
-  analyzeTurn,
-  analyzeTurnScaffoldingOnly,
-  type SteerTurnPart,
-  type ToolExchangeTurnPart,
-  type TurnPart,
-} from "./anatomy.js";
 import * as Optic from "effect/Optic";
 import * as Result from "effect/Result";
 import * as SchemaIssue from "effect/SchemaIssue";
+import {
+  analyzeTurn,
+  analyzeTurnScaffoldingOnly,
+  type ToolExchangeTurnPart,
+  type TurnPart,
+} from "./anatomy.js";
 import {
   formatToolMechanicalStub,
   PROTOCOL_TOOL_SPECS,
   type ProtocolToolSpec,
 } from "./tool-specs.js";
 import {
-  extractPlainTurnText,
+  sliceTurnPathFromContextStart,
   TurnHistoryError,
   turnPathFromTurns,
 } from "./turns.js";
@@ -24,12 +23,8 @@ export const DEFAULT_FOLD_TRIGGER_CHARS = 180_000;
 export const HOT_TURNS = 2;
 export const HEAVY_WORKING_SET_CHARS = 20_000;
 export const MAX_ANCHOR_AGE_TURNS = 6;
-export const DIGEST_PREWARM_MIN_CHARS = 12_000;
-export const DIGEST_PREWARM_MIN_CALLS = 3;
-export const MAX_TURN_DIGEST_CHARS = 600;
 
 const MAX_STUB_CALL_LINES = 24;
-const MAX_DIGEST_INPUT_EXCERPT_CHARS = 16_000;
 
 const GEMINI_TOOL_CALL_TYPES = new Set([
   "function_call",
@@ -45,14 +40,6 @@ const GEMINI_TOOL_RESULT_TYPES = new Set([
   "code_execution_result",
 ]);
 
-export const TURN_DIGEST_INSTRUCTIONS = [
-  "你是严格的客观文献核查档案员。请根据给定的「用户提问」「工具调用轨迹与返回摘录」以及「已成文的最终回答」，整理一份简短的差量客观事实札记，供后续轮次在原始工具返回被折叠后备查。",
-  "硬性规则：",
-  "1. 只记差量客观事实：仅记录（a）核查过的具体篇章/页面与行号坐标，（b）检索后确认未命中或已排除的支线/页面，（c）工具返回或中间核查中发现、但未写进「最终回答」的具体客观信息（如角色原词、注音、编号对位关系）。",
-  "2. 严禁复述与点评：凡「最终回答」已经写明的论点与引文一律不再重复；严禁输出任何文学赏析、心理归因、人物评价或修辞发挥。",
-  "3. 格式精炼：使用与用户提问相同的语言，输出 2～5 条平实紧凑的单行要点（总字数不超过 500 字），直接输出要点本身，不要加标题、寒暄或代码块围栏；若无额外差量事实，仅用一行概括已核查范围与排除项。",
-].join("\n");
-
 export interface TurnScaffoldingMetrics {
   hasTools: boolean;
   scaffoldingChars: number;
@@ -63,14 +50,6 @@ export interface TurnScaffoldingMetrics {
 export interface FoldedHistoryPlan {
   foldedThroughTurnId: string | null;
   history: NativeItem[];
-}
-
-export interface TurnDigestPromptSlice {
-  finalAnswerText: string;
-  mechanicalCalls: string[];
-  scaffoldingExcerpts: string;
-  steerUpdates?: string[];
-  userText: string;
 }
 
 export interface FoldWatermarkEvaluation {
@@ -123,7 +102,7 @@ export function collectFoldHintsFromParts(
 }
 
 /**
- * Layer 1 deterministic mechanical provenance extractor backed by canonical `analyzeTurn`.
+ * Deterministic 0-token mechanical provenance extractor backed by canonical `analyzeTurn`.
  */
 export function buildMechanicalToolStubs(
   turn: Pick<ResolvedTurn, "outputItems">,
@@ -139,13 +118,12 @@ export function buildMechanicalToolStubs(
 
 export function formatFoldedToolTrace(
   stubs: readonly string[],
-  digest?: string,
   options: {
     readonly foldHints?: readonly string[];
     readonly geminiUserArchival?: boolean;
   } = {},
 ): string | undefined {
-  if (stubs.length === 0 && !digest?.trim()) {
+  if (stubs.length === 0) {
     return undefined;
   }
 
@@ -153,20 +131,15 @@ export function formatFoldedToolTrace(
   if (options.geminiUserArchival) {
     lines.push("[Archived tool trace from this historical turn]");
   }
-  if (stubs.length > 0) {
-    lines.push("Calls:");
-    const shown = stubs.slice(0, MAX_STUB_CALL_LINES);
-    for (let index = 0; index < shown.length; index += 1) {
-      lines.push(`- [${index + 1}] ${shown[index]}`);
-    }
-    if (stubs.length > MAX_STUB_CALL_LINES) {
-      lines.push(
-        `- ... (+${stubs.length - MAX_STUB_CALL_LINES} additional calls omitted)`,
-      );
-    }
+  lines.push("Calls:");
+  const shown = stubs.slice(0, MAX_STUB_CALL_LINES);
+  for (let index = 0; index < shown.length; index += 1) {
+    lines.push(`- [${index + 1}] ${shown[index]}`);
   }
-  if (digest?.trim()) {
-    lines.push(`Notes:\n${digest.trim()}`);
+  if (stubs.length > MAX_STUB_CALL_LINES) {
+    lines.push(
+      `- ... (+${stubs.length - MAX_STUB_CALL_LINES} additional calls omitted)`,
+    );
   }
   const hints = (options.foldHints ?? [])
     .map((hint) => hint.trim())
@@ -175,7 +148,7 @@ export function formatFoldedToolTrace(
     lines.push(`(Raw tool payloads folded; ${hints.join("; ")}.)`);
   } else {
     lines.push(
-      "(Raw tool payloads folded; re-read the referenced source range if exact unquoted lines are needed.)",
+      "(Raw tool payloads folded; re-read the referenced source range via recall if exact unquoted lines are needed.)",
     );
   }
   lines.push("</folded_tool_trace>");
@@ -183,7 +156,8 @@ export function formatFoldedToolTrace(
 }
 
 /**
- * Projects a single completed turn into its cold, protocol-valid, voice-safe representation.
+ * Projects a single completed turn into its cold, protocol-valid, voice-safe representation
+ * using 100% deterministic mechanical tool stubs (zero sidecar LLM digests).
  * Never mutates the input `ResolvedTurn`.
  */
 export function foldColdTurn(
@@ -203,7 +177,7 @@ export function foldColdTurn(
   const foldHints = collectFoldHintsFromParts(parts, customSpecs);
 
   if (provider === "openai") {
-    const trace = formatFoldedToolTrace(stubs, turn.digest, { foldHints });
+    const trace = formatFoldedToolTrace(stubs, { foldHints });
     const lastSteerIdx = turn.outputItems.findLastIndex(
       (item) => item.role === "user",
     );
@@ -247,7 +221,7 @@ export function foldColdTurn(
     ];
   }
 
-  const trace = formatFoldedToolTrace(stubs, turn.digest, {
+  const trace = formatFoldedToolTrace(stubs, {
     geminiUserArchival: true,
     foldHints,
   });
@@ -331,6 +305,7 @@ export function measureTurnScaffolding(
 function resolveReplayTurnPath(
   turns: readonly ResolvedTurn[],
   headTurnId?: string | null,
+  contextStartTurnId?: string | null,
 ): ResolvedTurn[] {
   let head = headTurnId;
   if (head === undefined) {
@@ -343,7 +318,10 @@ function resolveReplayTurnPath(
         : (latest?.parentTurnId ?? null);
   }
   if (head === null) return [];
-  const path = turnPathFromTurns(turns, head);
+  const path = sliceTurnPathFromContextStart(
+    turnPathFromTurns(turns, head),
+    contextStartTurnId,
+  );
   for (const turn of path) {
     if (turn.status === "queued" || turn.status === "in_progress") {
       throw new TurnHistoryError(
@@ -473,8 +451,13 @@ export function renderHistoryAtWatermark(
   headTurnId?: string | null,
   foldedThroughTurnId?: string | null,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): NativeItem[] {
-  const pathTurns = resolveReplayTurnPath(turns, headTurnId);
+  const pathTurns = resolveReplayTurnPath(
+    turns,
+    headTurnId,
+    contextStartTurnId,
+  );
   if (pathTurns.length === 0) return [];
 
   const watermarkIdx =
@@ -498,8 +481,13 @@ export function buildFoldedHistoryFromTurns(
   headTurnId?: string | null,
   foldTriggerChars: number | null = DEFAULT_FOLD_TRIGGER_CHARS,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): FoldedHistoryPlan {
-  const pathTurns = resolveReplayTurnPath(turns, headTurnId);
+  const pathTurns = resolveReplayTurnPath(
+    turns,
+    headTurnId,
+    contextStartTurnId,
+  );
   if (pathTurns.length === 0) return { foldedThroughTurnId: null, history: [] };
 
   const evalResult = evaluateFoldWatermarkWindow(
@@ -517,130 +505,4 @@ export function buildFoldedHistoryFromTurns(
         ],
   );
   return { foldedThroughTurnId: evalResult.nextFoldedThroughTurnId, history };
-}
-
-export function shouldPrewarmTurnDigest(
-  turn: ResolvedTurn,
-  provider: BackendProvider,
-): boolean {
-  if (turn.status !== "completed" || turn.digest !== undefined) return false;
-  const metrics = measureTurnScaffolding(turn, provider);
-  return (
-    metrics.toolPayloadChars >= DIGEST_PREWARM_MIN_CHARS ||
-    metrics.toolCallCount >= DIGEST_PREWARM_MIN_CALLS
-  );
-}
-
-function collectScaffoldingExcerpts(parts: readonly TurnPart[]): string {
-  const chunks: string[] = [];
-  let remaining = MAX_DIGEST_INPUT_EXCERPT_CHARS;
-
-  const pushChunk = (label: string, body: string) => {
-    const clean = body.trim();
-    if (!clean || remaining <= 0) return;
-    const budget = Math.min(remaining, 2_400);
-    const slice =
-      clean.length <= budget ? clean : `${clean.slice(0, budget)}…[truncated]`;
-    const formatted = `[${label}]\n${slice}`;
-    chunks.push(formatted);
-    remaining -= formatted.length;
-  };
-
-  for (const part of parts) {
-    if (remaining <= 0) break;
-    if (part.kind === "reasoning")
-      pushChunk("reasoning_summary", part.summaryText);
-    else if (part.kind === "commentary") pushChunk("commentary", part.text);
-    else if (part.kind === "tool_exchange" && part.result !== undefined) {
-      pushChunk(
-        `tool_result:${part.toolName}`,
-        typeof part.result === "string"
-          ? part.result
-          : JSON.stringify(part.result),
-      );
-    }
-  }
-  return chunks.join("\n\n");
-}
-
-export function buildTurnDigestPromptSlice(
-  turn: ResolvedTurn,
-  provider: BackendProvider,
-  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
-): TurnDigestPromptSlice {
-  const anatomy = analyzeTurn(turn, provider);
-  const { assistantText } = extractPlainTurnText(turn, provider);
-  const mechanicalCalls = buildMechanicalToolStubsFromParts(
-    anatomy.parts,
-    customSpecs,
-  );
-  const scaffoldingExcerpts = collectScaffoldingExcerpts(anatomy.parts);
-  const steerUpdates = anatomy.parts
-    .filter((part): part is SteerTurnPart => part.kind === "steer")
-    .map((part) => part.text.slice(0, 600))
-    .filter((text) => text.length > 0);
-
-  return {
-    userText: anatomy.userInput.text.slice(0, 1_000),
-    ...(steerUpdates.length > 0 ? { steerUpdates } : {}),
-    mechanicalCalls,
-    scaffoldingExcerpts,
-    finalAnswerText: assistantText.slice(0, 4_000),
-  };
-}
-
-export function formatTurnDigestPrompt(slice: TurnDigestPromptSlice): string {
-  const callsBlock =
-    slice.mechanicalCalls.length > 0
-      ? slice.mechanicalCalls
-          .map((call, index) => `${index + 1}. ${call}`)
-          .join("\n")
-      : "(none)";
-  const steerBlock =
-    slice.steerUpdates && slice.steerUpdates.length > 0
-      ? `## 轮内转向指令\n${slice.steerUpdates.map((item, idx) => `${idx + 1}. ${item}`).join("\n")}`
-      : undefined;
-
-  return [
-    `## 用户提问\n${slice.userText || "(空)"}`,
-    ...(steerBlock ? [steerBlock] : []),
-    `## 工具调用清单\n${callsBlock}`,
-    `## 中间核查与返回摘录\n${slice.scaffoldingExcerpts || "(无)"}`,
-    `## 已成文的最终回答（以下内容已在正文中保留，严禁重复）\n${slice.finalAnswerText || "(空)"}`,
-  ].join("\n\n");
-}
-
-export function sanitizeGeneratedDigest(raw: string): string | undefined {
-  const withoutFence = raw
-    .trim()
-    .replace(/^```[a-zA-Z0-9_-]*\r?\n/, "")
-    .replace(/\r?\n```$/, "")
-    .trim();
-  if (!withoutFence) return undefined;
-
-  const lines = withoutFence
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  if (lines.length === 0) return undefined;
-
-  const joined = lines.join("\n");
-  if (joined.length <= MAX_TURN_DIGEST_CHARS) return joined;
-
-  const kept: string[] = [];
-  let total = 0;
-  for (const line of lines) {
-    const nextLen = total + (kept.length > 0 ? 1 : 0) + line.length;
-    if (nextLen <= MAX_TURN_DIGEST_CHARS) {
-      kept.push(line);
-      total = nextLen;
-    } else {
-      const remaining =
-        MAX_TURN_DIGEST_CHARS - total - (kept.length > 0 ? 1 : 0);
-      if (remaining >= 24)
-        kept.push(`${line.slice(0, remaining - 1).trimEnd()}…`);
-      break;
-    }
-  }
-  return kept.join("\n") || undefined;
 }

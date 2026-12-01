@@ -16,7 +16,7 @@ import type {
   RunStatus,
   ToolStatus,
 } from "./types.js";
-import type { TokenUsage, TurnUsage } from "./usage.js";
+import type { TurnUsage } from "./usage.js";
 import { isJsonObject } from "./utils.js";
 
 export interface ToolActivityDescriptor {
@@ -32,7 +32,6 @@ export interface ToolActivityDescriptor {
   failedTargets?: string[];
   failureKind?: string;
   hitDocCount?: number;
-  jobId?: string;
   lineCount?: number;
   matchCount?: number;
   ok?: boolean;
@@ -50,6 +49,7 @@ export interface ToolActivityDescriptor {
   spilledChars?: number;
   startLine?: number;
   subpageCount?: number;
+  threadId?: string;
   url?: string;
   urls?: string[];
   view?: string;
@@ -132,8 +132,6 @@ export interface TurnAnatomyMetrics {
 
 export interface TurnAnatomy {
   at: string;
-  digest?: string;
-  digestUsage?: TokenUsage;
   finalAnswers: FinalAnswerTurnPart[];
   metrics: TurnAnatomyMetrics;
   parentTurnId: string | null;
@@ -149,8 +147,6 @@ export interface TurnAnatomy {
 export interface TurnAnalysisTarget {
   aborted?: true;
   at?: string;
-  digest?: string;
-  digestUsage?: TokenUsage;
   error?: JsonObject;
   inputItems: NativeItem[];
   outputItems: NativeItem[];
@@ -463,10 +459,6 @@ export function analyzeTurn(
     userInput: analyzed.userInput,
     parts: analyzed.parts,
     finalAnswers: analyzed.finalAnswers,
-    ...(turn.digest === undefined ? {} : { digest: turn.digest }),
-    ...(turn.digestUsage === undefined
-      ? {}
-      : { digestUsage: turn.digestUsage }),
     ...(turn.usage === undefined ? {} : { usage: turn.usage }),
     metrics: analyzed.metrics,
   };

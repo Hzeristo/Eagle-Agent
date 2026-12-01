@@ -37,7 +37,6 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       status: "completed",
       configuration: openaiConfig,
       inputItems: [{ role: "user", content: "核对 3907" }],
-      digest: "- 已核对全章 792 行。",
       outputItems: [
         {
           id: "rs_1",
@@ -85,7 +84,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
 
     const oa = analyzeTurn(openaiTurn, "openai");
     expect(oa.userInput).toEqual({ text: "核对 3907", chars: 7 });
-    expect(oa.digest).toBe("- 已核对全章 792 行。");
+    expect("digest" in oa).toBe(false);
     expect(oa.parts.map((p) => p.kind)).toEqual([
       "reasoning",
       "commentary",
@@ -112,7 +111,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     expect(oa.finalAnswers[0]?.text).toBe("终章收束在雪夜机场。");
   });
 
-  it("inspects full session context breakdown with cold/hot zones and retention reasons", () => {
+  it("inspects full thread context breakdown with cold/hot zones, contextStartTurnId slicing, and zero sidecar billing bucket", () => {
     const binding = {
       provider: "gemini",
       api: "interactions",
@@ -164,14 +163,6 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
           },
           { type: "model_output", content: [{ type: "text", text: "A1" }] },
         ],
-      },
-      {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.digest",
-        sessionId: "s-inspect",
-        turnId: "t1",
-        at: "2026-11-26T00:00:03.000Z",
-        digest: "- 核查了 P1 前 100 行。",
       },
       {
         schemaVersion: JOURNAL_SCHEMA_VERSION,
@@ -229,12 +220,12 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     ];
 
     const report = inspectSessionContext(records, binding, {
-      developerPrompt: "System prompt",
-      sessionFollowingInstruction: "Follow cue",
+      developerPrompt: "Single-body system prompt",
       foldTriggerChars: 4_000,
     });
 
-    expect(report.systemInstructionChars).toBe("System prompt\n\nFollow cue".length);
+    expect(report.systemInstructionChars).toBe("Single-body system prompt".length);
+    expect("sidecars" in report.billing).toBe(false);
     expect(report.watermark.nextFoldedThroughTurnId).toBe("t1");
     expect(report.totals.coldTurnCount).toBe(1);
     expect(report.totals.hotTurnCount).toBe(3);
@@ -246,6 +237,14 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       ["t3", "hot", "hot_tail"],
       ["t4", "hot", "hot_tail"],
     ]);
+
+    // Context Frame Rollover slices active frame from contextStartTurnId cleanly
+    const rolledReport = inspectSessionContext(records, binding, {
+      contextStartTurnId: "t3",
+      foldTriggerChars: 4_000,
+    });
+    expect(rolledReport.contextStartTurnId).toBe("t3");
+    expect(rolledReport.turns.map((t) => t.turnId)).toEqual(["t3", "t4"]);
   });
 
   it("keeps PROTOCOL_TOOL_SPECS pure (hosted tools only) and formats IoC customSpecs + generic fallback stubs", () => {
@@ -333,17 +332,17 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       'memory.read(path="topics/reading-craft.md") -> lines 1-42 of 42, complete',
     );
 
-    // Unregistered local tools use generic standard-field fallback cleanly:
+    // Unregistered local tools use generic standard-field fallback cleanly with `thread:` refs:
     const recallFallbackStub = formatToolMechanicalStub({
       origin: "local",
       toolName: "recall",
       isError: false,
-      arguments: { ref: "job:j_7f2", offset: 0 },
-      descriptor: { ref: "job:j_7f2", spilledChars: 1400 },
+      arguments: { ref: "thread:sub_7f2", offset: 0 },
+      descriptor: { ref: "thread:sub_7f2", spilledChars: 1400 },
       result: { ok: true, spilled_chars: 1400 },
     });
     expect(recallFallbackStub).toBe(
-      'recall(ref="job:j_7f2", offset=0) -> ok (+1400 chars spilled)',
+      'recall(ref="thread:sub_7f2", offset=0) -> ok (+1400 chars spilled)',
     );
 
     const futurePackStub = formatToolMechanicalStub({

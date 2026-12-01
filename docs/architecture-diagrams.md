@@ -34,7 +34,7 @@ flowchart TB
   end
 
   subgraph L3["Layer 3 — 纯双厂商传输注册表（不自建 SDK 客户端 / 不持有业务 Store 或 ToolHost）"]
-    BACKENDS["@mas-chat/backends (Pure SessionBinding -> RunBackend Factory Registry)"]
+    BACKENDS["@mas-chat/backends (Pure SessionBinding -> ProviderAdapter Factory Registry)"]
   end
 
   subgraph L4["Layer 4 — 统一 Thread 事件微内核与函数式可观测性（零厂商 SDK）"]
@@ -157,7 +157,7 @@ sequenceDiagram
   autonumber
   participant Caller as AgentCell Loop (runScopedCellBurst)
   participant Chan as TurnChannel (@mas-chat/protocol)
-  participant Store as TurnRunStore (inflight.json / turns.jsonl)
+  participant Store as RunJournalStore (inflight.json / turns.jsonl)
   participant SDK as Thin ProviderFrame Adapter (OpenAI / Gemini)
   participant Tools as LocalToolHost (ToolPacks)
 

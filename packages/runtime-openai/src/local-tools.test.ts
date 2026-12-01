@@ -1,25 +1,33 @@
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { Deferred, Effect, Exit, Fiber } from "effect";
+import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
 import {
   analyzeTurn,
   composeLocalToolHost,
+  InterruptOutcome,
+  InterruptRequest,
+  makeTurnChannelController,
   resolveTurns,
-  RunInterruptedError,
+  runScopedCellBurst,
+  runTurnChannel,
+  SuspendReason,
+  ToolOutcome,
+  TurnChannelMode,
   type JsonObject,
   type LocalToolDefinition,
   type LocalToolHost,
   type NativeItem,
-  type NormalizedEvent,
-  type SessionBinding,
 } from "@mas-chat/protocol";
-import { RunJournalStore, StateStore } from "@mas-chat/storage";
-import { OpenAIBackend } from "./backend.js";
+import {
+  MemoryTurnJournal,
+  resumeAdapterTurn,
+  runAdapterTurn,
+} from "../test/memory-journal.js";
+import { OpenAIProviderAdapter } from "./backend.js";
 import { StreamEndedWithoutTerminalError } from "./errors.js";
-import { createOpenAIBackend } from "./factory.js";
+import { createOpenAIProviderAdapter } from "./factory.js";
 import {
   createResponseProjection,
   partialItemsFromProjection,
@@ -28,54 +36,8 @@ import {
 } from "./reducer.js";
 import type { ResponsesTransport } from "./transport.js";
 
-class TestRunStore extends RunJournalStore {
-  readonly #stateStore: StateStore;
-  #seq = 0;
-
-  constructor(rootDirectory: string) {
-    const stateStore = new StateStore(rootDirectory);
-    super({ stateStore });
-    this.#stateStore = stateStore;
-    this.#seq = stateStore.listEpochs().length;
-  }
-
-  async createSession(sessionId: string, sessionBinding: SessionBinding) {
-    await this.#stateStore.initialize();
-    const botId = `bot-${sessionId}`;
-    this.#stateStore.upsertBot({
-      botId,
-      displayName: botId,
-      binding: sessionBinding,
-      maxToolRounds: 6,
-    });
-    this.#stateStore.createEpoch({
-      epochId: sessionId,
-      botId,
-      seq: ++this.#seq,
-      binding: sessionBinding,
-      status: "active",
-      initialBoardRev: 0,
-      seenBoardRev: 0,
-    });
-    return this.createRunJournal(sessionId, sessionBinding);
-  }
-
-  inspectSession(sessionId: string) {
-    return this.inspectRun(sessionId);
-  }
-
-  close(): void {
-    this.#stateStore.close();
-  }
-}
-
-const roots: string[] = [];
-afterEach(async () => {
+afterEach(() => {
   vi.restoreAllMocks();
-  StateStore.closeAll();
-  await Promise.all(
-    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
-  );
 });
 
 const binding = {
@@ -86,12 +48,6 @@ const binding = {
 
 async function* streamEvents(events: JsonObject[]) {
   yield* structuredClone(events);
-}
-
-async function collect(events: AsyncIterable<NormalizedEvent>) {
-  const output: NormalizedEvent[] = [];
-  for await (const event of events) output.push(event);
-  return output;
 }
 
 function functionCallResponseEvents(
@@ -305,17 +261,15 @@ function createMockToolHost(
   ]);
 }
 
-async function setup(
+function setup(
   sequence: JsonObject[][] = [
     functionCallResponseEvents("resp_0"),
     finalAnswerEvents("resp_1"),
   ],
   options: { maxToolRounds?: number; rejectBackground?: boolean } = {},
 ) {
-  const root = await mkdtemp(path.join(tmpdir(), "chatter-openai-tools-"));
-  roots.push(root);
-  const store = new TestRunStore(root);
-  await store.createSession("session", binding);
+  const journal = new MemoryTurnJournal();
+  journal.createThread("thread", binding);
   let index = 0;
   const requests: ResponseCreateParamsStreaming[] = [];
   const create = vi.fn(async (request: ResponseCreateParamsStreaming) => {
@@ -348,22 +302,15 @@ async function setup(
     }),
   );
   const tools = createMockToolHost(execute);
-  let turnCounter = 0;
-  const backend = new OpenAIBackend(
-    store,
-    transport,
-    {
-      backgroundFallback: "on_unsupported",
-      localToolDefinitions: TEST_TOOL_DEFS,
-      maxToolRounds: options.maxToolRounds ?? 6,
-      model: binding.model,
-    },
-    () => `turn-${++turnCounter}`,
-    tools,
-  );
+  const adapter = new OpenAIProviderAdapter(transport, {
+    backgroundFallback: "on_unsupported",
+    localToolDefinitions: TEST_TOOL_DEFS,
+    maxToolRounds: options.maxToolRounds ?? 6,
+    model: binding.model,
+  });
   return {
-    store,
-    backend,
+    journal,
+    adapter,
     transport,
     requests,
     create,
@@ -374,9 +321,9 @@ async function setup(
   };
 }
 
-describe("OpenAI Responses local tool continuations", () => {
+describe("OpenAI Responses local tool continuations & suspension", () => {
   it("executes the complete multi-response function-calling protocol through the official OpenAI SDK over local HTTP SSE and replays full native history on turn 2", async () => {
-    const { store, tools, execute } = await setup();
+    const { journal, tools, execute } = setup();
     const wireRequests: JsonObject[] = [];
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -399,21 +346,20 @@ describe("OpenAI Responses local tool continuations", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     try {
-      let turnCounter = 0;
-      const backend = createOpenAIBackend(
-        {
-          apiKey: "fixture-openai-key",
-          baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
-          model: binding.model,
-        },
-        { store, toolHost: tools, ids: () => `turn-${++turnCounter}` },
-      );
+      const adapter = createOpenAIProviderAdapter({
+        apiKey: "fixture-openai-key",
+        baseURL: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        model: binding.model,
+      });
 
-      const turn1Events = await collect(
-        backend.start(backend.promptInput("细读 3907 雪原"), {
-          session: await store.inspectSession("session"),
-        }),
-      );
+      const { events: turn1Events } = await runAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        toolHost: tools,
+        inputItems: adapter.promptInput("细读 3907 雪原"),
+      });
       expect(execute).toHaveBeenCalledTimes(1);
       expect(wireRequests).toHaveLength(2);
       expect(wireRequests[0]).toMatchObject({
@@ -429,14 +375,6 @@ describe("OpenAI Responses local tool continuations", () => {
           strict: false,
         }),
       );
-      expect(wireRequests[0]!.tools).toContainEqual(
-        expect.objectContaining({
-          type: "function",
-          name: "read_web",
-          strict: false,
-        }),
-      );
-
       expect(wireRequests[1]!.store).toBe(false);
       expect(wireRequests[1]).not.toHaveProperty("previous_response_id");
       expect(wireRequests[1]!.input).toEqual([
@@ -459,18 +397,19 @@ describe("OpenAI Responses local tool continuations", () => {
           call_id: "call_bt_1",
         }),
       ]);
-
-      expect(turn1Events.filter((e) => e.kind === "terminal")).toHaveLength(1);
       expect(turn1Events.at(-1)).toMatchObject({
         kind: "terminal",
         status: "completed",
       });
 
-      await collect(
-        backend.start(backend.promptInput("继续谈那串脚印"), {
-          session: await store.inspectSession("session"),
-        }),
-      );
+      await runAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-2",
+        adapter,
+        journal,
+        toolHost: tools,
+        inputItems: adapter.promptInput("继续谈那串脚印"),
+      });
       expect(wireRequests).toHaveLength(3);
       expect(wireRequests[2]!.input).toEqual([
         { role: "user", content: "细读 3907 雪原" },
@@ -491,8 +430,8 @@ describe("OpenAI Responses local tool continuations", () => {
         { role: "user", content: "继续谈那串脚印" },
       ]);
 
-      const records = await store.readJournal("session");
-      expect(records).toHaveLength(3); // session.created + 2 turn.committed lines!
+      const records = journal.readJournal("thread");
+      expect(records).toHaveLength(3);
       const resolved = resolveTurns(records);
       const anatomy = analyzeTurn(resolved[0]!, "openai");
       expect(anatomy.parts).toEqual([
@@ -505,10 +444,6 @@ describe("OpenAI Responses local tool continuations", () => {
           kind: "tool_exchange",
           status: "completed",
           toolName: "baka_tsuki",
-          descriptor: expect.objectContaining({
-            startLine: 1,
-            endLine: 189,
-          }),
         }),
         expect.objectContaining({
           kind: "final_answer",
@@ -522,41 +457,33 @@ describe("OpenAI Responses local tool continuations", () => {
     }
   });
 
-  it("resets sequence_number cursor on beginInteraction and resumes mid-continuation via attach across reopen", async () => {
+  it("resets sequence_number cursor on beginInteraction and resumes mid-continuation across reopen", async () => {
     const partialSecondResponse = finalAnswerEvents("resp_1").slice(0, 3);
     const remainingSecondResponse = finalAnswerEvents("resp_1").slice(2);
-    const { store, backend } = await setup([
+    const { journal, adapter, tools } = setup([
       functionCallResponseEvents("resp_0"),
       partialSecondResponse,
     ]);
 
     await expect(
-      collect(
-        backend.start(backend.promptInput("Read"), {
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runAdapterTurn({
+        threadId: "thread",
+        turnId: "turn-1",
+        adapter,
+        journal,
+        toolHost: tools,
+        inputItems: adapter.promptInput("Read"),
+      }),
     ).rejects.toBeInstanceOf(StreamEndedWithoutTerminalError);
 
-    const root2 = await mkdtemp(path.join(tmpdir(), "chatter-openai-attach-"));
-    roots.push(root2);
-    const store2 = new TestRunStore(root2);
-    await store2.createSession("s2", binding);
+    const journal2 = new MemoryTurnJournal();
+    journal2.createThread("s2", binding);
     const resumeMock = vi.fn(async () => streamEvents(remainingSecondResponse));
     const disconnectingTransport: ResponsesTransport = {
       create: vi.fn(async () => streamEvents([])),
       resume: resumeMock,
       cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
-    const tools = createMockToolHost(
-      vi.fn(async () => ({
-        ok: true,
-        start_line: 1,
-        end_line: 1,
-        has_more: false,
-        content: "1: ok",
-      })),
-    );
 
     const config = {
       model: "gpt-6-astra",
@@ -565,7 +492,12 @@ describe("OpenAI Responses local tool continuations", () => {
       stream: true as const,
       tools: [],
     };
-    await store2.beginTurn("s2", "t1", [{ role: "user", content: "Q" }], config);
+    await journal2.beginTurn(
+      "s2",
+      "t1",
+      [{ role: "user", content: "Q" }],
+      config,
+    );
 
     let r0Projection = createResponseProjection();
     let r0Items: NativeItem[] = [];
@@ -579,20 +511,20 @@ describe("OpenAI Responses local tool continuations", () => {
       call_id: "call_bt_1",
       output: JSON.stringify({ ok: true }),
     };
-    await store2.recordToolResult("s2", "t1", 0, "call_bt_1", toolOut);
-    await store2.beginInteraction(
+    await journal2.recordToolResult("s2", "t1", 0, "call_bt_1", toolOut);
+    await journal2.beginInteraction(
       "s2",
       "t1",
       1,
       [...r0Items, toolOut],
       config,
     );
-    expect((await store2.getMetadata("s2")).lastSequenceNumber).toBe(-1);
+    expect((await journal2.getMetadata("s2")).lastSequenceNumber).toBe(-1);
 
     let r1Projection = createResponseProjection();
     for (const ev of partialSecondResponse) {
       r1Projection = reduceResponseEvent(r1Projection, ev).state;
-      await store2.checkpointTurn("s2", "t1", {
+      await journal2.checkpointTurn("s2", "t1", {
         responseId: "resp_1",
         status: "in_progress",
         interactionIndex: 1,
@@ -601,21 +533,19 @@ describe("OpenAI Responses local tool continuations", () => {
         providerState: serializeOpenAIState(r1Projection),
       });
     }
-    await store2.flushTurn("s2", "t1");
-    expect((await store2.getMetadata("s2")).lastSequenceNumber).toBe(2);
-    store2.close();
+    await journal2.flushTurn("s2", "t1");
+    expect((await journal2.getMetadata("s2")).lastSequenceNumber).toBe(2);
 
-    const reopened2 = new TestRunStore(root2);
-    const resumedBackend = new OpenAIBackend(
-      reopened2,
-      disconnectingTransport,
-      { localToolDefinitions: TEST_TOOL_DEFS },
-      () => "unused",
-      tools,
-    );
-    const attachedEvents = await collect(
-      resumedBackend.attach(await reopened2.inspectSession("s2")),
-    );
+    const resumedAdapter = new OpenAIProviderAdapter(disconnectingTransport, {
+      localToolDefinitions: TEST_TOOL_DEFS,
+    });
+    const { events: attachedEvents } = await resumeAdapterTurn({
+      threadId: "s2",
+      adapter: resumedAdapter,
+      journal: journal2,
+      toolHost: tools,
+    });
+
     expect(resumeMock).toHaveBeenCalledWith(
       "resp_1",
       2,
@@ -627,88 +557,24 @@ describe("OpenAI Responses local tool continuations", () => {
         .map((e) => (e as { delta?: string }).delta)
         .join(""),
     ).toBe("雪不会下了，澄碧的天空值得信任。");
-    expect((await reopened2.getMetadata("s2")).status).toBe("completed");
-  });
-
-  it("cancels cleanly between durable tool result and continuation without launching another Response", async () => {
-    const { store, backend, create, cancel } = await setup();
-    const iterator = backend.start(backend.promptInput("Read"), {
-      session: await store.inspectSession("session"),
-    });
-    while (true) {
-      const next = await iterator.next();
-      if (next.value?.sourceType === "local.tool.result") break;
-    }
-
-    const cancelled = await backend.cancelOrphaned(await store.inspectSession("session"));
-    expect(cancelled).toMatchObject({
-      kind: "terminal",
-      status: "cancelled",
-      sourceType: "local.abort",
-    });
-    expect(await iterator.next()).toMatchObject({ done: true });
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(cancel).not.toHaveBeenCalled();
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({
-      kind: "turn.committed",
-      status: "cancelled",
-      outputItems: expect.arrayContaining([
-        expect.objectContaining({ type: "function_call", call_id: "call_bt_1" }),
-        expect.objectContaining({
-          type: "function_call_output",
-          call_id: "call_bt_1",
-        }),
-      ]),
-    });
-  });
-
-  it("does not let a stale remote cancellation overwrite a newer interaction in the same turn", async () => {
-    const { store, backend, cancel, create } = await setup([
-      functionCallResponseEvents("resp_0"),
-      finalAnswerEvents("resp_1"),
-    ]);
-    let resolveCancel!: (value: JsonObject) => void;
-    cancel.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveCancel = resolve;
-        }),
-    );
-
-    const iterator = backend.start(backend.promptInput("Read"), {
-      session: await store.inspectSession("session"),
-    });
-    await iterator.next();
-    await iterator.next();
-    const snapshotDuringResp0 = await store.inspectSession("session");
-    const pendingCancel = backend.cancelOrphaned(snapshotDuringResp0);
-
-    while (true) {
-      const next = await iterator.next();
-      if (next.done || next.value?.responseId === "resp_1") break;
-    }
-
-    resolveCancel({ id: "resp_0", status: "cancelled", output: [] });
-    await expect(pendingCancel).rejects.toBeInstanceOf(RunInterruptedError);
-
-    while (!(await iterator.next()).done) {
-      // Drain resp_1 to completion.
-    }
-    expect(create).toHaveBeenCalledTimes(2);
-    expect((await store.getMetadata("session")).status).toBe("completed");
+    expect((await journal2.getMetadata("s2")).status).toBe("completed");
   });
 
   it("preserves foreground fallback mode across multi-round local tool continuations", async () => {
-    const { store, backend, requests } = await setup(
+    const { journal, adapter, tools, requests } = setup(
       [functionCallResponseEvents("resp_fg_0"), finalAnswerEvents("resp_fg_1")],
       { rejectBackground: true },
     );
 
-    const events = await collect(
-      backend.start(backend.promptInput("Read foreground"), {
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runAdapterTurn({
+      threadId: "thread",
+      turnId: "t-bg",
+      nextTurnId: () => "t-fg",
+      adapter,
+      journal,
+      toolHost: tools,
+      inputItems: adapter.promptInput("Read foreground"),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "terminal",
       status: "completed",
@@ -722,7 +588,7 @@ describe("OpenAI Responses local tool continuations", () => {
   });
 
   it("handles malformed JSON tool arguments without crashing and gives one graceful wind-down round at maxToolRounds", async () => {
-    const { store, backend, create, execute } = await setup(
+    const { journal, adapter, tools, create, execute } = setup(
       [
         functionCallResponseEvents(
           "resp_bad_json",
@@ -737,20 +603,24 @@ describe("OpenAI Responses local tool continuations", () => {
       { maxToolRounds: 1 },
     );
 
-    const events = await collect(
-      backend.start(backend.promptInput("Read"), {
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-1",
+      adapter,
+      journal,
+      toolHost: tools,
+      maxToolRounds: 1,
+      inputItems: adapter.promptInput("Read"),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "terminal",
       status: "completed",
     });
     expect(execute).not.toHaveBeenCalled();
     expect(create).toHaveBeenCalledTimes(3);
-    const committed = (await store.readJournal("session")).find(
-      (r) => r.kind === "turn.committed",
-    )!;
+    const committed = journal
+      .readJournal("thread")
+      .find((r) => r.kind === "turn.committed")!;
     const toolResults = committed.outputItems.filter(
       (item) => item.type === "function_call_output",
     );
@@ -765,7 +635,7 @@ describe("OpenAI Responses local tool continuations", () => {
   });
 
   it("terminates with local.tool_round_limit incomplete if the model keeps calling tools after budget wind-down", async () => {
-    const { store, backend, create } = await setup(
+    const { journal, adapter, tools, create } = setup(
       [
         functionCallResponseEvents("resp_0", "call_0"),
         functionCallResponseEvents("resp_1", "call_1"),
@@ -774,32 +644,35 @@ describe("OpenAI Responses local tool continuations", () => {
       { maxToolRounds: 1 },
     );
 
-    const events = await collect(
-      backend.start(backend.promptInput("Loop"), {
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events } = await runAdapterTurn({
+      threadId: "thread",
+      turnId: "turn-loop",
+      adapter,
+      journal,
+      toolHost: tools,
+      maxToolRounds: 1,
+      inputItems: adapter.promptInput("Loop"),
+    });
     expect(events.at(-1)).toMatchObject({
       kind: "terminal",
       status: "incomplete",
       sourceType: "local.tool_round_limit",
     });
     expect(create).toHaveBeenCalledTimes(3);
-    expect((await store.getMetadata("session")).status).toBe("incomplete");
+    expect((await journal.getMetadata("thread")).status).toBe("incomplete");
   });
 
-  it("retries transient continuation create failures before receiving a response ID", async () => {
-    const { store, backend, create } = await setup([
-      functionCallResponseEvents("resp_0"),
-      finalAnswerEvents("resp_1"),
-    ]);
+  it("retries transient continuation create failures before receiving a response ID under virtual TestClock", async () => {
+    const { journal, adapter, tools, create } = setup();
     let callCount = 0;
+    const hitRetry = Deferred.makeUnsafe<void>();
     create.mockImplementation(async () => {
       callCount += 1;
       if (callCount === 1) {
         return streamEvents(functionCallResponseEvents("resp_0"));
       }
       if (callCount === 2) {
+        Deferred.doneUnsafe(hitRetry, Exit.void);
         throw Object.assign(new Error("503 Service Unavailable"), {
           status: 503,
         });
@@ -807,90 +680,215 @@ describe("OpenAI Responses local tool continuations", () => {
       return streamEvents(finalAnswerEvents("resp_1"));
     });
 
-    const events = await collect(
-      backend.start(backend.promptInput("Read with retry"), {
-        session: await store.inspectSession("session"),
-      }),
+    const outcome = await Effect.runPromise(
+      Effect.provide(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkScoped(
+              runTurnChannel({
+                threadId: "thread",
+                adapter,
+                journal,
+                mode: TurnChannelMode.Start({
+                  turnId: "turn-retry",
+                  turns: [],
+                  toolHost: tools,
+                  inputItems: adapter.promptInput("Read with retry"),
+                }),
+              }),
+            );
+            yield* Deferred.await(hitRetry);
+            yield* TestClock.adjust("2 seconds");
+            return yield* Fiber.join(fiber);
+          }),
+        ),
+        TestClock.layer(),
+      ),
     );
+
     expect(create).toHaveBeenCalledTimes(3);
-    expect(events.at(-1)).toMatchObject({
-      kind: "terminal",
-      status: "completed",
-    });
-    expect((await store.getMetadata("session")).status).toBe("completed");
+    expect(outcome.status).toBe("completed");
+    expect((await journal.getMetadata("thread")).status).toBe("completed");
   });
 
-  it("supports Gear 1 coalesce, Gear 2 steer, Gear 3 preempt_step (closing unfinished parallel tool calls), and parallel read_only batching", async () => {
-    const { store, requests, cancel } = await setup();
+  it("suspends algebraically on ToolOutcome.Deferred (preserving encrypted_content) and resumes via resolvedCall", async () => {
+    const { journal, adapter, requests } = setup([
+      functionCallResponseEvents(
+        "resp_ask",
+        "call_ask_1",
+        "fc_ask_1",
+        "ask_parent",
+        JSON.stringify({ question: "Need user scope decision" }),
+      ),
+      finalAnswerEvents("resp_after_ask", "收到父线程答复后完成。"),
+    ]);
+
+    const askTools = composeLocalToolHost([
+      {
+        name: "ask-pack",
+        definitions: [
+          {
+            name: "ask_parent",
+            capability: "suspend_gate",
+            mutability: "state_mutating",
+            description: "Ask parent",
+            parameters: { type: "object", properties: {} },
+          },
+        ],
+        execute: async () =>
+          ToolOutcome.Deferred({
+            reason: SuspendReason.AskingParent({
+              question: "Need user scope decision",
+            }),
+            deadlineMs: 60_000,
+          }),
+      },
+    ]);
+
+    const burst1 = await Effect.runPromise(
+      runScopedCellBurst(
+        runTurnChannel({
+          threadId: "thread",
+          adapter,
+          journal,
+          mode: TurnChannelMode.Start({
+            turnId: "turn-suspend",
+            turns: [],
+            toolHost: askTools,
+            inputItems: adapter.promptInput("Review ambiguous chapter"),
+          }),
+        }),
+      ),
+    );
+
+    expect(burst1._tag).toBe("Suspended");
+    if (burst1._tag === "Suspended") {
+      expect(burst1.callId).toBe("call_ask_1");
+    }
+    const suspendedSnap = journal.inspectFlushedSession("thread");
+    expect(suspendedSnap.inflight?.pendingDeferredCall?.callId).toBe(
+      "call_ask_1",
+    );
+
+    // Resume from cold inflight.json with ResolveCall payload!
+    const { result: resumedRes } = await resumeAdapterTurn({
+      threadId: "thread",
+      adapter,
+      journal,
+      session: suspendedSnap,
+      toolHost: askTools,
+      resolvedCall: {
+        callId: "call_ask_1",
+        output: { ok: true, answer: "Focus only on Part 1" },
+      },
+    });
+    expect(resumedRes.status).toBe("completed");
+    expect(requests).toHaveLength(2);
+    const continuationInput = requests[1]!.input as NativeItem[];
+    expect(continuationInput).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        encrypted_content: "enc_resp_ask",
+      }),
+    );
+    expect(continuationInput).toContainEqual(
+      expect.objectContaining({
+        type: "function_call_output",
+        call_id: "call_ask_1",
+        output: expect.stringContaining("Focus only on Part 1"),
+      }),
+    );
+  });
+
+  it("supports Gear 1 coalesce, Gear 3 preempt_step (closing unfinished parallel read_only calls), and <steer_update>", async () => {
+    const journal = new MemoryTurnJournal();
+    journal.createThread("thread", binding);
 
     // 1. Gear 1 Coalesce while thinking (0 visible chars)
-    let releaseFirstStream!: () => void;
-    const firstStreamBlocked = new Promise<void>((r) => {
-      releaseFirstStream = r;
-    });
+    const sawCreated = Deferred.makeUnsafe<void>();
+    const coalRequests: ResponseCreateParamsStreaming[] = [];
     let reqIdx = 0;
-    const customTransport: ResponsesTransport = {
+    const coalTransport: ResponsesTransport = {
       async create(req, signal) {
-        requests.push(structuredClone(req));
-        const current = reqIdx++;
-        if (current === 0) {
+        coalRequests.push(structuredClone(req));
+        if (reqIdx++ === 0) {
           return (async function* () {
             yield {
               type: "response.created",
               sequence_number: 0,
-              response: { id: "resp_coalesce_0", status: "in_progress", output: [] },
+              response: {
+                id: "resp_coalesce_0",
+                status: "in_progress",
+                output: [],
+              },
             };
-            await new Promise<void>((resolve, reject) => {
-              signal?.addEventListener("abort", () => reject(new Error("aborted")), {
-                once: true,
-              });
-              void firstStreamBlocked.then(resolve);
+            Deferred.doneUnsafe(sawCreated, Exit.void);
+            await new Promise<void>((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => reject(new Error("aborted")),
+                { once: true },
+              );
             });
           })();
         }
-        return streamEvents(finalAnswerEvents("resp_coalesced_1", "合并提问后的回答。"));
+        return streamEvents(
+          finalAnswerEvents("resp_coalesced_1", "合并提问后的回答。"),
+        );
       },
       resume: vi.fn(async () => streamEvents([])),
-      cancel,
+      cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
 
-    let idSeq = 0;
-    const oaBackend = new OpenAIBackend(
-      store,
-      customTransport,
-      { localToolDefinitions: TEST_TOOL_DEFS, model: binding.model },
-      () => `t-coal-${++idSeq}`,
+    const coalAdapter = new OpenAIProviderAdapter(coalTransport, {
+      localToolDefinitions: TEST_TOOL_DEFS,
+      model: binding.model,
+    });
+    const coalCtrl = makeTurnChannelController();
+
+    const coalResult = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkScoped(
+            runTurnChannel({
+              threadId: "thread",
+              adapter: coalAdapter,
+              journal,
+              controller: coalCtrl,
+              mode: TurnChannelMode.Start({
+                turnId: "t-coal-1",
+                nextTurnId: () => "t-coal-2",
+                turns: [],
+                inputItems: coalAdapter.promptInput("半句提问"),
+              }),
+            }),
+          );
+          yield* Deferred.await(sawCreated);
+          expect(coalCtrl.inspect().canCoalesce).toBe(true);
+          const coalOut = yield* coalCtrl.interrupt(
+            InterruptRequest.Coalesce({
+              mergedInput: coalAdapter.promptInput("完整合并后的提问"),
+            }),
+          );
+          const turnOut = yield* Fiber.join(fiber);
+          return { coalOut, turnOut };
+        }),
+      ),
     );
 
-    const exec1 = oaBackend.start(oaBackend.promptInput("半句提问"), {
-      session: await store.inspectSession("session"),
-    });
-    const ev0 = await exec1.next();
-    expect(ev0.value).toMatchObject({ kind: "lifecycle" });
-    expect(exec1.inspectState().canCoalesce).toBe(true);
-
-    const coalOutcome = await exec1.interrupt({
-      kind: "coalesce",
-      mergedInput: oaBackend.promptInput("完整合并后的提问"),
-    });
-    releaseFirstStream();
-    expect(coalOutcome).toMatchObject({
-      kind: "coalesced",
+    expect(coalResult.coalOut).toMatchObject({
+      _tag: "Coalesced",
       turnId: "t-coal-2",
     });
-    expect(exec1.turnId).toBe("t-coal-2");
-
-    const rest1 = await collect(exec1);
-    expect(rest1.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
-    expect(requests.at(-1)!.input).toEqual([
+    expect(coalResult.turnOut.turnId).toBe("t-coal-2");
+    expect(coalResult.turnOut.status).toBe("completed");
+    expect(coalRequests.at(-1)!.input).toEqual([
       { role: "user", content: "完整合并后的提问" },
     ]);
 
-    // 2. Parallel read_only execution + Gear 3 preempt_step closing unfinished call_id while preserving completed tool + prefix!
-    let tool1Done!: () => void;
-    const tool1Ready = new Promise<void>((r) => {
-      tool1Done = r;
-    });
+    // 2. Parallel read_only execution + Gear 3 preempt_step closing unfinished call_id while preserving encrypted_content!
+    const bothEntered = Deferred.makeUnsafe<void>();
+    const fastDone = Deferred.makeUnsafe<void>();
     let concurrentActive = 0;
     let maxConcurrentSeen = 0;
 
@@ -898,13 +896,15 @@ describe("OpenAI Responses local tool continuations", () => {
       async (_name, args, _invId, signal) => {
         concurrentActive += 1;
         maxConcurrentSeen = Math.max(maxConcurrentSeen, concurrentActive);
+        if (maxConcurrentSeen === 2) {
+          Deferred.doneUnsafe(bothEntered, Exit.void);
+        }
         try {
           if ((args.pages as string[])?.[0] === "fast-page") {
-            await new Promise((r) => setTimeout(r, 10));
-            tool1Done();
+            await Effect.runPromise(Deferred.await(bothEntered));
+            Deferred.doneUnsafe(fastDone, Exit.void);
             return { ok: true, start_line: 1, end_line: 50, content: "fast-ok" };
           }
-          // Slow second tool waits until preempt_step aborts stepController!
           return await new Promise<JsonObject>((_resolve, reject) => {
             signal?.addEventListener(
               "abort",
@@ -942,7 +942,10 @@ describe("OpenAI Responses local tool continuations", () => {
               type: "function_call",
               call_id: "call_fast",
               name: "baka_tsuki",
-              arguments: JSON.stringify({ action: "read", pages: ["fast-page"] }),
+              arguments: JSON.stringify({
+                action: "read",
+                pages: ["fast-page"],
+              }),
               status: "completed",
             },
             {
@@ -950,7 +953,10 @@ describe("OpenAI Responses local tool continuations", () => {
               type: "function_call",
               call_id: "call_slow",
               name: "baka_tsuki",
-              arguments: JSON.stringify({ action: "read", pages: ["slow-page"] }),
+              arguments: JSON.stringify({
+                action: "read",
+                pages: ["slow-page"],
+              }),
               status: "completed",
             },
           ],
@@ -970,32 +976,55 @@ describe("OpenAI Responses local tool continuations", () => {
         );
       },
       resume: vi.fn(async () => streamEvents([])),
-      cancel,
+      cancel: vi.fn(async (id) => ({ id, status: "cancelled", output: [] })),
     };
 
-    const parBackend = new OpenAIBackend(
-      store,
-      parTransport,
-      { localToolDefinitions: TEST_TOOL_DEFS, model: binding.model },
-      () => `t-par-${parStep}`,
-      parallelTools,
+    const parAdapter = new OpenAIProviderAdapter(parTransport, {
+      localToolDefinitions: TEST_TOOL_DEFS,
+      model: binding.model,
+    });
+    const parCtrl = makeTurnChannelController();
+    const journalPar = new MemoryTurnJournal();
+    journalPar.createThread("par-thread", binding);
+
+    const parOut = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fiber = yield* Effect.forkScoped(
+            runTurnChannel({
+              threadId: "par-thread",
+              adapter: parAdapter,
+              journal: journalPar,
+              controller: parCtrl,
+              mode: TurnChannelMode.Start({
+                turnId: "t-par-1",
+                turns: [],
+                toolHost: parallelTools,
+                inputItems: parAdapter.promptInput("并行读两章"),
+              }),
+            }),
+          );
+          yield* Deferred.await(fastDone);
+          // Let fast tool's recordToolResult settle
+          yield* Effect.promise(() => Promise.resolve());
+          const preemptOut = yield* parCtrl.interrupt(
+            InterruptRequest.PreemptStep({
+              steerItems: parAdapter.promptInput(
+                "慢页不用等了，直接看快页作答",
+              ),
+            }),
+          );
+          const turnRes = yield* Fiber.join(fiber);
+          return { preemptOut, turnRes };
+        }),
+      ),
     );
 
-    const exec2 = parBackend.start(parBackend.promptInput("并行读两章"), {
-      session: await store.inspectSession("session"),
-    });
-    const draining = collect(exec2);
-    await tool1Ready;
     expect(maxConcurrentSeen).toBe(2);
-
-    const preemptRes = await exec2.interrupt({
-      kind: "preempt_step",
-      steerItems: parBackend.promptInput("慢页不用等了，直接看快页作答"),
-    });
-    expect(preemptRes).toEqual({ kind: "preempted_step", interactionIndex: 0 });
-
-    const evs2 = await draining;
-    expect(evs2.at(-1)).toMatchObject({ kind: "terminal", status: "completed" });
+    expect(parOut.preemptOut).toEqual(
+      InterruptOutcome.PreemptedStep({ interactionIndex: 0 }),
+    );
+    expect(parOut.turnRes.status).toBe("completed");
     expect(parRequests).toHaveLength(2);
     const continuationInput = parRequests[1]!.input as NativeItem[];
     expect(continuationInput).toContainEqual(

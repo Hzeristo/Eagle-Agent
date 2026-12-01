@@ -1,11 +1,14 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Effect, Exit, Scope } from "effect";
+import { TestClock } from "effect/testing";
 import { isCodedDomainError } from "@mas-chat/protocol";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   acquirePidSafeFileLock,
+  acquirePidSafeFileLockEffect,
   PidSafeFileLockError,
 } from "./file-lock.js";
 
@@ -206,5 +209,40 @@ describe("acquirePidSafeFileLock (suspend-safe PID + ownerToken lock)", () => {
       ownerToken: string;
     };
     expect(preserved.ownerToken).toBe("different-owner-token");
+  });
+
+  it("drives periodic lock mtime heartbeats via Effect Schedule + TestClock and stops cleanly on Scope close", async () => {
+    const dir = await makeTempDir();
+    const lockPath = path.join(dir, "heartbeat.lock");
+
+    await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          const scope = yield* Scope.make();
+          yield* TestClock.setTime(2_000_000_000_000);
+          yield* Scope.provide(scope)(
+            acquirePidSafeFileLockEffect(lockPath, {
+              heartbeatEveryMs: 5_000,
+            }),
+          );
+          const before = yield* Effect.promise(() => stat(lockPath));
+          for (let tick = 0; tick < 3; tick += 1) {
+            yield* TestClock.adjust("5 seconds");
+            // Allow the async fs.utimes I/O promise to settle before advancing the next tick
+            yield* Effect.promise(() => Promise.resolve());
+            yield* Effect.promise(() => stat(lockPath));
+          }
+          const after = yield* Effect.promise(() => stat(lockPath));
+          expect(Math.trunc(after.mtimeMs)).toBeGreaterThanOrEqual(
+            2_000_000_015_000,
+          );
+          expect(after.mtimeMs).toBeGreaterThan(before.mtimeMs);
+          yield* Scope.close(scope, Exit.void);
+        }),
+        TestClock.layer(),
+      ),
+    );
+
+    expect(existsSync(lockPath)).toBe(false);
   });
 });

@@ -1,17 +1,16 @@
 import OpenAI from "openai";
 import type { ResponseCreateParamsStreaming } from "openai/resources/responses/responses";
-import type {
-  LocalToolHost,
-  RunBackend,
-  TurnRunStore,
-} from "@mas-chat/protocol";
-import { OpenAIBackend } from "./backend.js";
+import type { ProviderAdapter } from "@mas-chat/protocol";
+import { OpenAIProviderAdapter } from "./backend.js";
 import type { OpenAIRequestSettings } from "./request.js";
 import {
   OpenAIResponsesTransport,
   type ResponsesTransport,
 } from "./transport.js";
-import { OpenAIWarmWebSocketPool } from "./ws-transport.js";
+import {
+  OpenAIWarmWebSocketPool,
+  type OpenAIWebSocketRuntimeRunner,
+} from "./ws-transport.js";
 
 export interface OpenAIBackendConfig extends OpenAIRequestSettings {
   apiKey: string;
@@ -21,12 +20,10 @@ export interface OpenAIBackendConfig extends OpenAIRequestSettings {
   wsIdleLeaseMs?: number;
 }
 
-export interface OpenAIBackendDependencies {
-  ids?: () => string;
+export interface OpenAIAdapterDependencies {
   onRequest?: (request: ResponseCreateParamsStreaming) => void;
-  store: TurnRunStore;
-  toolHost?: LocalToolHost;
   transport?: ResponsesTransport;
+  wsRuntime?: OpenAIWebSocketRuntimeRunner;
 }
 
 function createClient(
@@ -49,11 +46,14 @@ export async function inspectOpenAIModels(config: OpenAIBackendConfig) {
   };
 }
 
-/** All SDK ownership stays inside this factory. Construction performs no request. */
-export function createOpenAIBackend(
+/**
+ * Stateless OpenAI `ProviderAdapter` factory (`agent-event-architecture.md` §3.3).
+ * Owns SDK client & warm WebSocket pool internally with ZERO `TurnRunStore` dependency.
+ */
+export function createOpenAIProviderAdapter(
   config: OpenAIBackendConfig,
-  dependencies: OpenAIBackendDependencies,
-): RunBackend {
+  dependencies: OpenAIAdapterDependencies = {},
+): ProviderAdapter {
   const {
     apiKey,
     baseURL,
@@ -69,6 +69,9 @@ export function createOpenAIBackend(
           ...(wsIdleLeaseMs === undefined
             ? {}
             : { idleLeaseMs: wsIdleLeaseMs }),
+          ...(dependencies.wsRuntime === undefined
+            ? {}
+            : { runtime: dependencies.wsRuntime }),
         })
       : undefined;
   const nativeTransport =
@@ -89,19 +92,5 @@ export function createOpenAIBackend(
       }
     : nativeTransport;
 
-  const toolHost = dependencies.toolHost;
-  const settings: OpenAIRequestSettings = {
-    ...requestSettings,
-    ...(toolHost && requestSettings.localToolDefinitions === undefined
-      ? { localToolDefinitions: toolHost.definitions }
-      : {}),
-  };
-
-  return new OpenAIBackend(
-    dependencies.store,
-    transport,
-    settings,
-    dependencies.ids,
-    toolHost,
-  );
+  return new OpenAIProviderAdapter(transport, requestSettings);
 }

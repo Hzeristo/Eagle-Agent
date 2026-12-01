@@ -1,27 +1,27 @@
-import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import {
   assertEntityRef,
   composeLocalToolHost,
-  createTurnExecutionController,
-  createTurnExecutionHandle,
+  DEFAULT_INLINE_CHAR_BUDGET,
   EntityRefError,
+  EvaluatedInterruptDecision,
+  extractInlineEntityRefs,
   formatInlineAndSpill,
+  InterruptOutcome,
+  InterruptRequest,
   isValidEntityRef,
   normalizeSteerNativeItems,
   parseEntityRef,
   partitionToolCallsByMutability,
-  TurnEventChannel,
   TurnStateMachine,
   unwrapSteerText,
   wrapSteerText,
   type LocalToolDefinition,
-  type NormalizedEvent,
   type ToolPack,
 } from "./index.js";
 
-describe("Slice 1 Protocol Infrastructure", () => {
-  describe("8-state TurnStateMachine & Gear 1-4 semantics", () => {
+describe("Layer 0 Protocol Infrastructure (TurnStateMachine, EntityRef v5 & ToolPack)", () => {
+  describe("8-state TurnStateMachine & Gear 1-4 exhaustive ADT semantics", () => {
     it("allows Gear 1 coalesce only in Phase 0 before visible text and supports atomic fallback once text streams", () => {
       const fsm = new TurnStateMachine();
       expect(fsm.inspect()).toMatchObject({
@@ -40,18 +40,18 @@ describe("Slice 1 Protocol Infrastructure", () => {
         canCoalesce: true,
       });
 
-      // Coalesce succeeds in STEP_QUEUED_OR_THINKING with 0 visible chars
-      const c1 = fsm.evaluateInterrupt({
-        kind: "coalesce",
-        mergedInput: [{ role: "user", content: "Merged prompt" }],
-      });
-      expect(c1).toEqual({
-        action: "coalesce",
-        mergedInput: [{ role: "user", content: "Merged prompt" }],
-      });
+      const c1 = fsm.evaluateInterrupt(
+        InterruptRequest.Coalesce({
+          mergedInput: [{ role: "user", content: "Merged prompt" }],
+        }),
+      );
+      expect(c1).toEqual(
+        EvaluatedInterruptDecision.Coalesce({
+          mergedInput: [{ role: "user", content: "Merged prompt" }],
+        }),
+      );
       expect(fsm.phase).toBe("CANCELLING_TURN");
 
-      // Restart after coalesce resets to STEP_QUEUED_OR_THINKING
       fsm.coalesceRestarted("turn-1", 0);
       expect(fsm.inspect()).toMatchObject({
         phase: "STEP_QUEUED_OR_THINKING",
@@ -60,7 +60,6 @@ describe("Slice 1 Protocol Infrastructure", () => {
         canCoalesce: true,
       });
 
-      // First visible text character flips phase to STEP_STREAMING_TEXT and locks out coalesce
       fsm.visibleTextDelta(4);
       expect(fsm.inspect()).toMatchObject({
         phase: "STEP_STREAMING_TEXT",
@@ -69,52 +68,53 @@ describe("Slice 1 Protocol Infrastructure", () => {
       });
 
       expect(
-        fsm.evaluateInterrupt({
-          kind: "coalesce",
-          mergedInput: [{ role: "user", content: "Too late" }],
+        fsm.evaluateInterrupt(
+          InterruptRequest.Coalesce({
+            mergedInput: [{ role: "user", content: "Too late" }],
+          }),
+        ),
+      ).toEqual(
+        EvaluatedInterruptDecision.Immediate({
+          outcome: InterruptOutcome.Rejected({
+            phase: "STEP_STREAMING_TEXT",
+            reason: "visible_text_already_emitted",
+          }),
         }),
-      ).toEqual({
-        action: "immediate",
-        outcome: {
-          kind: "rejected",
-          phase: "STEP_STREAMING_TEXT",
-          reason: "visible_text_already_emitted",
-        },
-      });
+      );
 
-      // Fallback="steer" atomically downgrades coalesce into Gear 2 steer queue
       expect(
-        fsm.evaluateInterrupt({
-          kind: "coalesce",
-          fallback: "steer",
-          mergedInput: [{ role: "user", content: "Downgraded steer" }],
+        fsm.evaluateInterrupt(
+          InterruptRequest.Coalesce({
+            fallback: "steer",
+            mergedInput: [{ role: "user", content: "Downgraded steer" }],
+          }),
+        ),
+      ).toEqual(
+        EvaluatedInterruptDecision.Immediate({
+          outcome: InterruptOutcome.Steered({
+            queuedCount: 1,
+            downgradedFromCoalesce: true,
+          }),
         }),
-      ).toEqual({
-        action: "immediate",
-        outcome: {
-          kind: "steered",
-          queuedCount: 1,
-          downgradedFromCoalesce: true,
-        },
-      });
+      );
       expect(fsm.pendingSteerCount).toBe(1);
 
-      // Fallback="preempt_step" atomically upgrades coalesce into Gear 3 preemption
       expect(
-        fsm.evaluateInterrupt({
-          kind: "coalesce",
-          fallback: "preempt_step",
-          mergedInput: [{ role: "user", content: "Upgraded preempt" }],
+        fsm.evaluateInterrupt(
+          InterruptRequest.Coalesce({
+            fallback: "preempt_step",
+            mergedInput: [{ role: "user", content: "Upgraded preempt" }],
+          }),
+        ),
+      ).toEqual(
+        EvaluatedInterruptDecision.PreemptStep({
+          interactionIndex: 0,
+          downgradedFromCoalesce: true,
         }),
-      ).toEqual({
-        action: "preempt_step",
-        interactionIndex: 0,
-        downgradedFromCoalesce: true,
-      });
+      );
       expect(fsm.phase).toBe("PREEMPTING_STEP");
       expect(fsm.pendingSteerCount).toBe(2);
 
-      // Step boundary drains steer queue cleanly and moves to interaction 1
       fsm.enterStepBoundary();
       expect(fsm.phase).toBe("STEP_BOUNDARY");
       const drained = fsm.drainSteerQueue();
@@ -171,158 +171,20 @@ describe("Slice 1 Protocol Infrastructure", () => {
         },
       ]);
     });
-
-    it("maintains step-by-step backpressure on TurnEventChannel while waking immediately on interrupt()", async () => {
-      let emittedSecond = false;
-      let interruptResolved = false;
-      const fsm = new TurnStateMachine();
-      fsm.turnStarted("t-chan", 0);
-
-      let resolveInterrupt!: () => void;
-      const interruptPromise = new Promise<void>((r) => {
-        resolveInterrupt = r;
-      });
-
-      const channel = new TurnEventChannel(
-        Effect.gen(function* () {
-          const ev0: NormalizedEvent = {
-            kind: "lifecycle",
-            sourceType: "test",
-            status: "in_progress",
-            eventIndex: 0,
-          };
-          yield* channel.emit(ev0);
-          // Should pause on demand until either next() or interrupt()!
-          emittedSecond = true;
-          if (fsm.phase === "CANCELLING_TURN") {
-            fsm.markTerminal("cancelled");
-            resolveInterrupt();
-          }
-        }).pipe((eff) => () => eff),
-        Effect.runPromise,
-      );
-
-      const handle = createTurnExecutionHandle({
-        channel,
-        inspectState: () => fsm.inspect(),
-        steer: (items) => fsm.steer(items),
-        interrupt: async (req) => {
-          fsm.evaluateInterrupt(req);
-          await interruptPromise;
-          interruptResolved = true;
-          return { kind: "aborted_turn", status: "cancelled" };
-        },
-      });
-
-      const first = await handle.next();
-      expect(first.value).toMatchObject({ kind: "lifecycle", eventIndex: 0 });
-      expect(emittedSecond).toBe(false);
-
-      // Calling interrupt() without calling next() must NOT deadlock!
-      const outcome = await handle.interrupt({ kind: "abort_turn" });
-      expect(interruptResolved).toBe(true);
-      expect(outcome).toEqual({ kind: "aborted_turn", status: "cancelled" });
-      expect(await handle.next()).toEqual({ value: undefined, done: true });
-    });
-
-    it("settles all pending interrupt() waiters via RAII finally on driver failure or consumer detach", async () => {
-      // 1. Driver throws unexpected failure while preempt_step waiter is pending
-      let rejectDriver!: (err: Error) => void;
-      const fsm1 = new TurnStateMachine();
-      fsm1.turnStarted("t-err", 0);
-      fsm1.visibleTextDelta(5);
-
-      const { execution: execErr } = createTurnExecutionController(
-        fsm1,
-        undefined,
-        () =>
-          new Promise<void>((_resolve, reject) => {
-            rejectDriver = reject;
-          }),
-        Effect.runPromise,
-      );
-
-      const nextPromise = execErr.next();
-      const preemptPromise = execErr.interrupt({ kind: "preempt_step" });
-      rejectDriver(new Error("transport socket blown"));
-
-      await expect(nextPromise).rejects.toThrow("transport socket blown");
-      await expect(preemptPromise).resolves.toEqual({
-        kind: "rejected",
-        phase: "TERMINAL",
-        reason: "already_terminal",
-      });
-
-      // 2. Consumer detaches via return() while abort waiter is pending
-      const fsm2 = new TurnStateMachine();
-      fsm2.turnStarted("t-detach", 0);
-      const { execution: execDetach } = createTurnExecutionController(
-        fsm2,
-        undefined,
-        (ctx) =>
-          Effect.gen(function* () {
-            yield* ctx.channel.emit({
-              kind: "lifecycle",
-              sourceType: "test",
-              status: "in_progress",
-              eventIndex: 0,
-            });
-            yield* ctx.channel.emit({
-              kind: "lifecycle",
-              sourceType: "test",
-              status: "in_progress",
-              eventIndex: 1,
-            });
-          }),
-        Effect.runPromise,
-      );
-
-      await execDetach.next();
-      const abortWait = execDetach.interrupt({ kind: "abort_turn" });
-      await execDetach.return(undefined);
-      await expect(abortWait).resolves.toEqual({
-        kind: "aborted_turn",
-        status: "cancelled",
-      });
-
-      // 3. Calling return() BEFORE next() latches #closed = true without starting the driver,
-      //    and subsequent interrupt() resolves immediately without spawning startDriver (P2-1)!
-      let driverStarted = false;
-      const fsm3 = new TurnStateMachine({ turnId: "t-unstarted" });
-      const { execution: execUnstarted } = createTurnExecutionController(
-        fsm3,
-        undefined,
-        async () => {
-          driverStarted = true;
-        },
-        Effect.runPromise,
-      );
-      await expect(execUnstarted.return(undefined)).resolves.toEqual({
-        value: undefined,
-        done: true,
-      });
-      expect(driverStarted).toBe(false);
-      expect(execUnstarted.inspectState()).toMatchObject({
-        phase: "TERMINAL",
-        terminalStatus: "cancelled",
-      });
-      await expect(
-        execUnstarted.interrupt({ kind: "abort_turn" }),
-      ).resolves.toEqual({
-        kind: "rejected",
-        phase: "TERMINAL",
-        reason: "already_terminal",
-      });
-      expect(driverStarted).toBe(false);
-    });
   });
 
-  describe("Portable EntityRef & Inline-and-Spill", () => {
-    it("parses all active and reserved EntityRef namespaces and rejects absolute host paths", () => {
+  describe("Portable Schema v5 EntityRef & 2,400-char Inline-and-Spill", () => {
+    it("parses Schema v5 EntityRef namespaces (`thread:`, `turn:`, `doc:`, `artifact:`), rejects retired `job:`/`epoch:`/`group:` and host paths", () => {
+      expect(DEFAULT_INLINE_CHAR_BUDGET).toBe(2_400);
       expect(parseEntityRef("turn:astra/t_42")).toEqual({
         raw: "turn:astra/t_42",
         namespace: "turn",
         target: "astra/t_42",
+      });
+      expect(parseEntityRef("thread:sub_7f2")).toEqual({
+        raw: "thread:sub_7f2",
+        namespace: "thread",
+        target: "sub_7f2",
       });
       expect(parseEntityRef("board#active-hypotheses")).toEqual({
         raw: "board#active-hypotheses",
@@ -342,8 +204,8 @@ describe("Slice 1 Protocol Infrastructure", () => {
       expect(assertEntityRef("vault:papers/2026/stale.pdf")).toBe(
         "vault:papers/2026/stale.pdf",
       );
-      expect(assertEntityRef("artifact:job_9/biblio.bib")).toBe(
-        "artifact:job_9/biblio.bib",
+      expect(assertEntityRef("artifact:sub_9/biblio.bib")).toBe(
+        "artifact:sub_9/biblio.bib",
       );
       expect(assertEntityRef("ext:arxiv:2607.04576")).toBe(
         "ext:arxiv:2607.04576",
@@ -351,8 +213,18 @@ describe("Slice 1 Protocol Infrastructure", () => {
       expect(assertEntityRef("kg:state_node_1")).toBe("kg:state_node_1");
       expect(assertEntityRef("skill:close-read-v1")).toBe("skill:close-read-v1");
 
+      expect(
+        extractInlineEntityRefs(
+          "See thread:sub_1, doc:3907#L1-L10, and legacy job:old_1 or epoch:e_1.",
+        ),
+      ).toEqual(["thread:sub_1", "doc:3907#L1-L10"]);
+
       for (const bad of [
         "",
+        "job:j_7f2",
+        "epoch:ep_1",
+        "group:grp_1",
+        "thread:nested/path",
         "/Users/hzer/secret.md",
         "mem:/Users/hzer/memory/user.md",
         "vault:C:\\Users\\hzer\\doc.pdf",
@@ -373,14 +245,20 @@ describe("Slice 1 Protocol Infrastructure", () => {
       }
     });
 
-    it("formats Inline & Spill envelopes with 1-hop relatedRefs and deterministic recall cursors", () => {
+    it("formats Inline & Spill envelopes with 2,400 default budget, 1-hop relatedRefs, and deterministic recall cursors", () => {
       const body = Array.from(
         { length: 40 },
         (_, i) => `Line ${i + 1}: Verified evidence block from script.`,
       ).join("\n");
 
+      const fitsDefault = formatInlineAndSpill({
+        ref: "thread:sub_7f2",
+        content: body,
+      });
+      expect(fitsDefault.hasMore).toBe(false);
+
       const spilled = formatInlineAndSpill({
-        ref: "job:j_7f2",
+        ref: "thread:sub_7f2",
         summary: "Completed verification across 3 chapters.",
         relatedRefs: ["doc:3907#L722-L792", "mem:topics/reading-craft.md"],
         content: body,
@@ -390,16 +268,16 @@ describe("Slice 1 Protocol Infrastructure", () => {
       expect(spilled.hasMore).toBe(true);
       expect(spilled.spilledChars).toBeGreaterThan(0);
       expect(spilled.nextOffset).toBe(spilled.inlineText.length);
-      expect(spilled.formattedBlock).toContain("[ref: job:j_7f2]");
+      expect(spilled.formattedBlock).toContain("[ref: thread:sub_7f2]");
       expect(spilled.formattedBlock).toContain(
         "Related: doc:3907#L722-L792, mem:topics/reading-craft.md",
       );
       expect(spilled.formattedBlock).toContain(
-        `recall("job:j_7f2", offset=${spilled.nextOffset})`,
+        `recall("thread:sub_7f2", offset=${spilled.nextOffset})`,
       );
 
       const tail = formatInlineAndSpill({
-        ref: "job:j_7f2",
+        ref: "thread:sub_7f2",
         content: body,
         offset: spilled.nextOffset!,
         inlineBudgetChars: 10_000,
@@ -447,7 +325,7 @@ describe("Slice 1 Protocol Infrastructure", () => {
         execute: async (name, _args, ctx) => ({
           ok: true,
           tool: name,
-          actor: ctx.actor,
+          threadId: ctx.threadId,
         }),
       },
       {
@@ -457,23 +335,23 @@ describe("Slice 1 Protocol Infrastructure", () => {
       },
     ];
 
-    it("enforces capability whitelists for zero-persona Worker hosts and blocks unauthorized calls", async () => {
-      const workerHost = composeLocalToolHost(packs, {
-        actor: "worker",
+    it("enforces capability whitelists for isolated Subagent hosts and blocks unauthorized calls", async () => {
+      const subagentHost = composeLocalToolHost(packs, {
+        threadId: "sub-1",
         allowedCapabilities: ["public_web", "graph_recall"],
       });
-      expect(workerHost.definitions.map((d) => d.name)).toEqual([
+      expect(subagentHost.definitions.map((d) => d.name)).toEqual([
         "read_web",
         "recall",
       ]);
-      expect(workerHost.definitionFor("memory")).toBeUndefined();
+      expect(subagentHost.definitionFor("memory")).toBeUndefined();
 
       expect(
-        await workerHost.execute("read_web", {}, "inv-1"),
-      ).toMatchObject({ ok: true, tool: "read_web", actor: "worker" });
+        await subagentHost.execute("read_web", {}, "inv-1"),
+      ).toMatchObject({ ok: true, tool: "read_web", threadId: "sub-1" });
 
       expect(
-        await workerHost.execute("memory", { action: "read" }, "inv-2"),
+        await subagentHost.execute("memory", { action: "read" }, "inv-2"),
       ).toMatchObject({
         ok: false,
         error: { code: "capability_denied" },
@@ -507,7 +385,6 @@ describe("Slice 1 Protocol Infrastructure", () => {
         { parallel: true, ids: ["5", "6"] },
       ]);
 
-      // Unregistered definitions must NEVER infer read_only from tool names: conservative serial fallback!
       const unregisteredBatches = partitionToolCallsByMutability(
         [
           { id: "u1", name: "read_web" },

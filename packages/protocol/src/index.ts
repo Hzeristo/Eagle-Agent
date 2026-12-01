@@ -3,27 +3,14 @@ export * from "./domain-errors.js";
 export * from "./schema.js";
 export * from "./usage.js";
 export * from "./entities.js";
+export * from "./agent-events.js";
+export * from "./schedules.js";
 export * from "./tool-host.js";
 export * from "./tool-batch-driver.js";
 export * from "./tool-stub-compiler.js";
 export * from "./turn-state-machine.js";
-export {
-  awaitAbortSignal,
-  createTurnExecutionController,
-  createTurnExecutionHandle,
-  forEachStream,
-  makeManagedAbortSignal,
-  sleepWithSignal,
-  tryPromiseEffect,
-  trySyncEffect,
-  TurnEventChannel,
-  unpackAttachOptions,
-  type EffectRunner,
-  type ManagedAbortSignal,
-  type TurnExecution,
-  type TurnExecutionController,
-} from "./turn-execution.js";
-export * from "./turn-driver.js";
+export * from "./provider-adapter.js";
+export * from "./turn-channel.js";
 export * from "./turns.js";
 export * from "./tool-specs.js";
 export * from "./anatomy.js";

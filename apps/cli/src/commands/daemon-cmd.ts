@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { Effect } from "effect";
 import type { AppConfig } from "@mas-chat/config";
 import { migrateV3ToV4 } from "@mas-chat/storage";
 import { runWithCliArgs, splitCliSubcommand } from "../args.js";
@@ -109,7 +110,7 @@ export async function runDaemonCommand(
     await client.requestJson("POST", "/api/shutdown", {});
     for (let i = 0; i < 40; i += 1) {
       if (!(await readDiscoveredDaemon(config))) break;
-      await new Promise((r) => setTimeout(r, 50));
+      await Effect.runPromise(Effect.sleep("50 millis"));
     }
     process.stdout.write("Daemon stopped.\n");
     return;

@@ -15,14 +15,14 @@ import {
 import {
   createPromptSource,
   DEFAULT_PROMPT_FILE_PATH,
-  DEFAULT_WORKER_PROMPT_FILE_PATH,
+  DEFAULT_SUBAGENT_PROMPT_FILE_PATH,
   SEED_READING_CRAFT_TOPIC_PATH,
   type PromptProfile,
 } from "./prompt-file.js";
 
 export {
   DEFAULT_PROMPT_FILE_PATH,
-  DEFAULT_WORKER_PROMPT_FILE_PATH,
+  DEFAULT_SUBAGENT_PROMPT_FILE_PATH,
   SEED_READING_CRAFT_TOPIC_PATH,
   type PromptProfile,
 } from "./prompt-file.js";
@@ -31,15 +31,15 @@ export { DEFAULT_FOLD_TRIGGER_CHARS } from "@mas-chat/protocol";
 export const DEFAULT_DAEMON_HOST = "127.0.0.1";
 export const DEFAULT_DAEMON_PORT = 4319;
 export const DEFAULT_WEB_PORT = 8787;
-export const DEFAULT_BOT_MAX_TOOL_ROUNDS = 6;
-export const DEFAULT_WORKER_MAX_TOOL_ROUNDS = 24;
-export const DEFAULT_MAX_CONCURRENT_WORKERS = 2;
-export const DEFAULT_DAILY_WORKER_BUDGET_USD = 2.0;
-export const DEFAULT_EPOCH_IDLE_ROLLOVER_MS = 2 * 60 * 60 * 1000;
-export const DEFAULT_EPOCH_CEILING_CHARS = 240_000;
-export const DEFAULT_WORKER_UNCACHED_TOKEN_LIMIT = 400_000;
+export const DEFAULT_ROOT_MAX_TOOL_ROUNDS = 6;
+export const DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS = 24;
+export const DEFAULT_MAX_CONCURRENT_SUBAGENTS = 2;
+export const DEFAULT_DAILY_SUBAGENT_BUDGET_USD = 2.0;
+export const DEFAULT_FRAME_IDLE_ROLLOVER_MS = 2 * 60 * 60 * 1000;
+export const DEFAULT_FRAME_CEILING_CHARS = 240_000;
+export const DEFAULT_SUBAGENT_UNCACHED_TOKEN_LIMIT = 400_000;
 export const DEFAULT_GEMINI_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
-export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_WORKER_MAX_TOOL_ROUNDS;
+export const DEFAULT_MAX_TOOL_ROUNDS = DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS;
 
 const MAX_CONFIGURABLE_OUTPUT_TOKENS = 1_048_576;
 const MAX_FOLD_TRIGGER_CHARS = 10_000_000;
@@ -50,15 +50,15 @@ export type AutoDreamMode = "manual" | "auto" | "off";
 
 export interface DaemonRuntimeConfig {
   readonly autoDream: AutoDreamMode;
-  readonly botMaxToolRounds: number;
-  readonly dailyWorkerBudgetUsd: number | null;
-  readonly epochCeilingChars: number;
-  readonly epochIdleRolloverMs: number;
+  readonly dailySubagentBudgetUsd: number | null;
+  readonly frameCeilingChars: number;
+  readonly frameIdleRolloverMs: number;
   readonly host: string;
-  readonly maxConcurrentWorkers: number;
+  readonly maxConcurrentSubagents: number;
   readonly port: number;
-  readonly workerMaxToolRounds: number;
-  readonly workerUncachedTokenLimit: number;
+  readonly rootMaxToolRounds: number;
+  readonly subagentMaxToolRounds: number;
+  readonly subagentUncachedTokenLimit: number;
 }
 
 export interface WebRuntimeConfig {
@@ -87,7 +87,6 @@ interface ConnectionConfig {
   readonly apiKeySource: ApiKeySource;
   readonly baseURL: string;
   readonly model: string;
-  readonly titleModel?: string;
   readonly webSearch: boolean;
 }
 
@@ -98,7 +97,6 @@ export interface LocalWebToolsConfig {
 }
 
 export interface OpenAIConfig extends ConnectionConfig {
-  readonly localWebTools?: LocalWebToolsConfig;
   readonly provider: "openai";
   readonly api: "responses";
   readonly backgroundFallback: "never" | "on_unsupported";
@@ -117,7 +115,6 @@ export interface OpenAIConfig extends ConnectionConfig {
 }
 
 export interface GeminiConfig extends ConnectionConfig {
-  readonly localWebTools?: LocalWebToolsConfig;
   readonly provider: "gemini";
   readonly api: "interactions";
   readonly thinkingLevel: "low" | "medium" | "high";
@@ -134,14 +131,15 @@ export type ProviderConfig = OpenAIConfig | GeminiConfig;
 export interface AppConfig {
   readonly selectedBackend?: BackendProvider;
   readonly providers: Readonly<{ openai: OpenAIConfig; gemini: GeminiConfig }>;
+  readonly localWebTools?: LocalWebToolsConfig;
   readonly daemon: DaemonRuntimeConfig;
   readonly web: WebRuntimeConfig;
   readonly dataDirectory: string;
   readonly foldTriggerChars: number | null;
   readonly promptFilePath: string;
   readonly readPrompt: () => PromptProfile;
-  readonly workerPromptFilePath: string;
-  readonly readWorkerPrompt: () => PromptProfile;
+  readonly subagentPromptFilePath: string;
+  readonly readSubagentPrompt: () => PromptProfile;
   readonly envFileLoaded: boolean;
   readonly envFilePath: string;
 }
@@ -158,7 +156,7 @@ export interface LoadConfigOptions {
   envFileName?: string;
   overrides?: ConfigCliOverrides;
   promptFilePath?: string;
-  workerPromptFilePath?: string;
+  subagentPromptFilePath?: string;
 }
 
 const failConfig = (message: string): never => {
@@ -198,15 +196,6 @@ const stringValue = (
     values[name] ?? fallback,
     () => failConfig(`${name} must not be empty`),
   );
-
-const optionalModelValue = (
-  values: Record<string, string>,
-  name: string,
-  fallback: string,
-): string | undefined => {
-  const value = (values[name] ?? fallback).trim();
-  return !value || DISABLED_TOKENS.has(value.toLowerCase()) ? undefined : value;
-};
 
 const enumValue = <const T extends readonly [string, ...string[]]>(
   values: Record<string, string>,
@@ -289,9 +278,9 @@ export function parseLoopbackHost(
 }
 
 function dailyBudgetUsdValue(values: Record<string, string>): number | null {
-  const raw = values.MAS_CHAT_DAILY_WORKER_BUDGET_USD?.trim();
+  const raw = values.MAS_CHAT_DAILY_SUBAGENT_BUDGET_USD?.trim();
   if (!raw || ["auto", "default"].includes(raw.toLowerCase())) {
-    return DEFAULT_DAILY_WORKER_BUDGET_USD;
+    return DEFAULT_DAILY_SUBAGENT_BUDGET_USD;
   }
   if (["off", "none", "unlimited"].includes(raw.toLowerCase())) return null;
   return decodeWithSchema(
@@ -302,7 +291,7 @@ function dailyBudgetUsdValue(values: Record<string, string>): number | null {
     raw,
     () =>
       failConfig(
-        "MAS_CHAT_DAILY_WORKER_BUDGET_USD must be a number from 0 to 10000 or 'off'",
+        "MAS_CHAT_DAILY_SUBAGENT_BUDGET_USD must be a number from 0 to 10000 or 'off'",
       ),
   );
 }
@@ -414,34 +403,32 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
   const selectedBackend = selected ? parseBackend(selected) : undefined;
   const webDocumentsDirectory = path.join(dataDirectory, "web-documents");
 
-  const openaiGeneralWebTools = booleanValue(values, "OPENAI_LOCAL_WEB_TOOLS", true);
-  const openaiBakaTsukiTools = booleanValue(
+  const generalWebTools = booleanValue(values, "MAS_CHAT_LOCAL_WEB_TOOLS", true);
+  const bakaTsukiTools = booleanValue(
     values,
-    "OPENAI_BAKA_TSUKI_TOOLS",
-    openaiGeneralWebTools,
+    "MAS_CHAT_BAKA_TSUKI_TOOLS",
+    generalWebTools,
   );
-  const openaiTitleModel = optionalModelValue(values, "OPENAI_TITLE_MODEL", "");
+  const localWebTools: LocalWebToolsConfig | undefined =
+    generalWebTools || bakaTsukiTools
+      ? {
+          directory: webDocumentsDirectory,
+          generalWeb: generalWebTools,
+          bakaTsuki: bakaTsukiTools,
+        }
+      : undefined;
+
   const openaiMaxOutputTokens = optionalIntegerValue(
     values,
     "OPENAI_MAX_OUTPUT_TOKENS",
     MAX_CONFIGURABLE_OUTPUT_TOKENS,
   );
   const openai: OpenAIConfig = {
-    ...(openaiGeneralWebTools || openaiBakaTsukiTools
-      ? {
-          localWebTools: {
-            directory: webDocumentsDirectory,
-            generalWeb: openaiGeneralWebTools,
-            bakaTsuki: openaiBakaTsukiTools,
-          },
-        }
-      : {}),
     provider: "openai",
     api: "responses",
     ...credentials(values, dotEnv, "openai"),
     baseURL: baseUrlValue(values, "OPENAI_BASE_URL", "https://api.openai.com/v1"),
     model: stringValue(values, "OPENAI_MODEL", "gpt-6-astra"),
-    ...(openaiTitleModel === undefined ? {} : { titleModel: openaiTitleModel }),
     ...(openaiMaxOutputTokens === undefined ? {} : { maxOutputTokens: openaiMaxOutputTokens }),
     maxToolRounds: integerValue(values, "OPENAI_MAX_TOOL_ROUNDS", DEFAULT_MAX_TOOL_ROUNDS, 100),
     webSearch: booleanValue(values, "OPENAI_WEB_SEARCH", true),
@@ -472,24 +459,12 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ),
   };
 
-  const generalWebTools = booleanValue(values, "GEMINI_LOCAL_WEB_TOOLS", true);
-  const bakaTsukiTools = booleanValue(values, "GEMINI_BAKA_TSUKI_TOOLS", generalWebTools);
-  const geminiTitleModel = optionalModelValue(values, "GEMINI_TITLE_MODEL", "gemini-4-hydrogen");
   const geminiMaxOutputTokens = optionalIntegerValue(
     values,
     "GEMINI_MAX_OUTPUT_TOKENS",
     MAX_CONFIGURABLE_OUTPUT_TOKENS,
   );
   const gemini: GeminiConfig = {
-    ...(generalWebTools || bakaTsukiTools
-      ? {
-          localWebTools: {
-            directory: webDocumentsDirectory,
-            generalWeb: generalWebTools,
-            bakaTsuki: bakaTsukiTools,
-          },
-        }
-      : {}),
     provider: "gemini",
     api: "interactions",
     ...credentials(values, dotEnv, "gemini"),
@@ -499,7 +474,6 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       "https://generativelanguage.googleapis.com",
     ),
     model: stringValue(values, "GEMINI_MODEL", "gemini-4-argon"),
-    ...(geminiTitleModel === undefined ? {} : { titleModel: geminiTitleModel }),
     ...(geminiMaxOutputTokens === undefined ? {} : { maxOutputTokens: geminiMaxOutputTokens }),
     webSearch: booleanValue(values, "GEMINI_WEB_SEARCH", true),
     codeExecution: booleanValue(values, "GEMINI_CODE_EXECUTION", false),
@@ -519,56 +493,57 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     ? path.resolve(cwd, options.promptFilePath)
     : DEFAULT_PROMPT_FILE_PATH;
   const readPrompt = createPromptSource(promptFilePath, (msg) => new ConfigError(msg));
-  const workerPromptFilePath = options.workerPromptFilePath
-    ? path.resolve(cwd, options.workerPromptFilePath)
-    : DEFAULT_WORKER_PROMPT_FILE_PATH;
-  const readWorkerPrompt = createPromptSource(
-    workerPromptFilePath,
+  const subagentPromptFilePath = options.subagentPromptFilePath
+    ? path.resolve(cwd, options.subagentPromptFilePath)
+    : DEFAULT_SUBAGENT_PROMPT_FILE_PATH;
+  const readSubagentPrompt = createPromptSource(
+    subagentPromptFilePath,
     (msg) => new ConfigError(msg),
   );
 
   return {
     ...(selectedBackend === undefined ? {} : { selectedBackend }),
     providers: { openai, gemini },
+    ...(localWebTools === undefined ? {} : { localWebTools }),
     daemon: {
       host: parseLoopbackHost(values.MAS_CHAT_DAEMON_HOST, "MAS_CHAT_DAEMON_HOST", DEFAULT_DAEMON_HOST),
       port: parseLoopbackPort(values.MAS_CHAT_DAEMON_PORT, "MAS_CHAT_DAEMON_PORT", DEFAULT_DAEMON_PORT),
       autoDream: enumValue(values, "MAS_CHAT_AUTO_DREAM", ["manual", "auto", "off"], "manual"),
-      botMaxToolRounds: integerValue(
+      rootMaxToolRounds: integerValue(
         values,
-        "MAS_CHAT_BOT_MAX_TOOL_ROUNDS",
-        DEFAULT_BOT_MAX_TOOL_ROUNDS,
+        "MAS_CHAT_ROOT_MAX_TOOL_ROUNDS",
+        DEFAULT_ROOT_MAX_TOOL_ROUNDS,
         100,
       ),
-      workerMaxToolRounds: integerValue(
+      subagentMaxToolRounds: integerValue(
         values,
-        "MAS_CHAT_WORKER_MAX_TOOL_ROUNDS",
-        DEFAULT_WORKER_MAX_TOOL_ROUNDS,
+        "MAS_CHAT_SUBAGENT_MAX_TOOL_ROUNDS",
+        DEFAULT_SUBAGENT_MAX_TOOL_ROUNDS,
         100,
       ),
-      maxConcurrentWorkers: integerValue(
+      maxConcurrentSubagents: integerValue(
         values,
-        "MAS_CHAT_MAX_CONCURRENT_WORKERS",
-        DEFAULT_MAX_CONCURRENT_WORKERS,
+        "MAS_CHAT_MAX_CONCURRENT_SUBAGENTS",
+        DEFAULT_MAX_CONCURRENT_SUBAGENTS,
         16,
       ),
-      dailyWorkerBudgetUsd: dailyBudgetUsdValue(values),
-      epochIdleRolloverMs: integerValue(
+      dailySubagentBudgetUsd: dailyBudgetUsdValue(values),
+      frameIdleRolloverMs: integerValue(
         values,
-        "MAS_CHAT_EPOCH_IDLE_ROLLOVER_MS",
-        DEFAULT_EPOCH_IDLE_ROLLOVER_MS,
+        "MAS_CHAT_FRAME_IDLE_ROLLOVER_MS",
+        DEFAULT_FRAME_IDLE_ROLLOVER_MS,
         86_400_000,
       ),
-      epochCeilingChars: integerValue(
+      frameCeilingChars: integerValue(
         values,
-        "MAS_CHAT_EPOCH_CEILING_CHARS",
-        DEFAULT_EPOCH_CEILING_CHARS,
+        "MAS_CHAT_FRAME_CEILING_CHARS",
+        DEFAULT_FRAME_CEILING_CHARS,
         MAX_FOLD_TRIGGER_CHARS,
       ),
-      workerUncachedTokenLimit: integerValue(
+      subagentUncachedTokenLimit: integerValue(
         values,
-        "MAS_CHAT_WORKER_UNCACHED_TOKEN_LIMIT",
-        DEFAULT_WORKER_UNCACHED_TOKEN_LIMIT,
+        "MAS_CHAT_SUBAGENT_UNCACHED_TOKEN_LIMIT",
+        DEFAULT_SUBAGENT_UNCACHED_TOKEN_LIMIT,
         50_000_000,
       ),
     },
@@ -580,8 +555,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     foldTriggerChars,
     promptFilePath,
     readPrompt,
-    workerPromptFilePath,
-    readWorkerPrompt,
+    subagentPromptFilePath,
+    readSubagentPrompt,
     envFileLoaded,
     envFilePath,
   };
@@ -595,7 +570,7 @@ export function requireApiKey(config: ProviderConfig): string {
 }
 
 export interface ResolveAmbientProviderOptions {
-  readonly activeBots?: ReadonlyArray<{
+  readonly activeThreads?: ReadonlyArray<{
     readonly binding: SessionBinding;
     readonly updatedAt: string;
   }>;
@@ -613,14 +588,14 @@ export function resolveAmbientProvider(
   const hasOpenAI = config.providers.openai.apiKeySource !== "missing";
   const hasGemini = config.providers.gemini.apiKeySource !== "missing";
 
-  if (options?.activeBots && options.activeBots.length > 0) {
-    const sorted = [...options.activeBots].sort((a, b) =>
+  if (options?.activeThreads && options.activeThreads.length > 0) {
+    const sorted = [...options.activeThreads].sort((a, b) =>
       b.updatedAt.localeCompare(a.updatedAt),
     );
-    const configuredSeat = sorted.find((bot) =>
-      bot.binding.provider === "openai" ? hasOpenAI : hasGemini,
+    const configuredThread = sorted.find((thread) =>
+      thread.binding.provider === "openai" ? hasOpenAI : hasGemini,
     );
-    if (configuredSeat) return configuredSeat.binding.provider;
+    if (configuredThread) return configuredThread.binding.provider;
     if (sorted[0]) return sorted[0].binding.provider;
   }
 
@@ -639,7 +614,7 @@ export function sessionBinding(
 ): SessionBinding {
   if (provider === undefined) {
     throw new ConfigError(
-      "Select openai or gemini explicitly with --backend, the session API, or MAS_CHAT_BACKEND",
+      "Select openai or gemini explicitly with --backend, the thread API, or MAS_CHAT_BACKEND",
     );
   }
   const profile = config.providers[provider];
@@ -654,6 +629,7 @@ export function publicConfig(config: AppConfig) {
   return {
     selectedBackend: config.selectedBackend ?? null,
     foldTriggerChars: config.foldTriggerChars,
+    localWebTools: config.localWebTools ?? null,
     daemon: config.daemon,
     providers: {
       openai: redact(config.providers.openai),

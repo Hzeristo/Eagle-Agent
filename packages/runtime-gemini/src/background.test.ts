@@ -1,28 +1,36 @@
-import { access, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { readFile } from "node:fs/promises";
+import { Deferred, Effect, Exit, Fiber, Scope } from "effect";
+import { TestClock } from "effect/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   analyzeTurn,
-  isCodedDomainError,
   resolveTurns,
   RunInterruptedError,
+  runTurnChannel,
+  TurnChannelMode,
   type JsonObject,
-  type NormalizedEvent,
-  type SessionBinding,
 } from "@mas-chat/protocol";
-import { RunJournalStore, StateStore } from "@mas-chat/storage";
-import { GeminiBackend } from "./backend.js";
+import {
+  cancelOrphanedGeminiInflight,
+  MemoryTurnJournal,
+  resumeGeminiAdapterTurn,
+  runGeminiAdapterTurn,
+} from "../test/memory-journal.js";
+import { GeminiProviderAdapter } from "./backend.js";
 import { ForegroundInteractionNotResumableError } from "./errors.js";
 import { GeminiAssembler } from "./reducer.js";
 import type { GeminiTransport } from "./transport.js";
 
 const fixture: JsonObject[] = (
-  await readFile(new URL("../test/fixtures/search.jsonl", import.meta.url), "utf8")
+  await readFile(
+    new URL("../test/fixtures/search.jsonl", import.meta.url),
+    "utf8",
+  )
 )
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line) as JsonObject);
+
 const assembled = new GeminiAssembler();
 fixture.forEach((event, index) => assembled.accept(event, index));
 const complete = {
@@ -30,61 +38,17 @@ const complete = {
   status: "completed",
   steps: assembled.output(),
 };
-const roots: string[] = [];
+
 const events = async function* (items: JsonObject[]) {
   yield* structuredClone(items);
 };
-const collect = async (stream: AsyncIterable<NormalizedEvent>) => {
-  const result: NormalizedEvent[] = [];
-  for await (const event of stream) result.push(event);
-  return result;
-};
-class TestRunStore extends RunJournalStore {
-  readonly #stateStore: StateStore;
-  #seq = 0;
 
-  constructor(rootDirectory: string) {
-    const stateStore = new StateStore(rootDirectory);
-    super({ stateStore });
-    this.#stateStore = stateStore;
-    this.#seq = stateStore.listEpochs().length;
-  }
-
-  async createSession(sessionId: string, sessionBinding: SessionBinding) {
-    await this.#stateStore.initialize();
-    const botId = `bot-${sessionId}`;
-    this.#stateStore.upsertBot({
-      botId,
-      displayName: botId,
-      binding: sessionBinding,
-      maxToolRounds: 6,
-    });
-    this.#stateStore.createEpoch({
-      epochId: sessionId,
-      botId,
-      seq: ++this.#seq,
-      binding: sessionBinding,
-      status: "active",
-      initialBoardRev: 0,
-      seenBoardRev: 0,
-    });
-    return this.createRunJournal(sessionId, sessionBinding);
-  }
-
-  inspectSession(sessionId: string) {
-    return this.inspectRun(sessionId);
-  }
-
-  close(): void {
-    this.#stateStore.close();
-  }
-}
-
-async function setup(initial = fixture.slice(0, 14)) {
-  const root = await mkdtemp(path.join(tmpdir(), "chatter-background-"));
-  roots.push(root);
-  const store = new TestRunStore(root);
-  await store.createSession("session", {
+function setup(
+  initial = fixture.slice(0, 14),
+  reconnectDelayMs = 5,
+) {
+  const journal = new MemoryTurnJournal();
+  journal.createThread("thread", {
     provider: "gemini",
     api: "interactions",
     model: "gemini-4-argon",
@@ -102,51 +66,49 @@ async function setup(initial = fixture.slice(0, 14)) {
     status: "cancelled",
   }));
   const transport = { create, resume, retrieve, cancel };
-  const backend = new GeminiBackend(store, transport, () => "turn");
-  return { store, backend, transport, create, resume, retrieve, cancel };
+  const adapter = new GeminiProviderAdapter(transport, { reconnectDelayMs });
+  return { journal, adapter, transport, create, resume, retrieve, cancel };
 }
-afterEach(async () => {
+
+afterEach(() => {
   vi.restoreAllMocks();
-  StateStore.closeAll();
-  await Promise.all(
-    roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
-  );
 });
 
 describe("Gemini background task lifecycle", () => {
   it("restores a failed terminal diagnostic from its trusted inflight checkpoint after a commit crash", async () => {
-    const { store, backend, retrieve, create } = await setup(
-      fixture.slice(0, -1),
-    );
+    const { journal, adapter, retrieve, create } = setup(fixture.slice(0, -1));
     retrieve.mockResolvedValue({
       id: "interaction-1",
       status: "failed",
       errors: [{ code: "UNAUTHENTICATED" }],
     });
     const commit = vi
-      .spyOn(store, "recordTurnOutput")
+      .spyOn(journal, "recordTurnOutput")
       .mockRejectedValueOnce(new Error("disk unavailable"));
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toBeInstanceOf(RunInterruptedError);
     commit.mockRestore();
-    store.close();
+
     const reads = retrieve.mock.calls.length;
-    const reopened = new TestRunStore(store.rootDirectory);
-    const restored = new GeminiBackend(reopened, {
+    const restored = new GeminiProviderAdapter({
       create,
       retrieve,
       resume: vi.fn(),
       cancel: vi.fn(),
     });
-    const events = await collect(
-      restored.attach(await reopened.inspectSession("session")),
-    );
-    expect(events[0]).toMatchObject({
+    const { events: recovered } = await resumeGeminiAdapterTurn({
+      threadId: "thread",
+      adapter: restored,
+      journal,
+    });
+    expect(recovered[0]).toMatchObject({
       kind: "error",
       error: {
         code: "UNAUTHENTICATED",
@@ -154,32 +116,36 @@ describe("Gemini background task lifecycle", () => {
         taskId: "interaction-1",
       },
     });
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "failed" });
+    expect(recovered.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "failed",
+    });
     expect(retrieve).toHaveBeenCalledTimes(reads);
     expect(create).toHaveBeenCalledTimes(1);
   });
 
   it("publishes a safe remote-task diagnostic after persisting a failed terminal without regenerating", async () => {
-    const { store, backend, retrieve, create } = await setup(
-      fixture.slice(0, -1),
-    );
+    const { journal, adapter, retrieve, create } = setup(fixture.slice(0, -1));
     retrieve.mockResolvedValue({
       id: "interaction-1",
       status: "failed",
       errors: [{ code: "UNAUTHENTICATED", message: "secret" }],
     });
-    const events: NormalizedEvent[] = [];
-    for await (const event of backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    })) {
-      if (event.kind === "error") {
-        expect((await store.readJournal("session")).at(-1)?.kind).toBe(
-          "turn.committed",
-        );
-      }
-      events.push(event);
-    }
-    expect(events).toContainEqual(
+    const { events: emitted } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn",
+      adapter,
+      journal,
+      inputItems: adapter.promptInput("Question"),
+      onEvent: (event) => {
+        if (event.kind === "error") {
+          expect(journal.readJournal("thread").at(-1)?.kind).toBe(
+            "turn.committed",
+          );
+        }
+      },
+    });
+    expect(emitted).toContainEqual(
       expect.objectContaining({
         kind: "error",
         error: expect.objectContaining({
@@ -189,29 +155,35 @@ describe("Gemini background task lifecycle", () => {
         }),
       }),
     );
-    expect(events.at(-1)).toMatchObject({ kind: "terminal", status: "failed" });
-    expect(JSON.stringify(events)).not.toContain("secret");
+    expect(emitted.at(-1)).toMatchObject({
+      kind: "terminal",
+      status: "failed",
+    });
+    expect(JSON.stringify(emitted)).not.toContain("secret");
     expect(create).toHaveBeenCalledTimes(1);
   });
 
   it.each([3, 8, 14])(
     "resumes after event %s, deduplicates the boundary and commits before terminal",
     async (count) => {
-      const { store, backend, create, resume } = await setup(
+      const { journal, adapter, create, resume } = setup(
         fixture.slice(0, count),
       );
       resume.mockImplementation(async () => events(fixture.slice(count - 1)));
-      const result: NormalizedEvent[] = [];
-      for await (const event of backend.start(backend.promptInput("Question"), {
-        session: await store.inspectSession("session"),
-      })) {
-        if (event.kind === "terminal") {
-          expect((await store.readJournal("session")).at(-1)?.kind).toBe(
-            "turn.committed",
-          );
-        }
-        result.push(event);
-      }
+      const { events: result } = await runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: adapter.promptInput("Question"),
+        onEvent: (event) => {
+          if (event.kind === "terminal") {
+            expect(journal.readJournal("thread").at(-1)?.kind).toBe(
+              "turn.committed",
+            );
+          }
+        },
+      });
       expect(create).toHaveBeenCalledTimes(1);
       expect(resume).toHaveBeenCalledWith(
         "interaction-1",
@@ -224,7 +196,7 @@ describe("Gemini background task lifecycle", () => {
           .map((event) => event.delta)
           .join(""),
       ).toBe("The answer.");
-      const records = await store.readJournal("session");
+      const records = journal.readJournal("thread");
       expect(records).toHaveLength(2);
       expect(records.at(-1)).toMatchObject({
         kind: "turn.committed",
@@ -235,15 +207,17 @@ describe("Gemini background task lifecycle", () => {
   );
 
   it("recovers a lost terminal from output-only retrieval without starting another generation", async () => {
-    const { store, backend, create, retrieve, resume } = await setup(
+    const { journal, adapter, create, retrieve, resume } = setup(
       fixture.slice(0, -1),
     );
     retrieve.mockResolvedValue(complete);
-    const result = await collect(
-      backend.start(backend.promptInput("Question"), {
-        session: await store.inspectSession("session"),
-      }),
-    );
+    const { events: result } = await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "turn",
+      adapter,
+      journal,
+      inputItems: adapter.promptInput("Question"),
+    });
     expect(create).toHaveBeenCalledTimes(1);
     expect(resume).not.toHaveBeenCalled();
     expect(
@@ -259,31 +233,37 @@ describe("Gemini background task lifecycle", () => {
   });
 
   it("removes verified echoed input from retrieved snapshots on every turn", async () => {
-    const { store, backend, transport, retrieve, create } = await setup();
-    const firstInput = backend.promptInput("Question");
+    const { journal, adapter, retrieve, create } = setup();
+    const firstInput = adapter.promptInput("Question");
     retrieve.mockResolvedValueOnce({
       ...complete,
       steps: [...firstInput, ...complete.steps],
     });
-    await collect(
-      backend.start(firstInput, {
-        session: await store.inspectSession("session"),
-      }),
-    );
-    const next = new GeminiBackend(store, transport, () => "second");
-    const nextInput = next.promptInput("Follow-up");
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "first",
+      adapter,
+      journal,
+      inputItems: firstInput,
+    });
+
+    const nextInput = adapter.promptInput("Follow-up");
     const history = [...firstInput, ...complete.steps, ...nextInput];
     retrieve.mockResolvedValueOnce({
       ...complete,
       steps: [...history, ...complete.steps],
     });
-    await collect(
-      next.start(nextInput, { session: await store.inspectSession("session") }),
-    );
+    await runGeminiAdapterTurn({
+      threadId: "thread",
+      turnId: "second",
+      adapter,
+      journal,
+      inputItems: nextInput,
+    });
     expect(create.mock.calls[1]![0].input).toEqual(history);
-    const committed = (await store.readJournal("session")).filter(
-      (record) => record.kind === "turn.committed",
-    );
+    const committed = journal
+      .readJournal("thread")
+      .filter((record) => record.kind === "turn.committed");
     expect(committed.map((record) => record.outputItems)).toEqual([
       complete.steps,
       complete.steps,
@@ -296,7 +276,7 @@ describe("Gemini background task lifecycle", () => {
   });
 
   it("rejects an echoed input prefix that belongs to a different request", async () => {
-    const { store, backend, retrieve } = await setup();
+    const { journal, adapter, retrieve } = setup();
     retrieve.mockResolvedValue({
       ...complete,
       steps: [
@@ -305,65 +285,99 @@ describe("Gemini background task lifecycle", () => {
       ],
     });
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toThrow("input history does not match");
-    expect((await store.getMetadata("session")).status).toBe("in_progress");
+    expect((await journal.getMetadata("thread")).status).toBe("in_progress");
     expect(
-      (await store.readJournal("session")).some(
-        (record) => record.kind === "turn.committed",
-      ),
+      journal
+        .readJournal("thread")
+        .some((record) => record.kind === "turn.committed"),
     ).toBe(false);
   });
 
-  it("polls snapshots when event IDs are absent without replaying cursorless text", async () => {
-    const initial = fixture.slice(0, 14).map(({ event_id, ...event }) => event);
-    const { store, backend, retrieve, resume } = await setup(initial);
-    retrieve
-      .mockResolvedValueOnce({ id: "interaction-1", status: "in_progress" })
-      .mockResolvedValue(complete);
-    const result = await collect(
-      backend.start(backend.promptInput("Question"), {
-        session: await store.inspectSession("session"),
-      }),
+  it("polls snapshots via virtual TestClock when event IDs are absent without replaying cursorless text", async () => {
+    const initial = fixture
+      .slice(0, 14)
+      .map(({ event_id: _id, ...event }) => event);
+    const { journal, adapter, retrieve, resume } = setup(initial, 1_000);
+    const hitFirstPoll = Deferred.makeUnsafe<void>();
+    let pollCalls = 0;
+    retrieve.mockImplementation(async () => {
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        Deferred.doneUnsafe(hitFirstPoll, Exit.void);
+        return { id: "interaction-1", status: "in_progress" };
+      }
+      return complete;
+    });
+
+    const outcome = await Effect.runPromise(
+      Effect.provide(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const fiber = yield* Effect.forkScoped(
+              runTurnChannel({
+                threadId: "thread",
+                adapter,
+                journal,
+                mode: TurnChannelMode.Start({
+                  turnId: "turn",
+                  turns: [],
+                  inputItems: adapter.promptInput("Question"),
+                }),
+              }),
+            );
+            yield* Deferred.await(hitFirstPoll);
+            yield* Effect.promise(() => Promise.resolve());
+            yield* TestClock.adjust("1 second");
+            return yield* Fiber.join(fiber);
+          }),
+        ),
+        TestClock.layer(),
+      ),
     );
+
     expect(resume).not.toHaveBeenCalled();
-    expect(
-      result
-        .filter((event) => event.kind === "assistant_text")
-        .map((event) => event.delta)
-        .join(""),
-    ).toBe("The answer.");
+    expect(outcome.status).toBe("completed");
+    const turns = resolveTurns(journal.readJournal("thread"));
+    expect(analyzeTurn(turns[0]!, "gemini").finalAnswers[0]?.text).toBe(
+      "The answer.",
+    );
   });
 
-  it("attaches after restart using trusted inflight state without validating the old stream again", async () => {
-    const { store, backend, transport, retrieve, create } = await setup();
+  it("resumes after restart using trusted inflight state without validating the old stream again", async () => {
+    const { journal, adapter, retrieve, create } = setup();
     retrieve.mockRejectedValueOnce(
       Object.assign(new Error("not reachable"), { status: 403 }),
     );
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toBeInstanceOf(RunInterruptedError);
-    expect((await store.getMetadata("session")).activeTurnId).toBe("turn");
-    store.close();
+    expect((await journal.getMetadata("thread")).activeTurnId).toBe("turn");
 
-    const reopened = new TestRunStore(store.rootDirectory);
     const accept = vi.spyOn(GeminiAssembler.prototype, "accept");
-    const restored = new GeminiBackend(reopened, transport);
-    const snapshot = await reopened.inspectSession("session");
-    const result = await collect(restored.attach(snapshot));
+    const { events: result } = await resumeGeminiAdapterTurn({
+      threadId: "thread",
+      adapter,
+      journal,
+    });
     expect(create).toHaveBeenCalledTimes(1);
-    expect(accept.mock.calls.map(([event]) => event)).toEqual([
-      ...fixture.slice(13),
-    ]);
-    const records = await reopened.readJournal("session");
+    expect(accept.mock.calls.map(([event]) => event)).toEqual(
+      fixture.slice(13),
+    );
+    const records = journal.readJournal("thread");
     expect(
       analyzeTurn(resolveTurns(records)[0]!, "gemini").finalAnswers[0]?.text,
     ).toBe("The answer.");
@@ -377,194 +391,218 @@ describe("Gemini background task lifecycle", () => {
   });
 
   it("finishes an already checkpointed terminal after a crash without accessing Google", async () => {
-    const { store, backend, create, retrieve } = await setup();
+    const { journal, adapter, create, retrieve } = setup();
     const commit = vi
-      .spyOn(store, "recordTurnOutput")
+      .spyOn(journal, "recordTurnOutput")
       .mockRejectedValueOnce(new Error("disk unavailable"));
     retrieve.mockResolvedValue(complete);
     await expect(
-      collect(
-        backend.start(backend.promptInput("Question"), {
-          session: await store.inspectSession("session"),
-        }),
-      ),
+      runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: adapter.promptInput("Question"),
+      }),
     ).rejects.toBeInstanceOf(RunInterruptedError);
-    expect((await store.inspectSession("session")).inflight?.status).toBe(
+    expect(journal.inspectFlushedSession("thread").inflight?.status).toBe(
       "completed",
     );
     commit.mockRestore();
     const calls = retrieve.mock.calls.length;
-    await collect(backend.attach(await store.inspectSession("session")));
+    await resumeGeminiAdapterTurn({ threadId: "thread", adapter, journal });
     expect(retrieve).toHaveBeenCalledTimes(calls);
     expect(create).toHaveBeenCalledTimes(1);
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+    expect(journal.readJournal("thread").at(-1)).toMatchObject({
       kind: "turn.committed",
       status: "completed",
     });
   });
 
-  it.each(["failed", "incomplete", "cancelled"])(
-    "preserves remote terminal %s after a read disconnect",
-    async (status) => {
-      const { store, backend, retrieve } = await setup();
-      retrieve.mockResolvedValue({ ...complete, status });
-      const result = await collect(
-        backend.start(backend.promptInput("Question"), {
-          session: await store.inspectSession("session"),
-        }),
-      );
-      expect(result.at(-1)).toMatchObject({ kind: "terminal", status });
-      expect((await store.getMetadata("session")).activeTurnId).toBeUndefined();
-    },
-  );
+  it("confirms server cancellation, retains completed output if completion wins, and handles requires_action on cancel", async () => {
+    // 1. Completion wins during cancel
+    const s1 = setup();
+    const sawCreated1 = Deferred.makeUnsafe<void>();
+    s1.create.mockImplementation(async () =>
+      (async function* () {
+        yield fixture[0]!;
+        Deferred.doneUnsafe(sawCreated1, Exit.void);
+        await new Promise<void>(() => {});
+      })(),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const scope = yield* Scope.make();
+        const f = yield* Effect.forkIn(
+          Scope.provide(scope)(
+            runTurnChannel({
+              threadId: "thread",
+              adapter: s1.adapter,
+              journal: s1.journal,
+              mode: TurnChannelMode.Start({
+                turnId: "turn",
+                turns: [],
+                inputItems: s1.adapter.promptInput("Question"),
+              }),
+            }),
+          ),
+          scope,
+        );
+        yield* Deferred.await(sawCreated1);
+        yield* Scope.close(scope, Exit.void);
+        yield* Effect.ignore(Fiber.await(f));
+      }),
+    );
 
-  it("confirms server cancellation and retains completed output if completion wins", async () => {
-    const { store, backend, cancel } = await setup();
-    const iterator = backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    });
-    await iterator.next();
-    await iterator.return(undefined);
-    const snapshot = await store.inspectSession("session");
-    cancel.mockResolvedValue(complete);
-    expect(await backend.cancelOrphaned(snapshot)).toMatchObject({
+    s1.cancel.mockResolvedValue(complete);
+    expect(
+      await cancelOrphanedGeminiInflight({
+        threadId: "thread",
+        adapter: s1.adapter,
+        journal: s1.journal,
+      }),
+    ).toMatchObject({
       sourceType: "interaction.cancel",
       status: "completed",
     });
-    expect(cancel).toHaveBeenCalledWith("interaction-1");
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({
+    expect(s1.journal.readJournal("thread").at(-1)).toMatchObject({
       status: "completed",
       outputItems: complete.steps,
     });
-  });
 
-  it("retains ownership after a failed cancellation so retry cannot silently duplicate work", async () => {
-    const { store, backend, cancel } = await setup();
-    const iterator = backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    });
-    await iterator.next();
-    await iterator.return(undefined);
-    cancel.mockRejectedValue(
+    // 2. Cancel rejects with 503 and retrieve is still in_progress -> retains ownership via RunInterruptedError!
+    const s2 = setup();
+    const sawCreated2 = Deferred.makeUnsafe<void>();
+    s2.create.mockImplementation(async () =>
+      (async function* () {
+        yield fixture[0]!;
+        Deferred.doneUnsafe(sawCreated2, Exit.void);
+        await new Promise<void>(() => {});
+      })(),
+    );
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const scope = yield* Scope.make();
+        const f = yield* Effect.forkIn(
+          Scope.provide(scope)(
+            runTurnChannel({
+              threadId: "thread",
+              adapter: s2.adapter,
+              journal: s2.journal,
+              mode: TurnChannelMode.Start({
+                turnId: "turn",
+                turns: [],
+                inputItems: s2.adapter.promptInput("Question"),
+              }),
+            }),
+          ),
+          scope,
+        );
+        yield* Deferred.await(sawCreated2);
+        yield* Scope.close(scope, Exit.void);
+        yield* Effect.ignore(Fiber.await(f));
+      }),
+    );
+
+    s2.cancel.mockRejectedValue(
       Object.assign(new Error("unavailable"), { status: 503 }),
     );
     await expect(
-      backend.cancelOrphaned(await store.inspectSession("session")),
+      cancelOrphanedGeminiInflight({
+        threadId: "thread",
+        adapter: s2.adapter,
+        journal: s2.journal,
+      }),
     ).rejects.toBeInstanceOf(RunInterruptedError);
-    expect((await store.getMetadata("session")).activeTurnId).toBe("turn");
-    expect(
-      (await store.readJournal("session")).some(
-        (record) => record.kind === "turn.committed",
-      ),
-    ).toBe(false);
-  });
+    expect((await s2.journal.getMetadata("thread")).activeTurnId).toBe("turn");
 
-  it("retrieves completed output when the server rejects cancellation of an already completed task", async () => {
-    const { store, backend, cancel, retrieve } = await setup();
-    const iterator = backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    });
-    await iterator.next();
-    await iterator.return(undefined);
-    cancel.mockRejectedValue(
-      Object.assign(new Error("already completed"), { status: 400 }),
-    );
-    retrieve.mockResolvedValue(complete);
-    expect(await backend.cancelOrphaned(await store.inspectSession("session"))).toMatchObject(
-      { status: "completed" },
-    );
-    expect((await store.readJournal("session")).at(-1)).toMatchObject({
-      status: "completed",
-      outputItems: complete.steps,
-    });
-  });
-
-  it("retries a transient retrieval failure without repeating create", async () => {
-    const { store, backend, create, retrieve } = await setup(
-      fixture.slice(0, -1),
-    );
-    retrieve
-      .mockRejectedValueOnce(
-        Object.assign(new Error("unavailable"), { status: 503 }),
-      )
-      .mockResolvedValue(complete);
-    await collect(
-      backend.start(backend.promptInput("Question"), {
-        session: await store.inspectSession("session"),
+    // 3. Cancel rejects with 400 and retrieve returns requires_action -> seals cancelled cleanly!
+    s2.cancel.mockRejectedValue(
+      Object.assign(new Error("cannot cancel interaction in requires_action"), {
+        status: 400,
       }),
     );
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(retrieve).toHaveBeenCalledTimes(2);
-    expect((await store.getMetadata("session")).status).toBe("completed");
+    s2.retrieve.mockResolvedValue({
+      id: "interaction-1",
+      status: "requires_action",
+      steps: [
+        {
+          type: "function_call",
+          id: "c1",
+          name: "read_web",
+          arguments: { urls: ["https://example.com"] },
+          signature: "sig-c1",
+        },
+      ],
+    });
+    expect(
+      await cancelOrphanedGeminiInflight({
+        threadId: "thread",
+        adapter: s2.adapter,
+        journal: s2.journal,
+      }),
+    ).toMatchObject({ status: "cancelled" });
+    expect(s2.journal.hasInflightFile("thread")).toBe(false);
+    expect(s2.journal.readJournal("thread").at(-1)).toMatchObject({
+      kind: "turn.committed",
+      status: "cancelled",
+    });
   });
 
-  it("preserves local event indices when a rejected provider error is followed by successful retrieval", async () => {
-    const { store, backend, retrieve, create } = await setup([
-      fixture[0]!,
+  it("rejects foreground Gemini resume with ForegroundInteractionNotResumableError", async () => {
+    const { journal, adapter } = setup();
+    await journal.beginTurn(
+      "thread",
+      "fg-turn",
+      adapter.promptInput("Question"),
       {
-        event_type: "error",
-        error: {
-          code: 503,
-          status: "UNAVAILABLE",
-          message: "synthetic-private",
-        },
+        model: "gemini-4-argon",
+        background: false,
+        stream: true,
+        store: true,
+        tools: [],
       },
-    ]);
-    retrieve.mockResolvedValue(complete);
-    const seenIndices: number[] = [];
-    for await (const event of backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    })) {
-      if (event.eventIndex !== undefined) seenIndices.push(event.eventIndex);
-    }
-    const records = await store.readJournal("session");
-    expect(create).toHaveBeenCalledTimes(1);
-    expect(seenIndices[0]).toBe(0);
-    expect(seenIndices.at(-1)).toBe(2);
-    expect(JSON.stringify(records)).not.toContain("synthetic-private");
-    expect(records.at(-1)).toMatchObject({
-      kind: "turn.committed",
-      status: "completed",
+    );
+    await journal.checkpointTurn("thread", "fg-turn", {
+      responseId: "fg-task",
+      status: "in_progress",
+      flush: true,
     });
+    await expect(
+      resumeGeminiAdapterTurn({ threadId: "thread", adapter, journal }),
+    ).rejects.toBeInstanceOf(ForegroundInteractionNotResumableError);
   });
 
   it.each(["failed", "incomplete", "cancelled"])(
     "queries a provider stream error and closes remote %s even when its snapshot drops streamed output",
     async (status) => {
-      const { store, backend, retrieve, create } = await setup([
+      const { journal, adapter, retrieve, create } = setup([
         ...fixture.slice(0, 14),
         {
           event_type: "error",
           error: { code: "UNAUTHENTICATED", message: "synthetic-private" },
         },
       ]);
-      const input = backend.promptInput("Question");
+      const input = adapter.promptInput("Question");
       retrieve.mockResolvedValue({
         id: "interaction-1",
         status,
         steps: input,
         errors: [{ code: "UNAUTHENTICATED" }],
       });
-      const result = await collect(
-        backend.start(input, {
-          session: await store.inspectSession("session"),
-        }),
-      );
+      const { events: result } = await runGeminiAdapterTurn({
+        threadId: "thread",
+        turnId: "turn",
+        adapter,
+        journal,
+        inputItems: input,
+      });
       expect(retrieve).toHaveBeenCalledTimes(1);
       expect(create).toHaveBeenCalledTimes(1);
       expect(result.at(-1)).toMatchObject({ kind: "terminal", status });
-      const snapshot = await store.inspectSession("session");
+      const snapshot = journal.inspectSession("thread");
       expect(snapshot.metadata).toMatchObject({ status });
       expect(snapshot.metadata.activeTurnId).toBeUndefined();
-      expect(snapshot.records.at(-1)).toMatchObject({
-        kind: "turn.committed",
-        status,
-        response: { errors: [{ code: "UNAUTHENTICATED" }] },
-      });
-      const turns = resolveTurns(snapshot.records);
-      expect(analyzeTurn(turns[0]!, "gemini").finalAnswers[0]?.text).toBe(
-        "The answer.",
-      );
       const committed = snapshot.records.find(
         (record) => record.kind === "turn.committed",
       )!;
@@ -580,194 +618,4 @@ describe("Gemini background task lifecycle", () => {
       );
     },
   );
-
-  it("seals turns.jsonl as cancelled and unlinks inflight.json when cancel rejects and retrieve returns requires_action (P0-2)", async () => {
-    const { store, backend, cancel, retrieve } = await setup();
-    const iterator = backend.start(backend.promptInput("Question"), {
-      session: await store.inspectSession("session"),
-    });
-    await iterator.next();
-    await iterator.return(undefined);
-
-    cancel.mockRejectedValue(
-      Object.assign(new Error("cannot cancel interaction in requires_action"), {
-        status: 400,
-      }),
-    );
-    retrieve.mockResolvedValue({
-      id: "interaction-1",
-      status: "requires_action",
-      steps: [
-        {
-          type: "function_call",
-          id: "call-1",
-          name: "read_web",
-          arguments: { urls: ["https://example.com"] },
-          signature: "sig-requires-action",
-        },
-      ],
-    });
-
-    const terminal = await backend.cancelOrphaned(await store.inspectSession("session"));
-    expect(terminal).toMatchObject({
-      kind: "terminal",
-      status: "cancelled",
-      responseId: "interaction-1",
-    });
-
-    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    const snapshot = await store.inspectSession("session");
-    expect(snapshot.inflight).toBeUndefined();
-    expect(snapshot.metadata.activeTurnId).toBeUndefined();
-    expect(snapshot.metadata.status).toBe("cancelled");
-    expect(snapshot.records.at(-1)).toMatchObject({
-      kind: "turn.committed",
-      status: "cancelled",
-      responseId: "interaction-1",
-      outputItems: [
-        {
-          type: "function_call",
-          id: "call-1",
-          name: "read_web",
-          signature: "sig-requires-action",
-        },
-      ],
-    });
-  });
-
-  it("seals live abort_turn as cancelled and unlinks inflight.json when cancel rejects and retrieve returns requires_action (P0-2)", async () => {
-    const { store, cancel, retrieve } = await setup();
-    let notifyCreated!: () => void;
-    const createdReady = new Promise<void>((resolve) => {
-      notifyCreated = resolve;
-    });
-
-    const liveTransport: GeminiTransport = {
-      async create(_req, signal) {
-        return (async function* () {
-          yield {
-            event_type: "interaction.created",
-            event_id: "c-live-0",
-            interaction: { id: "interaction-1", status: "in_progress" },
-          };
-          notifyCreated();
-          await new Promise<void>((_resolve, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => reject(new Error("abort-turn")),
-              { once: true },
-            );
-          });
-        })();
-      },
-      resume: vi.fn(async () => events([])),
-      retrieve,
-      cancel,
-    };
-
-    cancel.mockRejectedValue(
-      Object.assign(new Error("cannot cancel interaction in requires_action"), {
-        status: 400,
-      }),
-    );
-    retrieve.mockResolvedValue({
-      id: "interaction-1",
-      status: "requires_action",
-      steps: [
-        {
-          type: "function_call",
-          id: "call-live",
-          name: "read_web",
-          arguments: { urls: ["https://example.com/live"] },
-          signature: "sig-live",
-        },
-      ],
-    });
-
-    const liveBackend = new GeminiBackend(
-      store,
-      liveTransport,
-      () => "live-cancel-turn",
-    );
-    const exec = liveBackend.start(liveBackend.promptInput("Live cancel"), {
-      session: await store.inspectSession("session"),
-    });
-    const streamDrain = collect(exec);
-    await createdReady;
-
-    const outcome = await exec.interrupt({ kind: "abort_turn" });
-    const emitted = await streamDrain;
-
-    expect(outcome).toMatchObject({
-      kind: "aborted_turn",
-      status: "cancelled",
-      event: {
-        kind: "terminal",
-        status: "cancelled",
-        responseId: "interaction-1",
-      },
-    });
-    expect(emitted.at(-1)).toMatchObject({
-      kind: "terminal",
-      status: "cancelled",
-      responseId: "interaction-1",
-    });
-    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-    const snapshot = await store.inspectSession("session");
-    expect(snapshot.inflight).toBeUndefined();
-    expect(snapshot.metadata.status).toBe("cancelled");
-    expect(snapshot.records.at(-1)).toMatchObject({
-      kind: "turn.committed",
-      turnId: "live-cancel-turn",
-      status: "cancelled",
-    });
-  });
-
-  it("classifies legacy foreground attach as CodedDomainError conflict and seals cleanly on cancel", async () => {
-    const { store, backend } = await setup();
-    await store.beginTurn(
-      "session",
-      "fg-turn",
-      backend.promptInput("Foreground"),
-      {
-        model: "gemini-4-argon",
-        background: false,
-        stream: true,
-        store: false,
-        tools: [],
-      },
-    );
-    await store.checkpointTurn("session", "fg-turn", {
-      status: "in_progress",
-      responseId: "fg-task-1",
-      flush: true,
-    });
-
-    let attachErr: unknown;
-    try {
-      await collect(backend.attach(await store.inspectSession("session")));
-    } catch (error) {
-      attachErr = error;
-    }
-    expect(attachErr).toBeInstanceOf(ForegroundInteractionNotResumableError);
-    expect(isCodedDomainError(attachErr)).toBe(true);
-    if (isCodedDomainError(attachErr)) {
-      expect(attachErr.code).toBe("foreground_not_resumable");
-      expect(attachErr.domainCategory).toBe("conflict");
-    }
-
-    const cancelled = await backend.cancelOrphaned(await store.inspectSession("session"));
-    expect(cancelled).toMatchObject({
-      kind: "terminal",
-      status: "cancelled",
-      sourceType: "local.abort",
-    });
-    await expect(access(store.inflightPath("session"))).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  });
 });

@@ -1,66 +1,59 @@
-import { randomUUID } from "node:crypto";
-import { Effect } from "effect";
+import { Effect, Stream } from "effect";
 import type { ResponseInputItem } from "openai/resources/responses/responses";
-
 import {
-  ConsumerDetachedError,
-  createAttachedTurnMachine,
-  createTurnExecutionController,
-  resolveBackendStartContext,
-  runCoalescibleTurnStartLoop,
-  settleLocalStopTurn,
+  isJsonObject,
+  normalizeTokenUsage,
+  omitUndefined,
+  ProviderFrame,
+  TOOL_BUDGET_EXCEEDED_CODE,
   tryPromiseEffect,
   trySyncEffect,
-  TurnStateMachine,
-  unpackAttachOptions,
-  type BackendAttachOptions,
-  type BackendStartOptions,
+  type CancelProviderStepInput,
   type JsonObject,
-  type LocalToolHost,
   type NativeItem,
-  type NormalizedEvent,
-  type RunBackend,
-  type RunConfigurationSnapshot,
-  type RunSession,
-  type TurnExecution,
-  type TurnExecutionController,
-  type TurnLineage,
-  type TurnRunStore,
+  type OpenProviderStepInput,
+  type ParsedToolCallArguments,
+  type PrepareContinuationStepInput,
+  type PreparedProviderStep,
+  type PrepareInitialStepInput,
+  type ProviderAdapter,
+  type ProviderCancelResult,
+  type ProviderFunctionCall,
+  type RestoreInflightStepInput,
+  type RestoredProviderStep,
+  type ResumeProviderStepInput,
+  type TerminalStatus,
 } from "@mas-chat/protocol";
-
 import {
+  ForegroundResponseNotCancellableError,
   ForegroundResponseNotResumableError,
   openAIErrorRecord,
+  StreamEndedWithoutTerminalError,
 } from "./errors.js";
 import {
-  restoreActiveTurn,
-  type ActiveOpenAIRun,
-} from "./local-tool-runner.js";
-import {
+  acceptCancellation,
   countVisibleMessageChars,
   createResponseProjection,
   extractFunctionCalls,
+  parseToolArguments,
+  partialItemsFromProjection,
+  reduceResponseEvent,
+  restoreOpenAIState,
+  serializeOpenAIState,
+  type ReduceResult,
+  type ResponseProjection,
 } from "./reducer.js";
 import {
   buildOpenAIInput,
   buildStatelessResponseRequest,
+  renderOpenAIHistoryAtWatermark,
+  requestFromSnapshot,
   snapshotRunConfiguration,
   type OpenAIRequestSettings,
-  type StatelessRequestOptions,
 } from "./request.js";
-import { consumeOpenAIRunEffect } from "./stream-consumer.js";
 import type { ResponsesTransport } from "./transport.js";
-import { cancelOrphanedOpenAIRunEffect } from "./turn-cancel.js";
 
 export const DEFAULT_MAX_LOCAL_TOOL_ROUNDS = 24;
-
-interface PreparedOpenAITurn {
-  background: boolean;
-  baseInput: ResponseInputItem[];
-  configuration: RunConfigurationSnapshot;
-  stream: AsyncIterable<JsonObject>;
-  turnId: string;
-}
 
 function isUnsupportedBackgroundError(error: unknown): boolean {
   return (
@@ -70,378 +63,630 @@ function isUnsupportedBackgroundError(error: unknown): boolean {
   );
 }
 
-export class OpenAIBackend implements RunBackend {
-  readonly #store: TurnRunStore;
+function isTransientContinuationError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const status = (error as Error & { status?: unknown }).status;
+  if (typeof status === "number") {
+    return status === 408 || status === 429 || status >= 500;
+  }
+  const code = (error as Error & { code?: unknown }).code;
+  if (typeof code === "string") {
+    return /^(?:ECONN|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|UND_ERR_|ABORT_ERR)/i.test(
+      code,
+    );
+  }
+  return /network|timeout|socket|fetch failed|econnreset/i.test(error.message);
+}
+
+function toProviderFunctionCalls(
+  items: readonly NativeItem[],
+): ProviderFunctionCall[] {
+  const byCallId = new Map<string, NativeItem>();
+  for (const item of items) {
+    if (item.type !== "function_call") continue;
+    const cid =
+      typeof item.call_id === "string"
+        ? item.call_id
+        : typeof item.id === "string"
+          ? item.id
+          : undefined;
+    if (cid) byCallId.set(cid, item);
+  }
+  return extractFunctionCalls(items).map((call) => ({
+    callId: call.callId,
+    itemId: call.itemId,
+    name: call.name,
+    rawArguments: call.rawArguments,
+    nativeCallItem: byCallId.get(call.callId) ?? {
+      id: call.itemId,
+      type: "function_call",
+      call_id: call.callId,
+      name: call.name,
+      arguments:
+        typeof call.rawArguments === "string"
+          ? call.rawArguments
+          : JSON.stringify(call.rawArguments ?? {}),
+    },
+  }));
+}
+
+function makeDisconnectedFrame(
+  projection: ResponseProjection,
+  err: unknown,
+): ProviderFrame {
+  return ProviderFrame.Disconnected(
+    omitUndefined({
+      responseId: projection.responseId,
+      sequenceNumber:
+        projection.lastSequenceNumber >= 0
+          ? projection.lastSequenceNumber
+          : undefined,
+      reducedItems: partialItemsFromProjection(projection),
+      providerState: serializeOpenAIState(projection),
+      diagnostic: openAIErrorRecord(err),
+    }),
+  );
+}
+
+function mapReduceResultToFrame(
+  hadResponseId: boolean,
+  result: ReduceResult,
+): ProviderFrame {
+  const projection = result.state;
+  const responseId = projection.responseId!;
+  const sequenceNumber =
+    !result.unsequenced && projection.lastSequenceNumber >= 0
+      ? projection.lastSequenceNumber
+      : undefined;
+  const usage = normalizeTokenUsage(projection.usage, "openai");
+  const reducedItems = partialItemsFromProjection(projection);
+  const providerState = serializeOpenAIState(projection, result.terminal);
+  const meta = omitUndefined({ responseId, sequenceNumber, usage });
+
+  if (result.error) {
+    return ProviderFrame.Failed({
+      ...meta,
+      reducedItems,
+      providerState,
+      diagnostic: openAIErrorRecord(result.error),
+      error: result.error,
+    });
+  }
+
+  if (result.terminal) {
+    const calls =
+      result.terminal.status === "completed"
+        ? toProviderFunctionCalls(result.terminal.items)
+        : [];
+    const termExtra = omitUndefined({ response: result.terminal.response });
+    if (calls.length > 0) {
+      return ProviderFrame.FunctionCalls({
+        ...meta,
+        ...termExtra,
+        calls,
+        stepItems: result.terminal.items,
+        providerState,
+        events: result.normalized,
+      });
+    }
+    return ProviderFrame.StepCompleted({
+      ...meta,
+      ...termExtra,
+      status: result.terminal.status,
+      items: result.terminal.items,
+      providerState,
+      events: result.normalized,
+    });
+  }
+
+  const deltaBase = {
+    ...meta,
+    reducedItems,
+    providerState,
+    events: result.normalized,
+  };
+  const firstEvent = result.normalized[0];
+  if (!hadResponseId || result.normalized.some((ev) => ev.kind === "lifecycle")) {
+    return ProviderFrame.Created({
+      ...deltaBase,
+      status: projection.status === "idle" ? "in_progress" : projection.status,
+    });
+  }
+  if (firstEvent?.kind === "reasoning") {
+    return ProviderFrame.ReasoningDelta(
+      omitUndefined({
+        ...deltaBase,
+        itemId: firstEvent.itemId,
+        delta: firstEvent.delta ?? "",
+        expandable: firstEvent.expandable,
+      }),
+    );
+  }
+  if (firstEvent?.kind === "assistant_text") {
+    return ProviderFrame.TextDelta({
+      ...deltaBase,
+      itemId: firstEvent.itemId,
+      phase: firstEvent.phase,
+      delta: firstEvent.delta ?? "",
+    });
+  }
+  if (firstEvent?.kind === "tool" && firstEvent.toolType !== "function_call") {
+    return ProviderFrame.HostedToolActivity(
+      omitUndefined({
+        ...deltaBase,
+        itemId: firstEvent.itemId,
+        callId: firstEvent.callId,
+        toolType: firstEvent.toolType,
+        toolName: firstEvent.name,
+        status: firstEvent.status,
+        descriptor: firstEvent.descriptor,
+      }),
+    );
+  }
+  const fallbackItemId =
+    firstEvent && "itemId" in firstEvent && typeof firstEvent.itemId === "string"
+      ? firstEvent.itemId
+      : "cursor";
+  return ProviderFrame.TextDelta({
+    ...deltaBase,
+    itemId: fallbackItemId,
+    phase: "unknown",
+    delta: "",
+  });
+}
+
+interface OpenAIPullState {
+  readonly done: boolean;
+  readonly pendingError?: unknown;
+  readonly projection: ResponseProjection;
+  readonly sawTerminal: boolean;
+}
+
+function captureOutcome<A>(
+  effect: Effect.Effect<A, unknown>,
+): Effect.Effect<
+  { readonly ok: true; readonly value: A } | { readonly ok: false; readonly err: unknown },
+  never
+> {
+  return effect.pipe(
+    Effect.map((value) => ({ ok: true as const, value })),
+    Effect.catch((err) => Effect.succeed({ ok: false as const, err })),
+  );
+}
+
+function streamOpenAIStep(
+  openIterable: () => Promise<AsyncIterable<JsonObject>>,
+  initialProjection: ResponseProjection,
+  signal?: AbortSignal,
+): Stream.Stream<ProviderFrame, unknown> {
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      const iterable = yield* tryPromiseEffect(openIterable);
+      let inFlightNext = false;
+      const iterator = yield* Effect.acquireRelease(
+        Effect.sync(() => iterable[Symbol.asyncIterator]()),
+        (it) =>
+          Effect.suspend(() => {
+            if (inFlightNext) {
+              void Promise.resolve()
+                .then(() => it.return?.())
+                .catch(() => undefined);
+              return Effect.void;
+            }
+            return Effect.ignore(
+              tryPromiseEffect(async () => {
+                await it.return?.();
+              }),
+            );
+          }),
+      );
+
+      const initialState: OpenAIPullState = {
+        done: false,
+        projection: initialProjection,
+        sawTerminal: false,
+      };
+
+      return Stream.unfold(initialState, (current) =>
+        Effect.gen(function* () {
+          if (current.pendingError !== undefined) {
+            return yield* Effect.fail(current.pendingError);
+          }
+          if (current.done) return undefined;
+
+          let projection = current.projection;
+          while (true) {
+            inFlightNext = true;
+            const nextStep = yield* captureOutcome(
+              tryPromiseEffect(() =>
+                Promise.resolve(iterator.next()).finally(() => {
+                  inFlightNext = false;
+                }),
+              ),
+            );
+
+            if (!nextStep.ok) {
+              if (signal?.aborted) return yield* Effect.fail(nextStep.err);
+              if (
+                projection.responseId !== undefined ||
+                projection.lastSequenceNumber >= 0
+              ) {
+                return [
+                  makeDisconnectedFrame(projection, nextStep.err),
+                  {
+                    done: true,
+                    pendingError: nextStep.err,
+                    projection,
+                    sawTerminal: false,
+                  },
+                ] as const;
+              }
+              return yield* Effect.fail(nextStep.err);
+            }
+
+            if (nextStep.value.done) {
+              if (current.sawTerminal) return undefined;
+              const endErr = new StreamEndedWithoutTerminalError(
+                projection.lastSequenceNumber,
+                projection.responseId,
+              );
+              if (signal?.aborted) return yield* Effect.fail(endErr);
+              return [
+                makeDisconnectedFrame(projection, endErr),
+                {
+                  done: true,
+                  pendingError: endErr,
+                  projection,
+                  sawTerminal: false,
+                },
+              ] as const;
+            }
+
+            const hadResponseId = projection.responseId !== undefined;
+            const reduced = yield* captureOutcome(
+              trySyncEffect(() =>
+                reduceResponseEvent(projection, nextStep.value.value),
+              ),
+            );
+
+            if (!reduced.ok) {
+              if (projection.responseId !== undefined) {
+                return [
+                  ProviderFrame.Failed({
+                    ...omitUndefined({
+                      responseId: projection.responseId,
+                      sequenceNumber:
+                        projection.lastSequenceNumber >= 0
+                          ? projection.lastSequenceNumber
+                          : undefined,
+                      reducedItems: partialItemsFromProjection(projection),
+                      providerState: serializeOpenAIState(projection),
+                      diagnostic: openAIErrorRecord(reduced.err),
+                    }),
+                    error: reduced.err,
+                  }),
+                  { done: true, projection, sawTerminal: false },
+                ] as const;
+              }
+              return yield* Effect.fail(reduced.err);
+            }
+
+            projection = reduced.value.state;
+            if (reduced.value.duplicate || reduced.value.ignored) continue;
+
+            const frame = yield* trySyncEffect(() =>
+              mapReduceResultToFrame(hadResponseId, reduced.value),
+            );
+            const isTerm =
+              reduced.value.terminal !== undefined ||
+              reduced.value.error !== undefined;
+            return [
+              frame,
+              {
+                done: isTerm,
+                projection,
+                sawTerminal: reduced.value.terminal !== undefined,
+              },
+            ] as const;
+          }
+        }),
+      );
+    }),
+  );
+}
+
+/**
+ * Stateless Layer 2 OpenAI Responses `ProviderAdapter` (`agent-event-architecture.md` §3.3).
+ * Holds ZERO `TurnRunStore` / `@mas-chat/storage` reference and preserves `store: false`,
+ * `encrypted_content`, `commentary`/`final_answer` `phase`, and `sequence_number` cursors end-to-end.
+ */
+export class OpenAIProviderAdapter implements ProviderAdapter {
+  readonly provider = "openai" as const;
+  readonly maxToolRounds: number;
   readonly #transport: ResponsesTransport;
   readonly #settings: Readonly<OpenAIRequestSettings>;
-  readonly #turnId: () => string;
-  readonly #defaultToolHost: LocalToolHost | undefined;
 
   constructor(
-    store: TurnRunStore,
     transport: ResponsesTransport,
     settings: Readonly<OpenAIRequestSettings> = {},
-    turnId: () => string = randomUUID,
-    toolHost?: LocalToolHost,
   ) {
-    this.#store = store;
     this.#transport = transport;
     this.#settings = settings;
-    this.#turnId = turnId;
-    this.#defaultToolHost = toolHost;
+    this.maxToolRounds =
+      settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS;
   }
 
   promptInput(prompt: string): NativeItem[] {
     return [{ role: "user", content: prompt }];
   }
 
+  countVisibleChars(items: readonly NativeItem[]): number {
+    return countVisibleMessageChars(items);
+  }
+
+  formatErrorDiagnostic(error: unknown): JsonObject {
+    return openAIErrorRecord(error);
+  }
+
+  isUnsupportedBackgroundError(error: unknown): boolean {
+    return isUnsupportedBackgroundError(error);
+  }
+
+  isTransientContinuationCreateError(error: unknown): boolean {
+    return isTransientContinuationError(error);
+  }
+
+  parseToolCallArguments(call: ProviderFunctionCall): ParsedToolCallArguments {
+    const parsed = parseToolArguments(call.rawArguments);
+    return parsed === undefined
+      ? {
+          ok: false,
+          result: {
+            ok: false,
+            error: {
+              code: "arguments",
+              message: "Function tool arguments must be a valid JSON object",
+            },
+          },
+        }
+      : { ok: true, args: parsed };
+  }
+
+  formatToolResultItem(
+    call: ProviderFunctionCall,
+    result: JsonObject,
+  ): NativeItem {
+    return {
+      type: "function_call_output",
+      call_id: call.callId,
+      output: JSON.stringify(result),
+    };
+  }
+
+  isToolBudgetExceededItem(item: NativeItem): boolean {
+    if (item.type !== "function_call_output") return false;
+    const parsed = parseToolArguments(item.output);
+    return (
+      parsed !== undefined &&
+      isJsonObject(parsed.error) &&
+      parsed.error.code === TOOL_BUDGET_EXCEEDED_CODE
+    );
+  }
+
   resetConnections(): Promise<void> | void {
     return this.#transport.resetConnections?.();
   }
 
-  #resolveRunToolHost(
-    override: LocalToolHost | null | undefined,
-  ): LocalToolHost | undefined {
-    return override === null
-      ? undefined
-      : override !== undefined
-        ? override
-        : this.#defaultToolHost;
-  }
-
-  start(items: NativeItem[], options: BackendStartOptions): TurnExecution {
-    const initialTurnId = this.#turnId();
-    const machine = new TurnStateMachine({
-      phase: "PREPARING",
-      turnId: initialTurnId,
-    });
-    return createTurnExecutionController(
-      machine,
-      options.signal,
-      (ctx) => this.#driveStartEffect(items, options, ctx, initialTurnId),
-      Effect.runPromise,
-    ).execution;
-  }
-
-  attach(
-    session: RunSession,
-    rawOptions?: AbortSignal | BackendAttachOptions,
-  ): TurnExecution {
-    const options = unpackAttachOptions(rawOptions);
-    return createTurnExecutionController(
-      createAttachedTurnMachine(session, countVisibleMessageChars),
-      options.signal,
-      (ctx) => this.#driveAttachEffect(session, options, ctx),
-      Effect.runPromise,
-    ).execution;
-  }
-
-  cancelOrphaned(session: RunSession): Promise<NormalizedEvent> {
-    return Effect.runPromise(
-      cancelOrphanedOpenAIRunEffect(session, {
-        store: this.#store,
-        transport: this.#transport,
-        defaultToolHost: this.#defaultToolHost,
-        maxToolRounds:
-          this.#settings.maxToolRounds ?? DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
+  prepareInitialStep(input: PrepareInitialStepInput): PreparedProviderStep {
+    const background = input.background ?? true;
+    const folded = buildOpenAIInput(
+      input.turns,
+      omitUndefined({
+        parentTurnId: input.parentTurnId,
+        contextStartTurnId: input.contextStartTurnId,
+        foldTriggerChars: input.foldTriggerChars,
+        customSpecs: input.toolSpecs,
       }),
     );
-  }
-
-  #prepareTurnEffect(options: {
-    readonly background: boolean;
-    readonly ctx: TurnExecutionController;
-    readonly history: ResponseInputItem[];
-    readonly lineage: TurnLineage;
-    readonly newItems: ResponseInputItem[];
-    readonly requestOptions: StatelessRequestOptions;
-    readonly sessionId: string;
-    readonly turnId: string;
-  }): Effect.Effect<PreparedOpenAITurn, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const request = buildStatelessResponseRequest(
-        options.history,
-        options.newItems,
-        options.requestOptions,
-        options.background,
-      );
-      const configuration = snapshotRunConfiguration(
+    const localToolDefinitions =
+      input.localToolDefinitions.length > 0
+        ? input.localToolDefinitions
+        : (this.#settings.localToolDefinitions ?? []);
+    const newItems = input.inputItems as unknown as ResponseInputItem[];
+    const request = buildStatelessResponseRequest(
+      folded.history,
+      newItems,
+      {
+        ...this.#settings,
+        ...omitUndefined({
+          localToolDefinitions,
+          threadId: input.threadId,
+          foldedThroughTurnId: folded.foldedThroughTurnId,
+          foldTriggerChars: input.foldTriggerChars,
+          developerPrompt: input.developerPrompt,
+        }),
+      },
+      background,
+    );
+    return {
+      background,
+      baseInput: [...folded.history, ...newItems] as unknown as NativeItem[],
+      configuration: snapshotRunConfiguration(
         request,
-        options.requestOptions.foldedThroughTurnId,
-      );
-      yield* tryPromiseEffect(() =>
-        this.#store.beginTurn(
-          options.sessionId,
-          options.turnId,
-          options.newItems as unknown as NativeItem[],
-          configuration,
-          options.lineage,
-        ),
-      );
-
-      return yield* tryPromiseEffect(() =>
-        this.#transport.create(request, options.ctx.stepSignal()),
-      ).pipe(
-        Effect.map((stream) => ({
-          stream,
-          turnId: options.turnId,
-          background: options.background,
-          baseInput: [...options.history, ...options.newItems],
-          configuration,
-        })),
-        Effect.catch((error) =>
-          Effect.gen({ self: this }, function* () {
-            if (options.ctx.channel.consumerDetached) {
-              yield* settleLocalStopTurn({
-                store: this.#store,
-                sessionId: options.sessionId,
-                activeTurnId: options.turnId,
-              });
-              return yield* Effect.fail(new ConsumerDetachedError());
-            }
-            const record = openAIErrorRecord(error);
-            yield* tryPromiseEffect(() =>
-              this.#store.abortTurnIfActive
-                ? this.#store.abortTurnIfActive(
-                    options.sessionId,
-                    options.turnId,
-                    record,
-                  )
-                : this.#store.failTurnIfActive(
-                    options.sessionId,
-                    options.turnId,
-                    record,
-                  ),
-            );
-            return yield* Effect.fail(error);
-          }),
-        ),
-      );
-    });
+        folded.foldedThroughTurnId,
+      ),
+      supportsForegroundFallback:
+        background && this.#settings.backgroundFallback === "on_unsupported",
+    };
   }
 
-  #driveAttachEffect(
-    session: RunSession,
-    options: BackendAttachOptions,
-    ctx: TurnExecutionController,
-  ): Effect.Effect<void, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const { metadata } = session;
-      const { sessionId } = metadata;
-      if (metadata.activeTurnId === undefined || !session.inflight) {
-        return yield* Effect.fail(
-          new Error(`Session ${sessionId} has no resumable response`),
-        );
-      }
+  prepareContinuationStep(
+    input: PrepareContinuationStepInput,
+  ): PreparedProviderStep {
+    const nextRequest = requestFromSnapshot(
+      input.configuration,
+      [
+        ...(input.baseInput as unknown as ResponseInputItem[]),
+        ...(input.prefix as unknown as ResponseInputItem[]),
+      ],
+      input.background,
+    );
+    return {
+      background: input.background,
+      baseInput: input.baseInput,
+      configuration: snapshotRunConfiguration(
+        nextRequest,
+        input.configuration.foldedThroughTurnId,
+      ),
+      supportsForegroundFallback: false,
+    };
+  }
 
-      const run = yield* trySyncEffect(() =>
-        restoreActiveTurn(
-          session,
-          this.#resolveRunToolHost(options.toolHost),
-          options.maxToolRounds ??
-            this.#settings.maxToolRounds ??
-            DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
-          options.toolContext,
-        ),
-      );
-      const pendingCalls =
-        run.terminal?.status === "completed"
-          ? extractFunctionCalls(run.terminal.items)
+  restoreStepFromInflight(
+    input: RestoreInflightStepInput,
+  ): RestoredProviderStep {
+    const { inflight } = input;
+    const baseInput = [
+      ...renderOpenAIHistoryAtWatermark(
+        input.turns,
+        inflight.lineage.parentTurnId,
+        inflight.configuration.foldedThroughTurnId,
+        input.toolSpecs,
+        input.contextStartTurnId,
+      ),
+      ...(inflight.inputItems as unknown as ResponseInputItem[]),
+    ] as unknown as NativeItem[];
+
+    const restored = restoreOpenAIState(inflight.providerState);
+    const responseId = inflight.responseId ?? restored.projection.responseId;
+    const lastSequenceNumber = Math.max(
+      restored.projection.lastSequenceNumber,
+      inflight.lastSequenceNumber,
+    );
+    const stepItems = restored.terminal?.items ?? [...inflight.reducedItems];
+    const pendingCalls =
+      restored.terminal?.status === "completed"
+        ? toProviderFunctionCalls(restored.terminal.items)
+        : inflight.pendingDeferredCall !== undefined
+          ? toProviderFunctionCalls(inflight.reducedItems)
           : [];
 
-      if (run.terminal !== undefined && pendingCalls.length === 0) {
-        const responseId = metadata.responseId ?? run.projection.responseId;
-        yield* tryPromiseEffect(() =>
-          this.#store.recordTurnOutput(sessionId, metadata.activeTurnId!, {
-            ...(responseId === undefined ? {} : { responseId }),
-            status: run.terminal!.status,
-            items: [...run.prefix, ...run.terminal!.items],
-            ...(run.terminal!.response === undefined
-              ? {}
-              : { response: run.terminal!.response }),
-            interactionIndex: run.interactionIndex,
-          }),
-        );
-        ctx.machine.markTerminal(run.terminal.status);
-        return;
-      }
+    if (
+      !inflight.configuration.background &&
+      restored.terminal === undefined &&
+      pendingCalls.length === 0
+    ) {
+      throw new ForegroundResponseNotResumableError(input.threadId);
+    }
 
-      if (!run.background) {
-        ctx.machine.markTerminal("failed");
-        return yield* Effect.fail(
-          new ForegroundResponseNotResumableError(sessionId),
-        );
-      }
+    const usage = normalizeTokenUsage(restored.projection.usage, "openai");
+    const terminalStep =
+      restored.terminal !== undefined && pendingCalls.length === 0
+        ? omitUndefined({
+            status: restored.terminal.status,
+            items: restored.terminal.items,
+            response: restored.terminal.response,
+            usage,
+          })
+        : undefined;
 
-      if (pendingCalls.length > 0) {
-        yield* consumeOpenAIRunEffect(run, undefined, ctx, {
-          store: this.#store,
-          transport: this.#transport,
-        });
-        return;
-      }
+    const mergedProjection: ResponseProjection = {
+      ...restored.projection,
+      ...omitUndefined({ responseId }),
+      lastSequenceNumber,
+      status: inflight.status,
+    };
 
-      const responseId = metadata.responseId ?? run.projection.responseId;
-      if (responseId === undefined) {
-        ctx.machine.markTerminal("failed");
-        return yield* Effect.fail(
-          new Error(`Session ${sessionId} has no resumable response`),
-        );
-      }
-
-      const stream = yield* tryPromiseEffect(() =>
-        this.#transport.resume(
-          responseId,
-          run.projection.lastSequenceNumber,
-          ctx.stepSignal(),
-        ),
-      );
-      yield* consumeOpenAIRunEffect(run, stream, ctx, {
-        store: this.#store,
-        transport: this.#transport,
-      });
+    return omitUndefined({
+      background: inflight.configuration.background,
+      baseInput,
+      configuration: inflight.configuration,
+      pendingCalls,
+      providerState: serializeOpenAIState(mergedProjection, restored.terminal),
+      reducedItems:
+        restored.terminal?.items ??
+        (inflight.reducedItems.length > 0
+          ? [...inflight.reducedItems]
+          : partialItemsFromProjection(mergedProjection)),
+      responseId,
+      sequenceNumber:
+        lastSequenceNumber >= 0 ? lastSequenceNumber : undefined,
+      stepItems,
+      terminalStep,
     });
   }
 
-  #driveStartEffect(
-    initialItems: NativeItem[],
-    options: BackendStartOptions,
-    ctx: TurnExecutionController,
-    initialTurnId: string,
-  ): Effect.Effect<void, unknown> {
-    const startCtx = resolveBackendStartContext(
-      options,
-      this.#defaultToolHost,
-      this.#settings,
-      DEFAULT_MAX_LOCAL_TOOL_ROUNDS,
+  openStep(input: OpenProviderStepInput): Stream.Stream<ProviderFrame, unknown> {
+    const request = requestFromSnapshot(
+      input.configuration,
+      [
+        ...(input.baseInput as unknown as ResponseInputItem[]),
+        ...(input.prefix as unknown as ResponseInputItem[]),
+      ],
+      input.background,
     );
-    const folded = buildOpenAIInput(startCtx.turns, {
-      parentTurnId: startCtx.parentTurnId,
-      ...(options.foldTriggerChars === undefined
-        ? {}
-        : { foldTriggerChars: options.foldTriggerChars }),
-      ...(startCtx.effectiveToolHost?.specs === undefined
-        ? {}
-        : { customSpecs: startCtx.effectiveToolHost.specs }),
-    });
-    const requestOptions: StatelessRequestOptions = {
-      ...this.#settings,
-      localToolDefinitions: startCtx.localToolDefinitions,
-      sessionId: startCtx.sessionId,
-      foldedThroughTurnId: folded.foldedThroughTurnId,
-      ...(options.foldTriggerChars === undefined
-        ? {}
-        : { foldTriggerChars: options.foldTriggerChars }),
-      ...(options.developerPrompt === undefined
-        ? {}
-        : { developerPrompt: options.developerPrompt }),
-      ...(options.sessionFollowingInstruction === undefined
-        ? {}
-        : { sessionFollowingInstruction: options.sessionFollowingInstruction }),
+    return streamOpenAIStep(
+      () => this.#transport.create(request, input.signal),
+      createResponseProjection(),
+      input.signal,
+    );
+  }
+
+  resumeStep(
+    input: ResumeProviderStepInput,
+  ): Stream.Stream<ProviderFrame, unknown> {
+    if (!input.background) {
+      return Stream.fail(
+        new ForegroundResponseNotResumableError(input.threadId),
+      );
+    }
+    const restored = restoreOpenAIState(input.providerState);
+    const startingAfter =
+      input.sequenceNumber ??
+      Math.max(restored.projection.lastSequenceNumber, -1);
+    const initialProjection: ResponseProjection = {
+      ...restored.projection,
+      lastSequenceNumber: startingAfter,
+      responseId: input.responseId,
+      status:
+        restored.projection.status === "idle"
+          ? "in_progress"
+          : restored.projection.status,
     };
+    return streamOpenAIStep(
+      () =>
+        this.#transport.resume(input.responseId, startingAfter, input.signal),
+      initialProjection,
+      input.signal,
+    );
+  }
 
-    return runCoalescibleTurnStartLoop({
-      ctx,
-      initialInput: initialItems,
-      initialTurnId,
-      nextTurnId: this.#turnId,
-      parentTurnId: startCtx.parentTurnId,
-      startOptions: options,
-      runAttempt: (candidateTurnId, input, lineage) =>
-        Effect.gen({ self: this }, function* () {
-          const newItems = input as unknown as ResponseInputItem[];
-          const preparedOrControl = yield* this.#prepareTurnEffect({
-            sessionId: startCtx.sessionId,
-            history: folded.history,
-            newItems,
-            requestOptions,
-            background: true,
-            lineage,
-            turnId: candidateTurnId,
-            ctx,
-          }).pipe(
-            Effect.catch((error) =>
-              Effect.gen({ self: this }, function* () {
-                if (
-                  error instanceof ConsumerDetachedError ||
-                  ctx.channel.consumerDetached
-                ) {
-                  return yield* Effect.fail(new ConsumerDetachedError());
-                }
-                if (ctx.machine.coalescingInput !== undefined) {
-                  return {
-                    kind: "coalesce_restart" as const,
-                    mergedInput: [...ctx.machine.coalescingInput],
-                    sourceTurnId: candidateTurnId,
-                  };
-                }
-                if (ctx.phase() === "CANCELLING_TURN" && ctx.hasAbortWaiters()) {
-                  ctx.resolveAbortedTurn("cancelled");
-                  return { kind: "completed" as const };
-                }
-                if (
-                  this.#settings.backgroundFallback !== "on_unsupported" ||
-                  !isUnsupportedBackgroundError(error)
-                ) {
-                  ctx.machine.markTerminal("failed");
-                  return yield* Effect.fail(error);
-                }
-                const fallbackTurnId = this.#turnId();
-                ctx.machine.turnStarted(fallbackTurnId, 0);
-                return yield* this.#prepareTurnEffect({
-                  sessionId: startCtx.sessionId,
-                  history: folded.history,
-                  newItems,
-                  requestOptions,
-                  background: false,
-                  lineage: {
-                    parentTurnId: startCtx.parentTurnId,
-                    fork: {
-                      kind: "transport_fallback",
-                      sourceTurnId: candidateTurnId,
-                    },
-                  },
-                  turnId: fallbackTurnId,
-                  ctx,
-                });
-              }),
-            ),
-          );
-
-          if ("kind" in preparedOrControl) return preparedOrControl;
-
-          const run: ActiveOpenAIRun = {
-            sessionId: startCtx.sessionId,
-            turnId: preparedOrControl.turnId,
-            background: preparedOrControl.background,
-            baseInput: preparedOrControl.baseInput,
-            configuration: preparedOrControl.configuration,
-            eventIndex: -1,
-            interactionIndex: 0,
-            maxToolRounds: startCtx.maxToolRounds,
-            prefix: [],
-            projection: createResponseProjection(),
-            snapshotDirty: false,
-            terminal: undefined,
-            toolContext: options.toolContext,
-            toolHost: startCtx.effectiveToolHost,
-            toolResults: new Map(),
-          };
-
-          const outcome = yield* consumeOpenAIRunEffect(
-            run,
-            preparedOrControl.stream,
-            ctx,
-            { store: this.#store, transport: this.#transport },
-          );
-          return outcome.kind === "coalesce_restart"
-            ? {
-                kind: "coalesce_restart" as const,
-                mergedInput: outcome.mergedInput,
-                sourceTurnId: run.turnId,
-              }
-            : outcome;
-        }),
+  cancelStep(
+    input: CancelProviderStepInput,
+  ): Effect.Effect<ProviderCancelResult, unknown> {
+    return Effect.gen({ self: this }, function* () {
+      if (!input.background) {
+        return yield* Effect.fail(
+          new ForegroundResponseNotCancellableError(input.threadId),
+        );
+      }
+      const response = yield* tryPromiseEffect(() =>
+        this.#transport.cancel(input.responseId),
+      );
+      const terminal = yield* trySyncEffect(() =>
+        acceptCancellation(response, input.responseId),
+      );
+      const status: TerminalStatus =
+        terminal.status === "completed" &&
+        extractFunctionCalls(terminal.items).length > 0
+          ? "cancelled"
+          : terminal.status;
+      return omitUndefined({
+        status,
+        items: terminal.items,
+        response,
+        usage: normalizeTokenUsage(response.usage, "openai"),
+      });
     });
   }
 }

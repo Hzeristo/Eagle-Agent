@@ -1,4 +1,6 @@
+import * as Data from "effect/Data";
 import * as Schema from "effect/Schema";
+import type { CodedDomainError, DomainErrorCategory } from "./domain-errors.js";
 import { EntityRefError } from "./entities.js";
 import type {
   LocalToolDefinition,
@@ -11,6 +13,43 @@ import type { JsonObject } from "./types.js";
 import { isJsonObject } from "./utils.js";
 
 export const DEFAULT_MAX_ARRAY_ITEMS = 1_024;
+export const SAFE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export class InvalidSafeIdError
+  extends Data.TaggedError("InvalidSafeIdError")<{
+    readonly code: "invalid_id";
+    readonly domainCategory: DomainErrorCategory;
+    readonly id: string;
+    readonly message: string;
+  }>
+  implements CodedDomainError
+{
+  constructor(id: string) {
+    super({
+      code: "invalid_id",
+      domainCategory: "bad_request",
+      id,
+      message: `Invalid identifier '${id}'`,
+    });
+  }
+}
+
+export const SafeIdSchema: Schema.Codec<string> = Schema.String.check(
+  Schema.makeFilter((id) => SAFE_ID_PATTERN.test(id), {
+    message:
+      "Expected safe identifier matching /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/",
+  }),
+);
+
+export const isSafeId: (value: unknown) => value is string =
+  Schema.is(SafeIdSchema);
+
+export function assertSafeId(id: string): string {
+  if (typeof id !== "string" || !SAFE_ID_PATTERN.test(id)) {
+    throw new InvalidSafeIdError(String(id));
+  }
+  return id;
+}
 
 export interface StringDecodeOptions {
   readonly maxLength?: number;
@@ -355,7 +394,7 @@ function serializeCanonicalInner(value: unknown, seen: Set<object>): string {
   }
 }
 
-/** Deterministic sorted-key JSON serializer for `KernelWatchdog` loop fingerprinting. */
+/** Deterministic sorted-key JSON serializer for `TurnChannel` loop fingerprinting. */
 export function canonicalJsonStringify(value: unknown): string {
   return serializeCanonicalInner(value, new Set<object>());
 }

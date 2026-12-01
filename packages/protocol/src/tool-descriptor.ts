@@ -65,8 +65,8 @@ export function extractToolActivityDescriptor(options: {
     const val = args?.[key];
     if (typeof val === "string" && val.trim()) descriptor[key] = val.trim();
   }
-  if (typeof args?.job_id === "string" && args.job_id.trim()) {
-    descriptor.jobId = args.job_id.trim();
+  if (typeof args?.thread_id === "string" && args.thread_id.trim()) {
+    descriptor.threadId = args.thread_id.trim();
   }
 
   const refs = stringListFromJson(args?.refs);
@@ -112,8 +112,8 @@ export function extractToolActivityDescriptor(options: {
   if (workspaceFiles.length > 0) {
     descriptor.workspaceFiles = workspaceFiles.slice(0, 16);
   }
-  if (typeof result.job_id === "string" && result.job_id.trim()) {
-    descriptor.jobId = result.job_id.trim();
+  if (typeof result.thread_id === "string" && result.thread_id.trim()) {
+    descriptor.threadId = result.thread_id.trim();
   }
   if (typeof result.ref === "string" && result.ref.trim()) {
     descriptor.ref = result.ref.trim();
