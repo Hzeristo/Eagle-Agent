@@ -80,7 +80,6 @@ flowchart TB
   DAEMON --> CORE
   DAEMON --> CFG
   DAEMON --> LOOPBACK
-  DAEMON --> MEM
   DAEMON --> PROTO
   DAEMON --> STORE
   WEB -.->|"HTTP/SSE (daemon.json :4319)"| DAEMON
@@ -90,9 +89,9 @@ flowchart TB
 ```
 
 **硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 9 道 AST 门禁实时锁死，详见 [agent-event-architecture.md](./agent-event-architecture.md)）：
-1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`）；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
-2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config` 与 `effect`；`state.sqlite`（`@mas-chat/storage`）严格只归服务端守护进程与内核（`daemon-core` + `apps/daemon`）持有，薄客户端 `@mas-chat/cli` 与 `@mas-chat/web` 严禁依赖内核/后端/运行时/`@mas-chat/storage` 包（Slice 5.7 Batch C 随 v3 迁移移除后在 Gate 1 锁死），且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
-3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`（运行时持久化统一走 `@mas-chat/protocol` 定义的单一端口 `TurnRunStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
+1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`）；全仓跨端共享的 `SafeIdSchema` 与客户端纯展示快照 DTO 统一收敛于此；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
+2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config` 与 `effect`；`state.sqlite`（`@mas-chat/storage`）严格只归服务端内核与守护进程（`daemon-core` + `apps/daemon`）持有——`runtime-openai`、`runtime-gemini`、`backends`、`apps/cli` 与 `apps/web` 在 `dependencies` 与 `devDependencies` 中均严禁依赖 `@mas-chat/storage`（`apps/daemon` 亦不再直连 `@mas-chat/memory` 或 `@mas-chat/runtime-*`，白板/记忆路由统一经 `DaemonKernel` 受管方法调用）；且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
+3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`，且不持有 `TurnRunStore`（Layer 2 仅暴露无状态 `ProviderFrame` 流与 `open/resume/cancel`，单轮里程碑落盘统一由 Layer 4 驱动 `TurnChannel` 对接 `RunJournalStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
 4. **反双栈、函数式纯度与反胶水棘轮（Gates 6–9）**：
    - **Gate 6（已在线）**：`Layer 0 / 1 / 3 / 4` 与 `apps/daemon` 生产源码严禁 `Effect.run*` 逃逸（唯一持有 `ManagedRuntime`），服务端与内核各层严禁裸 `new AbortController()`，`@mas-chat/{protocol,storage,daemon-core}` 严禁裸 `new Promise(...)` Waiter，已退役模块路径永久禁止复活；
    - **Gate 7（Slice 5.7）**：状态机与控制协议核心模块严禁对 `Data.TaggedEnum` 手写级联 `if (x._tag === ...)` 或缺省 `default:` 的 `switch`，强制经 `Match.tagsExhaustive` 穷尽匹配；

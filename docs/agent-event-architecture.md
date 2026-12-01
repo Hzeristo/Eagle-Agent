@@ -70,7 +70,7 @@ Slice 5.7 执行期间，**架构纯度高于一切外围功能完整度**：允
 
 ## 3. 闭合事件与状态代数（`@mas-chat/protocol` 单一真源）
 
-所有跨层代数类型统一在 `@mas-chat/protocol` 中以 `Data.TaggedEnum` 与 `Effect.Schema` 定义，严禁在下游各包重新包装或使用无 Schema 约束的 `JsonObject` 信封。
+所有跨层代数类型、标识符校验 Schema（`SafeIdSchema` / `assertSafeId`）与客户端纯展示快照 DTO（`ThreadSummarySnapshot`、`BoardSnapshotDto`、`UsageSummaryDto`）统一在 Layer 0 `@mas-chat/protocol` 中以 `Data.TaggedEnum` 与 `Effect.Schema` 定义，确保薄客户端 `apps/cli`、`apps/web` 与路由解码层无需依赖 `@mas-chat/storage`，严禁在下游各包重新包装或使用无 Schema 约束的 `JsonObject` 信封。
 
 ### 3.1 线程状态与 OS 进度面（`CellState` & `WaitChannel`）
 
@@ -186,8 +186,8 @@ export class YieldGateSignal extends Data.TaggedError("YieldGateSignal")<{
 }> {}
 ```
 
-- **纯函数单轮转换器（`TurnChannel`）与原生结构保真**：
-  Layer 2（`@mas-chat/runtime-openai`、`@mas-chat/runtime-gemini`）仅负责将官方 SDK 流块映射为标准 `ProviderFrame`（`Created | ReasoningDelta | TextDelta | FunctionCalls | StepCompleted | Disconnected | Failed`）及执行各后端原生请求拼装、`open / resume / cancel`（其中 `StepCompleted` 原封不动携带各后端无损原生 `NativeItem[]`——含 OpenAI `encrypted_content`/`phase` 与 Gemini `ThoughtStep.signature`——及分供应商游标，绝不压平为最小公分母消息）；单轮状态推进、连续 `read_only` 工具并发批次、`identicalCallStreak >= 3` 重复调用熔断、`<steer_update>` 排空与 `inflight.json` 5 个里程碑落盘点全部收口至 `@mas-chat/protocol` 单一 `TurnChannel`。
+- **纯函数单轮转换器（`TurnChannel`）、Layer 2/3 零存储解耦与原生结构保真**：
+  Layer 2（`@mas-chat/runtime-openai`、`@mas-chat/runtime-gemini`）与 Layer 3（`@mas-chat/backends`）**完全不持有 `TurnRunStore` 且不在 `dependencies / devDependencies` 中依赖 `@mas-chat/storage`**；Layer 2 仅负责将官方 SDK 流块映射为标准 `ProviderFrame`（`Created | ReasoningDelta | TextDelta | FunctionCalls | StepCompleted | Disconnected | Failed`）及执行各后端原生请求拼装、`open / resume / cancel`（其中 `StepCompleted` 原封不动携带各后端无损原生 `NativeItem[]`——含 OpenAI `encrypted_content`/`phase` 与 Gemini `ThoughtStep.signature`——及分供应商游标，绝不压平为最小公分母消息）；单轮状态推进、连续 `read_only` 工具并发批次、`identicalCallStreak >= 3` 重复调用熔断、`<steer_update>` 排空与 `inflight.json` 5 个里程碑落盘点全部收口至 `@mas-chat/protocol` 单一 `TurnChannel`，由 Layer 4 `AgentCell` 注入 `RunJournalStore` 持久化端口驱动。
 - **代数中断冷挂起（Layer 0 `YieldGateSignal` + `runScopedCellBurst`）**：
   当任意工具返回 `ToolOutcome.Deferred({ reason, deadlineMs })` 时，`TurnChannel` 先将包含该未决 `function_call(callId)` 的前缀刷入 `inflight.json`，随即触发 `YieldGateSignal({ callId, reason, deadlineAt })`。外层 `runScopedCellBurst` 捕获信号并逆序关闭当前运行 `Scope`（释放网络连接、计时器与沙盒子进程，归零运行内存），将 `SubscriptionRef<CellState>` 翻转为 `Suspended({ turnId, pendingCallId: callId, reason, deadlineAt })`。
 
@@ -262,9 +262,9 @@ export type WorkspaceEvent = Data.TaggedEnum<{
 - 条件满足瞬间，监听流自动将子线程摘要（经 `≤ 2,400` 字符 `Inline & Spill` 截断并附 `thread:<id>` 引用）封装为 `ThreadCommand.ResolveCall` 写入父线程信箱并唤醒父线程；同时删除 `thread_watches` 持久化边。
 - **防后台自激**：脱钩后台子线程或定时任务向常驻根线程投递非人工 `Submit` 时，携带递增的 `autoHop` 计数（人类真实输入重置 `autoHop = 0`）；若连续自动唤醒 `autoHop >= 3`，仅更新子线程状态而不自动拉起父线程新轮。
 
-### 4.3 受管沙箱文件外部编辑监听（File Watcher Stream）
-- 对 `<MAS_CHAT_DATA_DIR>/board/BOARD.md`、`memory/` 与 `prompts/` 挂载单个基于 `fs.watch` + `Stream.debounce("300 millis")` 的作用域文件流（通过记录守护进程自身原子写入后的 `(mtimeMs, size)` 指纹过滤自写回声）。
-- 当检测到用户在外部编辑器直接保存 `BOARD.md` 时，立即更新 `board_state` 版本号、发射 `WorkspaceResourceChanged({ resource: "board", author: "external_fs" })`，并写入一条 `board_user_override` 至 `friction_events`。
+### 4.3 受管白板/记忆变更双通道收口（内核受管写 ⊕ 外部编辑 `fs.watch`）
+- **内部工具与 HTTP 写操作统一走 `DaemonKernel` 受管方法**：由于 `*Store` 严禁携带 `onXxx` 回调（Gate 9），模型工具与 `apps/daemon` HTTP 路由严禁绕过内核直接裸调 `boardStore / memoryStore` 写方法，一律调用 `DaemonKernel` 受管 `Effect` 写入口——在单次操作内完成原子写盘、登记守护进程自写 `(mtimeMs, size)` 指纹、按需记录 `board_user_override` 摩擦，并立即向 `PubSub` 发射 `WorkspaceResourceChanged`。
+- **外部编辑器改盘监听流**：对 `<MAS_CHAT_DATA_DIR>/board/BOARD.md`、`memory/` 与 `prompts/` 挂载单个基于 `fs.watch` + `Stream.debounce("300 millis")` 的作用域文件流，过滤上述已登记的守护进程自写回声指纹；当检测到用户在外部编辑器直接保存文件时，立即同步版本号、发射 `WorkspaceResourceChanged({ author: "external_fs" })`，并对 `BOARD.md` 写入 `board_user_override` 至 `friction_events`。
 
 ---
 
