@@ -11,7 +11,7 @@
 
 1. **外部循环驱动的传统 ReAct Agent（Task-Dispatch Loop）**
    - 把大模型视为无状态的「单步动作路由器」，由外部宿主循环按 `Thought → Action → Observation → Thought` 不断催促模型拆解工单、调用工具、更新状态并汇报结案。
-   - **副作用**：天然将一切开放式输入映射为「待结案任务（ticket completion）」，极易诱发过早收束（premature closure，见 `docs/prompt-objective.md`）；一旦再把记忆读写塞进实时 ReAct 循环，模型在对话中会频繁分心去做检索、打补丁、写笔记等簿记动作，破坏深度长程思考的连续性。
+   - **副作用**：天然将一切开放式输入映射为「待结案任务（ticket completion）」，极易诱发过早收束（premature closure）；一旦再把记忆读写塞进实时 ReAct 循环，模型在对话中会频繁分心去做检索、打补丁、写笔记等簿记动作，破坏深度长程思考的连续性。
 
 2. **`chatter` 的目标形态：基于原生有状态推理流的非 Coding Personal Agent**
    - **主思考发生在模型原生推理链内部**：OpenAI Responses（`gpt-6-astra`，`reasoning.effort: "max"`，`reasoning.encrypted_content` + `commentary`/`final_answer` `phase`）与 Gemini Interactions（`gemini-4-argon`，带密码学签名的原生 `thought` 与工具 `Step`）本身具备跨数千至数万推理 token 的连续推演能力。许多高密度的文学、哲学或个人议题讨论整轮无需调用任何工具，模型就应当顺着对话张力自然深挖，而非退化为工具状态机。
@@ -27,9 +27,9 @@
 | 架构维度 | OpenClaw（`pi-ai` + Gateway 路线） | Hermes Agent（Nous Research 学习演进路线） | 与 `chatter` 的底层冲突 |
 | :--- | :--- | :--- | :--- |
 | **多模型消息协议层** | 依赖 `pi-ai` 跨厂商抽象层，将 OpenAI、Anthropic、Gemini、本地模型统一压平为一套内部通用消息与工具模型 | Python `AIAgent`（`conversation_loop.py` + `ProviderTransport`），以 SQLite / `chat_completions` 形态消息为中心跨协议转译 | **破坏原生无损重放**：最小公分母转换会剥离或降级 OpenAI `reasoning.encrypted_content`、`phase`、托管搜索源与 Gemini 原生 `Step` 密码学签名，直接击穿双后端原生重放根基 |
-| **长上下文处理机制** | 依赖 `pi-coding-agent` 的 `session.compact()` 在会话内对旧轮次做有损摘要覆写（写入 `.jsonl` compaction 节点） | 会话截断/压缩 + 写入超限时在当轮触发同步记忆合并修剪 | **直接制造「近似版本」失真**：会话内有损 compaction 会把多条件精密判断、原创概念原词与精确行号锚点退化为模糊摘要；`chatter` 坚持会话内单路径 100% 原生重放 + 显式分支树（`retry`/`edit`/`fork`） |
+| **长上下文处理机制** | 依赖 `pi-coding-agent` 的 `session.compact()` 在会话内对旧轮次做有损摘要覆写（写入 `.jsonl` compaction 节点） | 会话截断/压缩 + 写入超限时在当轮触发同步记忆合并修剪 | **直接制造「近似版本」失真**：会话内有损 compaction 会把多条件精密判断、原创概念原词与精确行号锚点退化为模糊摘要；`chatter` 坚持对话正文 100% 原生重放 + 追加日志上的非破坏性头指针回退（`rewind headTurnId`） |
 | **长耗时后台流与取消** | 围绕常驻多渠道 Gateway 的前台流式转发设计 | 围绕同步/线程池工具循环与后台 cron 任务设计 | **缺失 WAL 游标级断线续接与权威取消**：均不具备「先落盘后发布」的 OpenAI `background: true` + `sequence_number`（`starting_after`）及 Gemini `store: true` + 不透明 `event_id` 游标续传与服务端确认取消状态机 |
-| **执行环境与安全边界** | 底层继承 `pi-coding-agent`（`bash`/宿主机读写编辑，已在 `docs/open-source-audit.md` 明确排除）并暴露多 IM 渠道与社区技能生态 | 核心围绕终端执行后端（本地 Shell、Docker、SSH、Modal、Daytona）、浏览器自动化、子代理 RPC 与程序化 `skills/` 自生成构建（且主栈为 Python） | **宿主机攻击面过大**：`chatter` 直连公网不可信网页（`read_web` / `baka_tsuki`），严禁宿主机 Shell、仓库扫描与任意文件系统读写是防止网页 Prompt Injection 逃逸的结构性安全保证 |
+| **执行环境与安全边界** | 底层继承 `pi-coding-agent`（开放宿主机 `bash`/任意文件读写编辑）并暴露多 IM 渠道与社区技能生态 | 核心围绕终端执行后端（本地 Shell、Docker、SSH、Modal、Daytona）、浏览器自动化、子代理 RPC 与程序化 `skills/` 自生成构建（且主栈为 Python） | **宿主机攻击面过大**：`chatter` 直连公网不可信网页（`read_web` / `baka_tsuki`），严禁宿主机 Shell、仓库扫描与任意文件系统读写是防止网页 Prompt Injection 逃逸的结构性安全保证 |
 | **人格与基模特质** | 全局注入 `SOUL.md` 统一覆写 Agent 人格与语气 | 全局注入 `.hermes/` 下的 `SOUL.md` 固化统一身份设定 | **压制异构基模本色**：统一角色模具会抹平 `gpt-6-astra`（长程慢推演、多层概念辨析）与 `gemini-4-argon`（广度联想、结构快切）各自的原生后训练特质 |
 
 ### 可跨体系吸收的设计思想（不引入代码依赖）
@@ -135,8 +135,8 @@ Anthropic 借鉴生物大脑睡眠期间海马体向新皮层重放巩固记忆�
 将上述结论投射回 `chatter` 的现有底座，可以看到我们已有的基础设施与这套四层架构天然咬合，且完全不需要引入任何 coding-agent 权限：
 
 1. **Layer 1 已经完备且比通用文本日志更精确**
-   - `.chat-runtime-v2/sessions/<id>/events.jsonl` 已完整保存无损原生交互轨迹与 `turnId` 分支谱系；
-   - `MAS_CHAT_DATA_DIR/web-documents/`（`SnapshotStore`）已保存不可变网页/台本快照、`document_id`、`sha256` 与精确行号。这使未来的记忆条目可以直接锚定到可复核的 `page#line` 与对话 `sessionId/turnId`。
+   - `.chat-runtime-v2/threads/<threadId>/turns.jsonl`（一轮一行 `turn.committed`）完整保存无损原生交互轨迹与 `turnId` 谱系；
+   - `MAS_CHAT_DATA_DIR/web-documents/`（`SnapshotStore`）已保存不可变网页/台本快照、`document_id`、`sha256` 与精确行号。这使未来的记忆条目可以直接锚定到可复核的 `doc:<id>#L...` 与对话 `turn:<threadId>/<turnId>`。
 
 2. **明确区分「会话内重放」与「跨会话记忆」，绝不做有损 Compaction**
    - 单一会话内部继续保持 100% 原生条目重放（绝不把旧轮次压成模糊摘要）；
@@ -185,10 +185,10 @@ Anthropic 借鉴生物大脑睡眠期间海马体向新皮层重放巩固记忆�
    - **设计锚定**：`MEMORY.md` 必须严格保持为**零具体偏好断言的中性路由目录**（仅声明「有哪些专题文件、何时该去查阅」，具体判断一律留在按需打开的 `user.md` / `topics/*.md` 中），一举两得地同时保护 `gpt-6-astra` 与 `gemini-4-argon/carbon`。
 4. **「可见 ≠ 权威」与隐式级联失效裁决缺口（`STALE`，`arXiv:2605.06527`）**
    - 即便在零检索损失的 150k 全量上下文中，面对**隐式状态变更与二级级联依赖失效**，前沿模型依然大面积失守（`GPT-5.4` 总分仅 `15.7%`，面对用户过期前提诱导的 `Premise Resistance` 仅 **`2.0%`**；`Gemini-3.1-pro` 在二级级联 `PR` 上亦跌至 **`14.0%`**）。根因诊断（Table 3）表明：新证据在 **`77.5%`** 的失败案例中已被成功召回，但因记忆维护阶段**仅有 `3.3%` 的隐式冲突旧条目被标记失效**，新旧状态并列导致模型无法完成当前态权威裁决。
-   - **设计锚定**：离线 `Dream` 的核心职责不是「追加摘要」，而是**显式与隐式级联失效审计（Cascading Invalidation Audit）**——当核心处境/项目前提变更时，主动巡检并退役/归档下游受牵连的派生旧判断；同时常驻 Bot 在发现用户提问隐含已过期旧前提时须温和核验而非盲目顺从。
+   - **设计锚定**：离线 `Dream` 的核心职责不是「追加摘要」，而是**显式与隐式级联失效审计（Cascading Invalidation Audit）**——当核心处境/项目前提变更时，主动巡检并退役/归档下游受牵连的派生旧判断；同时常驻根 `Thread` 在发现用户提问隐含已过期旧前提时须温和核验而非盲目顺从。
 5. **执行工作态解耦与主动干预克制定律（`MemoryArena` `2602.16313` + `FlowState` `2609.34565` + `KnowU-Bench` `2604.08455`）**
    - `MemoryArena` 与 `FlowState` 证实长程多步任务的瓶颈在于**动作依赖与在研工作态追踪**而非个人画像检索（验证了我们将 `board/BOARD.md` + `<live_state>` 从 `memory/` 中正交剥离的必要性）；`KnowU-Bench` 在 `Claude Sonnet 4.6` 与 `Gemini 3.1 Pro` 上的在线交互评测则揭示：**强模型个性化失败 `93.8%` 源于模糊偏好下不追问直接瞎猜，主动服务失败 `80.0%` 源于越界打扰或被用户拒绝后不知收敛（Post-Rejection Violation）**。
-   - **设计锚定**：后台预研默认走静默挂卡（`stage_silent`），并将 `friction_events` 中的用户打断、删改与忽略/拒绝固化为 `Dream` 的硬性克制边界（被拒方向绝不反复主动推销）。
+   - **设计锚定**：后台主动预研默认走静默草稿箱预备（`Action Outbox`），并将 `friction_events` 中的用户打断、回拨、覆写与驳回固化为 `Dream` 的硬性克制边界（被拒方向绝不反复主动推销）。
 
 ---
 

@@ -2,7 +2,7 @@
 
 状态：Architecture Locked（Post-Slice 5.6 / Schema v5.0 Clean-Slate Baseline）  
 日期：2026-11-29（封板 Slice 5.6；确立 **Slice 5.7 零向后兼容内核重铸宪章**，全面退役 `Worker / Job / BLOCKED_MARKER_RE / TurnEventChannel` 双物种命令式遗留）  
-前置与协同基线：[daemon-architecture-design.md](./daemon-architecture-design.md)（同心三环与安全隔离红线）、[architecture-diagrams.md](./architecture-diagrams.md)（包分层与状态流图）、[agent-memory-design.md](./agent-memory-design.md)（四层扁平记忆与 `BOARD.md`）、[implementation-plan.md](./implementation-plan.md)（垂直切片台账）、[technical-route.md](./technical-route.md)（ADR 决策记录）
+前置与协同基线：[agent-event-architecture.md](./agent-event-architecture.md)（全 Agent 闭合事件代数与零胶水流管道契约）、[daemon-architecture-design.md](./daemon-architecture-design.md)（同心三环与安全隔离红线）、[architecture-diagrams.md](./architecture-diagrams.md)（包分层与状态流图）、[agent-memory-design.md](./agent-memory-design.md)（四层扁平记忆与 `BOARD.md`）、[implementation-plan.md](./implementation-plan.md)（垂直切片台账与清理清单）、[technical-route.md](./technical-route.md)（ADR 决策记录）
 
 ---
 
@@ -13,7 +13,7 @@ Slices 1–5.6 已经完成了双原生运行时长连接（OpenAI WebSocket 热
 但对 Slice 5.6 Batch C 后的核心代码（`agent-cell.ts` `2,065` 行、`turn-execution.ts` `600` 行、`trigger-bus.ts` `586` 行）做深层审视，仍暴露出 **五处必须靠破坏性重构根除的命令式遗留病灶**（严禁带着这些历史惯性进入 Slice 6–9）：
 
 1. **`Bot vs Worker/Job` 人为双物种分裂与伪需求夹心层**：
-   在引入计算沙盒（PTC）后，机械遍历与定量统计直接归 PTC 脚本，高并发单点浅判断归 PTC 内的无状态单步 `llm_map`，而复杂多跳查证必须使用同级强模型的隔离上下文——所谓“让廉价小模型独立闷头跑 24 步循环的 `Worker` 物种”在复杂度光谱上是伪生态位。底层根本只需唯一实体 **`Thread`（内核控制块 `AgentCell`：根线程为常驻席位，子线程为隔离 Subagent）**，不因“一次跑完交差还是中途停步提问”而在创建时拆成两套表、两套路由与两套状态枚举。
+   在引入计算沙盒（PTC）后，机械遍历与定量统计直接归 PTC 脚本，高并发单点浅判断归 PTC 内的无状态单步 `llm_map`，而复杂多跳查证必须使用同级强模型的隔离上下文——所谓“让廉价小模型独立闷头跑 24 步循环的 `Worker` 物种”在复杂度光谱上是伪生态位。底层根本只需唯一执行串实体 **`Thread`（指一条持久化的 Agent 会话/执行轨迹 `threads/<threadId>/turns.jsonl`，绝非 OS 多线程；运行期内核控制块为 `AgentCell`，根执行串为常驻席位，子执行串为隔离 Subagent）**，不因“一次跑完交差还是中途停步提问”而在创建时拆成两套表、两套路由与两套状态枚举。
 2. **非一等的转向、阻塞与互监听（甚至靠字符串正则刮状态）**：
    阻塞曾靠 `BLOCKED_MARKER_RE` 在模型输出纯文本里正则匹配 `[BLOCKED: ...]` 并永久封死；信号投递靠 `tryDeliverPendingTriggersMidTurn(): boolean`（遇 `idle` 或启动间隙直接返回 `false` 丢信号）；监听靠手写 `#jobWaiters` Map 与可变回调绑定，从未将信箱（`Mailbox`）、代数中断挂起/恢复与响应式互监听设计为一等原语。
 3. **命令式 `if / else` 分支树与可变布尔补丁**：
@@ -23,7 +23,7 @@ Slices 1–5.6 已经完成了双原生运行时长连接（OpenAI WebSocket 热
 5. **业务逻辑与持久化/观测紧耦合（缺乏 Functional Observability）**：
    在控制流中间到处手插 `recordUsage`、`recordFrictionEvent`、`recordEntityEdges` 与 `eventBus.publish`，既把 `AgentCell` 撑成两千行上帝类，又使核心状态流转无法脱离 15 字段依赖包做高速属性测试（Property-Based Testing）。
 
-本规范正式锁定 **Slice 5.7 破坏性重构宪章** 与 **Schema v5.0** 全景契约：**不维护过渡兼容壳，不迁就旧 `jobs` 表与旧路由，一步到位立住纯响应式函数式微内核**。
+本规范正式锁定 **Slice 5.7 破坏性重构宪章** 与 **Schema v5.0** 全景契约：**不维护过渡兼容壳，不迁就旧 `jobs` / `dream` 多物种、旁路摘要 `title.ts` 或旧路由；在 Slice 5.7 施工期间显式允许最终外围功能暂时残缺，绑定旧假设的存量测试直接物理删除或按新契约重写，绝对禁止编写任何迁就陈旧代码实现的兼容胶水，并确保保留在仓内的测试与 9 道 AST 门禁 100% 全绿**。
 
 ---
 
@@ -37,55 +37,28 @@ Slices 1–5.6 已经完成了双原生运行时长连接（OpenAI WebSocket 热
    - **零第三方 LLM Agent 框架**：底层大模型通信 100% 隔离在 Layer 2（`@mas-chat/runtime-openai`、`@mas-chat/runtime-gemini`），直连官方 SDK，保留全部加密推理内容、阶段标记、原生步签名与后台流游标恢复；
    - **宿主强约束与模型自然表面分离**：`Effect<A, E, R>`、ADT、`Channel` 与 `HKT` 严格限于宿主机微内核内部；向大模型暴露的永远是普通现代 TypeScript / Python 异步函数（PTC SDK）与简明 JSON 工具参数，绝不向提示词暴露函数式抽象语法。
 
-### 1.2 全栈 ADT（`Data.TaggedEnum`）与 `Match.tagsExhaustive`（消灭 `if / else` 树）
+### 1.2 全栈 ADT（`Data.TaggedEnum`）与闭合三层事件语法（详见 [agent-event-architecture.md](./agent-event-architecture.md)）
 
-全仓核心状态机、控制命令、流终结原因与进程等待通道统一定义为互斥和类型（Sum Types），禁止用多个可变 `boolean` 拼凑隐式状态：
+全仓核心状态机、信箱命令、工具挂起返回与对外同步流统一定义为互斥和类型（Sum Types），禁止用多个可变 `boolean` 拼凑隐式状态，并同步物理废除 `signals`、`subscriptions`、`epochs` 独立表及局部流 `driveBotTurnStream` 等历史胶水层：
 
-```ts
-// 线程生命周期状态 ADT（根常驻席位与 Subagent 子线程完全共用）
-type CellState = Data.TaggedEnum<{
-  Idle: { readonly headTurnId?: string; readonly turnCount: number };
-  Queued: { readonly enqueuedAt: string };
-  Running: { readonly turnId: string; readonly wchan: WaitChannel; readonly retired: RetiredWork };
-  Preempting: { readonly turnId: string; readonly stepIndex: number };
-  Cancelling: { readonly turnId: string; readonly reason?: string };
-  Suspended: { readonly pendingCallId: string; readonly reason: SuspendReason };
-  Failed: { readonly diagnostic: KernelDiagnostic };
-  Archived: { readonly archivedAt: string };
-}>;
+- **线程状态 `CellState`（5 变体，根执行串与 Subagent 完全共用）**：
+  `Idle` | `Queued` | `Running { turnId, stepIndex, wchan, retired }` | `Suspended { turnId, pendingCallId, reason, deadlineAt? }` | `Archived { exitKind, diagnostic? }`；
+- **线程信箱命令 `ThreadCommand`（仅 5 变体，CQRS `202 Accepted` 入口）**：
+  `Submit(prompt, busyPolicy, rollover?)` | `Interrupt(mode)` | `ResolveCall(callId, output, source)` | `Rewind(toTurnId)` | `Archive(exitKind?)`；
+- **工具返回二元和类型 `ToolOutcome`（及下沉至 Layer 0 `@mas-chat/protocol` 的 `YieldGateSignal` + `runScopedCellBurst`）**：
+  `Immediate(output)` | `Deferred(reason, deadlineMs?)`——将父子提问（`ask_parent`）、多子执行串汇合（`await_threads`）、人类确认（`ask_user` / `approval_required`）与超时唤醒统一收敛至 `YieldGateSignal({ callId, reason }) -> Suspended(pendingCallId) -> ResolveCall` 单一原语；
+- **对外唯一同步流 `WorkspaceEvent`（仅 4 变体，经 `GET /api/events` 输出）**：
+  `ThreadStateChanged` | `TurnStreamDelta` *(纯内存高频帧，不占持久化 `seq`)* | `TurnCommitted` | `WorkspaceResourceChanged`；
+- **纯状态转移与 AST 门禁（Gates 7 & 9）**：所有 `(state, cmd)` 裁决强制通过 `Match.tagsExhaustive` 编写（**AST Gate 7** 拦截手写 `_tag` 级联 `if / else`）；**AST Gate 9** 禁止 `*Store` 构造期声明 `onXxx` 回调、禁止薄客户端 `cli/web` 依赖 `@mas-chat/storage`、禁止私设跨包 SSE 事件类型。
 
-// 一等挂起原因 ADT（彻底废除 BLOCKED_MARKER_RE 字符串正则）
-type SuspendReason = Data.TaggedEnum<{
-  AskingParent: { readonly question: string; readonly options?: readonly string[]; readonly refs?: readonly EntityRef[] };
-  AskingUser: { readonly question: string; readonly options?: readonly string[] };
-  AwaitingThreads: { readonly gate: ThreadGateSpec };
-  AwaitingApproval: { readonly approvalTicketId: string; readonly actionSummary: string };
-  BudgetPaused: { readonly limitKind: "uncached_tokens" | "max_steps" | "daily_usd" };
-}>;
+### 1.3 全链路原生 `Stream` & `Channel` 管道（清退 `TurnEventChannel`、`forEachStream` 与 `driveBotTurnStream`）
 
-// 统一输入信箱命令 ADT
-type CellCommand = Data.TaggedEnum<{
-  Send: { readonly prompt: string; readonly source: "user" | "parent" | "workflow" | "neutral_review"; readonly refs?: readonly EntityRef[] };
-  Steer: { readonly text: string; readonly source: string };
-  PreemptStep: { readonly steerText: string; readonly actorId: string };
-  Coalesce: { readonly mergedPrompt: string; readonly actorId: string };
-  Abort: { readonly reason?: string; readonly actorId: string };
-  Resume: { readonly callId: string; readonly resolution: JsonObject };
-  WatchFired: { readonly event: ObservedThreadEvent };
-}>;
-```
+彻底删除手写的 `TurnEventChannel`、`forEachStream`、`#createDetachedStreamIterable` 及同步流式 `POST /say` 驱动器 `driveBotTurnStream`：
 
-- **纯状态转移表**：所有 `(state: CellState, cmd: CellCommand) => readonly [CellState, TransitionPlan]` 强制通过 `Match.value(...).pipe(Match.tagsExhaustive({ ... }))` 编写；
-- **AST Gate 7（反命令式分支棘轮）**：在 `architecture-dag.test.ts` 静态扫描协议与内核状态模块，禁止对 `_tag` / `kind` 判别联合编写级联 `if / else` 分支或非穷举 `switch default`。
-
-### 1.3 全链路原生 `Stream` & `Channel` 管道（清退手写 `TurnEventChannel` 与 `AsyncIterable` 胶水）
-
-彻底删除手写的 `TurnEventChannel`（可变缓冲区 + 双 `Deferred` 锁）、`forEachStream` 与 `#createDetachedStreamIterable`，将单轮执行拉直为端到端背压流管道：
-
-1. **Layer 2 原生传输流**：OpenAI WS/SSE 与 Gemini SSE 直接产出 `Stream<ProviderFrame, ProviderError, Scope>`；
-2. **有状态归约与工具步双向 `Channel`**：
-   单轮推理与本地工具批次建模为 `Channel<Chunk<NormalizedEvent>, TurnControlSignal, TurnExit, ProviderFrame, ProviderError, void, Scope>`——流式增量在 `Channel` 内纯内存归约，遇到连续 `read_only` 工具自动并发汇合，遇到控制工具触发的代数中断信号（`CellSuspendEffect`）立即短路收束为 `TurnExit.Suspended`；
-3. **Layer 4 → Layer 5 零倒手输出**：`PubSub` 订阅直接暴露 `Stream<KernelEvent, never, Scope>`，Daemon HTTP SSE 路由与薄 CLI 直接以 `Stream.map(encodeSseFrame) |> Stream.runForEach(writeChunk)` 消费——客户端断开即关闭请求 `Scope`，自动逆序触发上游清理与快照刷盘。
+1. **Layer 2 薄协议流适配（无损保真原生结构）**：OpenAI WS/SSE 与 Gemini SSE 仅负责产出标准 `ProviderFrame` 流（在 `StepCompleted` 中原封不动携带各后端原生 `NativeItem[]` 与独立游标，绝不压平推理密文或 `thought_signature`）并执行原生打开/恢复/取消请求，不再各自维护命令式工具循环与 `steerQueue`；
+2. **Layer 0 纯函数单轮转换器 `TurnChannel`**：
+   统一处理流式增量内存归约、连续 `read_only` 工具并发批处理、`identicalCallStreak >= 3` 重复调用守卫、`<steer_update>` 步边界排空与 `inflight.json` 5 个里程碑刷盘；遇到 `ToolOutcome.Deferred` 即抛出同在 `@mas-chat/protocol` 定义的 `YieldGateSignal` 交由 `runScopedCellBurst` 逆序关闭运行 `Scope`；
+3. **Layer 4 → Layer 5 单一 CQRS 流出口**：所有写操作微秒级入信箱返回 `202 Accepted`；`PubSub<WorkspaceEvent>` 直接对接唯一 `GET /api/events` SSE 路由，客户端断开即关闭请求 `Scope`。
 
 ### 1.4 一等 `Schedule` + 虚拟化 `Clock / TestClock`（AST Gate 8）
 
@@ -101,8 +74,8 @@ type CellCommand = Data.TaggedEnum<{
    `thread.turn` → `provider.interaction` → `tool.batch` → `subagent.spawn` 自动携带 `parentSpan` 构成因果调用树；引用血缘边（`spawned_by`、`cites`、`delivers_to`）直接从 Span 属性与类型化领域事件流确定性投影，业务代码零手写拼边；
 2. **声明式指标（`Metric`）**：
    输入/缓存/推理/输出 Token、缓存命中率、未缓存预算水位、步延迟分布、抢占/覆写/驳回摩擦次数全部定义为 `Metric.counter` / `Metric.gauge` / `Metric.histogram`；
-3. **单一 `AuditEvent` 流 + 独立 `PersistenceLayer`**：
-   核心 `AgentCell` 仅通过单一 `Channel.tap` / `EventLog` 端口发射纯 `AuditEvent` ADT；`JournalSinkLayer`（5 个恢复里程碑写 `inflight.json`、结轮追加 `turns.jsonl`）与 `SqliteProjectionLayer`（更新 `state.sqlite` 状态、账单与摩擦表）作为外部 `Layer` 注入。内核单测直接挂载纯内存 `TestObservabilityLayer` 断言事件序列、Span 树与指标读数。
+3. **封轮一站式派生 + 极简纠偏摩擦（零存储层回调）**：
+   彻底移除 `RunJournalStore.onTurnCommitted`、`MemoryStore.onRecallHit`、`BoardStore.onMutation` 等构造期回调钩子；单轮向 `threads/<threadId>/turns.jsonl` 追加成功后，由独立持久化 `Layer` 在同一 SQLite 事务内同步写入 `usage_ledger`、`turns_fts` 与 `entity_edges` 并发射 `WorkspaceEvent.TurnCommitted`；`friction_events` 仅记录真实人类负反馈纠偏（`coalesce / preempt_step / rewind / board_user_override / disposition_rejected`），离线 `Dream` 直接扫描增量 `turns.jsonl` 与 `friction_events`。
 
 ### 1.6 基于 `Arbitrary.schema` 的属性测试（Property-Based Testing）
 
@@ -121,27 +94,25 @@ type CellCommand = Data.TaggedEnum<{
 
 彻底删除 `jobs` 表、`deliverable.json`、`/api/jobs`、`job-cmd.ts`、`worker-tool.ts` 与暴露给模型的 `tail_continue` 自续命工具（批量枚举由 Slice 6 PTC 确定性代码循环承担，从根源上消除模型自按按钮无限换帧空转）。全系统只存在唯一会话实体 **`Thread`（运行时控制块 `AgentCell`）**，通过创建时的挂载配置正交区分角色：
 
-| 配置维度 (`ThreadMountPolicy`) | **Root Thread（常驻主席位）** | **Subagent Thread（隔离派生子线程）** |
+| 配置维度 (`ThreadMountPolicy`) | **Root Thread（常驻主席位执行串）** | **Subagent Thread（隔离派生子执行串）** |
 | --- | --- | --- |
-| **`parentThreadId`** | `Option.none()`（顶层常驻，水下按 `Epoch` 滚动换帧，单帧冻结顶层 `instructions`） | `Option.some(parentId)`（绑定委派上下文，拥有完整多轮 `turns.jsonl` 与 `180k` 冷折叠，停步或跑完后保留 `threadId` 可随时发消息续聊） |
+| **`parentThreadId`** | `Option.none()`（顶层常驻，水下按 `contextStartTurnId` 游标换帧，单帧冻结顶层 `frozenInstructions`，支持 `Submit({ rollover: true })` 显式换帧） | `Option.some(parentId)`（经 `subagent` 工具绑定委派上下文，拥有完整多轮 `turns.jsonl` 与 `180k` 冷折叠，停步或跑完后保留 `threadId` 可随时续聊） |
 | **`mountPersonalMemory`** | 默认 `true`（挂载 `MEMORY.md` / `user.md` / `topics/` 与 `BOARD.md` 读写） | 默认 `false`（`CapPersonalMemory ∉ SubagentCapabilityEnv`，去偏洁净室隔离，仅按显式授权读取 `refs` 与 `rubricRefs`；特殊个人任务可按配置显式开启） |
-| **`defaultModel`** | 强推理旗舰模型（`gpt-6-astra` / `gemini-4-argon` / `gemini-4-carbon`） | **默认继承父席位同级强模型**（用做上下文防火墙、去偏复核与非阻塞支线深查；高频浅层分诊与 PTC 单步 `llm_map` 才使用 `gemini-4-hydrogen`） |
-| **`capabilityAndBudget`** | `RootCapabilityEnv`（前台默认单轮 `maxToolRounds = 6`） | `SubagentCapabilityEnv`（默认单轮 `maxToolRounds = 24`、受父预算信封扣减的 `uncachedTokenCap`、递归深度限制与无人工介入时的连续父子自动往返轮数硬顶 `maxAutoReplies = 3`） |
+| **`defaultModel`** | 强推理旗舰模型（`gpt-6-astra` / `gemini-4-argon` / `gemini-4-carbon`） | **默认继承父席位同级强模型，且支持显式指定跨供应商异构强模型**（如 OpenAI 根执行串通过 `subagent(spawn)` 派生无个人记忆、仅持有一手证据 `refs` 的 Gemini Subagent 执行去身份洁净室盲审，彻底替代旧 `<neutral_review_packet>` 专用动作；子执行串拥有独立绑定目标供应商的 `turns.jsonl`，父子边界仅传递纯文本与 `EntityRef`；高频浅层分诊与 PTC 单步 `llm_map` 才使用 `gemini-4-hydrogen`） |
+| **`capabilityAndBudget`** | `RootCapabilityEnv`（含 `CapSubagentControl("subagent_control")`，前台默认单轮 `maxToolRounds = 6`） | `SubagentCapabilityEnv`（默认单轮 `maxToolRounds = 24`、受父预算信封扣减的 `uncachedTokenCap`、递归深度限制与无人工介入时的连续父子自动往返轮数硬顶 `autoHop < 3`） |
 
-### 2.2 正宗事件驱动：代数控制中断挂起（`CellSuspendEffect`）、`Mailbox` 与响应式互监听
+### 2.2 Virtual Actor 按需活化、统一 `ToolOutcome.Deferred` 挂起与水平触发 `SubscriptionRef`
 
-1. **工具即代数挂起效应（零正则、零格式猜字谜）**：
-   - 子线程挂载原生控制工具 `ask_parent({ question, options?, refs? })`，顶层线程挂载 `await_threads({ thread_ids, mode })` 与 `approval_required` 工具门禁；
-   - 当模型调用上述控制工具时，宿主先在 `inflight.json` 记录该未决 `function_call(callId)` 里程碑，工具执行器随即直接触发 `Effect.fail(new CellSuspendEffect({ reason, callId }))`；
-   - `TurnChannel` 捕获 `CellSuspendEffect` 后立即停止后续请求、关闭当前运行 `Scope`（归零 V8 内存、子进程与空闲流），将线程状态原子更新为 `CellState.Suspended({ reason, pendingCallId: callId })`；
-   - 当父线程调用 `subagent(action="send", thread_id, message)`、人类在 Web 右栏 Thread 监控台直接输入回复，或审批单拍板通过时，内核将回复内容封装为对应 `pendingCallId` 的原生 `function_result` 落盘，并向该线程 `Mailbox` 投递 `Resume` 拉起后续交互。
-2. **响应式互监听与无轮询汇合（`SubscriptionRef<CellState>` + SQLite 状态边）**：
-   - 热运行期内，每个 `AgentCell` 持有 `SubscriptionRef<CellState>`；父线程或组合汇合器（`all` 全完成、`quorum` 法定人数、`race` 任一子线程进入 `Suspended(AskingParent)` 立即短路唤醒父线程答疑或改向）直接订阅子线程状态变化流，在状态翻转瞬间向监听方 `Mailbox` 推入 `WatchFired`（回传内容严格经过 `Inline & Spill` `≤ 2,400` 字符定额阀门，防长文倒灌污染父窗口）；
-   - 跨重启持久化层，`state.sqlite`（Schema v5）维护 `threads`、`thread_watches`（因果依赖边）与 `schedules`（`WakeClock` 世界时间日程与超时兜底叶节点，联动 `SleepWakeMonitor` 实施 `catch_up_once | skip_if_stale | fire_immediately` 错峰自愈），全链路零时间戳轮询。
-3. **常驻席位自治唤醒三道防自激护栏**：
-   - `Mailbox` 流经 `Stream.groupedWithin(maxBatch, "1.5 seconds")` 自动合并同时到达的多路子线程完成/提问事件为单次 Prefill；
-   - 支持静默结轮出口（消化后台结果更新 `BOARD.md` 或草稿箱后无需打扰人类则静默回 `Idle`）；
-   - 无人类新输入介入时，连续自动唤醒或父子自动往返达到上限（`3` 轮）即转入待阅挂卡，根除后台死循环烧钱。
+1. **零全局消息队列 + `FiberMap<ThreadId>` 按需活化（空闲占 0 Fiber / 0 Queue）**：
+   - 物理删除 `signals` 表、`subscriptions` 表、`TriggerBatcher`、`SubscriptionRouter` 及 `bots/epochs` 双表拆分，且**不引入任何全局事件队列表或持久化信箱表**；每个线程日志统一位于 `threads/<threadId>/turns.jsonl`（换帧仅前移线程表上的 `contextStartTurnId` 游标并刷新 `frozenInstructions`）；
+   - 处于 `Idle`、`Suspended` 或 `Archived` 的线程占 **0 个常驻 Fiber 与 0 个内存队列**；仅在 `FiberMap<ThreadId>` 活化运行期间挂载线程局部内存 `Queue<ThreadCommand>`，排空或挂起后即刻销毁；对外 `WorkspaceEvent` 仅走纯内存 `PubSub`（超窗或重启拉快照兜底，零事件落盘）。
+2. **统一 `ToolOutcome.Deferred` 代数挂起与 `ResolveCall` 恢复（零正则、零按工具名特判）**：
+   - 任意需要等待外部事件的工具（`ask_parent`、`ask_user`、`await_threads`、`approval_required`）返回 `ToolOutcome.Deferred({ reason, deadlineMs? })`；
+   - `TurnChannel` 先在 `inflight.json` 落盘该未决 `function_call(callId)`，随即经 `YieldGateSignal` 由 `runScopedCellBurst` 逆序关闭当前运行 `Scope`（0 RAM / 0 Socket），更新 `SubscriptionRef<CellState>` 为 `Suspended({ pendingCallId: callId, reason })`；
+   - 无论是父线程答复、人类在监控台直接输入回复、子线程组汇合、Touch ID 审批通过还是超时触发，一律收敛为向该线程投递 `ThreadCommand.ResolveCall({ callId, output, source })`，回填原生 `function_result(callId)` 原地续跑。
+3. **`SubscriptionRef<CellState>` 响应式汇合与受管文件监听**：
+   - 热运行期内，父线程 `await_threads`（`All | Quorum | FirstSuspended`）直接通过 `Stream` 组合订阅目标子线程的 `SubscriptionRef<CellState>.changes`，达标瞬间自动投递 `ResolveCall`（摘要经 `≤ 2,400` 字符 `Inline & Spill` 定额阀门截断），跨重启恢复边持久化于 `thread_watches`；
+   - 受管沙箱（`board/BOARD.md`、`memory/`、`prompts/`）挂载 `fs.watch` + `Stream.debounce` 流，外部手工保存自动触发版本同步、`WorkspaceResourceChanged` 推送与人工覆写摩擦记录；脱钩后台任务向根线程投递自动消息受 `autoHop < 3` 硬顶约束。
 
 ### 2.3 OS 级进程观测：`wchan`（等待通道）⊕ `retired`（退役实绩计数）
 
@@ -161,8 +132,8 @@ type CellCommand = Data.TaggedEnum<{
    - OpenAI `/v1/responses` 持久化双向 WebSocket 热租约池（`store: false`、`stream_id` 多路复用、断连自动回退本地 `turns.jsonl` 重放）；
    - Gemini 受管 HTTP/2 Keep-Alive 连接池 + `background: true` / `event_id` 游标续传（合盖唤醒自动排空半开死连接）。
 2. **异构模型职责校准（告别“小模型独立跑长循环”误区）**：
-   - **强推理旗舰层（`gpt-6-astra` / `gemini-4-argon` / `gemini-4-carbon`）**：承担全部常驻主席位对话、跨模去身份盲审（`<neutral_review_packet>`），以及需要多跳推理与动态改道的 **隔离 Subagent 子线程**；
-   - **轻量高速算子层（`gemini-4-hydrogen` 等）**：不担任开放多步循环 Agent，专门承担确定性边界内的**单步旁路与过滤算子**——会话标题生成、冷折叠 `turn.digest` 旁路札记、主动传感器 Tier-1 相关性单步分诊，以及 Slice 6 PTC 脚本循环内的受配额单步语义抽取函数（`llm_map`）。
+   - **强推理旗舰层（`gpt-6-astra` / `gemini-4-argon` / `gemini-4-carbon`）**：承担全部常驻主席位对话，以及需要多跳推理、动态改道或跨供应商洁净室交叉复核的 **隔离 Subagent 子线程**；
+   - **轻量高速算子层（`gemini-4-hydrogen` 等）**：不担任开放多步循环 Agent，也不再用于已废除的会话标题或 `turn.digest` 旁路摘要，专门承担确定性边界内的**单步过滤算子**——主动传感器 Tier-1 相关性单步分诊，以及 Slice 6 PTC 脚本循环内的受配额单步语义抽取函数（`llm_map`）。
 
 ---
 
@@ -173,7 +144,7 @@ type CellCommand = Data.TaggedEnum<{
 2. **Level 2 — 个人数字语境只读连接器（Slice 8）**：
    模块化 `read_only` `ToolPack` 接入授权本地文献/笔记仓 `local_vault_ro`（`vault:`，借力 Spotlight `mdfind`、`textutil`、Vision OCR 与只读 SQLite）及日程/订阅源只读适配器。
 3. **Level 3 — `Action Outbox`（草稿箱）⊕ `ApprovalGate`（带外审批，Slice 8）**：
-   后台或主动任务先将可逆操作草案与人类可读 `preview / diff` 写入 `outbox_items`；涉及外部副作用的第四档 `mutability: "approval_required"` 工具物理禁止进入 PTC 脚本，仅限顶层调用并直接触发 `CellSuspendEffect(AwaitingApproval)` 释放 `Scope` 落盘审批单，经 Web、CLI 或系统原生 Touch ID 带外确认后以固定无 Shell 参数执行并恢复原线程；修订与驳回自动记入 `friction_events` 驱动离线 `Dream` 演化。
+   后台或主动任务先将可逆操作草案与人类可读 `preview / diff` 写入 `outbox_items`；涉及外部副作用的第四档 `mutability: "approval_required"` 工具物理禁止进入 PTC 脚本，仅限顶层调用并直接返回 `ToolOutcome.Deferred(AwaitingApproval)` 释放 `Scope` 落盘审批单，经 Web、CLI 或系统原生 Touch ID 带外确认后以固定无 Shell 参数执行并经 `ResolveCall` 恢复原线程；修订与驳回自动记入 `friction_events` 驱动离线 `Dream` 演化。
 4. **可演化 `workflows/*.md` 与三级 Proactive Service（Slice 9）**：
    基于 `effect/HKT` Selective 双解释器实现 `workflows/*.md` 发车前 0-Token 静态权限/预算上界预检与对话式 Diff 提案修订；外部传感器遵循「Tier 0 零 Token 水位比对 → Tier 1 后台静默预备草稿进 `Action Outbox` → Tier 2 注意力预算分流（免打扰/冷却窗/驳回率自适应收敛）」三级降噪闭环。
 
@@ -184,9 +155,9 @@ type CellCommand = Data.TaggedEnum<{
 | 切片 | 核心交付范围 | 关键准出门禁 |
 | --- | --- | --- |
 | **Slice 5.5** *(✅ 已封板)* | **编译器与函数式传输筑基**：切换 `typescript@7.0.2` 原生并行编译器；验证 `effect@4.1.7` 微内核原语；落地 OpenAI `/v1/responses` WebSocket 热池与 Gemini Keep-Alive 连接复用 | `44` 测试文件 / `347` 单测全绿 |
-| **Slice 5.6** *(✅ 已封板)* | **全栈 `Effect 4` 外围清仓重构**：`@mas-chat/protocol` 唯一放行 `"effect"`，`Effect.Schema` 单真源，物理删除 10 个历史手搓文件，开启 Gate 6 反双栈 AST 棘轮，生产源码净减 `2,253` 行至 `50,463` 行 | `43` 测试文件 / `344` 单测与 6 道 AST 棘轮全绿 |
-| **Slice 5.7** *(当前优先 · 破坏性重铸)* | **纯响应式 `AgentCell`（统一 `Thread / Subagent`）、全栈 ADT、`Stream / Channel`、`Schedule / TestClock`、函数式可观测性与 PBT 重构**：① **Batch A（Layer 0 & 2）**：`Data.TaggedEnum` + `Match.tagsExhaustive` 重建协议与状态机 ADT；以原生 `Stream` & `Channel` 重写双引擎流归约管道并物理 `git rm` `TurnEventChannel` / `forEachStream`；全量切换重试与定时至 `Schedule` + `Clock`（开启 AST Gate 7 反判别 `if/else` 与 Gate 8 零服务端裸定时器）；② **Batch B（Layer 1 & 4）**：一步到位切 Schema v5 `threads` + `thread_watches`（物理删除 `migrate-v3-to-v4.ts`、`jobs-repo.ts`、`worker-tool.ts`、`deliverable.json` 与 `BLOCKED_MARKER_RE`），落地 `Mailbox`、`CellSuspendEffect (pendingCallId -> function_result)`、`SubscriptionRef<CellState>` 响应式互监听、`wchan ⊕ retired` 实况模型及独立 `PersistenceAndObservabilityLayer`（`Tracer` Span 树 + `Metric`）；③ **Batch C（Layer 5 & PBT）**：Daemon `/api/threads/*`、薄 CLI 与 Web 右栏统一 Thread 监控台（运行中 `steer`、挂起/停步原地 `send/reply`、显式 `rewind` 分叉）切换，并落地 4 组 `Arbitrary.schema` 属性测试（每组 ≥ 200 次随机序列）与 `TestClock` 毫秒级重连测试 | 零兼容旧壳残留；8 道 AST 棘轮全绿；4 大 PBT 代数律全绿；服务端真睡慢测试清零（全套单测总耗时大幅压降） |
-| **Slice 6** | **Ring 1 近存受控算力舱（`@mas-chat/sandbox-compute`）**：在 Slice 5.7 纯 `Stream/Scope` 底座上托管 `node --permission` 与系统隔离 Python、只读 `PtcHostBridge`（含 `.d.ts`/`.pyi` SDK 与受配额单步只读 `llm_map`）、`sandbox.cpu` `wchan` 采样、`workspaces/` 与 `artifact:` 闭环 | 越界读写/联网拦截、非 `read_only` 编译期+运行期双拒绝、抢占秒杀进程树零僵尸残留单测全绿 |
-| **Slice 7** | **跨重启持久化因果汇合与休眠感知 `WakeClock`**：打通 SQLite `thread_watches` 跨进程重启冷恢复、`schedules` 世界时间日程投影（`Schedule.cron` + `SleepWakeMonitor` `catch_up_once | skip_if_stale | fire_immediately`）与自治唤醒防自激护栏端到端闭环 | `all / quorum / first_suspended` 零轮询唤醒 PBT、合盖错峰补跑 `TestClock` 单测与连续自治熔断单测全绿 |
+| **Slice 5.6** *(✅ 已封板)* | **全栈 `Effect 4` 外围清仓重构**：`@mas-chat/protocol` 唯一放行 `"effect"`，`Effect.Schema` 单真源，物理删除 12 个已跟踪手搓/遗留源文件（10 条核心退役路径锁入 Gate 6），开启 Gate 6 反双栈 AST 棘轮，生产源码净减 `2,253` 行至 `50,463` 行 | `43` 测试文件 / `344` 单测与 6 道 AST 棘轮全绿 |
+| **Slice 5.7** *(当前优先 · 破坏性重铸)* | **闭合全 Agent 事件架构（`5 命令 × SubscriptionRef × 4 事件`，零全局队列，见 [agent-event-architecture.md](./agent-event-architecture.md)）、统一 `Thread` 执行串、全栈 ADT、`Stream / Channel`、`Schedule / TestClock`、可观测性 `Layer` 与 22 个旧代码文件大清洗（详见 [implementation-plan.md](./implementation-plan.md) §3）**：遵循**「允许外围功能暂时残缺，绝不写兼容胶水迁就陈旧代码；绑定旧架构的存量测试直接物理删除或重写」**铁律：① **Batch A（Layer 0 & 2）**：切除双端 `title.ts`、`turn.digest / session.titled`、`# Following` 拆分与旧 XML 信封，将 `YieldGateSignal + runScopedCellBurst` 下沉至 `@mas-chat/protocol` 并统一 `DEFAULT_INLINE_CHAR_BUDGET = 2_400`，锁死闭合 ADT、纯函数 `TurnChannel`（内聚重复调用守卫）与 `Schedule + Clock`（AST Gates 7–8）；② **Batch B（Layer 1, 3 & 4）**：切换极简 Schema v5（`state.sqlite` 线程调度仅留 `threads + thread_watches`，删除 6 张旧表及 `memory-index-db.ts` 第二套 SQLite、`dream-runner.ts` 第三物种、`watchdog.ts`、`trigger-bus.ts`、`worker-tool.ts`），将 `backends` 净身为纯传输注册表，落地 `FiberMap` 按需局部内存信箱、`SubscriptionRef<CellState>` 汇合、无活跃 Subagent 时 0 字节 `<live_state>`、零回调可观测性 `Layer` 及 **AST Gate 9**；③ **Batch C（Layer 5 & 核心 PBT）**：纯 CQRS `POST /api/threads/:id/commands (202)` + 唯一纯内存 `GET /api/events`（删除局部流、Web `migrate` 横幅、`/api/tools/catalog` 与冒烟脚本），薄客户端 `cli/web` 卸除 `@mas-chat/storage` 依赖，切换核心 `Thread` 视图与核心代数 PBT | 22 个旧源码/提示词/测试文件与陈旧遗骸 100% 物理归零；零兼容胶水；`tsc`、仓内 `pnpm test` 与 9 道 AST 棘轮 100% 全绿 |
+| **Slice 6** | **Ring 1 近存受控算力舱（`@mas-chat/sandbox-compute`）**：在 Slice 5.7 纯 `Stream/Scope` 底座上托管 `node --permission` 与系统隔离 Python、只读 `PtcHostBridge`（含 `.d.ts`/`.pyi` SDK 与受配额单步只读 `llm_map`）、`SandboxCpu` `wchan` 采样、`workspaces/` 与 `artifact:` 闭环 | 越界读写/联网拦截、非 `read_only` 编译期+运行期双拒绝、抢占秒杀进程树零僵尸残留单测全绿 |
+| **Slice 7** | **跨重启持久化因果汇合、系统 `Dream` 执行串闭环与休眠感知 `WakeClock`**：打通 SQLite `thread_watches` 跨进程重启冷恢复、基于标准系统 `Thread` 的 `Dream` 记忆巩固闭环、`schedules` 世界时间日程投影（`Schedule.cron` + `SleepWakeMonitor` `catch_up_once \| skip_if_stale \| fire_immediately`）与 `autoHop < 3` 自治防自激端到端闭环 | `All / Quorum / FirstSuspended` 零轮询唤醒 PBT、`Dream` 级联失效巩固单测、合盖错峰补跑 `TestClock` 单测与连续自治熔断单测全绿 |
 | **Slice 8** | **三级可治理 Action 体系（`Action Outbox` + `ApprovalGate` + 首批个人只读连接器）**：落地 `outbox_items` 草稿箱 Diff 预览、第四档 `approval_required` 顶层代数挂起票据（Web/CLI/Touch ID 带外确认后回填 `function_result` 唤醒原线程）与 `local_vault_ro`（`vault:`）连接器 | `approval_required` 禁入 PTC、挂起零驻留、批准幂等执行唤醒与驳回记入 `friction_events` 闭环测试全绿 |
 | **Slice 9** | **可演化 `workflows/` 例程引擎与三级 Proactive Service 闭环**：落地 `.chat-runtime-v2/workflows/*.md` Selective 双解释器（发车前 0-Token 静态权限/预算上界预检 ⊕ 动态 `AgentCell` 编排）、0-Token 水位传感器、后台草稿预备与注意力治理分流 | 工作流静态越界拦截、对话生成工作流 Diff 草案与三级降噪主动漏斗集成测试全绿 |
