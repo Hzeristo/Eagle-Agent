@@ -121,9 +121,6 @@ importers:
       '@mas-chat/config':
         specifier: workspace:*
         version: link:../config
-      '@mas-chat/memory':
-        specifier: workspace:*
-        version: link:../memory
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -133,16 +130,9 @@ importers:
       '@mas-chat/runtime-openai':
         specifier: workspace:*
         version: link:../runtime-openai
-      '@mas-chat/web-tools':
-        specifier: workspace:*
-        version: link:../web-tools
       effect:
         specifier: ^4.1.7
         version: 4.1.7
-    devDependencies:
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../storage
 
   packages/config:
     dependencies:

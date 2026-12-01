@@ -1,17 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { open, rename } from "node:fs/promises";
-import type { JournalRecord } from "@mas-chat/protocol";
-import { InvalidSessionIdError } from "./state-types.js";
+import {
+  assertSafeId,
+  isErrnoCode,
+  SAFE_ID_PATTERN,
+  type JournalRecord,
+} from "@mas-chat/protocol";
 
-export { isErrnoCode as isErrorCode } from "@mas-chat/protocol";
-
-export const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
-export function assertSafeId(id: string): void {
-  if (!SAFE_ID.test(id)) {
-    throw new InvalidSessionIdError(id);
-  }
-}
+export { assertSafeId, isErrnoCode as isErrorCode, SAFE_ID_PATTERN as SAFE_ID };
 
 export async function appendAndSync(
   filePath: string,

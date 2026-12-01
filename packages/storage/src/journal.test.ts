@@ -1,939 +1,188 @@
-import {
-  appendFile,
-  mkdtemp,
-  readFile,
-  rm,
-  stat,
-} from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-
-import { afterEach, describe, expect, it, vi } from "vitest";
-
+import { afterEach, describe, expect, it } from "vitest";
 import {
-  inspectSessionContext,
   JOURNAL_SCHEMA_VERSION,
-  normalizeTokenUsage,
-  resolveTurns,
-  type JsonObject,
+  SuspendReason,
   type RunConfigurationSnapshot,
   type SessionBinding,
 } from "@mas-chat/protocol";
+import { parseJournal } from "./parse-journal.js";
+import { RunJournalStore } from "./run-journal-store.js";
 
-import {
-  parseJournal,
-  RunJournalStore,
-  StateStore,
-} from "./index.js";
-
-import * as journalBoundary from "./parse-journal.js";
-
-const temporaryDirectories: string[] = [];
-
-interface TestV4Harness {
-  close(): void;
-  createEpochRun(
-    runId: string,
-    binding: SessionBinding,
-    now?: Date,
-  ): Promise<void>;
-  readonly journalStore: RunJournalStore;
-  reopen(): Promise<TestV4Harness>;
-  readonly rootDirectory: string;
-  readonly stateStore: StateStore;
-}
-
-async function openV4Harness(
-  directory: string,
-  initialize = true,
-): Promise<TestV4Harness> {
-  const stateStore = new StateStore(directory);
-  if (initialize) {
-    await stateStore.initialize();
-  }
-  const journalStore = new RunJournalStore({ stateStore });
-  let seq = stateStore.listEpochs().length;
-  return {
-    rootDirectory: stateStore.rootDirectory,
-    stateStore,
-    journalStore,
-    async createEpochRun(runId: string, binding: SessionBinding, now?: Date) {
-      await stateStore.initialize();
-      const botId = `bot-${runId}`;
-      stateStore.upsertBot({
-        botId,
-        displayName: botId,
-        binding,
-        maxToolRounds: 6,
-        ...(now ? { createdAt: now.toISOString(), updatedAt: now.toISOString() } : {}),
-      });
-      stateStore.createEpoch({
-        epochId: runId,
-        botId,
-        seq: ++seq,
-        binding,
-        status: "active",
-        initialBoardRev: 0,
-        seenBoardRev: 0,
-        ...(now ? { createdAt: now.toISOString(), updatedAt: now.toISOString() } : {}),
-      });
-      await journalStore.createRunJournal(runId, binding, now);
-    },
-    close() {
-      stateStore.close();
-    },
-    reopen() {
-      return openV4Harness(directory, initialize);
-    },
-  };
-}
-
-async function temporaryStore(initialize = true): Promise<TestV4Harness> {
-  const directory = await mkdtemp(path.join(tmpdir(), "mas-chat-storage-"));
-  temporaryDirectories.push(directory);
-  return openV4Harness(directory, initialize);
-}
-
-const configuration: RunConfigurationSnapshot = {
-  model: "gpt-6-astra",
-  background: true,
-  stream: true,
-  store: false,
-  instructions: "test",
-  reasoning: { effort: "max", summary: "auto", context: "all_turns" },
-  text: { verbosity: "medium" },
-  tools: [{ type: "web_search" }],
-  include: ["reasoning.encrypted_content", "web_search_call.action.sources"],
-};
+const tempDirs: string[] = [];
 
 afterEach(async () => {
-  vi.restoreAllMocks();
-  StateStore.closeAll();
   await Promise.all(
-    temporaryDirectories
-      .splice(0)
-      .map((directory) => rm(directory, { recursive: true, force: true })),
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
   );
 });
 
-describe("RunJournalStore turns.jsonl, inflight.json write tiering, and StateStore FTS5 index", () => {
-  it.each([
-    {
-      provider: "gemini",
-      api: "interactions",
-      background: false,
-      store: false,
-      accepted: true,
-    },
-    {
-      provider: "gemini",
-      api: "interactions",
-      background: true,
-      store: true,
-      accepted: true,
-    },
-    {
-      provider: "openai",
-      api: "responses",
-      background: true,
-      store: true,
-      accepted: false,
-    },
-  ] as const)(
-    "enforces $provider background=$background store=$store at its storage boundary",
-    async (mode) => {
-      const harness = await temporaryStore();
-      const store = harness.journalStore;
-      const binding =
-        mode.provider === "gemini"
-          ? ({
-              provider: "gemini",
-              api: "interactions",
-              model: "gemini-4-argon",
-            } as const)
-          : ({
-              provider: "openai",
-              api: "responses",
-              model: "gpt-6-astra",
-            } as const);
-      await harness.createEpochRun("session", binding);
-      const attempt = store.beginTurn("session", "turn", [], {
-        ...configuration,
-        background: mode.background,
-        store: mode.store,
-      });
-      if (!mode.accepted) {
-        await expect(attempt).rejects.toThrow("request configuration");
-        return;
-      }
-      await attempt;
-      harness.close();
-      const reopened = await harness.reopen();
-      await expect(reopened.journalStore.inspectRun("session")).resolves.toMatchObject({
-        metadata: { activeTurnId: "turn" },
-      });
-    },
-  );
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), "mas-chat-journal-v5-"));
+  tempDirs.push(dir);
+  return dir;
+}
 
-  it("writes zero streaming deltas to disk, seals 1 line per turn in turns.jsonl, and unlinks inflight.json", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("session-1", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
+const OPENAI_BINDING: SessionBinding = {
+  provider: "openai",
+  api: "responses",
+  model: "gpt-5.4",
+};
+
+const OPENAI_CONFIG: RunConfigurationSnapshot = {
+  background: true,
+  model: "gpt-5.4",
+  store: false,
+  stream: true,
+  tools: [],
+};
+
+describe("@mas-chat/storage — Schema v5 flat RunJournalStore (threads/<threadId>/turns.jsonl)", () => {
+  it("persists flat thread journals, 5 inflight milestones, pendingDeferredCall, and cumulative slot usages", async () => {
+    const root = await makeTempDir();
+    let tick = 0;
+    const store = new RunJournalStore({
+      rootDirectory: root,
+      now: () => new Date(Date.UTC(2026, 11, 1, 0, 0, ++tick)),
     });
 
-    await store.beginTurn(
-      "session-1",
+    const created = await store.ensureThreadJournal("thread-1", OPENAI_BINDING);
+    expect(created.schemaVersion).toBe(JOURNAL_SCHEMA_VERSION);
+    expect(created.status).toBe("idle");
+
+    // Milestone 1: beginTurn writes inflight.json
+    const began = await store.beginTurn(
+      "thread-1",
       "turn-1",
-      [{ type: "message", role: "user", content: "Hello" }],
-      configuration,
+      [{ role: "user", content: "hello" }],
+      OPENAI_CONFIG,
     );
-    const inflightFile = store.inflightPath("session-1");
-    const milestone1 = await readFile(inflightFile, "utf8");
-    expect(JSON.parse(milestone1)).toMatchObject({
-      turnId: "turn-1",
-      status: "queued",
-      lastSequenceNumber: -1,
-    });
+    expect(began.activeTurnId).toBe("turn-1");
 
-    // Milestone 2: acquiring responseId flushes inflight.json once so crash attach works.
-    await store.checkpointTurn("session-1", "turn-1", {
+    // Milestone 2: initial responseId flushes to inflight.json; subsequent delta stays dirty in RAM until flush
+    await store.checkpointTurn("thread-1", "turn-1", {
       responseId: "resp-1",
       status: "in_progress",
-      sequenceNumber: 0,
+      interactionIndex: 0,
+      sequenceNumber: 1,
+      usage: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        reasoningTokens: 10,
+        visibleOutputTokens: 30,
+        toolUseTokens: 0,
+        totalTokens: 140,
+      },
     });
-    const milestone2 = await readFile(inflightFile, "utf8");
-    expect(JSON.parse(milestone2)).toMatchObject({
-      responseId: "resp-1",
+    await store.checkpointTurn("thread-1", "turn-1", {
       status: "in_progress",
-      lastSequenceNumber: 0,
+      interactionIndex: 0,
+      sequenceNumber: 2,
+      reducedItems: [{ type: "message", role: "assistant", content: "hi" }],
     });
+    // Reloading on disk before flush still shows sequenceNumber 1 (zero per-delta fsync!)
+    const rawBeforeFlush = JSON.parse(
+      await readFile(store.inflightPath("thread-1"), "utf8"),
+    ) as { lastSequenceNumber: number };
+    expect(rawBeforeFlush.lastSequenceNumber).toBe(1);
 
-    // Streaming 50 deltas in memory does NOT rewrite inflight.json or touch turns.jsonl!
-    for (let seq = 1; seq <= 50; seq += 1) {
-      await store.checkpointTurn("session-1", "turn-1", {
-        responseId: "resp-1",
-        status: "in_progress",
-        sequenceNumber: seq,
-        reducedItems: [
-          {
-            id: "msg",
-            type: "message",
-            role: "assistant",
-            content: [{ type: "output_text", text: `chunk-${seq}` }],
-          },
-        ],
-      });
-    }
-    expect(await readFile(inflightFile, "utf8")).toBe(milestone2);
-    expect((await store.getMetadata("session-1")).lastSequenceNumber).toBe(50);
-
-    // Explicit flush on disconnect persists the latest cursor once.
-    await store.flushTurn("session-1", "turn-1");
-    expect(JSON.parse(await readFile(inflightFile, "utf8"))).toMatchObject({
-      lastSequenceNumber: 50,
-    });
-
-    // Sealing turn writes 1 line to turns.jsonl and deletes inflight.json!
-    await store.recordTurnOutput("session-1", "turn-1", {
-      responseId: "resp-1",
-      status: "completed",
-      items: [
-        {
-          id: "msg",
-          type: "message",
-          role: "assistant",
-          phase: "final_answer",
-          content: [{ type: "output_text", text: "Final answer" }],
-        },
-      ],
-    });
-
-    await expect(stat(inflightFile)).rejects.toMatchObject({ code: "ENOENT" });
-    const rawJournal = await readFile(store.journalPath("session-1"), "utf8");
-    const lines = rawJournal.trim().split("\n");
-    expect(lines).toHaveLength(2); // session.created + 1 turn.committed!
-    expect(lines.map((line) => (JSON.parse(line) as JsonObject).kind)).toEqual([
-      "session.created",
-      "turn.committed",
-    ]);
-
-    const metadata = await store.getMetadata("session-1");
-    expect(metadata).toMatchObject({
-      status: "completed",
-      responseId: "resp-1",
-      lastSequenceNumber: 50,
-    });
-    expect(metadata.activeTurnId).toBeUndefined();
-  });
-
-  it("serves bots/epochs from StateStore without parsing turns.jsonl and indexes trigram + 2-char CJK searchTurns", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun(
-      "s-jp",
-      { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
-      new Date("2026-11-20T00:00:00Z"),
-    );
-    await store.beginTurn(
-      "s-jp",
-      "t1",
-      [
-        {
-          type: "user_input",
-          content: [{ type: "text", text: "冬馬かずさと雪菜の対比を分析して" }],
-        },
-      ],
-      { ...configuration, background: true, store: true },
-    );
-    await store.recordTurnOutput("s-jp", "t1", {
-      responseId: "task-1",
-      status: "completed",
-      items: [
-        {
-          type: "model_output",
-          content: [
-            {
-              type: "text",
-              text: "ストラスブールの空港で冬馬曜子が語った言葉が決定打となった。",
-            },
-          ],
-        },
-      ],
-    });
-    await store.setRunTitle("s-jp", "冬马与雪菜对位考", "auto");
-    harness.close();
-
-    // Reopen fresh process: listEpochs & listBots hit SQLite in O(1) with ZERO parseJournal calls!
-    const reopened = await harness.reopen();
-    const parseSpy = vi.spyOn(journalBoundary, "parseJournal");
-
-    const epochs = reopened.stateStore.listEpochs();
-    expect(epochs).toHaveLength(1);
-    expect(epochs[0]).toMatchObject({
-      epochId: "s-jp",
-      turnCount: 1,
-    });
-    expect(parseSpy).not.toHaveBeenCalled();
-
-    // Trigram FTS5 (>= 3 chars) and 2-char CJK LIKE fallback both hit accurately!
-    const trigramHits = await reopened.journalStore.searchTurns("ストラスブール");
-    expect(trigramHits).toHaveLength(1);
-    expect(trigramHits[0]).toMatchObject({
-      sessionId: "bot-s-jp",
-      turnId: "t1",
-    });
-
-    const twoCharHits = await reopened.journalStore.searchTurns("雪菜");
-    expect(twoCharHits).toHaveLength(1);
-    expect(twoCharHits[0]?.turnId).toBe("t1");
-  });
-
-  it("rejects a stale turn's writes after a new turn takes ownership", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("session", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await store.beginTurn("session", "old", [], configuration);
-    await store.stopTurn("session", "old");
-    await store.beginTurn("session", "new", [], configuration);
-    const before = await store.readJournal("session");
-
-    await expect(
-      store.checkpointTurn("session", "old", {
-        responseId: "response",
-        status: "completed",
-        sequenceNumber: 1,
-      }),
-    ).rejects.toThrow("not active");
-    await expect(
-      store.recordTurnOutput("session", "old", {
-        responseId: "response",
-        status: "completed",
-        items: [],
-      }),
-    ).rejects.toThrow("not active");
-    expect(
-      await store.failTurnIfActive("session", "old", {
-        name: "Stale",
-        message: "stale",
-      }),
-    ).toBeUndefined();
-    expect(
-      await store.abortTurnIfActive("session", "old", {
-        name: "Stale",
-        message: "stale",
-      }),
-    ).toBeUndefined();
-    expect(await store.readJournal("session")).toEqual(before);
-    expect((await store.getMetadata("session")).activeTurnId).toBe("new");
-  });
-
-  it("rejects broken record references at the disk boundary", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("session", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await store.beginTurn("session", "turn", [], configuration);
-    await store.recordTurnOutput("session", "turn", {
-      responseId: "r1",
-      status: "completed",
-      items: [],
-    });
-    const text = await readFile(store.journalPath("session"), "utf8");
-    const records = text.trim().split("\n");
-    const committed = JSON.parse(records[1]!) as JsonObject;
-    expect(() => parseJournal(text + records[1] + "\n", "session")).toThrow(
-      "duplicate commit",
-    );
-    committed.lineage = { parentTurnId: "missing" };
-    expect(() =>
-      parseJournal(
-        records[0] + "\n" + JSON.stringify(committed) + "\n",
-        "session",
-      ),
-    ).toThrow("unknown parent");
-    expect(() => parseJournal(text, "another-session")).toThrow(
-      "contains record",
-    );
-  });
-
-  it("archives an idle epoch in StateStore and excludes it from default searchTurns", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("to-archive", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await store.beginTurn(
-      "to-archive",
-      "t1",
-      [{ role: "user", content: "Archive searchable phrase" }],
-      configuration,
-    );
-    await store.recordTurnOutput("to-archive", "t1", {
-      status: "completed",
-      items: [],
-    });
-
-    harness.stateStore.archiveActiveEpoch("to-archive");
-
-    const snap = await store.inspectRun("to-archive");
-    expect(snap.archived).toBe(true);
-    expect(await store.searchTurns("searchable phrase")).toHaveLength(0);
-    expect(
-      await store.searchTurns("searchable phrase", {
-        includeArchived: true,
-      }),
-    ).toHaveLength(1);
-  });
-
-  it("lists and searches runs in pure CQS read mode without creating directories or format.json", async () => {
-    const parent = await mkdtemp(path.join(tmpdir(), "mas-chat-cqs-"));
-    temporaryDirectories.push(parent);
-    const untouchedRoot = path.join(parent, "uninitialized-data-dir");
-    const empty = await openV4Harness(untouchedRoot, false);
-
-    expect(empty.stateStore.listBots()).toEqual([]);
-    expect(empty.stateStore.listEpochs()).toEqual([]);
-    expect(await empty.journalStore.searchTurns("anything")).toEqual([]);
-    // Pure CQS: read queries must NOT create rootDirectory, format.json, or state.sqlite!
-    await expect(stat(untouchedRoot)).rejects.toMatchObject({
-      code: "ENOENT",
-    });
-  });
-
-  it("preserves sequence zero after rebuilding an unsequenced bootstrap across reopen", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("session-1", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await store.beginTurn(
-      "session-1",
-      "turn-1",
-      [{ role: "user", content: "Hello" }],
-      configuration,
-    );
-    await store.checkpointTurn("session-1", "turn-1", {
-      responseId: "resp-1",
+    // Milestone 3 (Deferred): pendingDeferredCall flushes cleanly & reloads from disk
+    await store.checkpointTurn("thread-1", "turn-1", {
       status: "in_progress",
-    });
-    harness.close();
-
-    const reopened = await harness.reopen();
-    expect(
-      (await reopened.journalStore.inspectRun("session-1")).metadata
-        .lastSequenceNumber,
-    ).toBe(-1);
-    expect(
-      (await reopened.journalStore.getMetadata("session-1")).lastSequenceNumber,
-    ).toBe(-1);
-
-    await reopened.journalStore.checkpointTurn("session-1", "turn-1", {
-      responseId: "resp-1",
-      status: "in_progress",
-      sequenceNumber: 0,
+      interactionIndex: 0,
+      pendingDeferredCall: {
+        callId: "call-ask",
+        reason: SuspendReason.AskingParent({ question: "Need scope?" }),
+      },
       flush: true,
     });
-    expect(
-      (await reopened.journalStore.getMetadata("session-1")).lastSequenceNumber,
-    ).toBe(0);
+    const freshReader = new RunJournalStore({ rootDirectory: root });
+    const reloaded = await freshReader.getSession("thread-1");
+    expect(reloaded.inflight?.pendingDeferredCall).toEqual({
+      callId: "call-ask",
+      reason: SuspendReason.AskingParent({ question: "Need scope?" }),
+    });
+
+    // Record tool result + Milestone 4 beginInteraction
+    await store.recordToolResult("thread-1", "turn-1", 0, "call-ask", {
+      type: "function_call_output",
+      call_id: "call-ask",
+      output: JSON.stringify({ ok: true, answer: "Yes" }),
+    });
+    await store.beginInteraction(
+      "thread-1",
+      "turn-1",
+      1,
+      [{ type: "function_call_output", call_id: "call-ask", output: "{}" }],
+      OPENAI_CONFIG,
+    );
+
+    // Seal turn to turns.jsonl & unlink inflight.json
+    const sealed = await store.recordTurnOutput("thread-1", "turn-1", {
+      responseId: "resp-2",
+      status: "completed",
+      interactionIndex: 1,
+      items: [
+        { type: "function_call_output", call_id: "call-ask", output: "{}" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done" }] },
+      ],
+      usage: {
+        inputTokens: 200,
+        cachedInputTokens: 100,
+        reasoningTokens: 0,
+        visibleOutputTokens: 50,
+        toolUseTokens: 0,
+        totalTokens: 250,
+      },
+    });
+    expect(sealed.activeTurnId).toBeUndefined();
+    expect(sealed.status).toBe("completed");
+
+    const lastSealed = store.takeLastSealedTurn("thread-1");
+    expect(lastSealed?.usage?.totals.totalTokens).toBe(390);
+    expect(store.takeLastSealedTurn("thread-1")).toBeUndefined();
+
+    // Truncated trailing JSONL garbage line is ignored safely on reload
+    await appendFile(store.journalPath("thread-1"), '{"partial": true', "utf8");
+    const recovered = await freshReader.getSession("thread-1");
+    expect(recovered.records).toHaveLength(2);
+    expect(recovered.inflight).toBeUndefined();
   });
 
-  it("ignores only a torn final JSONL line", async () => {
-    const complete =
+  it("rejects legacy session.titled and turn.digest records in Schema v5 journals", () => {
+    const legacy = [
       JSON.stringify({
         schemaVersion: JOURNAL_SCHEMA_VERSION,
         kind: "session.created",
-        sessionId: "s",
-        at: "2026-09-20T00:00:00.000Z",
-        binding: { provider: "openai", api: "responses", model: "test-model" },
-      }) + "\n";
-    expect(parseJournal(`${complete}{"schemaVersion":`)).toHaveLength(1);
-    expect(() => parseJournal(`${complete}{bad}\n`)).toThrow();
-    expect(() =>
-      parseJournal(
-        complete.replace('"api":"responses"', '"api":"interactions"'),
-      ),
-    ).toThrow("Invalid persisted session binding");
-
-    const harness = await temporaryStore();
-    await harness.createEpochRun("session-torn", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-    await appendFile(
-      harness.journalStore.journalPath("session-torn"),
-      '{"kind":',
-      "utf8",
-    );
-    harness.close();
-    const reopened = await harness.reopen();
-    expect(await reopened.journalStore.readJournal("session-torn")).toHaveLength(
-      1,
-    );
+        sessionId: "t-1",
+        at: "2026-12-01T00:00:00.000Z",
+        binding: OPENAI_BINDING,
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.titled",
+        sessionId: "t-1",
+        at: "2026-12-01T00:01:00.000Z",
+        title: "Old",
+        source: "auto",
+      }),
+    ].join("\n");
+    expect(() => parseJournal(legacy, "t-1")).toThrow(/Unknown journal record kind/);
   });
 
-  it("persists session.titled records, rebuilds metadata on reopen, and protects user titles from auto overwrite", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    const createdAt = new Date("2026-11-20T00:00:00.000Z");
-    await harness.createEpochRun(
-      "titled-session",
-      { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
-      createdAt,
-    );
+  it("supports stopTurn, failTurnIfActive, abortTurnIfActive, and ownership guards", async () => {
+    const root = await makeTempDir();
+    const store = new RunJournalStore({ rootDirectory: root });
+    await store.ensureThreadJournal("t-2", OPENAI_BINDING);
+    await store.beginTurn("t-2", "turn-a", [{ role: "user", content: "q" }], OPENAI_CONFIG);
+    await expect(
+      store.checkpointTurn("t-2", "wrong-turn", { status: "in_progress" }),
+    ).rejects.toMatchObject({ code: "turn_ownership_lost" });
 
-    const autoMeta = await store.setRunTitle(
-      "titled-session",
-      "  初拟主题  ",
-      "auto",
-      { onlyIfNotUserTitled: true },
-    );
-    expect(autoMeta).toMatchObject({
-      title: "初拟主题",
-      titleSource: "auto",
-      updatedAt: createdAt.toISOString(),
-    });
-
-    const userMeta = await store.setRunTitle(
-      "titled-session",
-      "手动重命名主题",
-      "user",
-    );
-    expect(userMeta).toMatchObject({
-      title: "手动重命名主题",
-      titleSource: "user",
-    });
-
-    const skippedAuto = await store.setRunTitle(
-      "titled-session",
-      "晚到的自动标题",
-      "auto",
-      { onlyIfNotUserTitled: true },
-    );
-    expect(skippedAuto).toMatchObject({
-      title: "手动重命名主题",
-      titleSource: "user",
-    });
-    harness.close();
-
-    const reopened = await harness.reopen();
-    expect(
-      await reopened.journalStore.getMetadata("titled-session"),
-    ).toMatchObject({
-      title: "手动重命名主题",
-      titleSource: "user",
-    });
-
-    expect(() =>
-      parseJournal(
-        JSON.stringify({
-          schemaVersion: JOURNAL_SCHEMA_VERSION,
-          kind: "session.created",
-          sessionId: "s",
-          at: createdAt.toISOString(),
-          binding: { provider: "gemini", api: "interactions", model: "m" },
-        }) +
-          "\n" +
-          JSON.stringify({
-            schemaVersion: JOURNAL_SCHEMA_VERSION,
-            kind: "session.titled",
-            sessionId: "s",
-            at: createdAt.toISOString(),
-            title: "   ",
-            source: "auto",
-          }) +
-          "\n",
-      ),
-    ).toThrow("Invalid persisted session title");
-  });
-
-  it("persists turn.digest records and enforces the cold-watermark immutability lock", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun("digest-session", {
-      provider: "openai",
-      api: "responses",
-      model: "gpt-6-astra",
-    });
-
-    for (const [id, parentId] of [
-      ["t1", null],
-      ["t2", "t1"],
-    ] as const) {
-      await store.beginTurn(
-        "digest-session",
-        id,
-        [{ role: "user", content: `Ask ${id}` }],
-        configuration,
-        { parentTurnId: parentId },
-      );
-      await store.recordTurnOutput("digest-session", id, {
-        responseId: `resp-${id}`,
-        status: "completed",
-        items: [
-          {
-            id: `msg-${id}`,
-            type: "message",
-            role: "assistant",
-            content: [{ type: "output_text", text: `Ans ${id}` }],
-          },
-        ],
-      });
-    }
-
-    // Write digest on t2 before it is folded -> succeeds once, idempotent on repeat.
-    expect(
-      await store.setTurnDigest("digest-session", "t2", "  - 核查了第 10-80 行  "),
-    ).toBe(true);
-    expect(
-      await store.setTurnDigest("digest-session", "t2", "- 重复写入应忽略"),
-    ).toBe(false);
-
-    // Turn t3 seals with foldedThroughTurnId = "t1", locking t1 in the cold zone.
-    await store.beginTurn(
-      "digest-session",
-      "t3",
-      [{ role: "user", content: "Ask t3" }],
-      { ...configuration, foldedThroughTurnId: "t1" },
-      { parentTurnId: "t2" },
-    );
-    await store.recordTurnOutput("digest-session", "t3", {
-      responseId: "resp-t3",
-      status: "completed",
-      items: [],
-    });
-
-    // Late async digest for t1 MUST be rejected by the cold-watermark immutability lock!
-    expect(
-      await store.setTurnDigest(
-        "digest-session",
-        "t1",
-        "- 迟到的预热不可篡改已冻结冷轮",
-      ),
-    ).toBe(false);
-
-    const resolved = resolveTurns(await store.readJournal("digest-session"));
-    expect(resolved.find((t) => t.turnId === "t1")?.digest).toBeUndefined();
-    expect(resolved.find((t) => t.turnId === "t2")?.digest).toBe(
-      "- 核查了第 10-80 行",
-    );
-
-    harness.close();
-    const reopened = await harness.reopen();
-    const afterReopen = resolveTurns(
-      await reopened.journalStore.readJournal("digest-session"),
-    );
-    expect(afterReopen.find((t) => t.turnId === "t2")?.digest).toBe(
-      "- 核查了第 10-80 行",
-    );
-  });
-
-  it("supports session-scoped searchTurns across OpenAI and Gemini v4 runs", async () => {
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    await harness.createEpochRun(
-      "s-oa",
-      { provider: "openai", api: "responses", model: "gpt-6-astra" },
-      new Date("2026-11-25T00:00:00.000Z"),
-    );
-    await store.beginTurn(
-      "s-oa",
-      "oa-t1",
-      [{ role: "user", content: "冬马和纱雪夜" }],
-      configuration,
-    );
-    await store.recordTurnOutput("s-oa", "oa-t1", {
-      status: "completed",
-      items: [
-        {
-          id: "m1",
-          type: "message",
-          role: "assistant",
-          content: [{ type: "output_text", text: "钢琴独奏" }],
-        },
-      ],
-      now: new Date("2026-11-25T01:00:00.000Z"),
-    });
-
-    await harness.createEpochRun(
-      "s-gm",
-      { provider: "gemini", api: "interactions", model: "gemini-4-argon" },
-      new Date("2026-11-26T00:00:00.000Z"),
-    );
-    await store.beginTurn(
-      "s-gm",
-      "gm-t1",
-      [{ type: "user_input", content: [{ type: "text", text: "小木曾雪菜雪夜" }] }],
-      { ...configuration, store: true },
-    );
-    await store.recordTurnOutput("s-gm", "gm-t1", {
-      status: "completed",
-      items: [
-        { type: "model_output", content: [{ type: "text", text: "机场送别" }] },
-      ],
-      now: new Date("2026-11-26T01:00:00.000Z"),
-    });
-
-    const allHits = await store.searchTurns("雪夜");
-    expect(allHits).toHaveLength(2);
-    const scopedHits = await store.searchTurns("雪夜", { sessionId: "s-oa" });
-    expect(scopedHits.map((h) => h.turnId)).toEqual(["oa-t1"]);
-
-    harness.close();
-  });
-
-  it("accumulates slot-indexed interaction usage idempotently, preserves billed turns on cancel/fail, strips redundant response arrays, and aggregates sidecar billing", async () => {
-    const oaUsage = normalizeTokenUsage(
-      {
-        input_tokens: 10_000,
-        input_tokens_details: { cached_tokens: 8_000 },
-        output_tokens: 1_500,
-        output_tokens_details: { reasoning_tokens: 1_100 },
-        total_tokens: 11_500,
-      },
-      "openai",
-    );
-    expect(oaUsage).toEqual({
-      inputTokens: 10_000,
-      cachedInputTokens: 8_000,
-      visibleOutputTokens: 400,
-      reasoningTokens: 1_100,
-      toolUseTokens: 0,
-      totalTokens: 11_500,
-    });
-
-    const gmUsage0 = normalizeTokenUsage(
-      {
-        total_input_tokens: 20_000,
-        total_cached_tokens: 15_000,
-        total_output_tokens: 120,
-        total_thought_tokens: 880,
-        total_tokens: 21_000,
-      },
-      "gemini",
-    )!;
-    const gmUsage1 = normalizeTokenUsage(
-      {
-        total_input_tokens: 35_000,
-        total_cached_tokens: 28_000,
-        total_output_tokens: 500,
-        total_thought_tokens: 1_200,
-        total_tokens: 36_700,
-      },
-      "gemini",
-    )!;
-
-    const harness = await temporaryStore();
-    const store = harness.journalStore;
-    const binding = {
-      provider: "gemini",
-      api: "interactions",
-      model: "gemini-4-carbon",
-    } as const;
-    await harness.createEpochRun("s-bill", binding);
-
-    await store.beginTurn(
-      "s-bill",
-      "t1",
-      [{ type: "user_input", content: [{ type: "text", text: "Q1" }] }],
-      { ...configuration, store: true },
-    );
-    await store.checkpointTurn("s-bill", "t1", {
-      status: "in_progress",
-      interactionIndex: 0,
-      responseId: "int-0",
-      usage: gmUsage0,
-      flush: true,
-    });
-    await store.checkpointTurn("s-bill", "t1", {
-      status: "in_progress",
-      interactionIndex: 0,
-      responseId: "int-0",
-      usage: gmUsage0,
-    });
-    await store.beginInteraction(
-      "s-bill",
-      "t1",
-      1,
-      [{ type: "function_call", id: "c1", name: "baka_tsuki", arguments: {} }],
-      { ...configuration, store: true },
-    );
-    await store.checkpointTurn("s-bill", "t1", {
-      status: "completed",
-      interactionIndex: 1,
-      responseId: "int-1",
-      usage: gmUsage1,
-      flush: true,
-    });
-    await store.recordTurnOutput("s-bill", "t1", {
-      interactionIndex: 1,
-      responseId: "int-1",
-      status: "completed",
-      items: [{ type: "model_output", content: [{ type: "text", text: "A1" }] }],
-      response: {
-        id: "int-1",
-        status: "completed",
-        steps: [{ type: "model_output", content: [{ type: "text", text: "ECHO" }] }],
-      },
-    });
-
-    await store.setRunTitle("s-bill", "计费核查", "auto", {
-      usage: {
-        inputTokens: 400,
-        cachedInputTokens: 0,
-        visibleOutputTokens: 8,
-        reasoningTokens: 92,
-        toolUseTokens: 0,
-        totalTokens: 500,
-      },
-    });
-    await store.setTurnDigest("s-bill", "t1", "- 核查摘要", {
-      usage: {
-        inputTokens: 2_000,
-        cachedInputTokens: 0,
-        visibleOutputTokens: 150,
-        reasoningTokens: 350,
-        toolUseTokens: 0,
-        totalTokens: 2_500,
-      },
-    });
-
-    await store.beginTurn(
-      "s-bill",
-      "t2-cancelled",
-      [{ type: "user_input", content: [{ type: "text", text: "Q2" }] }],
-      { ...configuration, store: true },
-      { parentTurnId: "t1" },
-    );
-    await store.checkpointTurn("s-bill", "t2-cancelled", {
-      status: "in_progress",
-      interactionIndex: 0,
-      responseId: "int-2a",
-      usage: gmUsage0,
-      flush: true,
-    });
-    await store.beginInteraction("s-bill", "t2-cancelled", 1, [], {
-      ...configuration,
-      store: true,
-    });
-    await store.stopTurn("s-bill", "t2-cancelled");
-
-    await store.beginTurn(
-      "s-bill",
-      "t3",
-      [{ type: "user_input", content: [{ type: "text", text: "Q3" }] }],
-      { ...configuration, store: true },
-      { parentTurnId: "t1" },
-    );
-    await store.checkpointTurn("s-bill", "t3", {
-      status: "completed",
-      interactionIndex: 0,
-      responseId: "int-3",
-      usage: gmUsage0,
-      flush: true,
-    });
-    await store.recordTurnOutput("s-bill", "t3", {
-      interactionIndex: 0,
-      responseId: "int-3",
-      status: "completed",
-      items: [{ type: "model_output", content: [{ type: "text", text: "A3" }] }],
-    });
-
-    const snap = await store.inspectRun("s-bill");
-    const committedT1 = snap.records.find(
-      (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
-        r.kind === "turn.committed" && r.turnId === "t1",
-    );
-    expect(committedT1?.response).toEqual({
-      id: "int-1",
-      status: "completed",
-    });
-    expect(committedT1?.usage).toEqual({
-      interactions: [gmUsage0, gmUsage1],
-      totals: {
-        inputTokens: 55_000,
-        cachedInputTokens: 43_000,
-        visibleOutputTokens: 620,
-        reasoningTokens: 2_080,
-        toolUseTokens: 0,
-        totalTokens: 57_700,
-      },
-    });
-
-    const committedT2 = snap.records.find(
-      (r): r is Extract<typeof r, { kind: "turn.committed" }> =>
-        r.kind === "turn.committed" && r.turnId === "t2-cancelled",
-    );
-    expect(committedT2?.usage?.totals.totalTokens).toBe(21_000);
-
-    const report = inspectSessionContext(snap.records, binding, {
-      headTurnId: "t3",
-    });
-    expect(report.billing.branch.callCount).toBe(3);
-    expect(report.billing.branch.totalTokens).toBe(57_700 + 21_000);
-    expect(report.billing.abandoned.callCount).toBe(1);
-    expect(report.billing.abandoned.totalTokens).toBe(21_000);
-    expect(report.billing.sidecars.callCount).toBe(2);
-    expect(report.billing.sidecars.totalTokens).toBe(500 + 2_500);
-    expect(report.billing.sessionTotal.totalTokens).toBe(
-      57_700 + 21_000 + 21_000 + 3_000,
-    );
-
-    harness.close();
+    const stopped = await store.stopTurn("t-2", "turn-a");
+    expect(stopped.status).toBe("cancelled");
+    expect(await store.failTurnIfActive("t-2", "turn-a", { message: "late" })).toBeUndefined();
   });
 });

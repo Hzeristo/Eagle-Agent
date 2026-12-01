@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import {
   isJsonObject,
   JOURNAL_SCHEMA_VERSION,
+  SessionBindingSchema,
+  SuspendReasonSchema,
   TERMINAL_STATUSES,
   TokenUsageSchema,
   TurnUsageSchema,
@@ -14,9 +16,6 @@ import { JournalCorruptionError, SessionStateError } from "./state-types.js";
 
 const JsonObjectSchema = Schema.Unknown.pipe(Schema.refine(isJsonObject));
 const NonEmptyStr = Schema.String.check(Schema.isMinLength(1));
-const TrimmedNonEmpty = Schema.String.pipe(
-  Schema.refine((s): s is string => s.trim().length > 0),
-);
 const SafeNonNegInt = Schema.Number.check(
   Schema.isInt(),
   Schema.isGreaterThanOrEqualTo(0),
@@ -47,25 +46,6 @@ const LineageSchema = Schema.Struct({
   ),
 });
 
-const SessionBindingSchema = Schema.Union([
-  Schema.Struct({
-    provider: Schema.Literal("openai"),
-    api: Schema.Literal("responses"),
-    model: TrimmedNonEmpty,
-  }),
-  Schema.Struct({
-    provider: Schema.Literal("gemini"),
-    api: Schema.Literal("interactions"),
-    model: TrimmedNonEmpty,
-  }),
-]);
-
-const SessionTitledSchema = Schema.Struct({
-  title: TrimmedNonEmpty.check(Schema.isMaxLength(200)),
-  source: Schema.Literals(["auto", "user"] as const),
-  usage: Schema.optional(TokenUsageSchema),
-});
-
 const TurnCommittedPayloadSchema = Schema.Struct({
   startedAt: Schema.String,
   inputItems: Schema.Array(JsonObjectSchema),
@@ -78,10 +58,10 @@ const TurnCommittedPayloadSchema = Schema.Struct({
   aborted: Schema.optional(Schema.Literal(true)),
 });
 
-const TurnDigestSchema = Schema.Struct({
-  turnId: NonEmptyStr,
-  digest: TrimmedNonEmpty.check(Schema.isMaxLength(4000)),
-  usage: Schema.optional(TokenUsageSchema),
+const PendingDeferredCallSchema = Schema.Struct({
+  callId: NonEmptyStr,
+  reason: SuspendReasonSchema,
+  deadlineAt: Schema.optional(Schema.String),
 });
 
 const InflightPayloadSchema = Schema.Struct({
@@ -104,6 +84,7 @@ const InflightPayloadSchema = Schema.Struct({
   interactionUsages: Schema.optional(
     Schema.Array(Schema.NullOr(TokenUsageSchema)),
   ),
+  pendingDeferredCall: Schema.optional(PendingDeferredCallSchema),
 });
 
 function matchesSchema<A>(schema: Schema.Decoder<A>, value: unknown): boolean {
@@ -146,16 +127,16 @@ function failCorrupt(message: string): never {
   throw new SessionStateError(message, "corrupt_state");
 }
 
-/** Sole `Effect.Schema` validation boundary for persisted `turns.jsonl` data. */
+/** Sole `Effect.Schema` validation boundary for Schema v5 `turns.jsonl` (`session.created` + `turn.committed` only). */
 export function parseJournal(
   text: string,
-  expectedSessionId?: string,
+  expectedThreadId?: string,
 ): JournalRecord[] {
   const hasCompleteLastLine = text.length === 0 || text.endsWith("\n");
   const lines = text.split("\n");
   const records: JournalRecord[] = [];
   const turnIds = new Set<string>();
-  let sessionId = expectedSessionId;
+  let threadId = expectedThreadId;
   let provider: BackendProvider | undefined;
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -172,22 +153,22 @@ export function parseJournal(
 
     if (!isJsonObject(value) || value.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
       throw new SessionStateError(
-        "Unsupported journal format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+        `Unsupported journal format (expected schemaVersion ${JOURNAL_SCHEMA_VERSION}); choose a fresh MAS_CHAT_DATA_DIR`,
         "migration_required",
       );
     }
     if (typeof value.sessionId !== "string" || typeof value.at !== "string") {
       failCorrupt("Invalid persisted record header");
     }
-    sessionId ??= value.sessionId;
-    if (value.sessionId !== sessionId) {
+    threadId ??= value.sessionId;
+    if (value.sessionId !== threadId) {
       failCorrupt(
-        `Journal for ${sessionId} contains record for ${value.sessionId}`,
+        `Journal for ${threadId} contains record for ${value.sessionId}`,
       );
     }
 
     if (value.kind === "session.created") {
-      if (records.length !== 0) failCorrupt("Duplicate session creation record");
+      if (records.length !== 0) failCorrupt("Duplicate thread creation record");
       const binding = Schema.decodeUnknownOption(SessionBindingSchema)(
         value.binding,
       );
@@ -198,15 +179,7 @@ export function parseJournal(
     }
 
     if (records.length === 0 || provider === undefined) {
-      failCorrupt(`Session ${sessionId} has no creation record`);
-    }
-
-    if (value.kind === "session.titled") {
-      if (!matchesSchema(SessionTitledSchema, value)) {
-        failCorrupt("Invalid persisted session title");
-      }
-      records.push(value as unknown as JournalRecord);
-      continue;
+      failCorrupt(`Thread ${threadId} has no creation record`);
     }
 
     if (value.kind === "turn.committed") {
@@ -230,28 +203,19 @@ export function parseJournal(
       continue;
     }
 
-    if (value.kind === "turn.digest") {
-      const digest = Schema.decodeUnknownOption(TurnDigestSchema)(value);
-      if (Option.isNone(digest) || !turnIds.has(digest.value.turnId)) {
-        failCorrupt("Invalid persisted turn digest");
-      }
-      records.push(value as unknown as JournalRecord);
-      continue;
-    }
-
     failCorrupt(`Unknown journal record kind ${String(value.kind)}`);
   }
 
   if (records.length === 0) {
-    failCorrupt(`Session ${sessionId ?? "journal"} has no creation record`);
+    failCorrupt(`Thread ${threadId ?? "journal"} has no creation record`);
   }
   return records;
 }
 
-/** Validates an ephemeral `inflight.json` recovery checkpoint via `Effect.Schema`. */
+/** Validates an ephemeral Schema v5 `inflight.json` recovery checkpoint via `Effect.Schema`. */
 export function parseInflight(
   text: string,
-  expectedSessionId: string,
+  expectedThreadId: string,
   provider: BackendProvider,
   committedTurnIds: ReadonlySet<string>,
 ): InflightTurnSnapshot | undefined {
@@ -264,13 +228,13 @@ export function parseInflight(
 
   if (!isJsonObject(value) || value.schemaVersion !== JOURNAL_SCHEMA_VERSION) {
     throw new SessionStateError(
-      "Unsupported inflight format; choose a new MAS_CHAT_DATA_DIR (.chat-runtime-v2)",
+      `Unsupported inflight format (expected schemaVersion ${JOURNAL_SCHEMA_VERSION}); choose a fresh MAS_CHAT_DATA_DIR`,
       "migration_required",
     );
   }
-  if (value.sessionId !== expectedSessionId) {
+  if (value.sessionId !== expectedThreadId) {
     failCorrupt(
-      `Inflight checkpoint for ${expectedSessionId} contains ${String(value.sessionId)}`,
+      `Inflight checkpoint for ${expectedThreadId} contains ${String(value.sessionId)}`,
     );
   }
   if (typeof value.turnId !== "string" || !value.turnId) {

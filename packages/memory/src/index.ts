@@ -43,19 +43,18 @@ export {
 } from "./frontmatter.js";
 
 export {
-  MemoryIndexDb,
+  MemoryParseCache,
   type IndexedMemoryDocument,
   type IndexedMemoryKind,
   type MemoryLineMatch,
   type MemorySearchPanoramaCard,
-} from "./memory-index-db.js";
+} from "./memory-scanner.js";
 
 export {
   createTranscriptSearchPort,
   MemoryStore,
   type InboxIndexEntry,
   type MemoryIndexOverview,
-  type MemoryRecallTelemetryEvent,
   type MemoryStoreOptions,
   type RawMemoryDocument,
   type TopicIndexEntry,
@@ -82,7 +81,7 @@ export {
   BoardStore,
   MAX_RETAINED_BOARD_REVISIONS,
   type BoardArchiveOutcome,
-  type BoardMutationEvent,
+  type BoardExternalSyncOutcome,
   type BoardPatchOutcome,
   type BoardRevisionBackend,
   type BoardRevisionEntry,
@@ -97,10 +96,12 @@ export {
   createMemoryToolPack,
   memoryToolDefinition,
   memoryToolOperations,
+  type MemoryToolStorePort,
 } from "./memory-tool-pack.js";
 
 export {
   boardToolDefinition,
   boardToolOperations,
   createBoardToolPack,
+  type BoardToolStorePort,
 } from "./board-tool-pack.js";

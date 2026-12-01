@@ -1,37 +1,30 @@
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { Effect, Layer, ManagedRuntime, Semaphore } from "effect";
 import {
-  extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
   latestCompletedTurnIdFromTurns,
+  omitUndefined,
   resolveTurns,
   stripRedundantResponseItems,
   summarizeTurnUsage,
   tryPromiseEffect,
-  turnPathFromTurns,
-  type BackendProvider,
   type InflightTurnSnapshot,
   type JournalRecord,
   type JsonObject,
   type NativeItem,
   type RunConfigurationSnapshot,
+  type RunSession,
   type SessionBinding,
   type SessionCreatedRecord,
   type SessionMetadata,
-  type SessionSearchHit,
-  type SessionTitledRecord,
-  type SessionTitleSource,
-  type StoredSessionSnapshot,
   type TerminalStatus,
   type TokenUsage,
   type TurnCheckpoint,
   type TurnCommittedRecord,
-  type TurnDigestRecord,
+  type TurnJournalPort,
   type TurnLineage,
   type TurnOutputCommit,
-  type TurnRunStore,
-  type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import {
   appendAndSync,
@@ -40,60 +33,87 @@ import {
   writeJsonAtomically,
 } from "./fs-atomic.js";
 import {
-  initialMetadata,
-  overlayInflightMetadata,
-  rebuildSealedMetadata,
-} from "./metadata.js";
-import {
   isValidRunConfig,
   parseInflight,
   parseJournal,
 } from "./parse-journal.js";
-import type { StateStore } from "./state-store.js";
 import { SessionStateError } from "./state-types.js";
-
-export interface RunJournalLocation {
-  readonly archived: boolean;
-  readonly botId?: string;
-  readonly directory: string;
-  readonly kind: "epoch" | "job" | "ephemeral";
-  readonly runId: string;
-}
-
-export interface RunTurnCommittedHookEvent {
-  readonly assistantText: string;
-  readonly botId?: string;
-  readonly foldedThroughTurnId?: string | null;
-  readonly kind: "epoch" | "job";
-  readonly model: string;
-  readonly provider: BackendProvider;
-  readonly record: TurnCommittedRecord;
-  readonly runId: string;
-  readonly turnCount: number;
-  readonly userText: string;
-}
 
 export interface RunJournalStoreOptions {
   readonly now?: () => Date;
-  readonly onTurnCommitted?: (event: RunTurnCommittedHookEvent) => void;
+  readonly rootDirectory: string;
   readonly runtime?: {
     readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
   };
-  readonly stateStore: StateStore;
 }
 
-interface ActiveRunEntry {
+interface ActiveThreadEntry {
   baseMetadata: SessionMetadata;
-  committedTurnCount: number;
   dirty: boolean;
-  location: RunJournalLocation;
   snapshot: InflightTurnSnapshot;
 }
 
-function countCommittedTurns(records: readonly JournalRecord[]): number {
-  let count = 0;
-  for (const r of records) if (r.kind === "turn.committed") count += 1;
-  return count;
+function rebuildSealedMetadata(
+  threadId: string,
+  records: readonly JournalRecord[],
+): SessionMetadata {
+  const first = records[0];
+  if (!first || first.kind !== "session.created") {
+    throw new SessionStateError(
+      `Thread '${threadId}' journal is missing creation record`,
+      "corrupt_state",
+    );
+  }
+  let updatedAt = first.at;
+  let status: SessionMetadata["status"] = "idle";
+  let responseId: string | undefined;
+  let lastEventIndex = -1;
+  let lastSequenceNumber = -1;
+
+  for (const record of records) {
+    if (record.kind !== "turn.committed") continue;
+    if (record.at.localeCompare(updatedAt) >= 0) updatedAt = record.at;
+    status = record.status;
+    if (record.responseId !== undefined) responseId = record.responseId;
+    if (record.lastEventIndex !== undefined) {
+      lastEventIndex = record.lastEventIndex;
+    }
+    if (record.lastSequenceNumber !== undefined) {
+      lastSequenceNumber = record.lastSequenceNumber;
+    }
+  }
+
+  return omitUndefined({
+    schemaVersion: JOURNAL_SCHEMA_VERSION,
+    sessionId: threadId,
+    binding: first.binding,
+    createdAt: first.at,
+    updatedAt,
+    status,
+    lastEventIndex,
+    lastSequenceNumber,
+    responseId,
+  });
+}
+
+function overlayInflightMetadata(
+  base: SessionMetadata,
+  inflight: InflightTurnSnapshot,
+): SessionMetadata {
+  return omitUndefined({
+    ...base,
+    activeTurnId: inflight.turnId,
+    interactionIndex: inflight.interactionIndex,
+    status: inflight.status,
+    lastEventIndex: inflight.eventIndex,
+    lastSequenceNumber: inflight.lastSequenceNumber,
+    responseId: inflight.responseId ?? base.responseId,
+    providerEventId: inflight.providerEventId,
+    updatedAt:
+      inflight.updatedAt.localeCompare(base.updatedAt) < 0
+        ? base.updatedAt
+        : inflight.updatedAt,
+  });
 }
 
 function partialInflightItems(current: InflightTurnSnapshot): NativeItem[] {
@@ -115,853 +135,531 @@ function setUsageSlot(
   return slots;
 }
 
-function buildInitialInflightTurn(
-  id: string,
-  turnId: string,
-  snapshot: StoredSessionSnapshot,
-  items: NativeItem[],
-  configuration: RunConfigurationSnapshot,
-  lineage: TurnLineage | undefined,
-  now: Date,
-): InflightTurnSnapshot {
-  if (snapshot.metadata.activeTurnId !== undefined) {
-    throw new SessionStateError(
-      `Session ${id} already has active turn ${snapshot.metadata.activeTurnId}`,
-      "conflict",
-    );
-  }
-  const turns = resolveTurns(snapshot.records);
-  const knownTurnIds = new Set(turns.map((turn) => turn.turnId));
-  if (
-    lineage !== undefined &&
-    lineage.parentTurnId !== null &&
-    !knownTurnIds.has(lineage.parentTurnId)
-  ) {
-    throw new SessionStateError(
-      `Turn ${turnId} references an unknown parent`,
-      "invalid_input",
-    );
-  }
-  if (
-    !isValidRunConfig(
-      configuration,
-      snapshot.metadata.binding.provider,
-      knownTurnIds,
-    )
-  ) {
-    throw new SessionStateError(
-      "Invalid request configuration for session provider",
-      "invalid_input",
-    );
-  }
-  const startedAt = now.toISOString();
-  return {
-    schemaVersion: JOURNAL_SCHEMA_VERSION,
-    sessionId: id,
-    turnId,
-    startedAt,
-    updatedAt: startedAt,
-    lineage: lineage ?? { parentTurnId: latestCompletedTurnIdFromTurns(turns) },
-    configuration,
-    inputItems: items,
-    interactionIndex: 0,
-    status: "queued",
-    eventIndex: -1,
-    lastSequenceNumber: -1,
-    prefix: [],
-    reducedItems: [],
-    toolResults: [],
-  };
-}
-
-function applyTurnCheckpoint(
-  current: InflightTurnSnapshot,
-  checkpoint: TurnCheckpoint,
-  now: Date,
-): { acquiredResponseId: boolean; updated: InflightTurnSnapshot } {
-  if (
-    checkpoint.interactionIndex !== undefined &&
-    checkpoint.interactionIndex !== current.interactionIndex
-  ) {
-    throw new SessionStateError(
-      "Provider event lost interaction ownership",
-      "turn_ownership_lost",
-    );
-  }
-  const nextResponseId = checkpoint.responseId ?? current.responseId;
-  const acquiredResponseId =
-    current.responseId === undefined && nextResponseId !== undefined;
-  const nextSequence =
-    checkpoint.sequenceNumber === undefined
-      ? current.lastSequenceNumber
-      : Math.max(current.lastSequenceNumber, checkpoint.sequenceNumber);
-  const nextProviderEventId =
-    checkpoint.providerEventId ?? current.providerEventId;
-  const nextInteractionUsages =
-    checkpoint.usage !== undefined
-      ? setUsageSlot(
-          current.interactionUsages,
-          current.interactionIndex,
-          checkpoint.usage,
-        )
-      : current.interactionUsages;
-
-  return {
-    acquiredResponseId,
-    updated: {
-      ...current,
-      status: checkpoint.status === "idle" ? current.status : checkpoint.status,
-      eventIndex: current.eventIndex + 1,
-      lastSequenceNumber: nextSequence,
-      ...(nextResponseId === undefined ? {} : { responseId: nextResponseId }),
-      ...(nextProviderEventId === undefined
-        ? {}
-        : { providerEventId: nextProviderEventId }),
-      ...(nextInteractionUsages === undefined
-        ? {}
-        : { interactionUsages: nextInteractionUsages }),
-      ...(checkpoint.reducedItems === undefined
-        ? {}
-        : { reducedItems: checkpoint.reducedItems }),
-      ...(checkpoint.providerState === undefined
-        ? {}
-        : { providerState: checkpoint.providerState }),
-      ...(checkpoint.diagnostic === undefined
-        ? {}
-        : { diagnostic: checkpoint.diagnostic }),
-      updatedAt: now.toISOString(),
-    },
-  };
-}
-
 /**
- * Schema v4 `TurnRunStore` over `bots/<botId>/epochs/<epochId>/turns.jsonl`,
- * `jobs/<jobId>/turns.jsonl`, and ephemeral scratch runs (`DreamRunner`).
- * Serializes per-run mutations via `effect/Semaphore` with zero idle V8 heap retention.
+ * Pure Schema v5 `TurnJournalPort` over flat `<MAS_CHAT_DATA_DIR>/threads/<threadId>/{turns.jsonl, inflight.json}`.
+ * Zero `onXxx` observer callbacks, zero SQLite coupling, zero idle V8 heap retention.
  */
-export class RunJournalStore implements TurnRunStore {
+export class RunJournalStore implements TurnJournalPort {
   readonly rootDirectory: string;
-  readonly #stateStore: StateStore;
   readonly #now: () => Date;
   readonly #runtime: {
     readonly runPromise: <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
   };
-  readonly #onTurnCommitted:
-    | ((event: RunTurnCommittedHookEvent) => void)
-    | undefined;
-  readonly #ephemeralRuns = new Map<string, string>();
   readonly #locks = new Map<
     string,
     { count: number; readonly sem: Semaphore.Semaphore }
   >();
-  readonly #active = new Map<string, ActiveRunEntry>();
+  readonly #active = new Map<string, ActiveThreadEntry>();
+  readonly #lastSealed = new Map<string, TurnCommittedRecord>();
 
   constructor(options: RunJournalStoreOptions) {
-    this.rootDirectory = options.stateStore.rootDirectory;
-    this.#stateStore = options.stateStore;
+    this.rootDirectory = path.resolve(options.rootDirectory);
     this.#now = options.now ?? (() => new Date());
     this.#runtime = options.runtime ?? ManagedRuntime.make(Layer.empty);
-    this.#onTurnCommitted = options.onTurnCommitted;
   }
 
-  epochDirectory(botId: string, epochId: string): string {
-    assertSafeId(botId);
-    assertSafeId(epochId);
-    return path.join(this.rootDirectory, "bots", botId, "epochs", epochId);
+  threadDirectory(threadId: string): string {
+    assertSafeId(threadId);
+    return path.join(this.rootDirectory, "threads", threadId);
   }
 
-  jobDirectory(jobId: string): string {
-    assertSafeId(jobId);
-    return path.join(this.rootDirectory, "jobs", jobId);
+  journalPath(threadId: string): string {
+    return path.join(this.threadDirectory(threadId), "turns.jsonl");
   }
 
-  journalPath(runId: string): string {
-    return path.join(this.resolveLocation(runId).directory, "turns.jsonl");
+  inflightPath(threadId: string): string {
+    return path.join(this.threadDirectory(threadId), "inflight.json");
   }
 
-  inflightPath(runId: string): string {
-    return path.join(this.resolveLocation(runId).directory, "inflight.json");
-  }
-
-  registerEphemeralRun(runId: string, directory: string): () => void {
-    assertSafeId(runId);
-    this.#ephemeralRuns.set(runId, path.resolve(directory));
-    return () => {
-      this.#ephemeralRuns.delete(runId);
-      this.#active.delete(runId);
-    };
+  /** Consumes the most recently sealed `TurnCommittedRecord` for `JournalCommitSink` without re-reading disk. */
+  takeLastSealedTurn(threadId: string): TurnCommittedRecord | undefined {
+    const rec = this.#lastSealed.get(threadId);
+    if (rec) this.#lastSealed.delete(threadId);
+    return rec;
   }
 
   getActiveInflightUsages(
-    runId: string,
+    threadId: string,
   ): readonly (TokenUsage | null)[] | undefined {
-    return this.#active.get(runId)?.snapshot.interactionUsages;
+    return this.#active.get(threadId)?.snapshot.interactionUsages;
   }
 
-  resolveLocation(runId: string): RunJournalLocation {
-    assertSafeId(runId);
-    const ephemeralDir = this.#ephemeralRuns.get(runId);
-    if (ephemeralDir !== undefined) {
-      return {
-        runId,
-        kind: "ephemeral",
-        archived: false,
-        directory: ephemeralDir,
-      };
+  async #withLock<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
+    assertSafeId(threadId);
+    let slot = this.#locks.get(threadId);
+    if (!slot) {
+      slot = { count: 0, sem: Semaphore.makeUnsafe(1) };
+      this.#locks.set(threadId, slot);
     }
-    const epoch = this.#stateStore.getEpoch(runId);
-    if (epoch) {
-      assertSafeId(epoch.botId);
-      assertSafeId(epoch.epochId);
-      return {
-        runId,
-        kind: "epoch",
-        botId: epoch.botId,
-        archived: epoch.status === "archived",
-        directory: path.join(
-          this.rootDirectory,
-          "bots",
-          epoch.botId,
-          "epochs",
-          epoch.epochId,
-        ),
-      };
+    slot.count += 1;
+    try {
+      return await this.#runtime.runPromise(
+        slot.sem.withPermits(1)(tryPromiseEffect(fn)),
+      );
+    } finally {
+      slot.count -= 1;
+      if (slot.count === 0) this.#locks.delete(threadId);
     }
-    const job = this.#stateStore.getJob(runId);
-    if (job) {
-      assertSafeId(job.jobId);
-      return {
-        runId,
-        kind: "job",
-        archived: false,
-        directory: path.join(this.rootDirectory, "jobs", job.jobId),
-      };
-    }
-    throw Object.assign(new Error(`ENOENT: unknown v4 run '${runId}'`), {
-      code: "ENOENT",
-    });
   }
 
-  async searchTurns(
-    query: string,
-    filter?: TurnSearchFilter,
-  ): Promise<SessionSearchHit[]> {
-    return this.#stateStore.searchTurns(query, filter);
-  }
-
-  async createRunJournal(
-    runId: string,
+  async ensureThreadJournal(
+    threadId: string,
     binding: SessionBinding,
-    nowOrOptions?: Date | { directory?: string; now?: Date },
   ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const explicitDir =
-        nowOrOptions && !(nowOrOptions instanceof Date)
-          ? nowOrOptions.directory
-          : undefined;
-      const now =
-        nowOrOptions instanceof Date
-          ? nowOrOptions
-          : (nowOrOptions?.now ?? this.#now());
-      const directory = explicitDir ?? this.resolveLocation(runId).directory;
-      await mkdir(directory, { recursive: true });
-      const journalFile = path.join(directory, "turns.jsonl");
+    return this.#withLock(threadId, async () => {
+      const dir = this.threadDirectory(threadId);
+      const journalFile = this.journalPath(threadId);
       try {
-        await stat(journalFile);
-        throw new SessionStateError(
-          `Run journal '${runId}' already exists`,
-          "conflict",
-        );
+        const raw = await readFile(journalFile, "utf8");
+        const records = parseJournal(raw, threadId);
+        return rebuildSealedMetadata(threadId, records);
       } catch (error) {
         if (!isErrorCode(error, "ENOENT")) throw error;
       }
 
+      await mkdir(dir, { recursive: true });
       const created: SessionCreatedRecord = {
         schemaVersion: JOURNAL_SCHEMA_VERSION,
         kind: "session.created",
-        sessionId: runId,
+        sessionId: threadId,
+        at: this.#now().toISOString(),
         binding,
-        at: now.toISOString(),
       };
       await appendAndSync(journalFile, created);
-      return initialMetadata(runId, created);
+      return rebuildSealedMetadata(threadId, [created]);
     });
   }
 
-  async getMetadata(runId: string): Promise<SessionMetadata> {
-    await this.#waitForPendingLock(runId);
-    const active = this.#active.get(runId);
-    if (active) {
-      return overlayInflightMetadata(active.baseMetadata, active.snapshot);
-    }
-    return (await this.#loadRunReadOnly(runId)).snapshot.metadata;
+  async getSession(threadId: string): Promise<RunSession> {
+    assertSafeId(threadId);
+    return this.#loadThreadReadOnly(threadId);
   }
 
-  async readJournal(runId: string): Promise<JournalRecord[]> {
-    await this.#waitForPendingLock(runId);
-    const loc = this.resolveLocation(runId);
-    const raw = await readFile(path.join(loc.directory, "turns.jsonl"), "utf8");
-    return parseJournal(raw, runId);
-  }
-
-  async inspectRun(runId: string): Promise<StoredSessionSnapshot> {
-    await this.#waitForPendingLock(runId);
-    return (await this.#loadRunReadOnly(runId)).snapshot;
+  async getMetadata(threadId: string): Promise<SessionMetadata> {
+    return (await this.getSession(threadId)).metadata;
   }
 
   async beginTurn(
-    runId: string,
+    threadId: string,
     turnId: string,
     items: NativeItem[],
     configuration: RunConfigurationSnapshot,
     lineage?: TurnLineage,
-    now = this.#now(),
   ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const { location, snapshot } = await this.#loadRunReadOnly(runId);
-      const inflight = buildInitialInflightTurn(
-        runId,
+    assertSafeId(turnId);
+    return this.#withLock(threadId, async () => {
+      const session = await this.#loadThreadReadOnly(threadId);
+      if (session.metadata.activeTurnId !== undefined) {
+        throw new SessionStateError(
+          `Thread '${threadId}' already has active turn '${session.metadata.activeTurnId}'`,
+          "conflict",
+        );
+      }
+      const turns = resolveTurns(session.records);
+      const knownTurnIds = new Set(turns.map((t) => t.turnId));
+      if (
+        lineage !== undefined &&
+        lineage.parentTurnId !== null &&
+        !knownTurnIds.has(lineage.parentTurnId)
+      ) {
+        throw new SessionStateError(
+          `Turn '${turnId}' references an unknown parent`,
+          "invalid_input",
+        );
+      }
+      if (
+        !isValidRunConfig(
+          configuration,
+          session.metadata.binding.provider,
+          knownTurnIds,
+        )
+      ) {
+        throw new SessionStateError(
+          "Invalid request configuration for thread provider",
+          "invalid_input",
+        );
+      }
+
+      const startedAt = this.#now().toISOString();
+      const snapshot: InflightTurnSnapshot = {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        sessionId: threadId,
         turnId,
-        snapshot,
-        items,
+        startedAt,
+        updatedAt: startedAt,
+        lineage: lineage ?? { parentTurnId: latestCompletedTurnIdFromTurns(turns) },
         configuration,
-        lineage,
-        now,
-      );
-      await writeJsonAtomically(
-        path.join(location.directory, "inflight.json"),
-        inflight,
-      );
-      this.#active.set(runId, {
-        baseMetadata: snapshot.metadata,
-        committedTurnCount: countCommittedTurns(snapshot.records),
-        dirty: false,
-        location,
-        snapshot: inflight,
-      });
-      this.#syncActiveTurnPointer(location, inflight.turnId);
-      return overlayInflightMetadata(snapshot.metadata, inflight);
+        inputItems: items,
+        interactionIndex: 0,
+        status: "queued",
+        eventIndex: -1,
+        lastSequenceNumber: -1,
+        prefix: [],
+        reducedItems: [],
+        toolResults: [],
+      };
+
+      await writeJsonAtomically(this.inflightPath(threadId), snapshot);
+      const baseMetadata = rebuildSealedMetadata(threadId, session.records);
+      this.#active.set(threadId, { baseMetadata, dirty: false, snapshot });
+      return overlayInflightMetadata(baseMetadata, snapshot);
     });
   }
 
   async checkpointTurn(
-    runId: string,
+    threadId: string,
     turnId: string,
     checkpoint: TurnCheckpoint,
-    now = this.#now(),
   ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#requireActiveTurn(runId, turnId);
-      const { acquiredResponseId, updated } = applyTurnCheckpoint(
-        entry.snapshot,
-        checkpoint,
-        now,
-      );
-      entry.snapshot = updated;
-      if (acquiredResponseId || checkpoint.flush === true) {
-        return this.#flushInflightSnapshot(entry);
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#requireActiveTurn(threadId, turnId);
+      const cur = entry.snapshot;
+      if (
+        checkpoint.interactionIndex !== undefined &&
+        checkpoint.interactionIndex !== cur.interactionIndex
+      ) {
+        throw new SessionStateError(
+          "Provider event lost interaction ownership",
+          "turn_ownership_lost",
+        );
       }
-      entry.dirty = true;
+
+      const nextResponseId = checkpoint.responseId ?? cur.responseId;
+      const acquiredResponseId =
+        cur.responseId === undefined && nextResponseId !== undefined;
+      const nextSequence =
+        checkpoint.sequenceNumber === undefined
+          ? cur.lastSequenceNumber
+          : Math.max(cur.lastSequenceNumber, checkpoint.sequenceNumber);
+      const nextUsages =
+        checkpoint.usage !== undefined
+          ? setUsageSlot(cur.interactionUsages, cur.interactionIndex, checkpoint.usage)
+          : cur.interactionUsages;
+      const nextDeferred =
+        checkpoint.pendingDeferredCall === null
+          ? undefined
+          : checkpoint.pendingDeferredCall ?? cur.pendingDeferredCall;
+
+      const { pendingDeferredCall: _prevDef, ...curRest } = cur;
+      const updated: InflightTurnSnapshot = omitUndefined({
+        ...curRest,
+        status: checkpoint.status === "idle" ? cur.status : checkpoint.status,
+        eventIndex: cur.eventIndex + 1,
+        lastSequenceNumber: nextSequence,
+        responseId: nextResponseId,
+        providerEventId: checkpoint.providerEventId ?? cur.providerEventId,
+        interactionUsages: nextUsages,
+        reducedItems: checkpoint.reducedItems ?? cur.reducedItems,
+        providerState: checkpoint.providerState ?? cur.providerState,
+        diagnostic: checkpoint.diagnostic ?? cur.diagnostic,
+        pendingDeferredCall: nextDeferred,
+        updatedAt: this.#now().toISOString(),
+      });
+
+      entry.snapshot = updated;
+      if (checkpoint.flush === true || acquiredResponseId) {
+        await writeJsonAtomically(this.inflightPath(threadId), updated);
+        entry.dirty = false;
+      } else {
+        entry.dirty = true;
+      }
       return overlayInflightMetadata(entry.baseMetadata, updated);
     });
   }
 
   async flushTurn(
-    runId: string,
+    threadId: string,
     turnId: string,
   ): Promise<SessionMetadata | undefined> {
-    return this.#withLock(runId, async () => {
-      const entry = this.#active.get(runId);
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#findActiveTurn(threadId);
       if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      if (entry.dirty) return this.#flushInflightSnapshot(entry);
+      if (entry.dirty) {
+        await writeJsonAtomically(this.inflightPath(threadId), entry.snapshot);
+        entry.dirty = false;
+      }
       return overlayInflightMetadata(entry.baseMetadata, entry.snapshot);
     });
   }
 
-  async beginInteraction(
-    runId: string,
-    turnId: string,
-    interactionIndex: number,
-    prefix: NativeItem[],
-    configuration: RunConfigurationSnapshot,
-    now = this.#now(),
-  ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#requireActiveTurn(runId, turnId);
-      const current = entry.snapshot;
-      if (interactionIndex !== current.interactionIndex + 1) {
-        throw new SessionStateError(
-          "Interaction continuation lost turn ownership",
-          "turn_ownership_lost",
-        );
-      }
-      const {
-        responseId: _oldResponseId,
-        providerEventId: _oldProviderEventId,
-        providerState: _oldProviderState,
-        diagnostic: _oldDiagnostic,
-        ...stable
-      } = current;
-      entry.snapshot = {
-        ...stable,
-        interactionIndex,
-        configuration,
-        prefix,
-        reducedItems: [],
-        toolResults: [],
-        lastSequenceNumber: -1,
-        eventIndex: current.eventIndex + 1,
-        status: "queued",
-        updatedAt: now.toISOString(),
-      };
-      return this.#flushInflightSnapshot(entry);
-    });
-  }
-
   async recordToolResult(
-    runId: string,
+    threadId: string,
     turnId: string,
     interactionIndex: number,
     callId: string,
     item: NativeItem,
-    now = this.#now(),
   ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#requireActiveTurn(runId, turnId);
-      const current = entry.snapshot;
-      if (current.interactionIndex !== interactionIndex) {
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#requireActiveTurn(threadId, turnId);
+      const cur = entry.snapshot;
+      if (cur.interactionIndex !== interactionIndex) {
         throw new SessionStateError(
-          "Tool result lost turn ownership",
+          "Tool result lost interaction ownership",
           "turn_ownership_lost",
         );
       }
-      if (current.toolResults.some((existing) => existing.callId === callId)) {
-        return overlayInflightMetadata(entry.baseMetadata, current);
-      }
-      entry.snapshot = {
-        ...current,
-        eventIndex: current.eventIndex + 1,
-        toolResults: [...current.toolResults, { callId, item }],
-        updatedAt: now.toISOString(),
+      const nextTools = [
+        ...cur.toolResults.filter((t) => t.callId !== callId),
+        { callId, item },
+      ];
+      const updated: InflightTurnSnapshot = {
+        ...cur,
+        eventIndex: cur.eventIndex + 1,
+        toolResults: nextTools,
+        updatedAt: this.#now().toISOString(),
       };
-      return this.#flushInflightSnapshot(entry);
+      entry.snapshot = updated;
+      await writeJsonAtomically(this.inflightPath(threadId), updated);
+      entry.dirty = false;
+      return overlayInflightMetadata(entry.baseMetadata, updated);
+    });
+  }
+
+  async beginInteraction(
+    threadId: string,
+    turnId: string,
+    interactionIndex: number,
+    prefix: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata> {
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#requireActiveTurn(threadId, turnId);
+      const cur = entry.snapshot;
+      if (interactionIndex !== cur.interactionIndex + 1) {
+        throw new SessionStateError(
+          `Expected interaction ${cur.interactionIndex + 1} for turn '${turnId}', got ${interactionIndex}`,
+          "turn_ownership_lost",
+        );
+      }
+      const {
+        diagnostic: _d,
+        pendingDeferredCall: _p,
+        providerEventId: _e,
+        providerState: _s,
+        responseId: _r,
+        ...kept
+      } = cur;
+      const updated: InflightTurnSnapshot = {
+        ...kept,
+        configuration,
+        interactionIndex,
+        status: "in_progress",
+        eventIndex: cur.eventIndex + 1,
+        lastSequenceNumber: -1,
+        prefix: [...prefix],
+        reducedItems: [],
+        toolResults: [],
+        updatedAt: this.#now().toISOString(),
+      };
+      entry.snapshot = updated;
+      await writeJsonAtomically(this.inflightPath(threadId), updated);
+      entry.dirty = false;
+      return overlayInflightMetadata(entry.baseMetadata, updated);
     });
   }
 
   async recordTurnOutput(
-    runId: string,
+    threadId: string,
     turnId: string,
     output: TurnOutputCommit,
-    now = this.#now(),
   ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#requireActiveTurn(runId, turnId);
-      const current = entry.snapshot;
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#requireActiveTurn(threadId, turnId);
+      const cur = entry.snapshot;
       if (
         output.interactionIndex !== undefined &&
-        output.interactionIndex !== current.interactionIndex
+        output.interactionIndex !== cur.interactionIndex
       ) {
         throw new SessionStateError(
-          "Output commit lost interaction ownership",
+          "Turn output lost interaction ownership",
           "turn_ownership_lost",
         );
       }
+      const cleanedResponse =
+        output.response !== undefined
+          ? stripRedundantResponseItems(output.response)
+          : undefined;
       return this.#sealActiveTurn(
-        runId,
+        threadId,
         entry,
-        this.#buildCommittedRecord(runId, turnId, current, output.now ?? now, {
+        {
           status: output.status,
-          outputItems: output.items,
-          responseId: output.responseId ?? current.responseId,
-          response: stripRedundantResponseItems(output.response),
-          error: current.diagnostic,
-        }),
+          outputItems: [...output.items],
+          responseId: output.responseId ?? cur.responseId,
+          response: cleanedResponse,
+          error: output.status === "failed" ? cur.diagnostic : undefined,
+        },
         output.usage,
       );
     });
   }
 
-  async stopTurn(
-    runId: string,
-    turnId: string,
-    now = this.#now(),
-  ): Promise<SessionMetadata> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#findActiveTurn(runId);
-      if (!entry || entry.snapshot.turnId !== turnId) {
-        return (await this.#loadRunReadOnly(runId)).snapshot.metadata;
-      }
-      const current = entry.snapshot;
-      return this.#sealActiveTurn(
-        runId,
-        entry,
-        this.#buildCommittedRecord(runId, turnId, current, now, {
-          status: "cancelled",
-          outputItems: partialInflightItems(current),
-          response: { localStop: true },
-          responseId: current.responseId,
-        }),
-      );
-    });
-  }
-
-  async abortTurnIfActive(
-    runId: string,
-    turnId: string,
-    error: JsonObject,
-    now = this.#now(),
-  ): Promise<SessionMetadata | undefined> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#findActiveTurn(runId);
-      if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      if (entry.snapshot.responseId !== undefined) {
-        throw new SessionStateError(
-          `Cannot abort ${turnId} after response ${entry.snapshot.responseId} was created`,
-          "conflict",
-        );
-      }
-      return this.#sealActiveTurn(
-        runId,
-        entry,
-        this.#buildCommittedRecord(runId, turnId, entry.snapshot, now, {
-          status: "failed",
-          outputItems: [],
-          error,
-          aborted: true,
-        }),
-      );
+  async stopTurn(threadId: string, turnId: string): Promise<SessionMetadata> {
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#requireActiveTurn(threadId, turnId);
+      const cur = entry.snapshot;
+      return this.#sealActiveTurn(threadId, entry, {
+        status: "cancelled",
+        outputItems: partialInflightItems(cur),
+        responseId: cur.responseId,
+        response: { localStop: true },
+        aborted: true,
+      });
     });
   }
 
   async failTurnIfActive(
-    runId: string,
+    threadId: string,
     turnId: string,
     error: JsonObject,
-    now = this.#now(),
   ): Promise<SessionMetadata | undefined> {
-    return this.#withLock(runId, async () => {
-      const entry = await this.#findActiveTurn(runId);
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#findActiveTurn(threadId);
       if (!entry || entry.snapshot.turnId !== turnId) return undefined;
-      const current = entry.snapshot;
-      return this.#sealActiveTurn(
-        runId,
-        entry,
-        this.#buildCommittedRecord(runId, turnId, current, now, {
-          status: "failed",
-          outputItems: partialInflightItems(current),
-          error,
-          responseId: current.responseId,
-        }),
-      );
+      const cur = entry.snapshot;
+      return this.#sealActiveTurn(threadId, entry, {
+        status: "failed",
+        outputItems: partialInflightItems(cur),
+        responseId: cur.responseId,
+        error,
+      });
     });
   }
 
-  async setTurnDigest(
-    runId: string,
+  async abortTurnIfActive(
+    threadId: string,
     turnId: string,
-    digest: string,
-    options: { now?: Date; usage?: TokenUsage } = {},
-  ): Promise<boolean> {
-    const clean = digest.trim();
-    if (!clean || clean.length > 4000) {
-      throw new SessionStateError(
-        "Turn digest must be 1 to 4000 non-empty characters",
-        "invalid_input",
-      );
-    }
-    return this.#withLock(runId, async () => {
-      const { location, snapshot } = await this.#loadRunReadOnly(runId);
-      if (location.archived) return false;
-      const turns = resolveTurns(snapshot.records, snapshot.inflight);
-      const target = turns.find((turn) => turn.turnId === turnId);
-      if (
-        !target ||
-        target.status !== "completed" ||
-        target.digest !== undefined
-      ) {
-        return false;
-      }
-      for (const turn of turns) {
-        const watermarkId = turn.configuration.foldedThroughTurnId;
-        if (
-          typeof watermarkId === "string" &&
-          turnPathFromTurns(turns, watermarkId).some(
-            (e) => e.turnId === turnId,
-          )
-        ) {
-          return false;
-        }
-      }
-
-      const record: TurnDigestRecord = {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "turn.digest",
-        sessionId: runId,
-        turnId,
-        at: (options.now ?? this.#now()).toISOString(),
-        digest: clean,
-        ...(options.usage === undefined ? {} : { usage: options.usage }),
-      };
-      await appendAndSync(path.join(location.directory, "turns.jsonl"), record);
-      return true;
+    error: JsonObject,
+  ): Promise<SessionMetadata | undefined> {
+    return this.#withLock(threadId, async () => {
+      const entry = await this.#findActiveTurn(threadId);
+      if (!entry || entry.snapshot.turnId !== turnId) return undefined;
+      const cur = entry.snapshot;
+      return this.#sealActiveTurn(threadId, entry, {
+        status: "cancelled",
+        outputItems: partialInflightItems(cur),
+        responseId: cur.responseId,
+        error,
+        aborted: true,
+      });
     });
-  }
-
-  async setRunTitle(
-    runId: string,
-    title: string,
-    source: SessionTitleSource,
-    options?: {
-      now?: Date;
-      onlyIfNotUserTitled?: boolean;
-      usage?: TokenUsage;
-    },
-  ): Promise<SessionMetadata> {
-    const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      throw new SessionStateError(
-        "Run title must not be empty",
-        "invalid_input",
-      );
-    }
-    return this.#withLock(runId, async () => {
-      const loaded = await this.#loadRunReadOnly(runId);
-      if (
-        options?.onlyIfNotUserTitled === true &&
-        loaded.snapshot.metadata.titleSource === "user"
-      ) {
-        return loaded.snapshot.metadata;
-      }
-      const record: SessionTitledRecord = {
-        schemaVersion: JOURNAL_SCHEMA_VERSION,
-        kind: "session.titled",
-        sessionId: runId,
-        at: (options?.now ?? this.#now()).toISOString(),
-        title: cleanTitle,
-        source,
-        ...(options?.usage === undefined ? {} : { usage: options.usage }),
-      };
-      await appendAndSync(
-        path.join(loaded.location.directory, "turns.jsonl"),
-        record,
-      );
-      return (await this.#loadRunReadOnly(runId)).snapshot.metadata;
-    });
-  }
-
-  #withLock<T>(id: string, work: () => Promise<T>): Promise<T> {
-    return this.#runtime.runPromise(
-      Effect.suspend(() => {
-        try {
-          assertSafeId(id);
-        } catch (error) {
-          return Effect.fail(error);
-        }
-        let lock = this.#locks.get(id);
-        if (!lock) {
-          lock = { count: 0, sem: Semaphore.makeUnsafe(1) };
-          this.#locks.set(id, lock);
-        }
-        lock.count += 1;
-        const held = lock;
-        return held.sem.withPermits(1)(tryPromiseEffect(work)).pipe(
-          Effect.ensuring(
-            Effect.sync(() => {
-              held.count -= 1;
-              if (held.count === 0 && this.#locks.get(id) === held) {
-                this.#locks.delete(id);
-              }
-            }),
-          ),
-        );
-      }),
-    );
-  }
-
-  async #waitForPendingLock(id: string): Promise<void> {
-    assertSafeId(id);
-    if (!this.#locks.has(id)) return;
-    await this.#withLock(id, () => Promise.resolve());
-  }
-
-  async #flushInflightSnapshot(entry: ActiveRunEntry): Promise<SessionMetadata> {
-    await writeJsonAtomically(
-      path.join(entry.location.directory, "inflight.json"),
-      entry.snapshot,
-    );
-    entry.dirty = false;
-    return overlayInflightMetadata(entry.baseMetadata, entry.snapshot);
-  }
-
-  #buildCommittedRecord(
-    runId: string,
-    turnId: string,
-    current: InflightTurnSnapshot,
-    at: Date,
-    fields: {
-      aborted?: true;
-      error?: JsonObject | undefined;
-      outputItems: NativeItem[];
-      response?: JsonObject | undefined;
-      responseId?: string | undefined;
-      status: TerminalStatus;
-    },
-  ): TurnCommittedRecord {
-    return {
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      kind: "turn.committed",
-      sessionId: runId,
-      turnId,
-      startedAt: current.startedAt,
-      at: at.toISOString(),
-      lineage: current.lineage,
-      configuration: current.configuration,
-      inputItems: current.inputItems,
-      status: fields.status,
-      outputItems: fields.outputItems,
-      ...(fields.responseId === undefined
-        ? {}
-        : { responseId: fields.responseId }),
-      ...(fields.response === undefined ? {} : { response: fields.response }),
-      ...(fields.error === undefined ? {} : { error: fields.error }),
-      ...(fields.aborted ? { aborted: true } : {}),
-    };
   }
 
   async #sealActiveTurn(
-    runId: string,
-    entry: ActiveRunEntry,
-    committed: TurnCommittedRecord,
+    threadId: string,
+    entry: ActiveThreadEntry,
+    fields: {
+      readonly aborted?: true;
+      readonly error?: JsonObject | undefined;
+      readonly outputItems: NativeItem[];
+      readonly response?: JsonObject | undefined;
+      readonly responseId?: string | undefined;
+      readonly status: TerminalStatus;
+    },
     finalSlotUsage?: TokenUsage,
   ): Promise<SessionMetadata> {
-    const journalFile = path.join(entry.location.directory, "turns.jsonl");
-    const inflightFile = path.join(entry.location.directory, "inflight.json");
+    const cur = entry.snapshot;
+    const at = this.#now().toISOString();
     const slots =
       finalSlotUsage !== undefined
-        ? setUsageSlot(
-            entry.snapshot.interactionUsages,
-            entry.snapshot.interactionIndex,
-            finalSlotUsage,
-          )
-        : entry.snapshot.interactionUsages;
-    const turnUsage =
-      committed.usage ?? (slots ? summarizeTurnUsage(slots) : undefined);
+        ? setUsageSlot(cur.interactionUsages, cur.interactionIndex, finalSlotUsage)
+        : cur.interactionUsages;
+    const usage = slots ? summarizeTurnUsage(slots) : undefined;
+    const lastEventIndex = cur.eventIndex + 1;
 
-    const finalRecord: TurnCommittedRecord = {
-      ...committed,
-      ...(entry.snapshot.lastSequenceNumber >= 0
-        ? { lastSequenceNumber: entry.snapshot.lastSequenceNumber }
-        : {}),
-      ...(entry.snapshot.eventIndex + 1 >= 0
-        ? { lastEventIndex: entry.snapshot.eventIndex + 1 }
-        : {}),
-      ...(turnUsage === undefined ? {} : { usage: turnUsage }),
-    };
+    const record: TurnCommittedRecord = omitUndefined({
+      schemaVersion: JOURNAL_SCHEMA_VERSION,
+      kind: "turn.committed" as const,
+      sessionId: threadId,
+      turnId: cur.turnId,
+      startedAt: cur.startedAt,
+      at,
+      lineage: cur.lineage,
+      configuration: cur.configuration,
+      inputItems: cur.inputItems,
+      status: fields.status,
+      outputItems: fields.outputItems,
+      responseId: fields.responseId,
+      response: fields.response,
+      error: fields.error,
+      aborted: fields.aborted,
+      lastSequenceNumber:
+        cur.lastSequenceNumber >= 0 ? cur.lastSequenceNumber : undefined,
+      lastEventIndex: lastEventIndex >= 0 ? lastEventIndex : undefined,
+      usage,
+    });
 
-    await appendAndSync(journalFile, finalRecord);
-    await rm(inflightFile, { force: true });
-    this.#active.delete(runId);
+    await appendAndSync(this.journalPath(threadId), record);
+    await rm(this.inflightPath(threadId), { force: true });
+    this.#active.delete(threadId);
+    this.#lastSealed.set(threadId, record);
 
     const {
-      activeTurnId: _finishedTurnId,
-      interactionIndex: _finishedInteraction,
-      providerEventId: _finishedEventId,
-      responseId: _oldResponseId,
+      activeTurnId: _a,
+      interactionIndex: _i,
+      providerEventId: _p,
+      responseId: _r,
       ...base
     } = entry.baseMetadata;
-    const nextMeta: SessionMetadata = {
+    return omitUndefined({
       ...base,
-      ...(finalRecord.responseId === undefined
-        ? {}
-        : { responseId: finalRecord.responseId }),
-      lastEventIndex: entry.snapshot.eventIndex + 1,
-      lastSequenceNumber: entry.snapshot.lastSequenceNumber,
-      status: finalRecord.status,
+      responseId: record.responseId,
+      lastEventIndex,
+      lastSequenceNumber: cur.lastSequenceNumber,
+      status: record.status,
       updatedAt:
-        finalRecord.at.localeCompare(base.updatedAt) < 0
-          ? base.updatedAt
-          : finalRecord.at,
-    };
-
-    const turnCount = entry.committedTurnCount + 1;
-    if (entry.location.kind !== "ephemeral") {
-      const { userText, assistantText } = extractPlainTurnText(
-        finalRecord,
-        nextMeta.binding.provider,
-      );
-      this.#syncSealedTurnState(
-        entry.location,
-        nextMeta.binding,
-        finalRecord,
-        turnCount,
-        userText,
-        assistantText,
-      );
-      this.#onTurnCommitted?.({
-        runId,
-        kind: entry.location.kind,
-        ...(entry.location.botId ? { botId: entry.location.botId } : {}),
-        provider: nextMeta.binding.provider,
-        model: nextMeta.binding.model,
-        record: finalRecord,
-        turnCount,
-        ...(finalRecord.configuration.foldedThroughTurnId !== undefined
-          ? {
-              foldedThroughTurnId:
-                finalRecord.configuration.foldedThroughTurnId,
-            }
-          : {}),
-        userText,
-        assistantText,
-      });
-    }
-
-    return nextMeta;
+        record.at.localeCompare(base.updatedAt) < 0 ? base.updatedAt : record.at,
+    });
   }
 
   async #requireActiveTurn(
-    runId: string,
+    threadId: string,
     turnId: string,
-  ): Promise<ActiveRunEntry> {
-    const entry = await this.#findActiveTurn(runId);
+  ): Promise<ActiveThreadEntry> {
+    const entry = await this.#findActiveTurn(threadId);
     if (!entry || entry.snapshot.turnId !== turnId) {
       throw new SessionStateError(
-        `Turn ${turnId} is not active for session ${runId}`,
+        `Turn '${turnId}' is not active for thread '${threadId}'`,
         "turn_ownership_lost",
       );
     }
     return entry;
   }
 
-  async #findActiveTurn(runId: string): Promise<ActiveRunEntry | undefined> {
-    const inMemory = this.#active.get(runId);
+  async #findActiveTurn(
+    threadId: string,
+  ): Promise<ActiveThreadEntry | undefined> {
+    const inMemory = this.#active.get(threadId);
     if (inMemory) return inMemory;
-    const loaded = await this.#loadRunReadOnly(runId);
-    if (!loaded.snapshot.inflight) return undefined;
-    const entry: ActiveRunEntry = {
-      baseMetadata: rebuildSealedMetadata(runId, loaded.snapshot.records),
-      committedTurnCount: countCommittedTurns(loaded.snapshot.records),
+    const loaded = await this.#loadThreadReadOnly(threadId);
+    if (!loaded.inflight) return undefined;
+    const entry: ActiveThreadEntry = {
+      baseMetadata: rebuildSealedMetadata(threadId, loaded.records),
       dirty: false,
-      location: loaded.location,
-      snapshot: loaded.snapshot.inflight,
+      snapshot: loaded.inflight,
     };
-    this.#active.set(runId, entry);
+    this.#active.set(threadId, entry);
     return entry;
   }
 
-  async #loadRunReadOnly(runId: string): Promise<{
-    location: RunJournalLocation;
-    snapshot: StoredSessionSnapshot;
-  }> {
-    const location = this.resolveLocation(runId);
-    const rawJournal = await readFile(
-      path.join(location.directory, "turns.jsonl"),
-      "utf8",
-    );
-    const records = parseJournal(rawJournal, runId);
-    const baseMetadata = rebuildSealedMetadata(runId, records);
+  async #loadThreadReadOnly(threadId: string): Promise<RunSession> {
+    let rawJournal: string;
+    try {
+      rawJournal = await readFile(this.journalPath(threadId), "utf8");
+    } catch (error) {
+      if (isErrorCode(error, "ENOENT")) {
+        throw new SessionStateError(
+          `Thread '${threadId}' journal does not exist`,
+          "not_found",
+        );
+      }
+      throw error;
+    }
 
-    const active = this.#active.get(runId);
+    const records = parseJournal(rawJournal, threadId);
+    const baseMetadata = rebuildSealedMetadata(threadId, records);
+
+    const active = this.#active.get(threadId);
     let inflight: InflightTurnSnapshot | undefined;
     if (active) {
       active.baseMetadata = baseMetadata;
@@ -972,13 +670,10 @@ export class RunJournalStore implements TurnRunStore {
         if (r.kind === "turn.committed") committedIds.add(r.turnId);
       }
       try {
-        const rawInflight = await readFile(
-          path.join(location.directory, "inflight.json"),
-          "utf8",
-        );
+        const rawInflight = await readFile(this.inflightPath(threadId), "utf8");
         inflight = parseInflight(
           rawInflight,
-          runId,
+          threadId,
           baseMetadata.binding.provider,
           committedIds,
         );
@@ -990,70 +685,6 @@ export class RunJournalStore implements TurnRunStore {
     const metadata = inflight
       ? overlayInflightMetadata(baseMetadata, inflight)
       : baseMetadata;
-
-    return {
-      location,
-      snapshot: {
-        metadata,
-        records,
-        ...(inflight ? { inflight } : {}),
-        archived: location.archived,
-      },
-    };
-  }
-
-  #syncActiveTurnPointer(location: RunJournalLocation, turnId: string): void {
-    if (!this.#stateStore.isOpen || location.kind === "ephemeral") return;
-    if (location.kind === "epoch") {
-      this.#stateStore.updateEpoch(location.runId, { activeTurnId: turnId });
-    } else {
-      this.#stateStore.updateJob(location.runId, { activeTurnId: turnId });
-    }
-  }
-
-  #syncSealedTurnState(
-    location: RunJournalLocation,
-    binding: SessionBinding,
-    committed: TurnCommittedRecord,
-    turnCount: number,
-    userText: string,
-    assistantText: string,
-  ): void {
-    if (!this.#stateStore.isOpen || location.kind === "ephemeral") return;
-    const patch = {
-      activeTurnId: null,
-      turnCount,
-      ...(committed.configuration.foldedThroughTurnId !== undefined
-        ? { foldedThroughTurnId: committed.configuration.foldedThroughTurnId }
-        : {}),
-      updatedAt: committed.at,
-    };
-    if (location.kind === "epoch") {
-      this.#stateStore.updateEpoch(location.runId, patch);
-      if (location.botId) {
-        this.#stateStore.recordEpochTurn(
-          location.botId,
-          committed.turnId,
-          location.runId,
-          committed.at,
-        );
-      }
-    } else {
-      this.#stateStore.updateJob(location.runId, patch);
-    }
-
-    if (committed.status === "completed") {
-      this.#stateStore.indexCommittedTurn({
-        ownerKind: location.kind,
-        ownerId: location.runId,
-        ...(location.botId ? { botId: location.botId } : {}),
-        binding,
-        turnId: committed.turnId,
-        userText,
-        assistantText,
-        createdAt: committed.at,
-        archived: location.archived,
-      });
-    }
+    return omitUndefined({ metadata, records, inflight });
   }
 }

@@ -4,15 +4,16 @@ import * as Schema from "effect/Schema";
 import {
   analyzeTurn,
   buildMechanicalToolStubsFromParts,
+  DEFAULT_INLINE_CHAR_BUDGET,
   defineTool,
   EntityRefError,
   formatInlineAndSpill,
   isCodedDomainError,
   isErrnoCode,
+  omitUndefined,
   parseEntityRef,
   parseStrictLineAnchor,
   resolveTurns,
-  shouldRecordRecallHit,
   type BackendProvider,
   type DomainErrorCategory,
   type EntityRef,
@@ -22,7 +23,6 @@ import {
   type ParsedLineAnchor,
   type ProtocolToolSpec,
   type ResolvedTurn,
-  type TokenUsage,
   type ToolInvocationContext,
   type ToolPack,
 } from "@mas-chat/protocol";
@@ -31,81 +31,31 @@ import {
   type BoardStore,
   type MemoryStore,
 } from "@mas-chat/memory";
-import type {
-  RunJournalStore,
-  StateStore,
-  WorkerJobStatus,
-} from "@mas-chat/storage";
+import type { RunJournalStore, StateStore } from "@mas-chat/storage";
 import type { SnapshotStore } from "@mas-chat/web-tools";
 import { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
 
-export const DEFAULT_RECALL_INLINE_BUDGET_CHARS = 2_400;
-
-export interface DeliverableArtifact {
-  readonly blockedReason?: string;
-  readonly citedRefs: readonly EntityRef[];
-  readonly completedAt: string;
-  readonly content: string;
-  readonly groupId?: string;
-  readonly jobId: string;
-  readonly model: string;
-  readonly ownerBotId?: string;
-  readonly provider: BackendProvider;
-  readonly ref: EntityRef;
-  readonly status: Extract<
-    WorkerJobStatus,
-    "completed" | "blocked" | "incomplete" | "cancelled" | "failed"
-  >;
-  readonly summary: string;
-  readonly usage?: TokenUsage;
-  readonly visibility: "standard" | "isolated";
-}
+export const DEFAULT_RECALL_INLINE_BUDGET_CHARS = DEFAULT_INLINE_CHAR_BUDGET;
 
 export interface RecallToolPackDependencies {
   readonly boardStore: BoardStore;
   readonly dataDirectory: string;
   readonly journalStore: RunJournalStore;
   readonly memoryStore: MemoryStore;
-  readonly resolveCustomSpecs?: (
-    provider: BackendProvider,
-  ) => Readonly<Record<string, ProtocolToolSpec>> | undefined;
+  readonly resolveCustomSpecs?: () => Readonly<Record<string, ProtocolToolSpec>>;
   readonly snapshotStore: SnapshotStore;
   readonly stateStore: StateStore;
 }
-
-interface RecallResolverRoots extends RecallToolPackDependencies {
-  readonly archiveRoot: string;
-  readonly artifactsRoot: string;
-  readonly jobsRoot: string;
-}
-
-function recallFailure(
-  code: string,
-  category: DomainErrorCategory,
-  message: string,
-): { readonly error: JsonObject; readonly ok: false } {
-  return { ok: false, error: { code, category, message } };
-}
-
-type ResolvedRecallTarget =
-  | {
-      readonly canonicalGraphRef: EntityRef;
-      readonly content: string;
-      readonly ok: true;
-      readonly summary?: string;
-    }
-  | { readonly error: JsonObject; readonly ok: false };
 
 const RecallNonNegInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const RecallArgsSchema = Schema.Struct({
   ref: Schema.NonEmptyString.annotate({
     description:
-      "Portable EntityRef to recall (e.g. 'job:job-1', 'doc:abc123#L10-L90', 'artifact:job-1/table.csv#L1-L40', 'mem:topics/reading-craft.md', 'turn:astra/turn-1', 'board#focus').",
+      "Portable EntityRef to recall (`thread:<id>`, `turn:<thread>/<turn>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<thread>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`).",
   }),
   offset: Schema.optionalKey(
     RecallNonNegInt.annotate({
-      description:
-        "Optional character offset from a prior spilled recall cursor (default 0).",
+      description: "Optional character offset from a prior spilled recall cursor (default 0).",
     }),
   ),
   limit: Schema.optionalKey(
@@ -113,8 +63,7 @@ const RecallArgsSchema = Schema.Struct({
       Schema.isGreaterThanOrEqualTo(1),
       Schema.isLessThanOrEqualTo(12_000),
     ).annotate({
-      description:
-        "Optional character budget for this slice (default 2400, max 12000).",
+      description: "Optional character budget for this slice (default 2400, max 12000).",
     }),
   ),
 });
@@ -125,7 +74,7 @@ export const recallToolDefinition: LocalToolDefinition = defineTool({
   capability: "graph_recall",
   mutability: "read_only",
   description:
-    "Chain-of-recall reader for portable EntityRefs (`job:<id>`, `turn:<bot>/<turn>`, `epoch:<id>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<owner>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
+    "Chain-of-recall reader for portable EntityRefs (`thread:<id>`, `turn:<thread>/<turn>`, `doc:<snapshotId>[#L1-L80]`, `artifact:<thread>/<file>[#L1-L80]`, `mem:<path>[#L1-L80]`, `board#<slug>`, `archive:<YYYY-MM>[#<slug>]`). Returns an Inline & Spill slice with 1-hop related_refs.",
   parameters: RecallArgsSchema,
   returns: Schema.Struct({
     ok: Schema.Boolean,
@@ -142,11 +91,21 @@ export const recallToolDefinition: LocalToolDefinition = defineTool({
   }),
 });
 
+type ResolvedRecallTarget =
+  | { readonly canonicalGraphRef: EntityRef; readonly content: string; readonly ok: true; readonly summary?: string }
+  | { readonly error: JsonObject; readonly ok: false };
+
+function recallFailure(
+  code: string,
+  category: DomainErrorCategory,
+  message: string,
+): { readonly error: JsonObject; readonly ok: false } {
+  return { ok: false, error: { code, category, message } };
+}
+
 function parseOptionalAnchor(
   anchor: string | undefined,
-):
-  | { readonly ok: true; readonly span?: ParsedLineAnchor }
-  | { readonly error: ResolvedRecallTarget; readonly ok: false } {
+): { readonly ok: true; readonly span?: ParsedLineAnchor } | { readonly error: ResolvedRecallTarget; readonly ok: false } {
   if (anchor === undefined) return { ok: true };
   try {
     return { ok: true, span: parseStrictLineAnchor(anchor) };
@@ -165,29 +124,23 @@ function parseOptionalAnchor(
 function sliceNumberedLines(
   lines: readonly string[],
   span: ParsedLineAnchor | undefined,
-): { readonly endIdx: number; readonly startIdx: number; readonly text: string } {
+): string {
   const startIdx = span ? Math.max(0, span.startLine - 1) : 0;
-  const endIdx = span
-    ? Math.min(lines.length, span.endLine ?? span.startLine)
-    : lines.length;
-  const text = lines
+  const endIdx = span ? Math.min(lines.length, span.endLine ?? span.startLine) : lines.length;
+  return lines
     .slice(startIdx, endIdx)
     .map((line, idx) => `${startIdx + idx + 1}: ${line}`)
     .join("\n");
-  return { startIdx, endIdx, text };
 }
 
-function isWorkerRefAuthorized(
+function isRestrictedRefAuthorized(
   parsed: ParsedEntityRef,
-  allowedRefs: ReadonlySet<string> | undefined,
+  allowedRefs: ReadonlySet<string>,
 ): boolean {
-  if (!allowedRefs || allowedRefs.size === 0) return false;
   if (allowedRefs.has(parsed.raw)) return true;
   if (
     parsed.anchor !== undefined &&
-    (parsed.namespace === "doc" ||
-      parsed.namespace === "mem" ||
-      parsed.namespace === "artifact") &&
+    (parsed.namespace === "doc" || parsed.namespace === "mem" || parsed.namespace === "artifact") &&
     parseOptionalAnchor(parsed.anchor).ok
   ) {
     return allowedRefs.has(`${parsed.namespace}:${parsed.target}`);
@@ -195,7 +148,7 @@ function isWorkerRefAuthorized(
   return false;
 }
 
-function formatDehydratedTurnForRecall(
+function formatDehydratedTurn(
   turn: ResolvedTurn,
   provider: BackendProvider,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
@@ -215,7 +168,6 @@ function formatDehydratedTurnForRecall(
   if (stubs.length > 0) {
     sections.push(`Tool Trace:\n${stubs.map((s) => `- ${s}`).join("\n")}`);
   }
-  if (turn.digest) sections.push(`Digest:\n${turn.digest}`);
   if (finalText) sections.push(`Assistant:\n${finalText}`);
 
   return {
@@ -225,201 +177,177 @@ function formatDehydratedTurnForRecall(
 }
 
 async function resolveRecallEntity(
-  roots: RecallResolverRoots,
+  deps: RecallToolPackDependencies,
   parsed: ParsedEntityRef,
   context: ToolInvocationContext,
+  isIsolated: boolean,
 ): Promise<ResolvedRecallTarget> {
+  const archiveRoot = path.resolve(deps.dataDirectory, "board", "archive");
+  const artifactsRoot = path.resolve(deps.dataDirectory, "artifacts");
+
   switch (parsed.namespace) {
     case "mem": {
       const anchorRes = parseOptionalAnchor(parsed.anchor);
       if (!anchorRes.ok) return anchorRes.error;
-      const allowedRefSet = context.allowedRefs
-        ? new Set([...context.allowedRefs].map((r) => r as EntityRef))
-        : undefined;
-      const span = await roots.memoryStore.readSpan(parsed.target, {
-        actor: context.actor,
-        ...(anchorRes.span
-          ? {
-              startLine: anchorRes.span.startLine,
-              endLine: anchorRes.span.endLine ?? anchorRes.span.startLine,
-            }
-          : {}),
-        ...(context.actor === "worker" && allowedRefSet
-          ? { allowedRefs: allowedRefSet }
-          : {}),
+      const span = await deps.memoryStore.readSpan(
+        parsed.target,
+        omitUndefined({
+          rubricOnly: isIsolated ? true : undefined,
+          allowedRefs: isIsolated ? context.allowedRefs : undefined,
+          startLine: anchorRes.span?.startLine,
+          endLine: anchorRes.span
+            ? (anchorRes.span.endLine ?? anchorRes.span.startLine)
+            : undefined,
+        }),
+      );
+      return omitUndefined({
+        ok: true as const,
+        canonicalGraphRef: `mem:${parsed.target}` as EntityRef,
+        summary:
+          typeof span.document === "object" &&
+          span.document !== null &&
+          typeof (span.document as JsonObject).summary === "string"
+            ? ((span.document as JsonObject).summary as string)
+            : undefined,
+        content: String(span.content ?? ""),
       });
-      return {
-        ok: true,
-        canonicalGraphRef: `mem:${parsed.target}`,
-        summary: `Memory ${String(span.path ?? parsed.target)} (lines ${String(span.start_line ?? 1)}-${String(span.end_line ?? 1)} of ${String(span.line_count ?? 1)})`,
-        content: typeof span.content === "string" ? span.content : "",
-      };
     }
 
     case "board": {
-      const board = await roots.boardStore.read();
-      const sec = board.sections.find((s) => s.slug === parsed.anchor);
+      const snap = await deps.boardStore.read();
+      const targetSlug = parsed.anchor ?? parsed.target;
+      const sec = snap.sections.find((s) => s.slug === targetSlug);
       if (!sec) {
-        return recallFailure(
-          "not_found",
-          "not_found",
-          `Section '${parsed.anchor}' not found on BOARD.md`,
-        );
+        return recallFailure("not_found", "not_found", `Board section '${targetSlug}' not found`);
       }
       return {
         ok: true,
-        canonicalGraphRef: parsed.raw,
-        summary: `BOARD.md ## ${sec.heading} (rev ${board.revision})`,
-        content: `## ${sec.heading}\n${sec.body}`.trim(),
+        canonicalGraphRef: `board#${sec.slug}` as EntityRef,
+        summary: `BOARD.md rev ${snap.revision} — ## ${sec.heading}`,
+        content: `## ${sec.heading}\n\n${sec.body}`,
       };
     }
 
     case "archive": {
-      const archiveFile = await resolveContainedSandboxPath(roots.archiveRoot, [
-        `${parsed.target}.md`,
-      ]);
-      const rawArchive = await readFile(archiveFile, "utf8");
-      if (parsed.anchor) {
-        const matched = rawArchive
-          .split(/\n---\n/)
-          .find((b) => b.includes(`{#${parsed.anchor}}`));
-        if (!matched) {
-          return recallFailure(
-            "not_found",
-            "not_found",
-            `Archived section '${parsed.anchor}' not found in archive:${parsed.target}`,
-          );
+      const filePath = await resolveContainedSandboxPath(archiveRoot, [`${parsed.target}.md`]);
+      let raw: string;
+      try {
+        raw = await readFile(filePath, "utf8");
+      } catch (error) {
+        if (isErrnoCode(error, "ENOENT")) {
+          return recallFailure("not_found", "not_found", `Archive '${parsed.target}' not found`);
         }
-        return {
-          ok: true,
-          canonicalGraphRef: parsed.raw,
-          summary: `Archived board section ${parsed.raw}`,
-          content: matched.trim(),
-        };
+        throw error;
+      }
+      if (parsed.anchor) {
+        const marker = `{#${parsed.anchor}}`;
+        const idx = raw.indexOf(marker);
+        if (idx === -1) {
+          return recallFailure("not_found", "not_found", `Archive section '#${parsed.anchor}' not found in ${parsed.target}`);
+        }
+        const headingStart = raw.lastIndexOf("\n## ", idx);
+        const start = headingStart >= 0 ? headingStart + 1 : 0;
+        const nextHeading = raw.indexOf("\n## ", idx + marker.length);
+        raw = nextHeading >= 0 ? raw.slice(start, nextHeading).trim() : raw.slice(start).trim();
       }
       return {
         ok: true,
         canonicalGraphRef: parsed.raw,
-        summary: `Archived board log ${parsed.target}`,
-        content: rawArchive.trim(),
-      };
-    }
-
-    case "job": {
-      const jobRow = roots.stateStore.getJob(parsed.target);
-      if (
-        context.actor === "worker" &&
-        jobRow?.visibility === "isolated" &&
-        context.actorId !== parsed.target
-      ) {
-        return recallFailure(
-          "ref_not_authorized",
-          "forbidden",
-          `Isolated double-blind job '${parsed.target}' cannot be inspected by peer worker '${context.actorId ?? ""}'`,
-        );
-      }
-      const delivPath = await resolveContainedSandboxPath(roots.jobsRoot, [
-        parsed.target,
-        "deliverable.json",
-      ]);
-      const deliv = JSON.parse(
-        await readFile(delivPath, "utf8"),
-      ) as DeliverableArtifact;
-      return {
-        ok: true,
-        canonicalGraphRef: parsed.raw,
-        summary: deliv.summary,
-        content: deliv.content,
+        summary: `Board archive ${parsed.target}`,
+        content: raw,
       };
     }
 
     case "doc": {
       const anchorRes = parseOptionalAnchor(parsed.anchor);
       if (!anchorRes.ok) return anchorRes.error;
-      const cached = await roots.snapshotStore.tryLoad(parsed.target);
-      if (!cached) {
-        return recallFailure(
-          "not_found",
-          "not_found",
-          `Cached document snapshot '${parsed.target}' not found in web-documents`,
-        );
+      const doc = await deps.snapshotStore.tryLoad(parsed.target);
+      if (!doc) {
+        return recallFailure("not_found", "not_found", `Document snapshot '${parsed.target}' not found`);
       }
-      const sliced = sliceNumberedLines(
-        cached.lines.map((l) => l.text),
-        anchorRes.span,
-      );
+      const lines = doc.lines.map((line) => line.text);
       return {
         ok: true,
-        canonicalGraphRef: `doc:${parsed.target}`,
-        summary: `${cached.title} (${cached.source_url}, lines ${sliced.startIdx + 1}-${sliced.endIdx} of ${cached.lines.length})`,
-        content: sliced.text,
+        canonicalGraphRef: `doc:${parsed.target}` as EntityRef,
+        summary: `${doc.title} (${doc.final_url})`,
+        content: sliceNumberedLines(lines, anchorRes.span),
       };
     }
 
     case "artifact": {
       const anchorRes = parseOptionalAnchor(parsed.anchor);
       if (!anchorRes.ok) return anchorRes.error;
-      const artifactPath = await resolveContainedSandboxPath(
-        roots.artifactsRoot,
-        parsed.target.split("/").filter((s) => s.length > 0),
-      );
-      const rawArtifact = await readFile(artifactPath, "utf8");
-      const allLines = rawArtifact.split(/\r?\n/);
-      if (anchorRes.span) {
-        const sliced = sliceNumberedLines(allLines, anchorRes.span);
-        return {
-          ok: true,
-          canonicalGraphRef: `artifact:${parsed.target}`,
-          summary: `Artifact ${parsed.target} (lines ${sliced.startIdx + 1}-${sliced.endIdx} of ${allLines.length})`,
-          content: sliced.text,
-        };
+      const segments = parsed.target.split("/");
+      const absPath = await resolveContainedSandboxPath(artifactsRoot, segments);
+      let raw: string;
+      try {
+        raw = await readFile(absPath, "utf8");
+      } catch (error) {
+        if (isErrnoCode(error, "ENOENT")) {
+          return recallFailure("not_found", "not_found", `Artifact '${parsed.target}' not found`);
+        }
+        throw error;
       }
       return {
         ok: true,
-        canonicalGraphRef: `artifact:${parsed.target}`,
-        summary: `Artifact ${parsed.target} (${allLines.length} lines)`,
-        content: rawArtifact,
+        canonicalGraphRef: `artifact:${parsed.target}` as EntityRef,
+        summary: `Artifact ${parsed.target}`,
+        content: sliceNumberedLines(raw.split("\n"), anchorRes.span),
+      };
+    }
+
+    case "thread": {
+      const thread = deps.stateStore.getThread(parsed.target);
+      if (!thread) {
+        return recallFailure("not_found", "not_found", `Thread '${parsed.target}' not found`);
+      }
+      let turnsText = "(no committed turns yet)";
+      try {
+        const session = await deps.journalStore.getSession(thread.threadId);
+        const turns = resolveTurns(session.records);
+        if (turns.length > 0) {
+          const customSpecs = deps.resolveCustomSpecs?.();
+          turnsText = turns
+            .slice(-6)
+            .map((t) => formatDehydratedTurn(t, thread.binding.provider, customSpecs).content)
+            .join("\n\n---\n\n");
+        }
+      } catch {
+        // Thread created without turns.jsonl yet.
+      }
+      return {
+        ok: true,
+        canonicalGraphRef: `thread:${thread.threadId}` as EntityRef,
+        summary: `Thread ${thread.threadId} [${thread.state._tag}] (${thread.binding.model})`,
+        content: [
+          `Thread: ${thread.threadId} (model: ${thread.binding.model}, state: ${thread.state._tag})`,
+          ...(thread.objective ? [`Objective: ${thread.objective}`] : []),
+          "",
+          turnsText,
+        ].join("\n"),
       };
     }
 
     case "turn": {
-      if (parsed.anchor !== undefined) {
-        return recallFailure(
-          "invalid_ref",
-          "bad_request",
-          new EntityRefError(
-            `turn EntityRef does not accept anchor '#${parsed.anchor}'`,
-          ).message,
-        );
-      }
       const slash = parsed.target.indexOf("/");
-      const botId = parsed.target.slice(0, slash);
+      if (slash <= 0 || slash === parsed.target.length - 1) {
+        return recallFailure("invalid_ref", "bad_request", `turn ref must be 'turn:<threadId>/<turnId>' (got ${parsed.raw})`);
+      }
+      const threadId = parsed.target.slice(0, slash);
       const turnId = parsed.target.slice(slash + 1);
-      const indexedEpochId = roots.stateStore.findEpochIdForTurn(botId, turnId);
-      const epoch = indexedEpochId
-        ? roots.stateStore.getEpoch(indexedEpochId)
-        : undefined;
-
-      let foundTurn: ResolvedTurn | undefined;
-      if (epoch) {
-        try {
-          const records = await roots.journalStore.readJournal(epoch.epochId);
-          foundTurn = resolveTurns(records).find((t) => t.turnId === turnId);
-        } catch (error) {
-          if (!isErrnoCode(error, "ENOENT")) throw error;
-        }
+      const thread = deps.stateStore.getThread(threadId);
+      if (!thread) {
+        return recallFailure("not_found", "not_found", `Thread '${threadId}' not found`);
       }
-      if (!foundTurn || !epoch) {
-        return recallFailure(
-          "not_found",
-          "not_found",
-          `Turn '${turnId}' not found across epochs of bot '${botId}'`,
-        );
+      const session = await deps.journalStore.getSession(threadId);
+      const turn = resolveTurns(session.records).find((t) => t.turnId === turnId);
+      if (!turn) {
+        return recallFailure("not_found", "not_found", `Turn '${turnId}' not found in thread '${threadId}'`);
       }
-      const formatted = formatDehydratedTurnForRecall(
-        foundTurn,
-        epoch.binding.provider,
-        roots.resolveCustomSpecs?.(epoch.binding.provider),
+      const formatted = formatDehydratedTurn(
+        turn,
+        thread.binding.provider,
+        deps.resolveCustomSpecs?.(),
       );
       return {
         ok: true,
@@ -429,164 +357,78 @@ async function resolveRecallEntity(
       };
     }
 
-    case "epoch": {
-      const epoch = roots.stateStore.getEpoch(parsed.target);
-      if (!epoch) {
-        return recallFailure(
-          "not_found",
-          "not_found",
-          `Epoch '${parsed.target}' not found`,
-        );
-      }
-      const records = await roots.journalStore.readJournal(epoch.epochId);
-      const turns = resolveTurns(records);
-      const epochSpecs = roots.resolveCustomSpecs?.(epoch.binding.provider);
-      return {
-        ok: true,
-        canonicalGraphRef: parsed.raw,
-        summary: `Epoch ${epoch.epochId} (bot=${epoch.botId}, seq=${epoch.seq}, ${turns.length} turns)`,
-        content: turns
-          .map(
-            (t) =>
-              formatDehydratedTurnForRecall(t, epoch.binding.provider, epochSpecs)
-                .content,
-          )
-          .join("\n\n---\n\n"),
-      };
-    }
-
     default:
       return recallFailure(
         "unsupported_namespace",
         "bad_request",
-        `EntityRef namespace '${parsed.namespace}' is a reserved extension slot without a mounted connector`,
+        `Recall namespace '${parsed.namespace}:' is not active in this slice`,
       );
   }
 }
 
-export function createRecallToolPack(
-  deps: RecallToolPackDependencies,
-): ToolPack {
-  const roots: RecallResolverRoots = {
-    ...deps,
-    archiveRoot: path.resolve(deps.dataDirectory, "board", "archive"),
-    artifactsRoot: path.resolve(deps.dataDirectory, "artifacts"),
-    jobsRoot: path.resolve(deps.dataDirectory, "jobs"),
-  };
-
+export function createRecallToolPack(deps: RecallToolPackDependencies): ToolPack {
   return {
     name: "recall",
     definitions: [recallToolDefinition],
     specs: { recall: DAEMON_TOOL_SPECS.recall },
-    async execute(_name, args, context: ToolInvocationContext) {
-      let decoded: Schema.Schema.Type<typeof RecallArgsSchema>;
-      try {
-        decoded = decodeRecallArgsSync(args);
-      } catch (error) {
-        return recallFailure(
-          typeof args.ref !== "string" || args.ref.trim().length === 0
-            ? "invalid_ref"
-            : "invalid_arguments",
-          "bad_request",
-          error instanceof Error ? error.message : String(error),
-        );
+    async execute(name, rawArgs, context) {
+      if (name !== "recall") {
+        return recallFailure("unknown_tool", "bad_request", `Unknown tool '${name}'`);
       }
-
-      let parsed: ParsedEntityRef;
       try {
-        parsed = parseEntityRef(decoded.ref);
-      } catch (error) {
-        return recallFailure(
-          "invalid_ref",
-          "bad_request",
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-
-      if (
-        context.actor === "worker" &&
-        !isWorkerRefAuthorized(parsed, context.allowedRefs)
-      ) {
-        return recallFailure(
-          "ref_not_authorized",
-          "forbidden",
-          `Worker '${context.actorId ?? "worker"}' is not authorized to recall '${parsed.raw}'; allowed closure is restricted to JobBrief.refs ∪ rubricRefs`,
-        );
-      }
-
-      const offset = decoded.offset ?? 0;
-      const limit =
-        decoded.limit !== undefined
-          ? Math.min(12_000, Math.max(128, decoded.limit))
-          : DEFAULT_RECALL_INLINE_BUDGET_CHARS;
-
-      try {
-        const resolved = await resolveRecallEntity(roots, parsed, context);
-        if (!resolved.ok) return { ok: false, error: resolved.error };
-
-        if (
-          parsed.namespace !== "mem" &&
-          shouldRecordRecallHit(context.actor) &&
-          deps.stateStore.isOpen
-        ) {
-          deps.stateStore.recordFrictionEvent({
-            kind: "recall_hit",
-            ...(context.actorId ? { actorId: context.actorId } : {}),
-            targetRef: resolved.canonicalGraphRef,
-            detail: {
-              actor: context.actor,
-              namespace: parsed.namespace,
-              offset,
-              limit,
-            },
-          });
+        const args = decodeRecallArgsSync(rawArgs);
+        const parsed = parseEntityRef(args.ref);
+        const isIsolated =
+          context.allowedCapabilities !== undefined &&
+          !context.allowedCapabilities.has("personal_memory");
+        if (isIsolated) {
+          const allowed = context.allowedRefs;
+          if (!allowed || !isRestrictedRefAuthorized(parsed, allowed)) {
+            return recallFailure(
+              "ref_not_authorized",
+              "forbidden",
+              `Subagent cannot recall '${parsed.raw}': not in allowedRefs / rubricRefs / runMintedRefs`,
+            );
+          }
         }
 
-        const rawNeighbors = deps.stateStore.getOneHopRelatedRefs(
-          resolved.canonicalGraphRef,
-        );
-        const visibleNeighbors =
-          context.actor === "worker"
-            ? rawNeighbors.filter((ref) => context.allowedRefs?.has(ref))
-            : rawNeighbors;
+        const target = await resolveRecallEntity(deps, parsed, context, isIsolated);
+        if (!target.ok) return target;
 
-        const envelope = formatInlineAndSpill({
+        const offset = args.offset ?? 0;
+        const limit = args.limit ?? DEFAULT_RECALL_INLINE_BUDGET_CHARS;
+        const sliced = formatInlineAndSpill({
+          content: target.content,
           ref: parsed.raw,
-          content: resolved.content,
-          ...(resolved.summary ? { summary: resolved.summary } : {}),
-          relatedRefs: visibleNeighbors,
           offset,
           inlineBudgetChars: limit,
         });
+        const relatedRefs = isIsolated
+          ? []
+          : deps.stateStore.getOneHopRelatedRefs(target.canonicalGraphRef, 12);
 
-        return {
+        return omitUndefined({
           ok: true,
-          ref: envelope.ref,
-          ...(envelope.summary ? { summary: envelope.summary } : {}),
-          content: envelope.formattedBlock,
-          inline_text: envelope.inlineText,
-          offset: envelope.offset,
-          total_chars: envelope.totalChars,
-          spilled_chars: envelope.spilledChars,
-          has_more: envelope.hasMore,
-          ...(envelope.nextOffset !== undefined
-            ? { next_offset: envelope.nextOffset }
-            : {}),
-          related_refs: [...envelope.relatedRefs],
-        };
+          ref: parsed.raw,
+          summary: target.summary,
+          content: sliced.inlineText,
+          inline_text: sliced.inlineText,
+          offset: sliced.offset,
+          total_chars: sliced.totalChars,
+          spilled_chars: sliced.spilledChars,
+          has_more: sliced.hasMore,
+          next_offset: sliced.nextOffset,
+          related_refs: relatedRefs,
+        });
       } catch (error) {
-        if (isErrnoCode(error, "ENOENT")) {
-          return recallFailure(
-            "not_found",
-            "not_found",
-            `Referenced entity '${parsed.raw}' does not exist on disk`,
-          );
+        if (error instanceof EntityRefError) {
+          return recallFailure(error.code, error.domainCategory, error.message);
         }
         if (isCodedDomainError(error)) {
           return recallFailure(error.code, error.domainCategory, error.message);
         }
         return recallFailure(
-          "recall_error",
+          "invalid_arguments",
           "bad_request",
           error instanceof Error ? error.message : String(error),
         );

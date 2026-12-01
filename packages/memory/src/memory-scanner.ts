@@ -12,7 +12,6 @@ import {
   type ParsedTopicMetadata,
   type TopicKind,
 } from "./frontmatter.js";
-import type { IndexedMemoryDocument, MemoryIndexDb } from "./memory-index-db.js";
 import {
   countLines,
   normalizeNewlines,
@@ -20,6 +19,186 @@ import {
   SAFE_SEGMENT_RE,
   type ManagedMemoryLayer,
 } from "./sandbox-fs.js";
+
+export type IndexedMemoryKind =
+  | "index"
+  | "user"
+  | "topic"
+  | "rubric"
+  | "inbox";
+
+export interface IndexedMemoryDocument {
+  readonly bodyText: string;
+  readonly entityRef: string;
+  readonly headings: readonly string[];
+  readonly kind: IndexedMemoryKind;
+  readonly lineCount: number;
+  readonly mtimeMs: number;
+  readonly rawContent: string;
+  readonly relPath: string;
+  readonly relatedRefs: readonly string[];
+  readonly size: number;
+  readonly summary: string;
+  readonly updatedAt: string;
+}
+
+export interface MemoryLineMatch {
+  readonly excerpt: string;
+  readonly line: number;
+}
+
+export interface MemorySearchPanoramaCard {
+  readonly headings: readonly string[];
+  readonly kind: IndexedMemoryKind;
+  readonly lineCount: number;
+  readonly matchLines: readonly MemoryLineMatch[];
+  readonly matchedQueries: readonly string[];
+  readonly path: string;
+  readonly ref: string;
+  readonly relatedRefs: readonly string[];
+  readonly source: "memory";
+  readonly summary: string;
+  readonly updatedAt: string;
+}
+
+function clampSingleLine(text: string, maxChars = 140): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  const chars = [...clean];
+  return chars.length <= maxChars
+    ? clean
+    : `${chars.slice(0, maxChars - 1).join("")}…`;
+}
+
+function extractMatchingLines(
+  rawContent: string,
+  queries: readonly string[],
+  maxMatches = 4,
+): MemoryLineMatch[] {
+  const lowered = queries
+    .map((q) => q.trim().toLowerCase())
+    .filter((q) => q.length > 0);
+  if (lowered.length === 0) return [];
+  const lines = rawContent.split("\n");
+  const matches: MemoryLineMatch[] = [];
+  for (let i = 0; i < lines.length && matches.length < maxMatches; i += 1) {
+    const lineText = lines[i]!;
+    const lower = lineText.toLowerCase();
+    if (lowered.some((q) => lower.includes(q))) {
+      matches.push({ line: i + 1, excerpt: clampSingleLine(lineText, 140) });
+    }
+  }
+  return matches;
+}
+
+/**
+ * Pure zero-SQLite `(mtimeMs, size)` fingerprint parse cache for 4-layer Markdown memory.
+ * Only re-reads files whose disk `(mtimeMs, size)` changed; zero binary DB files in `memory/`.
+ */
+export class MemoryParseCache {
+  readonly #docs = new Map<string, IndexedMemoryDocument>();
+
+  get size(): number {
+    return this.#docs.size;
+  }
+
+  get(relPath: string): IndexedMemoryDocument | undefined {
+    return this.#docs.get(relPath);
+  }
+
+  keys(): IterableIterator<string> {
+    return this.#docs.keys();
+  }
+
+  clear(): void {
+    this.#docs.clear();
+  }
+
+  applyDiff(options: {
+    removedPaths: readonly string[];
+    upserts: readonly IndexedMemoryDocument[];
+  }): void {
+    for (const relPath of options.removedPaths) {
+      this.#docs.delete(relPath);
+    }
+    for (const doc of options.upserts) {
+      this.#docs.set(doc.relPath, doc);
+    }
+  }
+
+  searchPanorama(
+    rawQueries: readonly string[],
+    limit = 12,
+  ): MemorySearchPanoramaCard[] {
+    const cleanQueries = [
+      ...new Set(
+        rawQueries
+          .map((q) => q.trim())
+          .filter((q) => q.length > 0)
+          .slice(0, 8),
+      ),
+    ];
+    if (cleanQueries.length === 0) return [];
+
+    const aggregated = new Map<
+      string,
+      { doc: IndexedMemoryDocument; matchedQueries: Set<string>; score: number }
+    >();
+
+    for (const doc of this.#docs.values()) {
+      if (doc.kind === "index") continue;
+      const lowerPath = doc.relPath.toLowerCase();
+      const lowerSummary = doc.summary.toLowerCase();
+      const lowerHeadings = doc.headings.join("\n").toLowerCase();
+      const lowerBody = doc.bodyText.toLowerCase();
+
+      for (const query of cleanQueries) {
+        const q = query.toLowerCase();
+        const inPath = lowerPath.includes(q);
+        const inSummary = lowerSummary.includes(q);
+        const inHeadings = lowerHeadings.includes(q);
+        const inBody = lowerBody.includes(q);
+        if (!inPath && !inSummary && !inHeadings && !inBody) continue;
+
+        let entry = aggregated.get(doc.relPath);
+        if (!entry) {
+          entry = { doc, matchedQueries: new Set(), score: 0 };
+          aggregated.set(doc.relPath, entry);
+        }
+        if (!entry.matchedQueries.has(query)) {
+          entry.matchedQueries.add(query);
+          entry.score += 10;
+        }
+        if (inPath) entry.score += 6;
+        if (inSummary) entry.score += 4;
+        if (inHeadings) entry.score += 2;
+      }
+    }
+
+    return [...aggregated.values()]
+      .sort((a, b) =>
+        b.score !== a.score
+          ? b.score - a.score
+          : b.doc.updatedAt.localeCompare(a.doc.updatedAt),
+      )
+      .slice(0, Math.max(1, Math.min(limit, 50)))
+      .map(({ doc, matchedQueries }) => {
+        const matchedList = [...matchedQueries];
+        return {
+          source: "memory" as const,
+          path: doc.relPath,
+          ref: doc.entityRef,
+          kind: doc.kind,
+          summary: doc.summary,
+          headings: [...doc.headings],
+          matchedQueries: matchedList,
+          matchLines: extractMatchingLines(doc.rawContent, matchedList, 4),
+          lineCount: doc.lineCount,
+          updatedAt: doc.updatedAt,
+          relatedRefs: [...doc.relatedRefs],
+        };
+      });
+  }
+}
 
 export interface TopicIndexEntry {
   readonly frontmatterValid: boolean;
@@ -257,31 +436,23 @@ export async function scanMemoryDiskFiles(
   return found;
 }
 
-export async function syncMemoryIndexFromDisk(
+export async function syncMemoryCacheFromDisk(
   memoryRoot: string,
-  db: MemoryIndexDb,
+  cache: MemoryParseCache,
   forceAll: boolean,
-): Promise<MemoryIndexDb> {
+): Promise<MemoryParseCache> {
   const diskFiles = await scanMemoryDiskFiles(memoryRoot);
-  const watermarks = db.inspectWatermarks();
   const diskSet = new Set(diskFiles.map((f) => f.relPath));
 
   const removedPaths: string[] = [];
-  for (const existingPath of watermarks.keys()) {
-    if (!diskSet.has(existingPath)) {
-      removedPaths.push(existingPath);
-    }
+  for (const existingPath of cache.keys()) {
+    if (!diskSet.has(existingPath)) removedPaths.push(existingPath);
   }
 
   const upserts: IndexedMemoryDocument[] = [];
   for (const file of diskFiles) {
-    const prev = watermarks.get(file.relPath);
-    if (
-      !forceAll &&
-      prev &&
-      prev.mtimeMs === file.mtimeMs &&
-      prev.size === file.size
-    ) {
+    const prev = cache.get(file.relPath);
+    if (!forceAll && prev && prev.mtimeMs === file.mtimeMs && prev.size === file.size) {
       continue;
     }
     const raw = normalizeNewlines(await readFile(file.absolutePath, "utf8"));
@@ -289,26 +460,10 @@ export async function syncMemoryIndexFromDisk(
 
     if (file.layer === "topic") {
       const parsed = parseTopicDocumentLenient(raw, file.relPath, isoMtime);
-      upserts.push(
-        buildIndexedTopicRecord(
-          file.relPath,
-          raw,
-          parsed,
-          file.mtimeMs,
-          file.size,
-        ),
-      );
+      upserts.push(buildIndexedTopicRecord(file.relPath, raw, parsed, file.mtimeMs, file.size));
     } else if (file.layer === "inbox") {
       const parsed = parseInboxNoteDocument(raw, file.relPath);
-      upserts.push(
-        buildIndexedInboxRecord(
-          file.relPath,
-          raw,
-          parsed,
-          file.mtimeMs,
-          file.size,
-        ),
-      );
+      upserts.push(buildIndexedInboxRecord(file.relPath, raw, parsed, file.mtimeMs, file.size));
     } else {
       upserts.push(
         buildIndexedTopRecord(
@@ -322,8 +477,8 @@ export async function syncMemoryIndexFromDisk(
     }
   }
 
-  db.applyDiff({ removedPaths, upserts });
-  return db;
+  cache.applyDiff({ removedPaths, upserts });
+  return cache;
 }
 
 export async function inspectMemoryOverviewFromDisk(

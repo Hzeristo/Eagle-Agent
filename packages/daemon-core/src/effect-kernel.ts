@@ -1,26 +1,28 @@
 import {
-  Cause,
   Context,
   Data,
   Effect,
-  Exit,
   type Fiber,
   type HKT,
   Layer,
   ManagedRuntime,
   type Optic,
   Result,
-  Scope,
 } from "effect";
 import {
   assertNever,
-  exhaustiveTuple,
+  omitUndefined,
+  runScopedCellBurst,
+  YieldGateSignal,
+  type CellBurstOutcome,
   type CodedDomainError,
   type DomainErrorCategory,
-  type EntityRef,
   type JsonObject,
+  type ThreadMountPolicy,
   type ToolCapabilityScope,
 } from "@mas-chat/protocol";
+
+export { runScopedCellBurst, YieldGateSignal, type CellBurstOutcome };
 
 export type KernelRuntime = Pick<
   ManagedRuntime.ManagedRuntime<never, never>,
@@ -50,16 +52,14 @@ export function trackForkedFiber(
     ),
   );
   tracked = fiber;
-  if (!completedSync) {
-    set.add(fiber);
-  }
+  if (!completedSync) set.add(fiber);
   return fiber;
 }
 
 export interface CapabilityToken<ScopeName extends string> {
-  readonly actorId: string;
   readonly grantedAt: string;
   readonly scope: ScopeName;
+  readonly threadId: string;
 }
 
 export class CapPublicWeb extends Context.Service<
@@ -82,10 +82,10 @@ export class CapWorkingBoardWrite extends Context.Service<
   CapabilityToken<"working_board">
 >()("@mas-chat/daemon-core/CapWorkingBoardWrite") {}
 
-export class CapWorkerControl extends Context.Service<
-  CapWorkerControl,
-  CapabilityToken<"worker_control">
->()("@mas-chat/daemon-core/CapWorkerControl") {}
+export class CapSubagentControl extends Context.Service<
+  CapSubagentControl,
+  CapabilityToken<"subagent_control">
+>()("@mas-chat/daemon-core/CapSubagentControl") {}
 
 export class CapGraphRecall extends Context.Service<
   CapGraphRecall,
@@ -112,13 +112,13 @@ export class CapSuspendGate extends Context.Service<
   CapabilityToken<"suspend_gate">
 >()("@mas-chat/daemon-core/CapSuspendGate") {}
 
-/** Resident Bot compile-time capability environment. */
-export type BotCapabilityEnv =
+/** Root Resident `Thread` compile-time capability environment. */
+export type RootCapabilityEnv =
   | CapPublicWeb
   | CapPersonalMemory
   | CapWorkingBoardRead
   | CapWorkingBoardWrite
-  | CapWorkerControl
+  | CapSubagentControl
   | CapGraphRecall
   | CapSandboxArtifact
   | CapLocalVaultRo
@@ -126,126 +126,119 @@ export type BotCapabilityEnv =
   | CapSuspendGate;
 
 /**
- * Non-personalized Background Worker compile-time capability environment.
- * Physically excludes `CapPersonalMemory`, `CapWorkingBoardWrite`, `CapWorkerControl`, and `CapApprovalGate`.
+ * Isolated `Subagent` `Thread` compile-time capability environment.
+ * Physically excludes `CapPersonalMemory`, `CapWorkingBoardWrite`, `CapSubagentControl`, and `CapApprovalGate`.
  */
-export type WorkerCapabilityEnv =
+export type SubagentCapabilityEnv =
   | CapPublicWeb
   | CapGraphRecall
   | CapSandboxArtifact
   | CapLocalVaultRo
   | CapSuspendGate;
 
-/**
- * Ring-1 `PtcHostBridge` compile-time capability environment.
- * Physically excludes all state-mutating, personal-persona, approval, and suspension capabilities.
- */
+/** Ring-1 `PtcHostBridge` compile-time capability environment (read-only only). */
 export type PtcReadOnlyCapabilityEnv =
   | CapPublicWeb
   | CapGraphRecall
   | CapLocalVaultRo;
 
-function token<S extends string>(
+const capToken = <S extends string>(
   scope: S,
-  actorId: string,
+  threadId: string,
   grantedAt: string,
-): CapabilityToken<S> {
-  return { scope, actorId, grantedAt };
-}
+): CapabilityToken<S> => ({ scope, threadId, grantedAt });
 
-export function makeBotCapabilityContext(
-  actorId: string,
+export function makeRootCapabilityContext(
+  threadId: string,
   nowIso: string = new Date().toISOString(),
-): Context.Context<BotCapabilityEnv> {
+): Context.Context<RootCapabilityEnv> {
   return Context.empty().pipe(
-    Context.add(CapPublicWeb, token("public_web", actorId, nowIso)),
-    Context.add(CapPersonalMemory, token("personal_memory", actorId, nowIso)),
-    Context.add(CapWorkingBoardRead, token("working_board_read", actorId, nowIso)),
-    Context.add(CapWorkingBoardWrite, token("working_board", actorId, nowIso)),
-    Context.add(CapWorkerControl, token("worker_control", actorId, nowIso)),
-    Context.add(CapGraphRecall, token("graph_recall", actorId, nowIso)),
-    Context.add(CapSandboxArtifact, token("sandbox_artifact", actorId, nowIso)),
-    Context.add(CapLocalVaultRo, token("local_vault_ro", actorId, nowIso)),
-    Context.add(CapApprovalGate, token("approval_gate", actorId, nowIso)),
-    Context.add(CapSuspendGate, token("suspend_gate", actorId, nowIso)),
+    Context.add(CapPublicWeb, capToken("public_web", threadId, nowIso)),
+    Context.add(CapPersonalMemory, capToken("personal_memory", threadId, nowIso)),
+    Context.add(CapWorkingBoardRead, capToken("working_board_read", threadId, nowIso)),
+    Context.add(CapWorkingBoardWrite, capToken("working_board", threadId, nowIso)),
+    Context.add(CapSubagentControl, capToken("subagent_control", threadId, nowIso)),
+    Context.add(CapGraphRecall, capToken("graph_recall", threadId, nowIso)),
+    Context.add(CapSandboxArtifact, capToken("sandbox_artifact", threadId, nowIso)),
+    Context.add(CapLocalVaultRo, capToken("local_vault_ro", threadId, nowIso)),
+    Context.add(CapApprovalGate, capToken("approval_gate", threadId, nowIso)),
+    Context.add(CapSuspendGate, capToken("suspend_gate", threadId, nowIso)),
   );
 }
 
-export function makeWorkerCapabilityContext(
-  jobId: string,
+export function makeSubagentCapabilityContext(
+  threadId: string,
   nowIso: string = new Date().toISOString(),
-): Context.Context<WorkerCapabilityEnv> {
+): Context.Context<SubagentCapabilityEnv> {
   return Context.empty().pipe(
-    Context.add(CapPublicWeb, token("public_web", jobId, nowIso)),
-    Context.add(CapGraphRecall, token("graph_recall", jobId, nowIso)),
-    Context.add(CapSandboxArtifact, token("sandbox_artifact", jobId, nowIso)),
-    Context.add(CapLocalVaultRo, token("local_vault_ro", jobId, nowIso)),
-    Context.add(CapSuspendGate, token("suspend_gate", jobId, nowIso)),
+    Context.add(CapPublicWeb, capToken("public_web", threadId, nowIso)),
+    Context.add(CapGraphRecall, capToken("graph_recall", threadId, nowIso)),
+    Context.add(CapSandboxArtifact, capToken("sandbox_artifact", threadId, nowIso)),
+    Context.add(CapLocalVaultRo, capToken("local_vault_ro", threadId, nowIso)),
+    Context.add(CapSuspendGate, capToken("suspend_gate", threadId, nowIso)),
   );
 }
 
 export function makePtcReadOnlyCapabilityContext(
-  actorId: string,
+  threadId: string,
   nowIso: string = new Date().toISOString(),
 ): Context.Context<PtcReadOnlyCapabilityEnv> {
   return Context.empty().pipe(
-    Context.add(CapPublicWeb, token("public_web", actorId, nowIso)),
-    Context.add(CapGraphRecall, token("graph_recall", actorId, nowIso)),
-    Context.add(CapLocalVaultRo, token("local_vault_ro", actorId, nowIso)),
+    Context.add(CapPublicWeb, capToken("public_web", threadId, nowIso)),
+    Context.add(CapGraphRecall, capToken("graph_recall", threadId, nowIso)),
+    Context.add(CapLocalVaultRo, capToken("local_vault_ro", threadId, nowIso)),
   );
+}
+
+/** Projects a `ThreadMountPolicy` to the exact `ToolCapabilityScope` set for `composeLocalToolHost`. */
+export function capabilitiesForMountPolicy(
+  policy: ThreadMountPolicy,
+): ToolCapabilityScope[] {
+  const scopes: ToolCapabilityScope[] = [
+    "public_web",
+    "graph_recall",
+    "suspend_gate",
+  ];
+  if (policy.mountPersonalMemory) scopes.push("personal_memory");
+  if (policy.mountWorkingBoardWrite) {
+    scopes.push("working_board_read", "working_board");
+  }
+  if (policy.mountSubagentControl) scopes.push("subagent_control");
+  if (policy.mountSandboxArtifact) scopes.push("sandbox_artifact");
+  if (policy.mountApprovalGate) scopes.push("approval_gate");
+  return scopes;
 }
 
 // ---------------------------------------------------------------------------
 // Yieldable Tagged Domain Errors (bridged to CodedDomainError for HTTP/CLI)
 // ---------------------------------------------------------------------------
 
-export type DaemonKernelErrorCode =
-  | "unknown_bot"
-  | "unknown_job"
-  | "unknown_epoch"
-  | "bot_busy"
-  | "job_not_active"
-  | "daily_budget_exceeded"
-  | "invalid_brief"
-  | "ref_not_authorized"
-  | "dream_locked"
-  | "dream_disabled"
-  | "invalid_arguments";
-
-export const DAEMON_KERNEL_ERROR_CODES =
-  exhaustiveTuple<DaemonKernelErrorCode>()([
-    "unknown_bot",
-    "unknown_job",
-    "unknown_epoch",
-    "bot_busy",
-    "job_not_active",
-    "daily_budget_exceeded",
-    "invalid_brief",
-    "ref_not_authorized",
-    "dream_locked",
-    "dream_disabled",
-    "invalid_arguments",
-  ]);
+export const DAEMON_KERNEL_ERROR_CODES = [
+  "unknown_thread",
+  "thread_archived",
+  "thread_conflict",
+  "daily_budget_exceeded",
+  "concurrency_limit_exceeded",
+  "ref_not_authorized",
+  "invalid_arguments",
+] as const;
+export type DaemonKernelErrorCode = (typeof DAEMON_KERNEL_ERROR_CODES)[number];
 
 function classifyDaemonKernelError(
   code: DaemonKernelErrorCode,
 ): DomainErrorCategory {
   switch (code) {
-    case "unknown_bot":
-    case "unknown_job":
-    case "unknown_epoch":
+    case "unknown_thread":
       return "not_found";
     case "ref_not_authorized":
       return "forbidden";
-    case "bot_busy":
-    case "job_not_active":
-    case "dream_locked":
+    case "thread_archived":
+    case "thread_conflict":
       return "conflict";
     case "daily_budget_exceeded":
+    case "concurrency_limit_exceeded":
       return "rate_limited";
-    case "invalid_brief":
     case "invalid_arguments":
-    case "dream_disabled":
       return "bad_request";
     default:
       return assertNever(code);
@@ -266,12 +259,14 @@ export class DaemonKernelError
     message: string,
     details?: Readonly<Record<string, unknown>>,
   ) {
-    super({
-      code,
-      domainCategory: classifyDaemonKernelError(code),
-      message,
-      ...(details !== undefined ? { details } : {}),
-    });
+    super(
+      omitUndefined({
+        code,
+        domainCategory: classifyDaemonKernelError(code),
+        message,
+        details,
+      }),
+    );
   }
 }
 
@@ -326,89 +321,7 @@ export type KernelDomainError =
   | KernelCapabilityDeniedError;
 
 // ---------------------------------------------------------------------------
-// Algebraic Continuation Gate & 4-State Scoped Cell Burst Effect
-// ---------------------------------------------------------------------------
-
-export type CellGateSpec =
-  | { readonly kind: "all"; readonly refs: readonly EntityRef[] }
-  | {
-      readonly kind: "quorum";
-      readonly refs: readonly EntityRef[];
-      readonly required: number;
-    }
-  | { readonly branches: readonly CellGateSpec[]; readonly kind: "race" }
-  | { readonly edgeKey: string; readonly kind: "state_edge" };
-
-export class YieldGateSignal extends Data.TaggedError("YieldGateSignal")<{
-  readonly gate: CellGateSpec;
-  readonly resumePayload?: JsonObject;
-}> {}
-
-export type CellBurstOutcome<A, E = never> =
-  | { readonly _tag: "Completed"; readonly value: A }
-  | {
-      readonly _tag: "Suspended";
-      readonly gate: CellGateSpec;
-      readonly resumePayload?: JsonObject;
-    }
-  | { readonly _tag: "Failed"; readonly error: E }
-  | { readonly _tag: "Interrupted" };
-
-/**
- * Yields delimited cold suspension to the Kernel (`CapSuspendGate` must be present in `R`).
- * `runScopedCellBurst` deterministically closes the active `Scope` (releasing child processes,
- * file locks, and sockets to 0 RAM) before returning `Suspended`.
- */
-export function yieldContinuationGate(
-  gate: CellGateSpec,
-  resumePayload?: JsonObject,
-): Effect.Effect<never, YieldGateSignal, CapSuspendGate> {
-  return CapSuspendGate.use(() =>
-    Effect.fail(
-      new YieldGateSignal({
-        gate,
-        ...(resumePayload ? { resumePayload } : {}),
-      }),
-    ),
-  );
-}
-
-/**
- * Pure `Effect` 4-state `AgentCell` burst runner inside a fresh deterministic `Scope`,
- * guaranteeing reverse-order finalizer teardown across `Completed`, `Suspended`, `Failed`, and `Interrupted`.
- */
-export function runScopedCellBurst<A, E = never, R = never>(
-  program: Effect.Effect<A, E | YieldGateSignal, R>,
-): Effect.Effect<CellBurstOutcome<A, E>, never, Exclude<R, Scope.Scope>> {
-  return Effect.gen(function* () {
-    const scope = yield* Scope.make();
-    const exit = yield* program.pipe(Scope.provide(scope), Effect.exit);
-    yield* Scope.close(scope, exit);
-
-    if (Exit.isSuccess(exit)) {
-      return { _tag: "Completed", value: exit.value } as const;
-    }
-    if (Cause.hasInterruptsOnly(exit.cause)) {
-      return { _tag: "Interrupted" } as const;
-    }
-    const foundFail = Cause.findFail(exit.cause);
-    if (Result.isSuccess(foundFail)) {
-      const err = foundFail.success.error;
-      if (err instanceof YieldGateSignal) {
-        return {
-          _tag: "Suspended",
-          gate: err.gate,
-          ...(err.resumePayload ? { resumePayload: err.resumePayload } : {}),
-        } as const;
-      }
-      return { _tag: "Failed", error: err as E } as const;
-    }
-    return yield* Effect.failCause(exit.cause as Cause.Cause<never>);
-  });
-}
-
-// ---------------------------------------------------------------------------
-// Official `effect/Optic` Effectful Traversals (`modifyOptionalEffect` / `modifyTraversalEffect`)
+// Official `effect/Optic` Effectful Traversals
 // ---------------------------------------------------------------------------
 
 export function modifyOptionalEffect<S, A, E, R>(
@@ -417,14 +330,10 @@ export function modifyOptionalEffect<S, A, E, R>(
   fn: (focus: A) => Effect.Effect<A, E, R>,
 ): Effect.Effect<S, E, R> {
   const current = optic.getResult(source);
-  if (Result.isFailure(current)) {
-    return Effect.succeed(source);
-  }
+  if (Result.isFailure(current)) return Effect.succeed(source);
   return fn(current.success).pipe(
     Effect.map((updated) =>
-      Object.is(updated, current.success)
-        ? source
-        : optic.replace(updated, source),
+      Object.is(updated, current.success) ? source : optic.replace(updated, source),
     ),
   );
 }
@@ -442,12 +351,11 @@ export function modifyTraversalEffect<S, A, E, R>(
   return Effect.forEach(current.success, fn, {
     concurrency: options?.concurrency ?? "unbounded",
   }).pipe(
-    Effect.map((updated) => {
-      const unchanged = updated.every((next, idx) =>
-        Object.is(next, current.success[idx]),
-      );
-      return unchanged ? source : traversal.replace(updated, source);
-    }),
+    Effect.map((updated) =>
+      updated.every((next, idx) => Object.is(next, current.success[idx]))
+        ? source
+        : traversal.replace(updated, source),
+    ),
   );
 }
 
@@ -474,13 +382,7 @@ export interface SelectivePlanAlgebra<F extends HKT.TypeLambda> {
     fn: (a: A) => B,
   ) => HKT.Kind<F, never, KernelDomainError, never, B>;
   readonly parAll: <const Items extends readonly unknown[]>(items: {
-    readonly [K in keyof Items]: HKT.Kind<
-      F,
-      never,
-      KernelDomainError,
-      never,
-      Items[K]
-    >;
+    readonly [K in keyof Items]: HKT.Kind<F, never, KernelDomainError, never, Items[K]>;
   }) => HKT.Kind<F, never, KernelDomainError, never, Items>;
   readonly seq: <A, B>(
     first: HKT.Kind<F, never, KernelDomainError, never, A>,
@@ -507,9 +409,7 @@ interface LivePlanEffectTypeLambda extends HKT.TypeLambda {
   readonly type: Effect.Effect<this["Target"], this["Out2"], this["Out1"]>;
 }
 
-function roundCost(n: number): number {
-  return Math.round(n * 1e8) / 1e8;
-}
+const roundCost = (n: number): number => Math.round(n * 1e8) / 1e8;
 
 const staticPlanInterpreter: SelectivePlanAlgebra<StaticPlanConstTypeLambda> = {
   step: (meta) => ({
@@ -597,9 +497,8 @@ const livePlanInterpreter: SelectivePlanAlgebra<LivePlanEffectTypeLambda> = {
     onTrue: Effect.Effect<A, KernelDomainError>,
     onFalse: Effect.Effect<B, KernelDomainError>,
   ): Effect.Effect<A | B, KernelDomainError> =>
-    Effect.flatMap(
-      cond,
-      (flag): Effect.Effect<A | B, KernelDomainError> => (flag ? onTrue : onFalse),
+    Effect.flatMap(cond, (flag): Effect.Effect<A | B, KernelDomainError> =>
+      flag ? onTrue : onFalse,
     ),
 };
 
@@ -607,14 +506,12 @@ export type SelectiveWorkflowProgram<A> = <F extends HKT.TypeLambda>(
   alg: SelectivePlanAlgebra<F>,
 ) => HKT.Kind<F, never, KernelDomainError, never, A>;
 
-/** Zero-IO, zero-token static DAG, capability-closure, and worst-case budget analyzer. */
 export function analyzeSelectiveWorkflowStatic<A>(
   program: SelectiveWorkflowProgram<A>,
 ): StaticWorkflowPlanAnalysis {
   return program(staticPlanInterpreter);
 }
 
-/** Executes the exact same Selective Workflow program on the live `Effect` Fiber runtime. */
 export function executeSelectiveWorkflowEffect<A>(
   program: SelectiveWorkflowProgram<A>,
 ): Effect.Effect<A, KernelDomainError> {

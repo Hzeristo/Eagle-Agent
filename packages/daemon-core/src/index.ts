@@ -1,60 +1,79 @@
-export * from "./effect-kernel.js";
 export {
-  estimateUsageCostUsd,
-  type ModelRateCard,
-} from "./pricing.js";
+  AgentCellEngine,
+  WorkspaceEventHub,
+  type AgentCellEngineDeps,
+  type CommandDispatchReceipt,
+  type EventStreamCursor,
+  type SubscribeEventsOptions,
+} from "./agent-cell.js";
+export { DAEMON_TOOL_SPECS } from "./daemon-tool-specs.js";
 export {
-  assembleFrozenEpochInstructions,
+  analyzeSelectiveWorkflowStatic,
+  capabilitiesForMountPolicy,
+  CapApprovalGate,
+  CapGraphRecall,
+  CapLocalVaultRo,
+  CapPersonalMemory,
+  CapPublicWeb,
+  CapSandboxArtifact,
+  CapSubagentControl,
+  CapSuspendGate,
+  CapWorkingBoardRead,
+  CapWorkingBoardWrite,
+  DAEMON_KERNEL_ERROR_CODES,
+  DaemonKernelError,
+  executeSelectiveWorkflowEffect,
+  KernelBudgetExceededError,
+  KernelCapabilityDeniedError,
+  KernelConflictError,
+  KernelInputValidationError,
+  makeKernelRuntime,
+  makePtcReadOnlyCapabilityContext,
+  makeRootCapabilityContext,
+  makeSubagentCapabilityContext,
+  modifyOptionalEffect,
+  modifyTraversalEffect,
+  runScopedCellBurst,
+  trackForkedFiber,
+  YieldGateSignal,
+  type CapabilityToken,
+  type CellBurstOutcome,
+  type DaemonKernelErrorCode,
+  type KernelDomainError,
+  type KernelRuntime,
+  type PtcReadOnlyCapabilityEnv,
+  type RootCapabilityEnv,
+  type SelectivePlanAlgebra,
+  type SelectiveStepMeta,
+  type SelectiveWorkflowProgram,
+  type StaticWorkflowPlanAnalysis,
+  type SubagentCapabilityEnv,
+} from "./effect-kernel.js";
+export {
+  DaemonKernel,
+  type CreateThreadOptions,
+  type DaemonKernelOptions,
+  type ThreadDetailSnapshot,
+} from "./kernel.js";
+export {
+  assembleFrozenFrameInstructions,
   buildLiveStateXml,
   composeTurnInputWithTail,
-  type LiveStateViewerContext,
+  steerTextItems,
 } from "./live-state.js";
-export {
-  KERNEL_EVENT_KINDS,
-  KernelEventBus,
-  SubscriptionRouter,
-  TriggerBatcher,
-  type ActiveExecutionBinding,
-  type BotSignalInput,
-  type ExternalTriggerCandidate,
-  type FastPathRouteOutcome,
-  type KernelEventKind,
-  type KernelStreamEvent,
-  type KernelStreamHandshake,
-  type TriggerSourceAdapter,
-} from "./trigger-bus.js";
+export { estimateUsageCostUsd, type ModelRateCard } from "./pricing.js";
 export {
   createRecallToolPack,
   DEFAULT_RECALL_INLINE_BUDGET_CHARS,
   recallToolDefinition,
-  type DeliverableArtifact,
   type RecallToolPackDependencies,
 } from "./recall-tool.js";
 export {
-  KernelWatchdog,
-  type OrphanReconciliationSummary,
-  type ReconcileOrphansOptions,
-} from "./watchdog.js";
-export {
-  AgentCell,
-  buildNeutralReviewPrompt,
-  createWorkerToolPack,
-  sameSessionBinding,
-  workerToolDefinition,
-  workerToolOperations,
-  type AgentCellDependencies,
-  type DispatchWorkerJobInput,
-  type NeutralReviewRequest,
-  type RegisterBotInput,
-} from "./agent-cell.js";
-export {
-  DreamRunner,
-  readUtf8ByteTail,
-  type DreamRunnerDependencies,
-  type DreamRunOutcome,
-} from "./dream-runner.js";
-export {
-  DaemonKernel,
-  type DaemonKernelOptions,
-  type KernelInspectionSnapshot,
-} from "./kernel.js";
+  askParentToolDefinition,
+  awaitThreadsToolDefinition,
+  createThreadToolPack,
+  formatSubagentSummaryInline,
+  subagentToolDefinition,
+  threadToolOperations,
+  type ThreadToolsPort,
+} from "./thread-tools.js";

@@ -327,7 +327,7 @@ export function formatInboxNoteMarkdown(options: {
   category: InboxCategory;
   content: string;
   createdAt: string;
-  sourceSessionId?: string;
+  sourceThreadId?: string;
   sourceTurnId?: string;
 }): string {
   if (!INBOX_CATEGORIES.includes(options.category)) {
@@ -355,8 +355,8 @@ export function formatInboxNoteMarkdown(options: {
     "---",
     `createdAt: ${JSON.stringify(options.createdAt)}`,
     `category: ${JSON.stringify(options.category)}`,
-    ...(options.sourceSessionId
-      ? [`sourceSessionId: ${JSON.stringify(options.sourceSessionId)}`]
+    ...(options.sourceThreadId
+      ? [`sourceThreadId: ${JSON.stringify(options.sourceThreadId)}`]
       : []),
     ...(options.sourceTurnId
       ? [`sourceTurnId: ${JSON.stringify(options.sourceTurnId)}`]
@@ -392,9 +392,10 @@ export function parseInboxNoteDocument(
       ? firstLine
       : `${[...firstLine].slice(0, MAX_TOPIC_SUMMARY_CHARS - 1).join("")}…`;
 
+  const threadOwner = parsed?.fields.sourceThreadId;
   const candidateTurnRef =
-    parsed?.fields.sourceSessionId && parsed?.fields.sourceTurnId
-      ? `turn:${parsed.fields.sourceSessionId}/${parsed.fields.sourceTurnId}`
+    threadOwner && parsed?.fields.sourceTurnId
+      ? `turn:${threadOwner}/${parsed.fields.sourceTurnId}`
       : undefined;
   const sourceTurnRef =
     candidateTurnRef && isValidEntityRef(candidateTurnRef)

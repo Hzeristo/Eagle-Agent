@@ -2,16 +2,16 @@ import { existsSync } from "node:fs";
 import { mkdir, open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isErrnoCode, JOURNAL_SCHEMA_VERSION } from "@mas-chat/protocol";
-import { SessionStateError } from "./state-types.js";
+import { isErrnoCode } from "@mas-chat/protocol";
 import {
-  SCHEMA_VERSION_V4,
+  SCHEMA_VERSION_V5,
+  SessionStateError,
   type DataDirectoryFormatState,
 } from "./state-types.js";
 
 /**
  * Pure CQS format inspector: never creates directories or writes `format.json`.
- * Rejects unmarked non-empty directories to protect unrelated user data.
+ * Rejects unmarked non-empty directories or non-v5 directories to protect unrelated user data.
  */
 export async function inspectDataDirectoryVersion(
   rootDirectory: string,
@@ -28,10 +28,9 @@ export async function inspectDataDirectoryVersion(
         "corrupt_state",
       );
     }
-    if (parsed.schemaVersion === JOURNAL_SCHEMA_VERSION) return 3;
-    if (parsed.schemaVersion === SCHEMA_VERSION_V4) return 4;
+    if (parsed.schemaVersion === SCHEMA_VERSION_V5) return 5;
     throw new SessionStateError(
-      `Unsupported data directory schemaVersion ${JSON.stringify(parsed.schemaVersion)} in ${marker}`,
+      `Unsupported data directory schemaVersion ${JSON.stringify(parsed.schemaVersion)} in ${marker} (expected ${SCHEMA_VERSION_V5}; choose a fresh MAS_CHAT_DATA_DIR)`,
       "migration_required",
     );
   } catch (error) {
@@ -54,28 +53,19 @@ export async function inspectDataDirectoryVersion(
   );
   if (meaningful.length > 0) {
     throw new SessionStateError(
-      "Unmarked non-empty data directory; choose a fresh MAS_CHAT_DATA_DIR or migrate explicitly",
+      "Unmarked non-empty data directory; choose a fresh MAS_CHAT_DATA_DIR",
       "migration_required",
     );
   }
   return "empty";
 }
 
-/**
- * Explicit write-side initializer for Schema v4 data directories.
- * Never silently upgrades a Schema v3 directory without `migrateV3ToV4`.
- */
-export async function ensureV4DataDirectoryFormat(
+/** Explicit write-side initializer for clean Schema v5 data directories (`format.json`). */
+export async function ensureV5DataDirectoryFormat(
   rootDirectory: string,
 ): Promise<void> {
   const state = await inspectDataDirectoryVersion(rootDirectory);
-  if (state === 4) return;
-  if (state === 3) {
-    throw new SessionStateError(
-      "Data directory uses Schema v3; run migrateV3ToV4 explicitly before starting the v4 kernel",
-      "migration_required",
-    );
-  }
+  if (state === 5) return;
 
   await mkdir(rootDirectory, { recursive: true });
   const marker = path.join(rootDirectory, "format.json");
@@ -83,7 +73,7 @@ export async function ensureV4DataDirectoryFormat(
     const handle = await open(marker, "wx", 0o600);
     try {
       await handle.writeFile(
-        `${JSON.stringify({ schemaVersion: SCHEMA_VERSION_V4 })}\n`,
+        `${JSON.stringify({ schemaVersion: SCHEMA_VERSION_V5 })}\n`,
         "utf8",
       );
       await handle.sync();
@@ -93,7 +83,7 @@ export async function ensureV4DataDirectoryFormat(
   } catch (error) {
     if (!isErrnoCode(error, "EEXIST")) throw error;
     const rechecked = await inspectDataDirectoryVersion(rootDirectory);
-    if (rechecked !== 4) {
+    if (rechecked !== 5) {
       throw new SessionStateError(
         `Concurrent format initialization mismatch (${String(rechecked)})`,
         "conflict",
@@ -102,82 +92,49 @@ export async function ensureV4DataDirectoryFormat(
   }
 }
 
-const V4_SCHEMA_DDL = `
+const V5_SCHEMA_DDL = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 5000;
   PRAGMA foreign_keys = ON;
 
-  CREATE TABLE IF NOT EXISTS bots (
-    bot_id TEXT PRIMARY KEY,
-    display_name TEXT NOT NULL,
-    provider TEXT NOT NULL,
-    api TEXT NOT NULL,
-    model TEXT NOT NULL,
-    worker_provider TEXT,
-    worker_api TEXT,
-    worker_model TEXT,
-    max_tool_rounds INTEGER NOT NULL,
-    active_epoch_id TEXT,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS epochs (
-    epoch_id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES bots(bot_id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL,
-    provider TEXT NOT NULL,
-    api TEXT NOT NULL,
-    model TEXT NOT NULL,
-    status TEXT NOT NULL,
-    frozen_instructions TEXT,
-    initial_board_rev INTEGER NOT NULL DEFAULT 0,
-    seen_board_rev INTEGER NOT NULL DEFAULT 0,
-    active_turn_id TEXT,
-    turn_count INTEGER NOT NULL DEFAULT 0,
-    folded_through_turn_id TEXT,
-    rollover_reason TEXT,
-    previous_epoch_id TEXT,
-    carryover_json TEXT,
-    summary TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    closed_at TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_epochs_bot_seq ON epochs(bot_id, seq DESC);
-
-  CREATE TABLE IF NOT EXISTS jobs (
-    job_id TEXT PRIMARY KEY,
-    owner_bot_id TEXT,
+  CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
     source_turn_ref TEXT,
-    group_id TEXT,
-    visibility TEXT NOT NULL DEFAULT 'standard',
-    delivery_policy TEXT NOT NULL DEFAULT 'notify',
+    title TEXT,
+    objective TEXT,
     provider TEXT NOT NULL,
     api TEXT NOT NULL,
     model TEXT NOT NULL,
-    status TEXT NOT NULL,
-    brief_json TEXT NOT NULL,
-    seen_board_rev INTEGER NOT NULL DEFAULT 0,
-    active_turn_id TEXT,
-    turn_count INTEGER NOT NULL DEFAULT 0,
+    state_json TEXT NOT NULL,
+    max_tool_rounds INTEGER NOT NULL,
+    head_turn_id TEXT,
+    context_start_turn_id TEXT,
     folded_through_turn_id TEXT,
-    blocked_reason TEXT,
-    deliverable_ref TEXT,
-    deliverable_summary TEXT,
-    deliverable_spilled_chars INTEGER NOT NULL DEFAULT 0,
-    usage_json TEXT,
-    error_json TEXT,
-    disposition TEXT NOT NULL DEFAULT 'pending',
+    frozen_instructions TEXT,
+    seen_board_rev INTEGER NOT NULL DEFAULT 0,
+    mount_policy_json TEXT NOT NULL,
+    turn_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    started_at TEXT,
     updated_at TEXT NOT NULL,
-    completed_at TEXT
+    archived_at TEXT
   );
-  CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at ASC);
-  CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(owner_bot_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_threads_parent
+    ON threads(parent_thread_id, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_threads_updated
+    ON threads(updated_at DESC);
+
+  CREATE TABLE IF NOT EXISTS thread_watches (
+    watch_id TEXT PRIMARY KEY,
+    watcher_thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+    call_id TEXT NOT NULL,
+    gate_json TEXT NOT NULL,
+    deadline_at TEXT,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_thread_watches_watcher
+    ON thread_watches(watcher_thread_id);
 
   CREATE TABLE IF NOT EXISTS board_state (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -192,33 +149,6 @@ const V4_SCHEMA_DDL = `
     author TEXT,
     updated_at TEXT NOT NULL
   );
-
-  CREATE TABLE IF NOT EXISTS signals (
-    signal_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    source TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    target_kind TEXT NOT NULL,
-    target_id TEXT NOT NULL,
-    delivery_policy TEXT NOT NULL,
-    dedupe_key TEXT,
-    payload_json TEXT NOT NULL,
-    ref TEXT,
-    status TEXT NOT NULL DEFAULT 'pending',
-    created_at TEXT NOT NULL,
-    consumed_at TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_signals_target_status
-    ON signals(target_kind, target_id, status, signal_id ASC);
-
-  CREATE TABLE IF NOT EXISTS subscriptions (
-    subscriber_kind TEXT NOT NULL,
-    subscriber_id TEXT NOT NULL,
-    scope_key TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (subscriber_kind, subscriber_id, scope_key)
-  );
-  CREATE INDEX IF NOT EXISTS idx_subscriptions_scope
-    ON subscriptions(scope_key);
 
   CREATE TABLE IF NOT EXISTS entity_edges (
     from_ref TEXT NOT NULL,
@@ -243,19 +173,9 @@ const V4_SCHEMA_DDL = `
   CREATE INDEX IF NOT EXISTS idx_friction_kind_target
     ON friction_events(kind, target_ref);
 
-  CREATE TABLE IF NOT EXISTS epoch_turns (
-    bot_id TEXT NOT NULL,
-    turn_id TEXT NOT NULL,
-    epoch_id TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (bot_id, turn_id)
-  );
-
   CREATE TABLE IF NOT EXISTS turns_fts_meta (
     rowid INTEGER PRIMARY KEY AUTOINCREMENT,
-    owner_kind TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
-    bot_id TEXT,
+    thread_id TEXT NOT NULL,
     provider TEXT NOT NULL,
     api TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -264,10 +184,10 @@ const V4_SCHEMA_DDL = `
     assistant_text TEXT NOT NULL,
     created_at TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(owner_kind, owner_id, turn_id)
+    UNIQUE(thread_id, turn_id)
   );
-  CREATE INDEX IF NOT EXISTS idx_turns_fts_meta_bot_turn
-    ON turns_fts_meta(owner_kind, bot_id, turn_id);
+  CREATE INDEX IF NOT EXISTS idx_turns_fts_meta_thread
+    ON turns_fts_meta(thread_id, created_at DESC);
 
   CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
     user_text,
@@ -278,8 +198,7 @@ const V4_SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS usage_ledger (
     ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,
     day_utc TEXT NOT NULL,
-    role TEXT NOT NULL,
-    owner_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
     turn_id TEXT,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
@@ -292,36 +211,24 @@ const V4_SCHEMA_DDL = `
     estimated_cost_usd REAL NOT NULL,
     created_at TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS idx_usage_day_role
-    ON usage_ledger(day_utc, role);
+  CREATE INDEX IF NOT EXISTS idx_usage_day_thread
+    ON usage_ledger(day_utc, thread_id);
+
+  CREATE TABLE IF NOT EXISTS kv_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `;
 
-function ensureColumnIfMissing(
-  db: DatabaseSync,
-  table: string,
-  column: string,
-  definitionSql: string,
-): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
-    name: string;
-  }>;
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definitionSql}`);
-  }
-}
-
-/**
- * Reentrant SQLite WAL kernel connection (`state.sqlite`) supporting `SAVEPOINT` nesting (`P1-9`).
- */
+/** Reentrant SQLite WAL kernel connection (`state.sqlite`) supporting `SAVEPOINT` nesting. */
 export class SqliteKernelDb {
   readonly dbPath: string;
   #db: DatabaseSync | undefined;
   #txDepth = 0;
-  readonly #onOpen: (() => void) | undefined;
 
-  constructor(dbPath: string, options?: { onOpen?: () => void }) {
+  constructor(dbPath: string) {
     this.dbPath = dbPath;
-    this.#onOpen = options?.onOpen;
   }
 
   get isOpen(): boolean {
@@ -351,20 +258,8 @@ export class SqliteKernelDb {
   openAndEnsureSchema(): DatabaseSync {
     if (this.#db) return this.#db;
     const db = new DatabaseSync(this.dbPath);
-    db.exec(V4_SCHEMA_DDL);
-    ensureColumnIfMissing(db, "epochs", "summary", "TEXT");
-    ensureColumnIfMissing(
-      db,
-      "jobs",
-      "turn_count",
-      "INTEGER NOT NULL DEFAULT 0",
-    );
-    ensureColumnIfMissing(db, "jobs", "folded_through_turn_id", "TEXT");
-    ensureColumnIfMissing(db, "jobs", "deliverable_ref", "TEXT");
-    ensureColumnIfMissing(db, "jobs", "usage_json", "TEXT");
-    ensureColumnIfMissing(db, "jobs", "error_json", "TEXT");
+    db.exec(V5_SCHEMA_DDL);
     this.#db = db;
-    this.#onOpen?.();
     return db;
   }
 

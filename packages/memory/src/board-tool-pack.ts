@@ -139,7 +139,12 @@ export const boardToolOperations: readonly ToolOperationSpec[] = [
   }),
 ];
 
-export function createBoardToolPack(board: BoardStore): ToolPack {
+export type BoardToolStorePort = Pick<
+  BoardStore,
+  "read" | "patch" | "archiveSection"
+>;
+
+export function createBoardToolPack(board: BoardToolStorePort): ToolPack {
   return {
     name: "board",
     definitions: [boardToolDefinition],
@@ -150,16 +155,6 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
         return {
           ok: false,
           error: { code: "unknown_tool", message: `Unknown tool '${name}'` },
-        };
-      }
-      if (context.actor === "worker") {
-        return {
-          ok: false,
-          error: {
-            code: "capability_denied",
-            message:
-              "Background workers cannot mutate BOARD.md directly; return structured Deliverables to the supervisor.",
-          },
         };
       }
 
@@ -194,7 +189,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
             ...(args.section === undefined ? {} : { section: args.section as string }),
             ...(args.section_content === undefined ? {} : { sectionContent: args.section_content as string }),
             ...(args.delete_section === undefined ? {} : { deleteSection: args.delete_section as string }),
-            author: context.actorId ? context.actorId : context.actor,
+            ...(context.threadId ? { author: context.threadId } : {}),
           });
 
           if (!outcome.ok) {
@@ -223,7 +218,7 @@ export function createBoardToolPack(board: BoardStore): ToolPack {
           section: args.section as string,
           ...(args.base_revision === undefined ? {} : { baseRevision: args.base_revision as number }),
           ...(args.summary_note === undefined ? {} : { summaryNote: args.summary_note as string }),
-          author: context.actorId ? context.actorId : context.actor,
+          ...(context.threadId ? { author: context.threadId } : {}),
         });
         return {
           ok: true,

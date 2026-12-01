@@ -15,11 +15,16 @@ import {
   isImportDeclaration,
   isInterfaceDeclaration,
   isMethodDeclaration,
+  isMethodSignatureDeclaration,
   isNewExpression,
   isNoSubstitutionTemplateLiteral,
+  isParameterDeclaration,
   isParenthesizedExpression,
+  isPrivateIdentifier,
   isPropertyAccessExpression,
   isPropertyAssignment,
+  isPropertyDeclaration,
+  isPropertySignatureDeclaration,
   isRegularExpressionLiteral,
   isSetAccessorDeclaration,
   isStringLiteral,
@@ -404,8 +409,8 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
   return cachedSnapshotsPromise;
 }
 
-describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 8-Gate Enforcement)", () => {
-  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, Layer 2 zero-storage purity, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
+describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 9-Gate Enforcement)", () => {
+  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, Layer 2/3 zero-storage purity, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     expect(workspaces.length).toBeGreaterThanOrEqual(13);
 
@@ -437,6 +442,17 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           "@mas-chat/protocol",
         ]);
       }
+      if (manifest.name === "@mas-chat/backends") {
+        expect(
+          runtimeDeps.filter((d) => d.startsWith("@mas-chat/")).sort(),
+          "@mas-chat/backends must remain a pure transport registry (zero storage/memory/web-tools dependencies)",
+        ).toEqual([
+          "@mas-chat/config",
+          "@mas-chat/protocol",
+          "@mas-chat/runtime-gemini",
+          "@mas-chat/runtime-openai",
+        ]);
+      }
 
       const depFields = [
         ["dependencies", manifest.dependencies ?? {}],
@@ -455,11 +471,12 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         }
         if (
           manifest.name === "@mas-chat/runtime-openai" ||
-          manifest.name === "@mas-chat/runtime-gemini"
+          manifest.name === "@mas-chat/runtime-gemini" ||
+          manifest.name === "@mas-chat/backends"
         ) {
           expect(
             deps,
-            `Layer 2 runtime ${manifest.name} (${fieldName}) must not depend on '@mas-chat/storage'`,
+            `Layer 2/3 transport package ${manifest.name} (${fieldName}) must not depend on '@mas-chat/storage'`,
           ).not.toContain("@mas-chat/storage");
         }
         if (
@@ -879,7 +896,13 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "packages/protocol/src/sidecar.ts",
       "packages/protocol/src/turn-execution.ts",
       "packages/protocol/src/turn-driver.ts",
+      "packages/memory/src/memory-index-db.ts",
       "packages/storage/src/journal-turn-engine.ts",
+      "packages/storage/src/migrate-v3-to-v4.ts",
+      "packages/storage/src/metadata.ts",
+      "packages/storage/src/repos/bots-epochs-repo.ts",
+      "packages/storage/src/repos/jobs-repo.ts",
+      "packages/storage/src/repos/signals-subscriptions-repo.ts",
       "packages/runtime-openai/src/projection.ts",
       "packages/runtime-openai/src/title.ts",
       "packages/runtime-openai/src/local-tool-runner.ts",
@@ -892,6 +915,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "packages/daemon-core/src/keyed-mutex.ts",
       "packages/daemon-core/src/bot-supervisor.ts",
       "packages/daemon-core/src/worker-pool.ts",
+      "packages/daemon-core/src/trigger-bus.ts",
+      "packages/daemon-core/src/worker-tool.ts",
+      "packages/daemon-core/src/dream-runner.ts",
+      "packages/daemon-core/src/watchdog.ts",
       "apps/daemon/src/sse-sink.ts",
     ];
     for (const rel of retiredPaths) {
@@ -1018,17 +1045,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       ),
     ).toHaveLength(3);
 
-    // Pending Batch B legacy files scheduled for rewrite/deletion in Slice 5.7 Batch B:
-    const pendingBatchBExemptions = new Set([
-      "packages/daemon-core/src/agent-cell.ts",
-      "packages/daemon-core/src/watchdog.ts",
-    ]);
-
     const workspaces = await loadWorkspaceSnapshots();
     const targetFiles = workspaces
       .filter((w) => w.manifest.name !== "@mas-chat/web")
-      .flatMap((w) => w.prodFiles)
-      .filter((f) => !pendingBatchBExemptions.has(f.relPath));
+      .flatMap((w) => w.prodFiles);
 
     primeWorkspaceSourceFiles(targetFiles);
     const violations: string[] = [];
@@ -1132,6 +1152,132 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     expect(
       violations,
       "Gate 8 violation: raw setTimeout/setInterval forbidden in server, kernel, runtime, and CLI modules (exempting only SleepWakeMonitor)",
+    ).toEqual([]);
+  });
+
+  it("Gate 9: enforces zero *Store observer callbacks (onXxx), single SQLite ownership (@mas-chat/storage only), and sole 4-variant WorkspaceEvent algebra", async () => {
+    const scanStoreObserverCallbacks = (
+      source: string,
+      fileName: string,
+    ): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const checkNameNode = (nameNode: Node, ownerNode: Node): void => {
+        let rawName: string | undefined;
+        if (isIdentifier(nameNode)) {
+          rawName = nameNode.text;
+        } else if (isPrivateIdentifier(nameNode)) {
+          rawName = nameNode.text.replace(/^#/, "");
+        }
+        if (rawName && /^on[A-Z]/.test(rawName)) {
+          hits.push(
+            `L${lineOf(ownerNode)}: forbidden Store/DB observer callback '${rawName}' (derive projections via JournalCommitSink / DaemonKernel managed Layer instead)`,
+          );
+        }
+      };
+
+      const visit = (node: Node): void => {
+        if (
+          isPropertySignatureDeclaration(node) ||
+          isMethodSignatureDeclaration(node) ||
+          isPropertyDeclaration(node) ||
+          isParameterDeclaration(node)
+        ) {
+          checkNameNode(node.name, node);
+        }
+        node.forEachChild(visit);
+      };
+
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    // Synthetic AST self-verification for Gate 9:
+    expect(
+      scanStoreObserverCallbacks(
+        [
+          "interface StoreOpts { readonly onMutation?: () => void; readonly onRecallHit?: () => void; }",
+          "class BadStore { readonly #onOpen?: () => void; constructor(onCommit?: () => void) {} }",
+          "class GoodStore { readonly rootDir: string; constructor(rootDir: string) { this.rootDir = rootDir; } }",
+        ].join("\n"),
+        "synthetic-gate9.ts",
+      ),
+    ).toHaveLength(4);
+
+    const workspaces = await loadWorkspaceSnapshots();
+    const storePackages = new Set([
+      "@mas-chat/storage",
+      "@mas-chat/memory",
+      "@mas-chat/web-tools",
+    ]);
+    const localParserCallbackExemptions = new Set([
+      "packages/web-tools/src/html.ts",
+    ]);
+
+    const storeTargetFiles = workspaces
+      .filter((w) => storePackages.has(w.manifest.name))
+      .flatMap((w) => w.prodFiles)
+      .filter((f) => !localParserCallbackExemptions.has(f.relPath));
+
+    primeWorkspaceSourceFiles(storeTargetFiles);
+    const callbackViolations: string[] = [];
+    for (const file of storeTargetFiles) {
+      for (const hit of scanStoreObserverCallbacks(file.content, file.absPath)) {
+        callbackViolations.push(`${file.relPath}:${hit}`);
+      }
+    }
+    expect(
+      callbackViolations,
+      "Gate 9 violation: *Store / *Db classes & option types in storage/memory/web-tools must never declare onXxx observer callbacks",
+    ).toEqual([]);
+
+    // Single-SQLite ownership: only @mas-chat/storage may import `node:sqlite`.
+    const sqliteViolations: string[] = [];
+    for (const { manifest, prodFiles } of workspaces) {
+      if (manifest.name === "@mas-chat/storage") continue;
+      for (const file of prodFiles) {
+        const specs = extractModuleSpecifiers(file.content, file.absPath);
+        if (specs.includes("node:sqlite")) {
+          sqliteViolations.push(`${file.relPath}: forbidden 'node:sqlite' outside @mas-chat/storage`);
+        }
+      }
+    }
+    expect(
+      sqliteViolations,
+      "Gate 9 violation: only @mas-chat/storage may own node:sqlite (state.sqlite)",
+    ).toEqual([]);
+
+    // Sole 4-variant WorkspaceEvent algebra & no legacy event_log/TriggerBus/DaemonEvent in Layers 1 & 4.
+    const protocolEventsFile = workspaces
+      .find((w) => w.manifest.name === "@mas-chat/protocol")
+      ?.prodFiles.find((f) => f.relPath === "packages/protocol/src/agent-events.ts");
+    expect(protocolEventsFile).toBeDefined();
+    for (const variant of [
+      "ThreadStateChanged",
+      "TurnStreamDelta",
+      "TurnCommitted",
+      "WorkspaceResourceChanged",
+    ]) {
+      expect(protocolEventsFile!.content).toContain(`${variant}:`);
+    }
+
+    const legacyEventViolations: string[] = [];
+    for (const pkgName of ["@mas-chat/storage", "@mas-chat/daemon-core"]) {
+      const pkg = workspaces.find((w) => w.manifest.name === pkgName);
+      for (const file of pkg?.prodFiles ?? []) {
+        if (/\b(?:TriggerBus|DaemonEvent|event_log)\b/.test(file.content)) {
+          legacyEventViolations.push(
+            `${file.relPath}: contains retired event symbol (TriggerBus / DaemonEvent / event_log)`,
+          );
+        }
+      }
+    }
+    expect(
+      legacyEventViolations,
+      "Gate 9 violation: storage & daemon-core must use the sole 4-variant WorkspaceEvent algebra without TriggerBus / DaemonEvent / event_log",
     ).toEqual([]);
   });
 });

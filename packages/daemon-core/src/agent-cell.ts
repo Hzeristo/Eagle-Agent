@@ -1,2065 +1,1517 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import path from "node:path";
 import {
-  Cause,
-  type Context,
-  Deferred,
+  Clock,
+  Duration,
   Effect,
-  Fiber,
-  PartitionedSemaphore,
+  Exit,
+  FiberMap,
+  Match,
+  Metric,
+  PubSub,
   Queue,
-  Semaphore,
+  Scope,
+  Stream,
+  SubscriptionRef,
 } from "effect";
 import {
-  assertEntityRef,
-  buildTurnDigestPromptSlice,
-  encodeNeutralReviewPacket,
-  extractPlainTurnText,
-  forEachStream,
-  formatInlineAndSpill,
-  inspectSessionContext,
-  isErrnoCode,
-  isValidEntityRef,
+  analyzeTurn,
+  CellState,
+  decideCellCommand,
+  emptyRetiredWork,
+  evaluateThreadGate,
+  extractInlineEntityRefs,
+  InterruptRequest,
+  isCellStateSettled,
+  makeTurnChannelController,
+  omitUndefined,
+  projectSingleTurn,
   resolveTurns,
-  sanitizeGeneratedDigest,
-  shouldPrewarmTurnDigest,
-  toErrorRecord,
-  TOOL_CAPABILITY_SCOPES,
-  tryPromiseEffect,
-  trySyncEffect,
-  type BackendProvider,
-  type EntityRef,
-  type InterruptOutcome,
-  type InterruptRequest,
-  type JournalRecord,
-  type LiveTurnState,
-  type LocalToolHost,
-  type NormalizedEvent,
-  type RunBackend,
-  type SessionBinding,
-  type SteerReceipt,
-  type StoredSessionSnapshot,
-  type ToolCapabilityScope,
-  type ToolInvocationContext,
-  type ToolInvocationHook,
-  type TurnCommittedRecord,
-  type TurnDigestPromptSlice,
-  type TurnExecution,
-} from "@mas-chat/protocol";
-import type { SidecarGeneratorReturn } from "@mas-chat/backends";
-import { resolveAmbientProvider, type AppConfig, type PromptProfile } from "@mas-chat/config";
-import { extractRelatedEntityRefs, type BoardStore, type MemoryStore } from "@mas-chat/memory";
-import {
-  assertSafeId,
-  SessionStateError,
-  writeJsonAtomically,
-  type BotRecord,
-  type DeliverableDisposition,
-  type EntityEdgeRelation,
-  type EpochCarryoverTurn,
-  type EpochRecord,
-  type EpochRolloverReason,
-  type JobBrief,
-  type JobRecord,
-  type RunJournalStore,
-  type SignalRecord,
-  type StateStore,
-  type TerminalWorkerJobStatus,
-  type TriggerDeliveryPolicy,
-  type WorkerJobStatus,
-  type WorkerVisibility,
-} from "@mas-chat/storage";
-import {
-  DaemonKernelError,
-  makeBotCapabilityContext,
-  makeKernelRuntime,
-  makeWorkerCapabilityContext,
   runScopedCellBurst,
-  trackForkedFiber,
-  type CapSuspendGate,
-  type CellBurstOutcome,
-  type DaemonKernelErrorCode,
-  type KernelRuntime,
-} from "./effect-kernel.js";
+  runTurnChannel,
+  SuspendReason,
+  ThreadCommand,
+  TurnChannelMode,
+  WaitChannel,
+  WorkspaceEvent,
+  workspaceEventSeq,
+  type EntityRef,
+  type JsonObject,
+  type NativeItem,
+  type ProviderAdapter,
+  type RunScopedToolContext,
+  type SessionMetadata,
+  type ThreadGateSpec,
+  type ThreadSummarySnapshot,
+  type ToolHubHost,
+  type TurnCommittedRecord,
+  type TurnJournalPort,
+  type TurnUsageSummary,
+  type WorkspaceResourceKind,
+} from "@mas-chat/protocol";
+import type { BoardStore, MemoryStore } from "@mas-chat/memory";
 import {
-  assembleFrozenEpochInstructions,
+  toThreadSummarySnapshot,
+  type RunJournalStore,
+  type StateStore,
+  type ThreadRecord,
+} from "@mas-chat/storage";
+import { DaemonKernelError, type KernelRuntime } from "./effect-kernel.js";
+import {
+  assembleFrozenFrameInstructions,
   buildLiveStateXml,
   composeTurnInputWithTail,
   steerTextItems,
 } from "./live-state.js";
-import { estimateUsageCostUsd, type ModelRateCard } from "./pricing.js";
-import { DEFAULT_RECALL_INLINE_BUDGET_CHARS, type DeliverableArtifact } from "./recall-tool.js";
-import type { KernelEventBus, SubscriptionRouter, TriggerBatcher } from "./trigger-bus.js";
-import type { KernelWatchdog } from "./watchdog.js";
-import { createWorkerToolPack, workerToolDefinition, workerToolOperations } from "./worker-tool.js";
+import { estimateUsageCostUsd } from "./pricing.js";
+import { formatSubagentSummaryInline } from "./thread-tools.js";
 
-export { createWorkerToolPack, workerToolDefinition, workerToolOperations };
+const REPLAY_WINDOW_SIZE = 512;
+const PUBSUB_CAPACITY = 1024;
+const MAX_AUTO_HOP = 3;
 
-export function sameSessionBinding(a: SessionBinding, b: SessionBinding): boolean {
-  return a.provider === b.provider && a.api === b.api && a.model === b.model;
+const turnsCommittedMetric = Metric.counter("mas_chat_turns_committed");
+const commandsDispatchedMetric = Metric.counter("mas_chat_commands_dispatched");
+const suspensionsMetric = Metric.counter("mas_chat_thread_suspensions");
+
+export interface EventStreamCursor {
+  readonly bootId: string;
+  readonly latestSeq: number;
+  readonly oldestReplaySeq: number | null;
 }
 
-export function buildNeutralReviewPrompt(input: {
-  readonly groupId?: string;
-  readonly question: string;
-  readonly refs: readonly EntityRef[];
-}): string {
-  return encodeNeutralReviewPacket(input);
+export interface SubscribeEventsOptions {
+  readonly afterSeq?: number;
+  readonly threadId?: string;
 }
 
-export interface RegisterBotInput {
-  readonly binding: SessionBinding;
-  readonly botId: string;
-  readonly displayName?: string;
-  readonly maxToolRounds?: number;
-  readonly workerBinding?: SessionBinding;
-}
-
-export interface NeutralReviewRequest {
-  readonly groupId?: string;
-  readonly question: string;
-  readonly refs: readonly string[];
-  readonly reviewerBotId: string;
-}
-
-export interface DispatchWorkerJobInput {
-  readonly allowedCapabilities?: readonly ToolCapabilityScope[];
-  readonly binding?: SessionBinding;
-  readonly deliveryPolicy?: TriggerDeliveryPolicy;
-  readonly groupId?: string;
-  readonly jobId?: string;
-  readonly maxToolRounds?: number;
-  readonly objective: string;
-  readonly ownerBotId?: string;
-  readonly refs?: readonly string[];
-  readonly rubricRefs?: readonly string[];
-  readonly scopeKeys?: readonly string[];
-  readonly sourceTurnRef?: EntityRef;
-  readonly uncachedTokenBudget?: number;
-  readonly visibility?: WorkerVisibility;
-}
-
-export interface AgentCellDependencies {
-  readonly boardStore: BoardStore;
-  readonly config: AppConfig;
-  readonly createBotToolHost: (botId: string, provider: BackendProvider) => LocalToolHost | undefined;
-  readonly createWorkerToolHost: (options: {
-    allowedCapabilities: readonly ToolCapabilityScope[];
-    allowedRefs: Iterable<string>;
-    jobId: string;
-    onMintRef?: (ref: EntityRef) => void;
-    onToolInvocationAttempt?: ToolInvocationHook;
-    provider: SessionBinding["provider"];
-  }) => LocalToolHost | undefined;
-  readonly customRates?: Readonly<Record<string, ModelRateCard>>;
-  readonly eventBus: KernelEventBus;
-  readonly generateTurnDigest?: (
-    provider: BackendProvider,
-    slice: TurnDigestPromptSlice,
-  ) => Promise<SidecarGeneratorReturn>;
-  readonly journalStore: RunJournalStore;
-  readonly memoryStore: MemoryStore;
-  readonly now?: () => Date;
-  readonly resolveBackend: (binding: SessionBinding) => RunBackend;
-  readonly router: SubscriptionRouter;
-  readonly runtime?: KernelRuntime;
-  readonly stateStore: StateStore;
-  readonly triggerBatcher: TriggerBatcher;
-  readonly watchdog: KernelWatchdog;
-}
-
-type CellKey = `bot:${string}` | `job:${string}`;
-type EpochStartPlan =
-  | { readonly kind: "open_fresh"; readonly previousEpoch: EpochRecord | undefined }
-  | {
-      readonly kind: "rollover";
-      readonly previousEpoch: EpochRecord;
-      readonly reason: Exclude<EpochRolloverReason, "migrated_v3">;
-    }
-  | { readonly epoch: EpochRecord; readonly kind: "reuse"; readonly snapshot?: StoredSessionSnapshot };
-
-interface PreparedBotTurn {
-  readonly backend: RunBackend;
-  readonly bot: BotRecord;
-  readonly cleanPrompt: string;
-  readonly epochPlan: EpochStartPlan;
-  readonly preEncodedPrompt?: boolean;
-  readonly promptProfile: PromptProfile;
-  readonly reviewGroupRef?: EntityRef;
-  readonly signal?: AbortSignal;
-}
-
-interface ActiveCellSlot {
-  readonly actorId: string;
-  cancelledBeforeStart: boolean;
-  readonly cellKey: CellKey;
-  execution?: TurnExecution;
-  readonly kind: "bot" | "worker";
-  priorSeenBoardRev?: number;
-  readonly provider: BackendProvider;
-  readonly runId: string;
-  readonly settled: Deferred.Deferred<void>;
-  readonly stagedSignals: SignalRecord[];
-  readonly streamQueue?: Queue.Queue<NormalizedEvent, unknown | Cause.Done>;
-}
-
-const FORBIDDEN_WORKER_CAPS = new Set<ToolCapabilityScope>([
-  "personal_memory",
-  "working_board",
-  "worker_control",
-]);
-const VALID_CAP_SET: ReadonlySet<string> = new Set<string>(TOOL_CAPABILITY_SCOPES);
-const BLOCKED_MARKER_RE = /^\s*\[?\s*BLOCKED\s*:\s*(.+?)\]?(?:\n|$)/i;
-const STREAM_QUEUE_CAPACITY = 8_192;
-
-const failKernel = (
-  code: DaemonKernelErrorCode,
-  message: string,
-  details?: Readonly<Record<string, unknown>>,
-): Effect.Effect<never, DaemonKernelError> =>
-  Effect.fail(new DaemonKernelError(code, message, details));
-
-function assertPosIntOrBriefError(val: number | undefined, field: string): void {
-  if (val !== undefined && (!Number.isSafeInteger(val) || val < 1)) {
-    throw new DaemonKernelError("invalid_brief", `${field} must be a positive integer`);
-  }
-}
-
-function buildWorkerInstructions(developerPrompt: string, jobId: string, brief: JobBrief): string {
-  const lines = [
-    developerPrompt.trim(),
-    "",
-    `<job_brief id=${JSON.stringify(jobId)}>`,
-    `Objective: ${brief.objective.trim()}`,
-  ];
-  if (brief.refs.length > 0) lines.push(`Authorized Refs: ${brief.refs.join(", ")}`);
-  if (brief.rubricRefs?.length) {
-    lines.push(
-      `Authorized Methodological Rubrics (read first via recall): ${brief.rubricRefs.join(", ")}`,
-    );
-  }
-  lines.push(
-    "If completing the objective requires sources outside Authorized Refs or enabled tools, start your final response with `[BLOCKED: <concise reason and missing ref/capability>]`.",
-    "</job_brief>",
+function eventMatchesThread(event: WorkspaceEvent, threadId: string): boolean {
+  return Match.value(event).pipe(
+    Match.tagsExhaustive({
+      ThreadStateChanged: ({ thread }) => thread.threadId === threadId,
+      TurnStreamDelta: (e) => e.threadId === threadId,
+      TurnCommitted: (e) => e.threadId === threadId,
+      WorkspaceResourceChanged: () => false,
+    }),
   );
-  return lines.join("\n");
-}
-
-function extractSummaryLine(text: string, fallback: string): string {
-  const first = text
-    .split("\n")
-    .map((l) => l.replace(/^#+\s*/, "").trim())
-    .find((l) => l.length > 0);
-  if (!first) return fallback;
-  return first.length <= 160 ? first : `${first.slice(0, 159).trimEnd()}…`;
-}
-
-function recordDeliveredWorkerEdges(
-  stateStore: StateStore,
-  botId: string,
-  turnId: string | undefined,
-  records: readonly SignalRecord[],
-): void {
-  if (!turnId || records.length === 0) return;
-  const toRef: EntityRef = `turn:${botId}/${turnId}`;
-  const edges = records
-    .filter(
-      (s): s is SignalRecord & { ref: EntityRef } =>
-        s.source === "worker" && typeof s.ref === "string" && s.ref.startsWith("job:"),
-    )
-    .map((s) => ({ fromRef: s.ref, relation: "delivers_to" as const, toRef }));
-  if (edges.length > 0) stateStore.recordEntityEdges(edges);
 }
 
 /**
- * Unified First-Class `AgentCell` Execution Engine (`docs/personal-agent-v5-design.md` §1.6 & §2.1).
- * Drives both Resident Bot Cells (`BotCapabilityEnv`) and Scoped Worker Cells (`WorkerCapabilityEnv`)
- * on one shared `ActiveCellSlot` table, `runScopedCellBurst` harness, `PartitionedSemaphore` pool,
- * per-bot `Semaphore`, and `Queue`-backed stream taps.
+ * Pure in-memory `WorkspaceEvent` fanout hub backed by `PubSub.sliding` + 512-entry
+ * sequenced `ReplayWindow`. Zero SQLite event tables; `TurnStreamDelta` never enters replay.
  */
-export class AgentCell {
-  readonly #deps: AgentCellDependencies;
-  readonly #runtime: KernelRuntime;
-  readonly #botLocks = new Map<string, { count: number; readonly sem: Semaphore.Semaphore }>();
-  readonly #workerSemaphore: PartitionedSemaphore.PartitionedSemaphore<string>;
-  readonly #preparingJobIds = new Set<string>();
-  readonly #scheduledJobFibers = new Map<string, Fiber.Fiber<void, never>>();
-  readonly #activeCells = new Map<CellKey, ActiveCellSlot>();
-  readonly #jobWaiters = new Map<string, Set<Deferred.Deferred<JobRecord>>>();
-  readonly #sidecarFibers = new Set<Fiber.Fiber<void, never>>();
-  #closing = false;
+export class WorkspaceEventHub {
+  readonly bootId = randomUUID();
+  readonly #now: () => Date;
+  readonly #pubsub: PubSub.PubSub<WorkspaceEvent>;
+  readonly #replay: WorkspaceEvent[] = [];
+  #seq = 0;
 
-  constructor(deps: AgentCellDependencies) {
-    this.#deps = deps;
-    this.#runtime = deps.runtime ?? makeKernelRuntime();
-    this.#workerSemaphore = PartitionedSemaphore.makeUnsafe({
-      permits: deps.config.daemon.maxConcurrentWorkers,
-    });
+  private constructor(
+    pubsub: PubSub.PubSub<WorkspaceEvent>,
+    now: () => Date,
+  ) {
+    this.#pubsub = pubsub;
+    this.#now = now;
   }
 
-  #now(): Date {
-    return this.#deps.now ? this.#deps.now() : new Date();
+  static make(now: () => Date): Effect.Effect<WorkspaceEventHub> {
+    return PubSub.sliding<WorkspaceEvent>(PUBSUB_CAPACITY).pipe(
+      Effect.map((ps) => new WorkspaceEventHub(ps, now)),
+    );
   }
 
-  isBotRunning(botId: string): boolean {
-    return this.#activeCells.has(`bot:${botId}`);
-  }
-
-  isJobRunning(jobId: string): boolean {
-    return this.#activeCells.has(`job:${jobId}`);
-  }
-
-  inspectLiveBotState(botId: string): LiveTurnState | undefined {
-    return this.#activeCells.get(`bot:${botId}`)?.execution?.inspectState();
-  }
-
-  #withBotLock<A, E>(botId: string, effect: Effect.Effect<A, E>): Effect.Effect<A, E> {
-    return Effect.suspend(() => {
-      let entry = this.#botLocks.get(botId);
-      if (!entry) {
-        entry = { count: 0, sem: Semaphore.makeUnsafe(1) };
-        this.#botLocks.set(botId, entry);
-      }
-      entry.count += 1;
-      const locked = entry;
-      return locked.sem.withPermits(1)(effect).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            locked.count -= 1;
-            if (locked.count === 0 && this.#botLocks.get(botId) === locked) {
-              this.#botLocks.delete(botId);
-            }
-          }),
-        ),
-      );
-    });
-  }
-
-  #createDetachedStreamIterable(
-    queue: Queue.Queue<NormalizedEvent, unknown | Cause.Done>,
-  ): AsyncIterable<NormalizedEvent> {
-    let detached = false;
-    const detach = (): Promise<IteratorResult<NormalizedEvent, void>> => {
-      if (!detached) {
-        detached = true;
-        this.#runtime.runFork(Queue.shutdown(queue));
-      }
-      return Promise.resolve({ value: undefined, done: true });
-    };
+  cursor(): EventStreamCursor {
+    const oldest = this.#replay[0];
     return {
-      [Symbol.asyncIterator]: () => ({
-        next: () =>
-          detached
-            ? Promise.resolve({ value: undefined, done: true })
-            : this.#runtime.runPromise(
-                Effect.matchEffect(Queue.take(queue), {
-                  onSuccess: (value) => Effect.succeed({ value, done: false } as const),
-                  onFailure: (err) =>
-                    Cause.isDone(err) || detached
-                      ? Effect.succeed({ value: undefined, done: true } as const)
-                      : Effect.fail(err),
-                }),
-              ),
-        return: () => detach(),
-        throw: (err) => {
-          void detach();
-          return Promise.reject(err);
-        },
-      }),
+      bootId: this.bootId,
+      latestSeq: this.#seq,
+      oldestReplaySeq: oldest ? (workspaceEventSeq(oldest) ?? null) : null,
     };
   }
 
-  #forkSidecar(effect: Effect.Effect<void, unknown>): void {
-    trackForkedFiber(this.#runtime, this.#sidecarFibers, effect);
+  publishThreadState(
+    thread: ThreadSummarySnapshot,
+    causationCommandId?: string,
+  ): Effect.Effect<WorkspaceEvent> {
+    return this.#publishSequenced((seq, at) =>
+      WorkspaceEvent.ThreadStateChanged(
+        omitUndefined({ seq, at, thread, causationCommandId }),
+      ),
+    );
   }
 
-  #attachCellExecutionEffect(
-    binding: SessionBinding,
-    snapshot: StoredSessionSnapshot,
-    maxToolRounds: number,
-    toolHost: LocalToolHost | undefined,
-    toolContext: Partial<ToolInvocationContext>,
-  ): Effect.Effect<TurnExecution, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const backend = yield* trySyncEffect(() => this.#deps.resolveBackend(binding));
-      if (!backend.attach) {
-        return yield* failKernel(
-          "invalid_arguments",
-          `Backend '${binding.provider}' does not support attach`,
-        );
-      }
-      return yield* trySyncEffect(() =>
-        backend.attach!(snapshot, {
-          maxToolRounds,
-          ...(toolHost ? { toolHost } : {}),
-          toolContext,
-        }),
-      );
-    });
-  }
-
-  #preemptCellStepEffect(
-    exec: TurnExecution,
-    provider: BackendProvider,
-    actorId: string,
-    targetRef: EntityRef | undefined,
-    cleanSteer: string,
-    detailKey: "steerPrompt" | "steerText",
-  ): Effect.Effect<InterruptOutcome, unknown> {
-    const preState = exec.inspectState();
-    return tryPromiseEffect(() =>
-      exec.interrupt({ kind: "preempt_step", steerItems: steerTextItems(cleanSteer, provider) }),
-    ).pipe(
-      Effect.tap((outcome) =>
-        Effect.sync(() => {
-          if (outcome.kind === "preempted_step") {
-            this.#deps.stateStore.recordFrictionEvent({
-              kind: "step_preempted",
-              actorId,
-              ...(targetRef ? { targetRef } : {}),
-              detail: {
-                phase: preState.phase,
-                interactionIndex: outcome.interactionIndex,
-                visibleChars: preState.visibleChars,
-                [detailKey]: cleanSteer,
-              },
-            });
-          }
+  publishTurnCommitted(input: {
+    readonly causationCommandId?: string;
+    readonly threadId: string;
+    readonly turn: Extract<WorkspaceEvent, { readonly _tag: "TurnCommitted" }>["turn"];
+    readonly usage?: TurnUsageSummary;
+  }): Effect.Effect<WorkspaceEvent> {
+    return this.#publishSequenced((seq, at) =>
+      WorkspaceEvent.TurnCommitted(
+        omitUndefined({
+          seq,
+          at,
+          threadId: input.threadId,
+          turn: input.turn,
+          usage: input.usage,
+          causationCommandId: input.causationCommandId,
         }),
       ),
     );
   }
 
-  #runCellBurstPumpEffect<R extends CapSuspendGate>(
-    slot: ActiveCellSlot,
-    capabilityContext: Context.Context<R>,
-    program: Effect.Effect<void, unknown, R>,
-    onOutcome: (outcome: CellBurstOutcome<void, unknown>) => void,
-    onCleanup: () => void,
-  ): Effect.Effect<void> {
-    return runScopedCellBurst<void, unknown, R>(program)
-      .pipe(
-        Effect.provide(capabilityContext),
-        Effect.tap((outcome) => Effect.sync(() => onOutcome(outcome))),
-        Effect.ensuring(
-          Effect.sync(() => {
-            try {
-              onCleanup();
-            } finally {
-              Deferred.doneUnsafe(slot.settled, Effect.void);
-            }
-          }),
-        ),
-      );
-  }
-
-  // -------------------------------------------------------------------------
-  // Resident Bot Cell Public API
-  // -------------------------------------------------------------------------
-
-  ensureBot(input: RegisterBotInput): Promise<BotRecord> {
-    return this.#runtime.runPromise(
-      trySyncEffect(() => assertSafeId(input.botId)).pipe(
-        Effect.andThen(this.#withBotLock(input.botId, this.#ensureBotEffect(input))),
-      ),
-    );
-  }
-
-  rolloverEpoch(
-    botId: string,
-    reason: Exclude<EpochRolloverReason, "migrated_v3"> = "manual",
-  ): Promise<EpochRecord> {
-    return this.#runtime.runPromise(
-      this.#withBotLock(
-        botId,
-        Effect.gen({ self: this }, function* () {
-          const bot = yield* this.#requireBotEffect(botId);
-          if (this.isBotRunning(botId)) {
-            return yield* failKernel(
-              "bot_busy",
-              `Cannot roll over epoch while bot '${botId}' has an active turn`,
-            );
-          }
-          const prevEpoch = bot.activeEpochId
-            ? this.#deps.stateStore.getEpoch(bot.activeEpochId)
-            : undefined;
-          return yield* this.#openFreshOrRolloverEpochEffect({
-            bot,
-            previousEpoch: prevEpoch,
-            reason,
-            emitRolloverEvent: true,
-            now: this.#now(),
-          });
+  publishResourceChanged(input: {
+    readonly author?: string;
+    readonly changedKeys?: readonly string[];
+    readonly resource: WorkspaceResourceKind;
+    readonly revisionOrId: number | string;
+  }): Effect.Effect<WorkspaceEvent> {
+    return this.#publishSequenced((seq, at) =>
+      WorkspaceEvent.WorkspaceResourceChanged(
+        omitUndefined({
+          seq,
+          at,
+          resource: input.resource,
+          revisionOrId: input.revisionOrId,
+          author: input.author,
+          changedKeys: input.changedKeys,
         }),
       ),
     );
   }
 
-  say(
-    botId: string,
-    prompt: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<{ epochId: string; events: AsyncIterable<NormalizedEvent>; turnId: string }> {
-    return this.#runtime.runPromise(this.#startBotTurnEffect(botId, prompt, options));
+  publishDelta(input: {
+    readonly delta: Extract<WorkspaceEvent, { readonly _tag: "TurnStreamDelta" }>["delta"];
+    readonly threadId: string;
+    readonly turnId: string;
+  }): Effect.Effect<void> {
+    const ev = WorkspaceEvent.TurnStreamDelta({
+      at: this.#now().toISOString(),
+      threadId: input.threadId,
+      turnId: input.turnId,
+      delta: input.delta,
+    });
+    return PubSub.publish(this.#pubsub, ev).pipe(Effect.asVoid);
   }
 
-  sayNeutralReview(
-    request: NeutralReviewRequest,
-  ): Promise<{ epochId: string; events: AsyncIterable<NormalizedEvent>; turnId: string }> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        const cleanQuestion = request.question.trim();
-        if (!cleanQuestion) {
-          return yield* failKernel("invalid_arguments", "Neutral review question must not be empty");
-        }
-        const refs = yield* trySyncEffect(() => request.refs.map((r) => assertEntityRef(r)));
-        let groupId: string | undefined;
-        let reviewGroupRef: EntityRef | undefined;
-        if (request.groupId !== undefined) {
-          groupId = request.groupId.trim();
-          if (!groupId) {
-            return yield* failKernel("invalid_arguments", "groupId must not be empty when provided");
-          }
-          reviewGroupRef = yield* trySyncEffect(() => assertEntityRef(`group:${groupId}`));
-        }
-        const packet = buildNeutralReviewPrompt({
-          question: cleanQuestion,
-          refs,
-          ...(groupId ? { groupId } : {}),
-        });
-        return yield* this.#startBotTurnEffect(request.reviewerBotId, packet, {
-          preEncodedPrompt: true,
-          ...(reviewGroupRef ? { reviewGroupRef } : {}),
-        });
+  subscribeStream(
+    options: SubscribeEventsOptions = {},
+  ): Stream.Stream<WorkspaceEvent> {
+    const afterSeq = options.afterSeq;
+    const threadFilter = options.threadId;
+    const filterFn = (ev: WorkspaceEvent): boolean =>
+      threadFilter === undefined || eventMatchesThread(ev, threadFilter);
+
+    const replaySlice =
+      afterSeq === undefined
+        ? []
+        : this.#replay.filter((ev) => {
+            const s = workspaceEventSeq(ev);
+            return s !== undefined && s > afterSeq && filterFn(ev);
+          });
+    const lastReplayedSeq =
+      replaySlice.length > 0
+        ? (workspaceEventSeq(replaySlice.at(-1)!) ?? afterSeq ?? 0)
+        : (afterSeq ?? 0);
+
+    const live = Stream.fromPubSub(this.#pubsub).pipe(
+      Stream.filter((ev) => {
+        if (!filterFn(ev)) return false;
+        const s = workspaceEventSeq(ev);
+        return s === undefined || afterSeq === undefined || s > lastReplayedSeq;
       }),
     );
+    return replaySlice.length > 0
+      ? Stream.concat(Stream.fromIterable(replaySlice), live)
+      : live;
   }
 
-  tryDeliverPendingTriggersMidTurn(botId: string): boolean {
-    const slot = this.#activeCells.get(`bot:${botId}`);
-    if (!slot?.execution) return false;
-    const drained = this.#deps.triggerBatcher.drainBotTriggerBatchXml(botId);
-    if (!drained.xml) return false;
-    if (!slot.execution.steer(steerTextItems(drained.xml, slot.provider)).accepted) {
-      this.#deps.triggerBatcher.requeueBotSignals(drained.records);
-      return false;
+  shutdown(): Effect.Effect<void> {
+    return PubSub.shutdown(this.#pubsub);
+  }
+
+  #publishSequenced(
+    build: (seq: number, at: string) => WorkspaceEvent,
+  ): Effect.Effect<WorkspaceEvent> {
+    return Effect.suspend(() => {
+      this.#seq += 1;
+      const ev = build(this.#seq, this.#now().toISOString());
+      this.#replay.push(ev);
+      if (this.#replay.length > REPLAY_WINDOW_SIZE) {
+        this.#replay.shift();
+      }
+      return PubSub.publish(this.#pubsub, ev).pipe(Effect.as(ev));
+    });
+  }
+}
+
+/**
+ * Zero-callback `TurnJournalPort` decorator (`JournalCommitSink`):
+ * After `RunJournalStore` seals a turn to `turns.jsonl`, atomically derives
+ * `threads`, `turns_fts`, `usage_ledger`, and `entity_edges` inside ONE SQLite
+ * transaction, then publishes `WorkspaceEvent.TurnCommitted`.
+ */
+function createJournalCommitSink(deps: {
+  readonly causationCommandId?: string;
+  readonly eventHub: WorkspaceEventHub;
+  readonly journalStore: RunJournalStore;
+  readonly now: () => Date;
+  readonly runtime: KernelRuntime;
+  readonly seenBoardRevAfterTurn?: number;
+  readonly stateStore: StateStore;
+}): TurnJournalPort {
+  const {
+    causationCommandId,
+    eventHub,
+    journalStore,
+    now,
+    runtime,
+    seenBoardRevAfterTurn,
+    stateStore,
+  } = deps;
+
+  const commitDerivedArtifacts = async (
+    threadId: string,
+    record: TurnCommittedRecord | undefined,
+  ): Promise<void> => {
+    if (!record) return;
+    const thread = stateStore.getThread(threadId);
+    if (!thread) return;
+
+    const resolvedTurn = resolveTurns([record])[0]!;
+    const anatomy = analyzeTurn(resolvedTurn, thread.binding.provider);
+    const userText = anatomy.userInput.text;
+    const assistantText = anatomy.finalAnswers.map((a) => a.text).join("\n\n");
+    const turnRef = `turn:${threadId}/${record.turnId}` as EntityRef;
+
+    const citedRefs = extractInlineEntityRefs(assistantText);
+    const toolReadRefs = extractInlineEntityRefs(
+      JSON.stringify(record.outputItems),
+    );
+    const edges: Array<{
+      fromRef: EntityRef;
+      relation: "cites" | "reads";
+      toRef: EntityRef;
+    }> = [];
+    for (const ref of citedRefs) {
+      edges.push({ fromRef: turnRef, relation: "cites", toRef: ref });
     }
-    slot.stagedSignals.push(...drained.records);
-    return true;
-  }
-
-  tryDeliverBoardDeltaMidTurn(botId: string, toRevision: number, deltaXml: string): boolean {
-    const slot = this.#activeCells.get(`bot:${botId}`);
-    if (!slot?.execution || !deltaXml.trim()) return false;
-    const epoch = this.#deps.stateStore.getEpoch(slot.runId);
-    if (!epoch || epoch.seenBoardRev >= toRevision) return false;
-    if (!slot.execution.steer(steerTextItems(deltaXml.trim(), slot.provider)).accepted) {
-      return false;
+    for (const ref of toolReadRefs) {
+      if (!citedRefs.includes(ref)) {
+        edges.push({ fromRef: turnRef, relation: "reads", toRef: ref });
+      }
     }
-    slot.priorSeenBoardRev ??= epoch.seenBoardRev;
-    this.#deps.stateStore.updateEpoch(epoch.epochId, {
-      seenBoardRev: toRevision,
-      updatedAt: this.#now().toISOString(),
-    });
-    return true;
-  }
 
-  reattachOrphanedEpoch(
-    botId: string,
-    epochId: string,
-    snapshot: StoredSessionSnapshot,
-  ): Promise<AsyncIterable<NormalizedEvent>> {
-    return this.#runtime.runPromise(
-      this.#withBotLock(
-        botId,
-        Effect.gen({ self: this }, function* () {
-          const bot = yield* this.#requireBotEffect(botId);
-          if (this.isBotRunning(botId)) {
-            return yield* failKernel("bot_busy", `Bot '${botId}' already has an active run`);
-          }
-          const provider = snapshot.metadata.binding.provider;
-          const execution = yield* this.#attachCellExecutionEffect(
-            snapshot.metadata.binding,
-            snapshot,
-            bot.maxToolRounds,
-            this.#deps.createBotToolHost(botId, provider),
-            { actor: "bot", actorId: botId },
-          );
-          return yield* this.#launchActiveBotCellEffect(bot, epochId, provider, execution);
-        }),
-      ),
-    );
-  }
-
-  reattachAndDrainOrphanedEpoch(
-    botId: string,
-    epochId: string,
-    snapshot: StoredSessionSnapshot,
-  ): Promise<void> {
-    return this.#runtime.runPromise(
-      tryPromiseEffect(() => this.reattachOrphanedEpoch(botId, epochId, snapshot)).pipe(
-        Effect.tap(() =>
-          Effect.sync(() => {
-            const slot = this.#activeCells.get(`bot:${botId}`);
-            if (slot) this.#forkSidecar(Deferred.await(slot.settled));
-          }),
-        ),
-        Effect.asVoid,
-      ),
-    );
-  }
-
-  steer(botId: string, text: string): SteerReceipt {
-    const clean = text.trim();
-    if (!clean) throw new DaemonKernelError("invalid_arguments", "Steer text must not be empty");
-    const slot = this.#activeCells.get(`bot:${botId}`);
-    if (!slot?.execution) {
-      throw new DaemonKernelError("bot_busy", `Bot '${botId}' has no active turn to steer`);
-    }
-    return slot.execution.steer(steerTextItems(clean, slot.provider));
-  }
-
-  interrupt(
-    botId: string,
-    request:
-      | { kind: "coalesce"; mergedPrompt: string }
-      | { kind: "preempt_step"; steerPrompt: string }
-      | { kind: "abort_turn"; reason?: string },
-  ): Promise<InterruptOutcome> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        const slot = this.#activeCells.get(`bot:${botId}`);
-        if (!slot?.execution) {
-          return yield* failKernel("bot_busy", `Bot '${botId}' has no active turn to interrupt`);
-        }
-        const bot = yield* this.#requireBotEffect(botId);
-        const preState = slot.execution.inspectState();
-
-        if (request.kind === "preempt_step") {
-          const targetRef: EntityRef | undefined = preState.turnId
-            ? `turn:${bot.botId}/${preState.turnId}`
-            : undefined;
-          return yield* this.#preemptCellStepEffect(
-            slot.execution,
-            slot.provider,
-            bot.botId,
-            targetRef,
-            request.steerPrompt.trim(),
-            "steerPrompt",
-          );
-        }
-
-        const rawRequest: InterruptRequest =
-          request.kind === "coalesce"
-            ? {
-                kind: "coalesce",
-                mergedInput: (yield* trySyncEffect(() =>
-                  this.#deps.resolveBackend(bot.binding),
-                )).promptInput(request.mergedPrompt.trim()),
-              }
-            : { kind: "abort_turn", ...(request.reason ? { reason: request.reason } : {}) };
-
-        const outcome = yield* tryPromiseEffect(() => slot.execution!.interrupt(rawRequest));
-        if (outcome.kind === "coalesced") {
-          this.#deps.stateStore.recordFrictionEvent({
-            kind: "turn_coalesced",
-            actorId: bot.botId,
-            targetRef: `turn:${bot.botId}/${outcome.turnId}`,
-            detail: {
-              previousTurnId: preState.turnId ?? null,
-              mergedPrompt: request.kind === "coalesce" ? request.mergedPrompt.trim() : "",
-            },
-          });
-        }
-        return outcome;
-      }),
-    );
-  }
-
-  flushSidecars(): Promise<void> {
-    return this.#runtime.runPromise(this.#flushSidecarsEffect());
-  }
-
-  #flushSidecarsEffect(): Effect.Effect<void> {
-    const self = this;
-    return Effect.gen(function* () {
-      while (self.#sidecarFibers.size > 0) {
-        yield* Fiber.awaitAll([...self.#sidecarFibers]);
-      }
-    });
-  }
-
-  // -------------------------------------------------------------------------
-  // Scoped Worker Cell Public API
-  // -------------------------------------------------------------------------
-
-  resumeQueuedJobs(): void {
-    if (this.#closing || !this.#deps.stateStore.isOpen) return;
-    for (const job of this.#deps.stateStore.listJobs({ status: "queued", limit: 500 })) {
-      this.#scheduleQueuedWorker(job);
-    }
-  }
-
-  dispatchJob(input: DispatchWorkerJobInput): Promise<JobRecord> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        const created = yield* this.#prepareAndStageJobEffect(input);
-        this.#scheduleQueuedWorker(created);
-        return this.#deps.stateStore.getJob(created.jobId) ?? created;
-      }),
-    );
-  }
-
-  reattachOrphanedJob(jobId: string, snapshot: StoredSessionSnapshot): Promise<void> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        if (this.#closing || this.isJobRunning(jobId)) return;
-        let job = this.#deps.stateStore.getJob(jobId);
-        if (!job) return yield* failKernel("unknown_job", `Unknown job '${jobId}'`);
-        if (job.status === "queued") {
-          job = this.#deps.stateStore.transitionJobQueuedToRunning(jobId, {
-            startedAt: this.#now().toISOString(),
-          });
-        } else if (job.status !== "running") {
-          return;
-        }
-        const slot = yield* this.#registerWorkerCellSlotEffect(job);
-        this.#runtime.runFork(
-          this.#executeWorkerCellEffect(job, slot, { kind: "attach", snapshot }),
-        );
-      }),
-    );
-  }
-
-  steerJob(
-    jobId: string,
-    message: string,
-    mode: "steer" | "preempt_step" = "steer",
-  ): Promise<{ accepted: boolean; mode: string }> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        const clean = message.trim();
-        if (!clean) {
-          return yield* failKernel("invalid_arguments", "Worker steer message must not be empty");
-        }
-        const job = this.#deps.stateStore.getJob(jobId);
-        if (!job) return yield* failKernel("unknown_job", `Unknown job '${jobId}'`);
-        const exec = this.#activeCells.get(`job:${jobId}`)?.execution;
-        if (!exec) {
-          return yield* failKernel(
-            "job_not_active",
-            `Job '${jobId}' is not currently running (status='${job.status}')`,
-          );
-        }
-        if (mode === "preempt_step") {
-          const outcome = yield* this.#preemptCellStepEffect(
-            exec,
-            job.binding.provider,
-            jobId,
-            `job:${jobId}`,
-            clean,
-            "steerText",
-          );
-          return outcome.kind === "preempted_step"
-            ? { accepted: true, mode: "preempted_step" }
-            : { accepted: false, mode: outcome.kind };
-        }
-        return {
-          accepted: exec.steer(steerTextItems(clean, job.binding.provider)).accepted,
-          mode: "steer",
-        };
-      }),
-    );
-  }
-
-  cancelJob(jobId: string): Promise<JobRecord> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        const job = this.#deps.stateStore.getJob(jobId);
-        if (!job) return yield* failKernel("unknown_job", `Unknown job '${jobId}'`);
-
-        const slot = this.#activeCells.get(`job:${jobId}`);
-        if (slot) {
-          slot.cancelledBeforeStart = true;
-          if (slot.execution) {
-            yield* tryPromiseEffect(() =>
-              slot.execution!.interrupt({ kind: "abort_turn", reason: "cancelled" }),
-            ).pipe(Effect.ignore);
-          }
-          yield* Deferred.await(slot.settled);
-          return this.#deps.stateStore.getJob(jobId) ?? job;
-        }
-
-        const scheduledFiber = this.#scheduledJobFibers.get(jobId);
-        if (scheduledFiber) {
-          this.#scheduledJobFibers.delete(jobId);
-          yield* Fiber.interrupt(scheduledFiber);
-        }
-
-        const current = this.#deps.stateStore.getJob(jobId) ?? job;
-        if (current.status === "queued" || current.status === "running") {
-          const { job: cancelled } = this.#deps.stateStore.cancelActiveJob(jobId, {
-            completedAt: this.#now().toISOString(),
-          });
-          this.#deps.stateStore.removeSubscriptionsForSubscriber("job", jobId);
-          this.#deps.eventBus.publish({
-            kind: "job_lifecycle",
-            jobId,
-            ...(current.ownerBotId ? { botId: current.ownerBotId } : {}),
-            payload: { status: "cancelled", model: current.binding.model },
-          });
-          this.#settleJobWaiters(cancelled);
-          return cancelled;
-        }
-        return current;
-      }),
-    );
-  }
-
-  recordDeliverableDisposition(
-    jobId: string,
-    disposition: Exclude<DeliverableDisposition, "pending">,
-  ): JobRecord {
-    if (!this.#deps.stateStore.getJob(jobId)) {
-      throw new DaemonKernelError("unknown_job", `Unknown job '${jobId}'`);
-    }
-    const { changed, job } = this.#deps.stateStore.recordTerminalJobDisposition(jobId, disposition);
-    if (changed) {
-      this.#deps.stateStore.recordFrictionEvent({
-        kind: "deliverable_disposition",
-        ...(job.ownerBotId ? { actorId: job.ownerBotId } : {}),
-        targetRef: `job:${jobId}`,
-        detail: { disposition, deliveryPolicy: job.deliveryPolicy, model: job.binding.model },
-      });
-    }
-    return job;
-  }
-
-  waitForJobEffect(jobId: string): Effect.Effect<JobRecord, DaemonKernelError> {
-    return Effect.gen({ self: this }, function* () {
-      const current = this.#deps.stateStore.getJob(jobId);
-      if (!current) return yield* failKernel("unknown_job", `Unknown job '${jobId}'`);
-      if (current.status !== "queued" && current.status !== "running") return current;
-      const waiter = yield* Deferred.make<JobRecord>();
-      let set = this.#jobWaiters.get(jobId);
-      if (!set) {
-        set = new Set();
-        this.#jobWaiters.set(jobId, set);
-      }
-      set.add(waiter);
-      return yield* Deferred.await(waiter).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            set?.delete(waiter);
-            if (set && set.size === 0 && this.#jobWaiters.get(jobId) === set) {
-              this.#jobWaiters.delete(jobId);
-            }
-          }),
-        ),
-      );
-    });
-  }
-
-  waitForJob(jobId: string): Promise<JobRecord> {
-    return this.#runtime.runPromise(this.waitForJobEffect(jobId));
-  }
-
-  waitForAllSettled(): Promise<void> {
-    return this.#runtime.runPromise(
-      Effect.gen({ self: this }, function* () {
-        while (true) {
-          const activeOrQueued = this.#deps.stateStore.listJobs({
-            statuses: ["queued", "running"],
-            limit: 500,
-          });
-          const activeWorkers = [...this.#activeCells.values()].filter((s) => s.kind === "worker");
-          if (activeOrQueued.length === 0 && activeWorkers.length === 0) return;
-          yield* Effect.all(
-            [
-              ...activeOrQueued.map((j) => this.waitForJobEffect(j.jobId).pipe(Effect.ignore)),
-              ...activeWorkers.map((s) => Deferred.await(s.settled)),
-            ],
-            { concurrency: "unbounded", discard: true },
-          );
-        }
-      }),
-    );
-  }
-
-  closeEffect(): Effect.Effect<void> {
-    const self = this;
-    return Effect.gen(function* () {
-      self.#closing = true;
-      const queuedFibers = [...self.#scheduledJobFibers.values()];
-      self.#scheduledJobFibers.clear();
-      if (queuedFibers.length > 0) {
-        yield* Effect.forEach(queuedFibers, (f) => Fiber.interrupt(f), {
-          concurrency: "unbounded",
-          discard: true,
-        });
-      }
-      while (self.#activeCells.size > 0) {
-        const running = [...self.#activeCells.values()];
-        for (const s of running) s.cancelledBeforeStart = true;
-        yield* Effect.forEach(
-          running,
-          (s) =>
-            s.execution
-              ? tryPromiseEffect(() =>
-                  s.execution!.interrupt({ kind: "abort_turn", reason: "daemon_shutdown" }),
-                ).pipe(Effect.ignore)
-              : Effect.void,
-          { concurrency: "unbounded", discard: true },
-        );
-        yield* Effect.forEach(running, (s) => Deferred.await(s.settled), {
-          concurrency: "unbounded",
-          discard: true,
-        });
-      }
-      yield* self.#flushSidecarsEffect();
-    });
-  }
-
-  close(): Promise<void> {
-    return this.#runtime.runPromise(this.closeEffect());
-  }
-
-  // -------------------------------------------------------------------------
-  // Private Resident Bot Lifecycle
-  // -------------------------------------------------------------------------
-
-  #requireBotEffect(botId: string): Effect.Effect<BotRecord, DaemonKernelError> {
-    const bot = this.#deps.stateStore.getBot(botId);
-    return bot ? Effect.succeed(bot) : failKernel("unknown_bot", `Unknown bot '${botId}'`);
-  }
-
-  #ensureBotEffect(input: RegisterBotInput): Effect.Effect<BotRecord, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const isRunning = this.isBotRunning(input.botId);
-      const now = this.#now();
-      const existing = this.#deps.stateStore.getBot(input.botId);
-      if (existing && isRunning && !sameSessionBinding(existing.binding, input.binding)) {
-        return yield* failKernel(
-          "bot_busy",
-          `Cannot change binding of bot '${input.botId}' while a turn is active`,
-        );
-      }
-
-      const bot = this.#deps.stateStore.upsertBot({
-        botId: input.botId,
-        displayName: input.displayName ?? `${input.botId} (${input.binding.model})`,
-        binding: input.binding,
-        ...(input.workerBinding ? { workerBinding: input.workerBinding } : {}),
-        maxToolRounds: input.maxToolRounds ?? this.#deps.config.daemon.botMaxToolRounds,
-        status: existing?.status ?? "idle",
-        updatedAt: now.toISOString(),
-      });
-
-      const botDir = path.join(this.#deps.stateStore.rootDirectory, "bots", bot.botId);
-      yield* tryPromiseEffect(async () => {
-        await mkdir(path.join(botDir, "epochs"), { recursive: true });
-        await writeJsonAtomically(path.join(botDir, "bot.json"), {
-          botId: bot.botId,
-          displayName: bot.displayName,
-          binding: bot.binding,
-          ...(bot.workerBinding ? { workerBinding: bot.workerBinding } : {}),
-          maxToolRounds: bot.maxToolRounds,
-          createdAt: bot.createdAt,
-        });
-      });
-
-      const activeEpoch = bot.activeEpochId
-        ? this.#deps.stateStore.getEpoch(bot.activeEpochId)
-        : undefined;
-
-      if (!activeEpoch || activeEpoch.status !== "active") {
-        const opened = yield* this.#openFreshOrRolloverEpochEffect({
-          bot,
-          previousEpoch: activeEpoch,
-          emitRolloverEvent: false,
-          now,
-        });
-        return (
-          this.#deps.stateStore.getBot(bot.botId) ?? {
-            ...bot,
-            activeEpochId: opened.epochId,
-            updatedAt: now.toISOString(),
-          }
-        );
-      }
-
-      if (!isRunning && !sameSessionBinding(activeEpoch.binding, bot.binding)) {
-        const rolled = yield* this.#openFreshOrRolloverEpochEffect({
-          bot,
-          previousEpoch: activeEpoch,
-          reason: "manual",
-          emitRolloverEvent: true,
-          now,
-        });
-        return (
-          this.#deps.stateStore.getBot(bot.botId) ?? {
-            ...bot,
-            activeEpochId: rolled.epochId,
-            updatedAt: now.toISOString(),
-          }
-        );
-      }
-      return bot;
-    });
-  }
-
-  #openFreshOrRolloverEpochEffect(options: {
-    readonly bot: BotRecord;
-    readonly emitRolloverEvent: boolean;
-    readonly now: Date;
-    readonly previousEpoch?: EpochRecord | undefined;
-    readonly reason?: Exclude<EpochRolloverReason, "migrated_v3"> | undefined;
-  }): Effect.Effect<EpochRecord, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const { bot, emitRolloverEvent, now, previousEpoch, reason } = options;
-      let carryover: EpochCarryoverTurn[] = [];
-
-      if (previousEpoch && emitRolloverEvent) {
-        const records = yield* tryPromiseEffect<readonly JournalRecord[]>(() =>
-          this.#deps.journalStore.readJournal(previousEpoch.epochId),
-        ).pipe(
-          Effect.catchIf(
-            (err) => isErrnoCode(err, "ENOENT"),
-            () => Effect.succeed<readonly JournalRecord[]>([]),
-          ),
-        );
-        carryover = records
-          .filter((r): r is TurnCommittedRecord => r.kind === "turn.committed" && r.status === "completed")
-          .slice(-2)
-          .map((rec) => {
-            const plain = extractPlainTurnText(rec, previousEpoch.binding.provider);
-            return {
-              turnId: rec.turnId,
-              userText: plain.userText.slice(0, 600),
-              assistantText: plain.assistantText.slice(0, 1_200),
-            };
-          });
-      }
-
-      const epochId = `ep-${bot.botId}-${randomUUID().slice(0, 8)}`;
-      const nowIso = now.toISOString();
-      yield* tryPromiseEffect(() =>
-        this.#deps.journalStore.createRunJournal(epochId, bot.binding, {
-          directory: this.#deps.journalStore.epochDirectory(bot.botId, epochId),
-          now,
-        }),
-      );
-
-      const nextEpoch = yield* trySyncEffect(() =>
-        this.#deps.stateStore.runInTransaction(() => {
-          if (previousEpoch && previousEpoch.status === "active") {
-            this.#deps.stateStore.archiveActiveEpoch(previousEpoch.epochId, {
-              status: "rolled_over",
-              ...(reason ? { rolloverReason: reason } : {}),
-              closedAt: nowIso,
-              updatedAt: nowIso,
-            });
-          }
-          const boardRev = this.#deps.stateStore.getCurrentBoardRevision();
-          const created = this.#deps.stateStore.createEpoch({
-            epochId,
-            botId: bot.botId,
-            binding: bot.binding,
-            status: "active",
-            initialBoardRev: boardRev,
-            seenBoardRev: boardRev,
-            ...(previousEpoch ? { previousEpochId: previousEpoch.epochId } : {}),
-            ...(carryover.length > 0 ? { carryover } : {}),
-            createdAt: nowIso,
-            updatedAt: nowIso,
-            setAsActive: true,
-          });
-          if (previousEpoch && emitRolloverEvent) {
-            this.#deps.stateStore.recordEntityEdges([
-              {
-                fromRef: `epoch:${created.epochId}`,
-                relation: "supersedes",
-                toRef: `epoch:${previousEpoch.epochId}`,
-              },
-            ]);
-          }
-          return created;
-        }),
-      );
-
-      if (emitRolloverEvent) {
-        this.#deps.eventBus.publish({
-          kind: "epoch_rolled_over",
-          botId: bot.botId,
-          epochId: nextEpoch.epochId,
-          payload: {
-            reason: reason ?? "manual",
-            previousEpochId: previousEpoch?.epochId ?? null,
-            seq: nextEpoch.seq,
-          },
-        });
-      }
-      return nextEpoch;
-    });
-  }
-
-  #startBotTurnEffect(
-    botId: string,
-    prompt: string,
-    options?: { preEncodedPrompt?: boolean; reviewGroupRef?: EntityRef; signal?: AbortSignal },
-  ): Effect.Effect<
-    { epochId: string; events: AsyncIterable<NormalizedEvent>; turnId: string },
-    unknown
-  > {
-    return this.#withBotLock(
-      botId,
-      Effect.gen({ self: this }, function* () {
-        const prepared = yield* this.#prepareBotTurnEffect(botId, prompt, options);
-        const started = yield* this.#commitBotTurnStartEffect(prepared);
-        const events = yield* this.#launchActiveBotCellEffect(
-          started.bot,
-          started.epoch.epochId,
-          started.epoch.binding.provider,
-          started.execution,
-        );
-        return { epochId: started.epoch.epochId, turnId: started.turnId, events };
-      }),
-    );
-  }
-
-  #prepareBotTurnEffect(
-    botId: string,
-    prompt: string,
-    options?: { preEncodedPrompt?: boolean; reviewGroupRef?: EntityRef; signal?: AbortSignal },
-  ): Effect.Effect<PreparedBotTurn, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const cleanPrompt = prompt.trim();
-      if (!cleanPrompt) return yield* failKernel("invalid_arguments", "Bot prompt must not be empty");
-      const bot = yield* this.#requireBotEffect(botId);
-      if (this.isBotRunning(botId)) {
-        return yield* failKernel(
-          "bot_busy",
-          `Bot '${botId}' is already executing a turn; use steer() or interrupt() for full-duplex course correction`,
-        );
-      }
-
-      const now = this.#now();
-      const existingEpoch = bot.activeEpochId
-        ? this.#deps.stateStore.getEpoch(bot.activeEpochId)
-        : undefined;
-      const promptProfile = yield* trySyncEffect(() => this.#deps.config.readPrompt());
-      let epochPlan: EpochStartPlan;
-      let targetBinding: SessionBinding = bot.binding;
-
-      if (!existingEpoch || existingEpoch.status !== "active") {
-        epochPlan = { kind: "open_fresh", previousEpoch: existingEpoch };
-      } else if (!sameSessionBinding(existingEpoch.binding, bot.binding)) {
-        epochPlan = { kind: "rollover", previousEpoch: existingEpoch, reason: "manual" };
-      } else if (existingEpoch.turnCount === 0) {
-        epochPlan = { kind: "reuse", epoch: existingEpoch };
-        targetBinding = existingEpoch.binding;
-      } else {
-        const lastMs = Date.parse(existingEpoch.updatedAt);
-        const currentBoardRev = this.#deps.stateStore.getCurrentBoardRevision();
-        if (
-          Number.isFinite(lastMs) &&
-          now.getTime() - lastMs >= this.#deps.config.daemon.epochIdleRolloverMs &&
-          existingEpoch.seenBoardRev < currentBoardRev
-        ) {
-          epochPlan = { kind: "rollover", previousEpoch: existingEpoch, reason: "idle" };
-        } else {
-          const snapshot = yield* tryPromiseEffect(() =>
-            this.#deps.journalStore.inspectRun(existingEpoch.epochId),
-          );
-          const probeSpecs = this.#deps.createBotToolHost(
-            bot.botId,
-            snapshot.metadata.binding.provider,
-          )?.specs;
-          const inspection = inspectSessionContext(snapshot.records, snapshot.metadata.binding, {
-            foldTriggerChars: this.#deps.config.foldTriggerChars,
-            ...(existingEpoch.frozenInstructions
-              ? { developerPrompt: existingEpoch.frozenInstructions }
-              : {}),
-            ...(promptProfile.sessionFollowingInstruction
-              ? { sessionFollowingInstruction: promptProfile.sessionFollowingInstruction }
-              : {}),
-            ...(probeSpecs ? { customSpecs: probeSpecs } : {}),
-          });
-          if (
-            inspection.systemInstructionChars + inspection.totals.outboundChars >=
-            this.#deps.config.daemon.epochCeilingChars
-          ) {
-            epochPlan = { kind: "rollover", previousEpoch: existingEpoch, reason: "ceiling" };
-          } else {
-            epochPlan = { kind: "reuse", epoch: existingEpoch, snapshot };
-            targetBinding = existingEpoch.binding;
-          }
-        }
-      }
-
-      const backend = yield* trySyncEffect(() => this.#deps.resolveBackend(targetBinding));
-      return {
-        bot,
-        cleanPrompt,
-        epochPlan,
-        backend,
-        promptProfile,
-        ...(options?.preEncodedPrompt ? { preEncodedPrompt: true } : {}),
-        ...(options?.reviewGroupRef ? { reviewGroupRef: options.reviewGroupRef } : {}),
-        ...(options?.signal ? { signal: options.signal } : {}),
-      };
-    });
-  }
-
-  #commitBotTurnStartEffect(prepared: PreparedBotTurn): Effect.Effect<
-    { readonly bot: BotRecord; readonly epoch: EpochRecord; readonly execution: TurnExecution; readonly turnId: string },
-    unknown
-  > {
-    return Effect.gen({ self: this }, function* () {
-      const { backend, bot, cleanPrompt, epochPlan, promptProfile } = prepared;
-      let curEpoch =
-        epochPlan.kind === "reuse"
-          ? epochPlan.epoch
-          : yield* this.#openFreshOrRolloverEpochEffect({
-              bot,
-              previousEpoch: epochPlan.previousEpoch,
-              ...(epochPlan.kind === "rollover" ? { reason: epochPlan.reason } : {}),
-              emitRolloverEvent: epochPlan.kind === "rollover",
-              now: this.#now(),
-            });
-
-      let frozenInstructions = curEpoch.frozenInstructions;
-      const priorTurnSeenBoardRev = curEpoch.seenBoardRev;
-      let seenBoardRev = curEpoch.seenBoardRev;
-      let boardDelta: string | null = null;
-
-      if (frozenInstructions === undefined) {
-        const [memPromptBlock, boardSnap] = yield* Effect.all(
-          [
-            tryPromiseEffect(() => this.#deps.memoryStore.buildEpochMemorySnapshot()),
-            tryPromiseEffect(() => this.#deps.boardStore.buildEpochBoardSnapshot()),
-          ],
-          { concurrency: "unbounded" },
-        );
-        frozenInstructions = assembleFrozenEpochInstructions({
-          developerPrompt: promptProfile.developerPrompt,
-          memoryPromptBlock: memPromptBlock,
-          boardPromptBlock: boardSnap.promptBlock,
-        });
-        seenBoardRev = boardSnap.revision;
-        curEpoch = this.#deps.stateStore.updateEpoch(curEpoch.epochId, {
-          frozenInstructions,
-          seenBoardRev,
-          updatedAt: this.#now().toISOString(),
-        });
-      } else {
-        const currentBoardSnap = yield* tryPromiseEffect(() => this.#deps.boardStore.read());
-        boardDelta =
-          seenBoardRev < currentBoardSnap.revision
-            ? yield* tryPromiseEffect(() => this.#deps.boardStore.computeDeltaSince(seenBoardRev))
-            : null;
-        if (seenBoardRev !== currentBoardSnap.revision) {
-          seenBoardRev = currentBoardSnap.revision;
-          curEpoch = this.#deps.stateStore.updateEpoch(curEpoch.epochId, {
-            seenBoardRev,
-            updatedAt: this.#now().toISOString(),
-          });
-        }
-      }
-
-      const snapshot =
-        (epochPlan.kind === "reuse" ? epochPlan.snapshot : undefined) ??
-        (yield* tryPromiseEffect(() => this.#deps.journalStore.inspectRun(curEpoch.epochId)));
-      const toolHost = this.#deps.createBotToolHost(bot.botId, curEpoch.binding.provider);
-      const liveState = buildLiveStateXml(this.#deps.stateStore, {
-        viewerKind: "bot",
-        viewerId: bot.botId,
-      });
-
-      const drainedSignals = this.#deps.triggerBatcher.drainBotTriggerBatchXml(bot.botId);
-      const composedPrompt = composeTurnInputWithTail({
-        userPrompt: cleanPrompt,
-        ...(prepared.preEncodedPrompt ? { preEncodedPrompt: true } : {}),
-        ...(curEpoch.turnCount === 0 && curEpoch.carryover.length > 0
-          ? {
-              carryover: curEpoch.carryover,
-              ...(curEpoch.previousEpochId ? { previousEpochId: curEpoch.previousEpochId } : {}),
-            }
+    let estimatedCostUsd: number | undefined;
+    stateStore.runInTransaction(() => {
+      stateStore.updateThread(threadId, {
+        headTurnId: record.turnId,
+        turnCount: thread.turnCount + 1,
+        foldedThroughTurnId: record.configuration.foldedThroughTurnId ?? null,
+        ...(seenBoardRevAfterTurn !== undefined
+          ? { seenBoardRev: seenBoardRevAfterTurn }
           : {}),
-        boardDelta,
-        triggerBatch: drainedSignals.xml,
-        liveState,
+        updatedAt: record.at,
       });
 
-      const execution = yield* trySyncEffect(() =>
-        backend.start(backend.promptInput(composedPrompt), {
-          session: snapshot,
-          developerPrompt: frozenInstructions,
-          sessionFollowingInstruction: promptProfile.sessionFollowingInstruction,
-          foldTriggerChars: this.#deps.config.foldTriggerChars,
-          maxToolRounds: bot.maxToolRounds,
-          ...(prepared.signal ? { signal: prepared.signal } : {}),
-          ...(toolHost ? { toolHost } : {}),
-          toolContext: { actor: "bot", actorId: bot.botId },
-        }),
-      ).pipe(
-        Effect.tapError(() =>
-          Effect.sync(() => {
-            this.#deps.triggerBatcher.requeueBotSignals(drainedSignals.records);
-            if (boardDelta !== null && curEpoch.seenBoardRev !== priorTurnSeenBoardRev) {
-              this.#deps.stateStore.updateEpoch(curEpoch.epochId, {
-                seenBoardRev: priorTurnSeenBoardRev,
-                updatedAt: this.#now().toISOString(),
-              });
-            }
-          }),
-        ),
-      );
-
-      const turnId = execution.turnId ?? "";
-      recordDeliveredWorkerEdges(this.#deps.stateStore, bot.botId, turnId, drainedSignals.records);
-      if (prepared.reviewGroupRef && turnId) {
-        this.#deps.stateStore.recordEntityEdges([
-          {
-            fromRef: `turn:${bot.botId}/${turnId}`,
-            relation: "related_to",
-            toRef: prepared.reviewGroupRef,
-          },
-        ]);
-      }
-      return { bot, epoch: curEpoch, execution, turnId };
-    });
-  }
-
-  #launchActiveBotCellEffect(
-    bot: BotRecord,
-    epochId: string,
-    provider: BackendProvider,
-    execution: TurnExecution,
-  ): Effect.Effect<AsyncIterable<NormalizedEvent>> {
-    return Effect.gen({ self: this }, function* () {
-      const cellKey: CellKey = `bot:${bot.botId}`;
-      const settled = yield* Deferred.make<void>();
-      const streamQueue = yield* Queue.sliding<NormalizedEvent, unknown | Cause.Done>(
-        STREAM_QUEUE_CAPACITY,
-      );
-      const slot: ActiveCellSlot = {
-        cellKey,
-        kind: "bot",
-        actorId: bot.botId,
-        runId: epochId,
-        provider,
-        execution,
-        cancelledBeforeStart: false,
-        stagedSignals: [],
-        settled,
-        streamQueue,
-      };
-      this.#activeCells.set(cellKey, slot);
-      const nowIso = this.#now().toISOString();
-      this.#deps.stateStore.updateBotState(bot.botId, { status: "running", updatedAt: nowIso });
-
-      let completed = false;
-      const commitConsumedMidTurnState = (): void => {
-        if (!this.#deps.stateStore.isOpen || execution.inspectState().pendingSteerCount !== 0) {
-          return;
-        }
-        if (slot.stagedSignals.length > 0) {
-          recordDeliveredWorkerEdges(
-            this.#deps.stateStore,
-            bot.botId,
-            execution.turnId,
-            slot.stagedSignals.splice(0),
-          );
-        }
-        delete slot.priorSeenBoardRev;
-      };
-
-      this.#runtime.runFork(
-        this.#runCellBurstPumpEffect(
-          slot,
-          makeBotCapabilityContext(bot.botId, nowIso),
-          forEachStream(execution.events, (event) =>
-            Effect.sync(() => {
-              commitConsumedMidTurnState();
-              this.#deps.eventBus.publish({
-                kind: "bot_turn_event",
-                botId: bot.botId,
-                epochId,
-                payload: event,
-              });
-              if (event.kind === "terminal" && event.status === "completed") completed = true;
-              Queue.offerUnsafe(streamQueue, event);
-            }),
-          ),
-          (outcome) => {
-            if (outcome._tag === "Failed") {
-              Queue.failCauseUnsafe(streamQueue, Cause.fail(outcome.error));
-            } else {
-              Queue.endUnsafe(streamQueue);
-            }
-          },
-          () => {
-            try {
-              commitConsumedMidTurnState();
-              if (this.#deps.stateStore.isOpen) {
-                if (slot.stagedSignals.length > 0) {
-                  this.#deps.triggerBatcher.requeueBotSignals(slot.stagedSignals.splice(0));
-                }
-                if (slot.priorSeenBoardRev !== undefined) {
-                  this.#deps.stateStore.updateEpoch(epochId, {
-                    seenBoardRev: slot.priorSeenBoardRev,
-                    updatedAt: this.#now().toISOString(),
-                  });
-                  delete slot.priorSeenBoardRev;
-                }
-              }
-            } finally {
-              if (this.#activeCells.get(cellKey) === slot) {
-                this.#activeCells.delete(cellKey);
-                if (this.#deps.stateStore.isOpen) {
-                  this.#deps.stateStore.updateBotState(bot.botId, {
-                    status: "idle",
-                    updatedAt: this.#now().toISOString(),
-                  });
-                }
-              }
-              if (
-                completed &&
-                !this.#closing &&
-                this.#deps.generateTurnDigest &&
-                this.#deps.stateStore.isOpen
-              ) {
-                this.#forkSidecar(this.#maybePrewarmEpochDigestEffect(bot, epochId));
-              }
-            }
-          },
-        ),
-      );
-      return this.#createDetachedStreamIterable(streamQueue);
-    });
-  }
-
-  #maybePrewarmEpochDigestEffect(bot: BotRecord, epochId: string): Effect.Effect<void, unknown> {
-    if (!this.#deps.generateTurnDigest || this.#deps.config.foldTriggerChars === null) {
-      return Effect.void;
-    }
-    const generateDigest = this.#deps.generateTurnDigest;
-    return tryPromiseEffect(async () => {
-      const records = await this.#deps.journalStore.readJournal(epochId);
-      const target = resolveTurns(records).findLast((t) => t.status === "completed");
-      if (!target || !shouldPrewarmTurnDigest(target, bot.binding.provider)) return;
-
-      const customSpecs = this.#deps.createBotToolHost(bot.botId, bot.binding.provider)?.specs;
-      const slice = buildTurnDigestPromptSlice(target, bot.binding.provider, customSpecs);
-      const generated = await generateDigest(bot.binding.provider, slice);
-      const clean =
-        typeof generated === "string" ? sanitizeGeneratedDigest(generated) : generated?.text;
-      const usage =
-        typeof generated === "object" && generated !== null ? generated.usage : undefined;
-      if (!clean || !this.#deps.stateStore.isOpen) return;
-
-      const wrote = await this.#deps.journalStore.setTurnDigest(epochId, target.turnId, clean, {
-        ...(usage ? { usage } : {}),
-      });
-      if (wrote && usage && this.#deps.stateStore.isOpen) {
-        const model =
-          this.#deps.config.providers[bot.binding.provider].titleModel ?? bot.binding.model;
-        this.#deps.stateStore.recordUsage({
-          role: "sidecar",
-          ownerId: bot.botId,
-          turnId: target.turnId,
-          provider: bot.binding.provider,
-          model,
-          usage,
-          estimatedCostUsd: estimateUsageCostUsd(
-            bot.binding.provider,
-            model,
-            usage,
-            this.#deps.customRates,
-          ),
-          createdAt: this.#now().toISOString(),
+      if (record.status === "completed") {
+        stateStore.indexCommittedTurn({
+          threadId,
+          binding: thread.binding,
+          turnId: record.turnId,
+          userText,
+          assistantText,
+          createdAt: record.at,
+          archived: thread.archivedAt !== undefined,
         });
       }
-    });
-  }
 
-  // -------------------------------------------------------------------------
-  // Private Scoped Worker Staging, Partitioned Pool & Burst Execution
-  // -------------------------------------------------------------------------
-
-  #resolveDefaultWorkerBinding(ownerBotId: string | undefined): SessionBinding {
-    if (ownerBotId) {
-      const bot = this.#deps.stateStore.getBot(ownerBotId);
-      if (bot?.workerBinding) return bot.workerBinding;
-      if (bot) return bot.binding;
-    }
-    const selected = resolveAmbientProvider(this.#deps.config, {
-      activeBots: this.#deps.stateStore.listBots(),
-    });
-    const profile = this.#deps.config.providers[selected];
-    return { provider: profile.provider, api: profile.api, model: profile.model } as SessionBinding;
-  }
-
-  #prepareAndStageJobEffect(input: DispatchWorkerJobInput): Effect.Effect<JobRecord, unknown> {
-    return Effect.gen({ self: this }, function* () {
-      const preflight = yield* trySyncEffect(() => {
-        const now = this.#now();
-        const objective = input.objective.trim();
-        if (!objective) {
-          throw new DaemonKernelError("invalid_brief", "Worker JobBrief objective must not be empty");
-        }
-        const jobId = input.jobId ?? `job-${randomUUID().slice(0, 8)}`;
-        assertSafeId(jobId);
-        if (this.#preparingJobIds.has(jobId) || this.#deps.stateStore.getJob(jobId)) {
-          throw new SessionStateError(`Job '${jobId}' already exists`, "conflict");
-        }
-        if (input.ownerBotId !== undefined) assertSafeId(input.ownerBotId);
-        let groupId: string | undefined;
-        let groupRef: EntityRef | undefined;
-        if (input.groupId !== undefined) {
-          groupId = input.groupId.trim();
-          if (!groupId) {
-            throw new DaemonKernelError("invalid_brief", "groupId must not be empty when provided");
-          }
-          groupRef = assertEntityRef(`group:${groupId}`);
-        }
-        if (input.sourceTurnRef !== undefined) assertEntityRef(input.sourceTurnRef);
-        assertPosIntOrBriefError(input.maxToolRounds, "maxToolRounds");
-        assertPosIntOrBriefError(input.uncachedTokenBudget, "uncachedTokenBudget");
-
-        const budgetCap = this.#deps.config.daemon.dailyWorkerBudgetUsd;
-        if (budgetCap !== null) {
-          const spentToday = this.#deps.stateStore.getDailyBackgroundCostUsd(
-            now.toISOString().slice(0, 10),
-          );
-          if (spentToday >= budgetCap) {
-            throw new DaemonKernelError(
-              "daily_budget_exceeded",
-              `Daily background Worker budget exhausted ($${spentToday.toFixed(4)} / $${budgetCap.toFixed(2)} USD); foreground Bots remain unaffected`,
-              { spentTodayUsd: spentToday, dailyBudgetUsd: budgetCap },
-            );
-          }
-        }
-
-        const refs = [...new Set((input.refs ?? []).map((r) => assertEntityRef(r)))];
-        const rubricRefs = [...new Set((input.rubricRefs ?? []).map((r) => assertEntityRef(r)))];
-        const requestedCaps = input.allowedCapabilities ?? ["public_web", "graph_recall"];
-        for (const cap of requestedCaps) {
-          if (!VALID_CAP_SET.has(cap)) {
-            throw new DaemonKernelError("invalid_brief", `Unknown capability scope '${String(cap)}'`);
-          }
-          if (FORBIDDEN_WORKER_CAPS.has(cap)) {
-            throw new DaemonKernelError(
-              "invalid_brief",
-              `Worker jobs cannot be granted capability '${cap}' (depth=1 non-personalized isolation)`,
-            );
-          }
-        }
-        return { now, objective, jobId, groupId, groupRef, refs, rubricRefs, requestedCaps };
-      });
-
-      const { now, objective, jobId, groupId, groupRef, refs, rubricRefs, requestedCaps } = preflight;
-      this.#preparingJobIds.add(jobId);
-
-      return yield* Effect.gen({ self: this }, function* () {
-        if (rubricRefs.length > 0) {
-          const memIndex = yield* tryPromiseEffect(() => this.#deps.memoryStore.inspectIndex());
-          const validRubrics = new Set(
-            memIndex.topics.filter((t) => t.kind === "rubric").map((t) => t.ref),
-          );
-          for (const rRef of rubricRefs) {
-            if (!validRubrics.has(rRef)) {
-              return yield* failKernel(
-                "invalid_brief",
-                `rubricRef '${rRef}' must reference an existing 'topics/*.md' file with frontmatter kind: "rubric"`,
-              );
-            }
-          }
-        }
-
-        const binding = yield* trySyncEffect(() => {
-          const resolved = input.binding ?? this.#resolveDefaultWorkerBinding(input.ownerBotId);
-          this.#deps.resolveBackend(resolved);
-          this.#deps.config.readWorkerPrompt();
-          if (this.#deps.stateStore.getJob(jobId)) {
-            throw new SessionStateError(`Job '${jobId}' already exists`, "conflict");
-          }
-          return resolved;
+      if (record.usage) {
+        estimatedCostUsd = estimateUsageCostUsd(
+          thread.binding.provider,
+          thread.binding.model,
+          record.usage.totals,
+        );
+        stateStore.recordUsage({
+          threadId,
+          turnId: record.turnId,
+          provider: thread.binding.provider,
+          model: thread.binding.model,
+          usage: record.usage.totals,
+          estimatedCostUsd,
+          createdAt: record.at,
         });
+      }
 
-        const brief: JobBrief = {
-          objective,
-          refs,
-          ...(rubricRefs.length > 0 ? { rubricRefs } : {}),
-          allowedCapabilities: [...requestedCaps],
-          ...(input.scopeKeys?.length ? { scopeKeys: [...new Set(input.scopeKeys)] } : {}),
-          maxToolRounds: input.maxToolRounds ?? this.#deps.config.daemon.workerMaxToolRounds,
-          uncachedTokenBudget:
-            input.uncachedTokenBudget ?? this.#deps.config.daemon.workerUncachedTokenLimit,
-        };
-        const visibility = input.visibility ?? "standard";
-        const deliveryPolicy = input.deliveryPolicy ?? "notify";
-        const createdAtIso = now.toISOString();
-        const jobDir = this.#deps.journalStore.jobDirectory(jobId);
+      if (edges.length > 0) {
+        stateStore.recordEntityEdges(edges, now());
+      }
+    });
 
-        yield* tryPromiseEffect(async () => {
-          await mkdir(jobDir, { recursive: true });
-          await writeJsonAtomically(path.join(jobDir, "job.json"), {
-            jobId,
-            ...(input.ownerBotId ? { ownerBotId: input.ownerBotId } : {}),
-            ...(groupId ? { groupId } : {}),
-            visibility,
-            deliveryPolicy,
-            binding,
-            brief,
-            createdAt: createdAtIso,
-          });
-          await this.#deps.journalStore.createRunJournal(jobId, binding, {
-            directory: jobDir,
-            now,
-          });
-        });
+    const projected = projectSingleTurn(
+      threadId,
+      thread.binding.provider,
+      resolvedTurn,
+    );
+    const usageSummary: TurnUsageSummary | undefined = record.usage
+      ? omitUndefined({
+          totals: record.usage.totals,
+          callCount: record.usage.interactions.length,
+          estimatedCostUsd,
+        })
+      : undefined;
 
-        const job = yield* trySyncEffect(() =>
-          this.#deps.stateStore.runInTransaction(() => {
-            const created = this.#deps.stateStore.createJob({
-              jobId,
-              ...(input.ownerBotId ? { ownerBotId: input.ownerBotId } : {}),
-              ...(input.sourceTurnRef ? { sourceTurnRef: input.sourceTurnRef } : {}),
-              ...(groupId ? { groupId } : {}),
-              visibility,
-              deliveryPolicy,
-              binding,
-              brief,
-              seenBoardRev: this.#deps.stateStore.getCurrentBoardRevision(),
-              createdAt: createdAtIso,
-            });
-
-            const autoScopes = new Set<string>([`job:${jobId}`]);
-            if (created.visibility !== "isolated") {
-              for (const ref of refs) if (ref.startsWith("board#")) autoScopes.add(ref);
-              for (const key of brief.scopeKeys ?? []) autoScopes.add(key);
-            }
-            this.#deps.stateStore.addSubscriptions("job", jobId, [...autoScopes]);
-
-            const jobEntityRef: EntityRef = `job:${jobId}`;
-            const edges: Array<{ fromRef: EntityRef; relation: EntityEdgeRelation; toRef: EntityRef }> = [
-              ...(input.sourceTurnRef
-                ? [{ fromRef: jobEntityRef, relation: "spawned_by" as const, toRef: input.sourceTurnRef }]
-                : []),
-              ...(groupRef
-                ? [{ fromRef: jobEntityRef, relation: "related_to" as const, toRef: groupRef }]
-                : []),
-              ...rubricRefs.map((toRef) => ({ fromRef: jobEntityRef, relation: "uses_rubric" as const, toRef })),
-              ...refs.map((toRef) => ({ fromRef: jobEntityRef, relation: "cites" as const, toRef })),
-            ];
-            this.#deps.stateStore.recordEntityEdges(edges);
-            return created;
+    await runtime.runPromise(
+      Effect.gen(function* () {
+        yield* Metric.update(turnsCommittedMetric, 1);
+        yield* eventHub.publishTurnCommitted(
+          omitUndefined({
+            threadId,
+            turn: projected,
+            usage: usageSummary,
+            causationCommandId,
           }),
         );
-
-        this.#deps.eventBus.publish({
-          kind: "job_lifecycle",
-          jobId,
-          ...(job.ownerBotId ? { botId: job.ownerBotId } : {}),
-          payload: { status: "queued", model: binding.model },
-        });
-        return job;
-      }).pipe(Effect.ensuring(Effect.sync(() => void this.#preparingJobIds.delete(jobId))));
-    });
-  }
-
-  #registerWorkerCellSlotEffect(job: JobRecord): Effect.Effect<ActiveCellSlot> {
-    return Effect.map(Deferred.make<void>(), (settled) => {
-      const cellKey: CellKey = `job:${job.jobId}`;
-      const slot: ActiveCellSlot = {
-        cellKey,
-        kind: "worker",
-        actorId: job.jobId,
-        runId: job.jobId,
-        provider: job.binding.provider,
-        cancelledBeforeStart: false,
-        stagedSignals: [],
-        settled,
-      };
-      this.#activeCells.set(cellKey, slot);
-      return slot;
-    });
-  }
-
-  #scheduleQueuedWorker(job: JobRecord): void {
-    const { jobId } = job;
-    if (
-      this.#closing ||
-      !this.#deps.stateStore.isOpen ||
-      this.#scheduledJobFibers.has(jobId) ||
-      this.isJobRunning(jobId)
-    ) {
-      return;
-    }
-    const partitionKey = job.ownerBotId ?? job.groupId ?? jobId;
-    const fiber = this.#runtime.runFork(
-      this.#workerSemaphore
-        .withPermits(partitionKey, 1)(
-          Effect.gen({ self: this }, function* () {
-            this.#scheduledJobFibers.delete(jobId);
-            if (this.#closing || !this.#deps.stateStore.isOpen) return;
-            const runningJob = yield* trySyncEffect(() =>
-              this.#deps.stateStore.transitionJobQueuedToRunning(jobId, {
-                startedAt: this.#now().toISOString(),
-              }),
-            ).pipe(Effect.option);
-            if (runningJob._tag === "None") return;
-
-            const slot = yield* this.#registerWorkerCellSlotEffect(runningJob.value);
-            this.#deps.eventBus.publish({
-              kind: "job_lifecycle",
-              jobId: runningJob.value.jobId,
-              ...(runningJob.value.ownerBotId ? { botId: runningJob.value.ownerBotId } : {}),
-              payload: { status: "running", model: runningJob.value.binding.model },
-            });
-            yield* this.#executeWorkerCellEffect(runningJob.value, slot, { kind: "start" });
-          }),
-        )
-        .pipe(Effect.ensuring(Effect.sync(() => void this.#scheduledJobFibers.delete(jobId)))),
+      }).pipe(Effect.withSpan("thread.turn.commit", { attributes: { threadId, turnId: record.turnId } })),
     );
-    if (!this.isJobRunning(jobId) && this.#deps.stateStore.getJob(jobId)?.status === "queued") {
-      this.#scheduledJobFibers.set(jobId, fiber);
+  };
+
+  return {
+    getMetadata: (id) => journalStore.getMetadata(id),
+    beginTurn: (id, turnId, items, cfg, lineage) =>
+      journalStore.beginTurn(id, turnId, items, cfg, lineage),
+    checkpointTurn: (id, turnId, cp) =>
+      journalStore.checkpointTurn(id, turnId, cp),
+    flushTurn: (id, turnId) => journalStore.flushTurn(id, turnId),
+    recordToolResult: (id, turnId, idx, callId, item) =>
+      journalStore.recordToolResult(id, turnId, idx, callId, item),
+    beginInteraction: (id, turnId, idx, prefix, cfg) =>
+      journalStore.beginInteraction(id, turnId, idx, prefix, cfg),
+    async recordTurnOutput(id, turnId, output): Promise<SessionMetadata> {
+      const meta = await journalStore.recordTurnOutput(id, turnId, output);
+      await commitDerivedArtifacts(id, journalStore.takeLastSealedTurn(id));
+      return meta;
+    },
+    async stopTurn(id, turnId): Promise<SessionMetadata> {
+      const meta = await journalStore.stopTurn(id, turnId);
+      await commitDerivedArtifacts(id, journalStore.takeLastSealedTurn(id));
+      return meta;
+    },
+    async failTurnIfActive(id, turnId, err) {
+      const meta = await journalStore.failTurnIfActive(id, turnId, err);
+      await commitDerivedArtifacts(id, journalStore.takeLastSealedTurn(id));
+      return meta;
+    },
+    async abortTurnIfActive(id, turnId, err) {
+      const meta = await journalStore.abortTurnIfActive(id, turnId, err);
+      await commitDerivedArtifacts(id, journalStore.takeLastSealedTurn(id));
+      return meta;
+    },
+  };
+}
+
+type QueuedWork =
+  | {
+      readonly command: Extract<ThreadCommand, { readonly _tag: "Submit" }>;
+      readonly kind: "submit";
     }
+  | {
+      readonly callId: string;
+      readonly commandId: string;
+      readonly kind: "resume";
+      readonly output: JsonObject;
+      readonly turnId: string;
+    };
+
+export interface CommandDispatchReceipt {
+  readonly accepted: boolean;
+  readonly commandId: string;
+  readonly decision: string;
+  readonly reason?: string;
+  readonly threadId: string;
+}
+
+export interface AgentCellEngineDeps {
+  readonly boardStore: BoardStore;
+  readonly eventHub: WorkspaceEventHub;
+  readonly foldTriggerChars: number | null;
+  readonly getAdapter: (thread: ThreadRecord) => ProviderAdapter;
+  readonly getToolHost: (thread: ThreadRecord) => ToolHubHost;
+  readonly journalStore: RunJournalStore;
+  readonly memoryStore: MemoryStore;
+  readonly now: () => Date;
+  readonly readDeveloperPrompt: (thread: ThreadRecord) => string;
+  readonly runtime: KernelRuntime;
+  readonly stateStore: StateStore;
+}
+
+/**
+ * On-demand Virtual Actor engine (`agent-event-architecture.md` §4):
+ * - Single `FiberMap<ThreadId>` hosting active turns ONLY (`0` Fibers / `0` Queues when Idle/Suspended/Archived);
+ * - Per-thread `SubscriptionRef<CellState>` driving zero-polling level-triggered `ThreadGateSpec` convergence;
+ * - Closed 5-variant `ThreadCommand` CQRS reducer via `decideCellCommand` (`Match.tagsExhaustive`).
+ */
+export class AgentCellEngine {
+  readonly #deps: AgentCellEngineDeps;
+  readonly #engineScope: Scope.Closeable;
+  readonly #activeFibers: FiberMap.FiberMap<string, void, never>;
+  readonly #watchFibers: FiberMap.FiberMap<string, void, never>;
+  readonly #activeQueues = new Map<string, Queue.Queue<QueuedWork>>();
+  readonly #parkedFollowUps = new Map<string, QueuedWork[]>();
+  readonly #activeControllers = new Map<
+    string,
+    ReturnType<typeof makeTurnChannelController>
+  >();
+  readonly #stateRefs = new Map<
+    string,
+    SubscriptionRef.SubscriptionRef<CellState>
+  >();
+  readonly #autoHopByThread = new Map<string, number>();
+
+  private constructor(
+    deps: AgentCellEngineDeps,
+    scope: Scope.Closeable,
+    activeFibers: FiberMap.FiberMap<string, void, never>,
+    watchFibers: FiberMap.FiberMap<string, void, never>,
+  ) {
+    this.#deps = deps;
+    this.#engineScope = scope;
+    this.#activeFibers = activeFibers;
+    this.#watchFibers = watchFibers;
   }
 
-  #executeWorkerCellEffect(
-    job: JobRecord,
-    slot: ActiveCellSlot,
-    mode: { readonly kind: "start" } | { readonly kind: "attach"; readonly snapshot: StoredSessionSnapshot },
-  ): Effect.Effect<void> {
-    const { jobId, binding, brief } = job;
-    const liveAllowedRefs = new Set<string>([...brief.refs, ...(brief.rubricRefs ?? [])]);
-    const mintedRefs = new Set<EntityRef>();
-    const allowedCaps = (brief.allowedCapabilities ?? [
-      "public_web",
-      "graph_recall",
-    ]) as ToolCapabilityScope[];
+  static make(deps: AgentCellEngineDeps): Effect.Effect<AgentCellEngine> {
+    return Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const activeFibers = yield* FiberMap.make<string, void, never>().pipe(
+        Scope.provide(scope),
+      );
+      const watchFibers = yield* FiberMap.make<string, void, never>().pipe(
+        Scope.provide(scope),
+      );
+      return new AgentCellEngine(deps, scope, activeFibers, watchFibers);
+    });
+  }
 
-    const onMintRef = (mintedRef: EntityRef): void => {
-      liveAllowedRefs.add(mintedRef);
-      if (mintedRefs.has(mintedRef)) return;
-      mintedRefs.add(mintedRef);
-      if (this.#deps.stateStore.isOpen) {
-        this.#deps.stateStore.recordEntityEdges([
-          { fromRef: `job:${jobId}`, relation: "cites", toRef: mintedRef },
-        ]);
+  activeFiberCount(): Effect.Effect<number> {
+    return FiberMap.size(this.#activeFibers);
+  }
+
+  activeQueueCount(): number {
+    return this.#activeQueues.size;
+  }
+
+  activeSubagentCount(): number {
+    let count = 0;
+    for (const threadId of this.#activeQueues.keys()) {
+      const row = this.#deps.stateStore.getThread(threadId);
+      if (row && row.parentThreadId !== null) count += 1;
+    }
+    return count;
+  }
+
+  activeWatchCount(): Effect.Effect<number> {
+    return FiberMap.size(this.#watchFibers);
+  }
+
+  close(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      yield* Scope.close(this.#engineScope, Exit.void);
+      this.#activeQueues.clear();
+      this.#parkedFollowUps.clear();
+      this.#activeControllers.clear();
+      this.#stateRefs.clear();
+    });
+  }
+
+  getStateRef(
+    threadId: string,
+  ): Effect.Effect<SubscriptionRef.SubscriptionRef<CellState>, DaemonKernelError> {
+    return Effect.gen({ self: this }, function* () {
+      const existing = this.#stateRefs.get(threadId);
+      if (existing) return existing;
+      const row = this.#deps.stateStore.getThread(threadId);
+      if (!row) {
+        return yield* Effect.fail(
+          new DaemonKernelError("unknown_thread", `Thread '${threadId}' not found`),
+        );
       }
-    };
-
-    const invocationHook = this.#deps.watchdog.createToolInvocationHook({
-      runId: jobId,
-      provider: binding.provider,
-      getExecution: () => slot.execution,
+      const ref = yield* SubscriptionRef.make(row.state);
+      this.#stateRefs.set(threadId, ref);
+      return ref;
     });
-    const workerHost = this.#deps.createWorkerToolHost({
-      jobId,
-      provider: binding.provider,
-      allowedCapabilities: allowedCaps,
-      allowedRefs: liveAllowedRefs,
-      onMintRef,
-      onToolInvocationAttempt: invocationHook,
-    });
-    const toolContext: Partial<ToolInvocationContext> = {
-      actor: "worker",
-      actorId: jobId,
-      allowedCapabilities: new Set(allowedCaps),
-      allowedRefs: liveAllowedRefs,
-      mintAuthorizedRef: onMintRef,
-      onToolInvocationAttempt: invocationHook,
-    };
-    const maxToolRounds = brief.maxToolRounds ?? this.#deps.config.daemon.workerMaxToolRounds;
-    let unregisterRouter: (() => void) | undefined;
+  }
 
-    return this.#runCellBurstPumpEffect(
-      slot,
-      makeWorkerCapabilityContext(jobId, this.#now().toISOString()),
-      Effect.gen({ self: this }, function* () {
-        let execution: TurnExecution;
-        if (mode.kind === "attach") {
-          if (slot.cancelledBeforeStart || this.#closing) {
-            this.#finalizeCancelledBeforeExecution(job);
-            return;
-          }
-          execution = yield* this.#attachCellExecutionEffect(
-            binding,
-            mode.snapshot,
-            maxToolRounds,
-            workerHost,
-            toolContext,
+  syncThreadState(
+    threadId: string,
+    nextState: CellState,
+    causationCommandId?: string,
+    extraPatch?: { readonly archivedAt?: string | null },
+  ): Effect.Effect<ThreadSummarySnapshot, DaemonKernelError> {
+    return Effect.gen({ self: this }, function* () {
+      const ref = yield* this.getStateRef(threadId);
+      const updated = this.#deps.stateStore.updateThread(threadId, {
+        state: nextState,
+        ...(extraPatch?.archivedAt !== undefined
+          ? { archivedAt: extraPatch.archivedAt }
+          : {}),
+      });
+      yield* SubscriptionRef.set(ref, nextState);
+      const summary = toThreadSummarySnapshot(updated);
+      yield* this.#deps.eventHub.publishThreadState(summary, causationCommandId);
+      return summary;
+    });
+  }
+
+  /** Reconciles orphaned Running threads & re-attaches active `thread_watches` on startup. */
+  reconcileOnStartup(): Effect.Effect<
+    { reconciledThreads: number; reattachedWatches: number },
+    DaemonKernelError
+  > {
+    return Effect.gen({ self: this }, function* () {
+      let reconciledThreads = 0;
+      const threads = this.#deps.stateStore.listThreads({ includeArchived: false });
+      for (const thread of threads) {
+        const ref = yield* SubscriptionRef.make(thread.state);
+        this.#stateRefs.set(thread.threadId, ref);
+
+        const isRunningOrQueued =
+          CellState.$is("Running")(thread.state) ||
+          CellState.$is("Queued")(thread.state);
+        if (!isRunningOrQueued) continue;
+
+        const session = yield* Effect.tryPromise(() =>
+          this.#deps.journalStore.getSession(thread.threadId),
+        ).pipe(Effect.orElseSucceed(() => undefined));
+
+        if (session?.inflight?.pendingDeferredCall) {
+          const def = session.inflight.pendingDeferredCall;
+          yield* this.syncThreadState(
+            thread.threadId,
+            CellState.Suspended(
+              omitUndefined({
+                turnId: session.inflight.turnId,
+                pendingCallId: def.callId,
+                reason: def.reason,
+                deadlineAt: def.deadlineAt,
+              }),
+            ),
           );
-        } else {
-          const [backend, workerPrompt] = yield* trySyncEffect(() => [
-            this.#deps.resolveBackend(binding),
-            this.#deps.config.readWorkerPrompt(),
-          ] as const);
-          const instructions = buildWorkerInstructions(workerPrompt.developerPrompt, jobId, brief);
-          const liveStateXml = buildLiveStateXml(this.#deps.stateStore, {
-            viewerKind: "worker",
-            viewerId: jobId,
-            viewerVisibility: job.visibility,
-          });
-          const snapshot = yield* tryPromiseEffect(() => this.#deps.journalStore.inspectRun(jobId));
-          if (slot.cancelledBeforeStart || this.#closing) {
-            this.#finalizeCancelledBeforeExecution(job);
-            return;
-          }
-          execution = yield* trySyncEffect(() =>
-            backend.start(backend.promptInput(`${brief.objective}\n\n${liveStateXml}`), {
-              session: snapshot,
-              developerPrompt: instructions,
-              sessionFollowingInstruction: workerPrompt.sessionFollowingInstruction,
-              foldTriggerChars: this.#deps.config.foldTriggerChars,
-              maxToolRounds,
-              ...(workerHost ? { toolHost: workerHost } : {}),
-              toolContext,
-            }),
+          reconciledThreads += 1;
+          continue;
+        }
+        if (session?.inflight) {
+          yield* Effect.ignore(
+            Effect.tryPromise(() =>
+              this.#deps.journalStore.failTurnIfActive(
+                thread.threadId,
+                session.inflight!.turnId,
+                { code: "daemon_restarted", message: "In-flight turn interrupted by daemon restart" },
+              ),
+            ),
           );
         }
+        const refreshed = this.#deps.stateStore.getThread(thread.threadId);
+        yield* this.syncThreadState(
+          thread.threadId,
+          CellState.Idle({ turnCount: refreshed?.turnCount ?? thread.turnCount }),
+        );
+        reconciledThreads += 1;
+      }
 
-        slot.execution = execution;
-        unregisterRouter = this.#deps.router.registerActiveJob(jobId, binding.provider, execution);
+      let reattachedWatches = 0;
+      for (const watch of this.#deps.stateStore.listActiveWatches()) {
+        const watcher = this.#deps.stateStore.getThread(watch.watcherThreadId);
+        if (!watcher || !CellState.$is("Suspended")(watcher.state)) {
+          this.#deps.stateStore.deleteWatch(watch.watchId);
+          continue;
+        }
+        yield* this.#attachGateWatch(
+          watch.watcherThreadId,
+          watch.watchId,
+          watch.callId,
+          watch.gate,
+          watch.deadlineAt,
+        );
+        reattachedWatches += 1;
+      }
 
-        const uncachedCap =
-          brief.uncachedTokenBudget ?? this.#deps.config.daemon.workerUncachedTokenLimit;
-        let uncachedBudgetTripped = false;
-        let terminalStatusFromStream: WorkerJobStatus = "completed";
+      return { reconciledThreads, reattachedWatches };
+    });
+  }
 
-        yield* forEachStream(execution.events, (event) =>
-          Effect.sync(() => {
-            this.#deps.eventBus.publish({
-              kind: "worker_turn_event",
-              jobId,
-              ...(job.ownerBotId ? { botId: job.ownerBotId } : {}),
-              payload: event,
-            });
-            if (
-              uncachedBudgetTripped &&
-              event.kind === "tool" &&
-              event.toolType === "function_call"
-            ) {
-              void execution.interrupt({
-                kind: "abort_turn",
-                reason: "uncached_token_budget_exceeded",
-              });
-            } else if (
-              !uncachedBudgetTripped &&
-              event.kind === "tool" &&
-              event.sourceType === "local.tool.result"
-            ) {
-              let cumulativeUncached = 0;
-              for (const u of this.#deps.journalStore.getActiveInflightUsages(jobId) ?? []) {
-                if (u) cumulativeUncached += Math.max(0, u.inputTokens - u.cachedInputTokens);
+  /** Pure CQRS command dispatcher over the closed 5-variant `ThreadCommand` algebra. */
+  dispatchCommand(
+    threadId: string,
+    command: ThreadCommand,
+  ): Effect.Effect<CommandDispatchReceipt, DaemonKernelError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* Metric.update(commandsDispatchedMetric, 1);
+      const thread = this.#deps.stateStore.getThread(threadId);
+      if (!thread) {
+        return yield* Effect.fail(
+          new DaemonKernelError("unknown_thread", `Thread '${threadId}' not found`),
+        );
+      }
+      const stateRef = yield* this.getStateRef(threadId);
+      const currentState = yield* SubscriptionRef.get(stateRef);
+
+      if (ThreadCommand.$is("Submit")(command)) {
+        if (command.source === "user") {
+          this.#autoHopByThread.set(threadId, 0);
+        } else {
+          const hop = command.autoHop ?? (this.#autoHopByThread.get(threadId) ?? 0);
+          if (hop >= MAX_AUTO_HOP) {
+            return {
+              accepted: false,
+              commandId: command.commandId,
+              threadId,
+              decision: "IgnoreAutoHopLimit",
+              reason: "auto_hop_limit_reached",
+            };
+          }
+          this.#autoHopByThread.set(threadId, hop + 1);
+        }
+      }
+
+      const decision = decideCellCommand(currentState, command);
+
+      return yield* Match.value(decision).pipe(
+        Match.tagsExhaustive({
+          IgnoreStaleCommand: ({ commandId, reason }) =>
+            Effect.succeed({
+              accepted: false,
+              commandId,
+              threadId,
+              decision: "IgnoreStaleCommand",
+              reason,
+            }),
+
+          StartTurn: ({ command: sub }) =>
+            Effect.gen({ self: this }, function* () {
+              yield* this.#enqueueAndActivate(threadId, { kind: "submit", command: sub }, sub.commandId);
+              return {
+                accepted: true,
+                commandId: sub.commandId,
+                threadId,
+                decision: "StartTurn",
+              };
+            }),
+
+          EnqueueFollowUp: ({ command: sub }) =>
+            Effect.gen({ self: this }, function* () {
+              if (CellState.$is("Suspended")(currentState)) {
+                const list = this.#parkedFollowUps.get(threadId) ?? [];
+                list.push({ kind: "submit", command: sub });
+                this.#parkedFollowUps.set(threadId, list);
+              } else {
+                yield* this.#enqueueAndActivate(
+                  threadId,
+                  { kind: "submit", command: sub },
+                  sub.commandId,
+                );
               }
-              if (cumulativeUncached >= uncachedCap) {
-                uncachedBudgetTripped = true;
-                execution.steer(
-                  steerTextItems(
-                    "Uncached input token budget reached; do not invoke further tools. Synthesize an interim Deliverable from verified evidence.",
-                    binding.provider,
+              return {
+                accepted: true,
+                commandId: sub.commandId,
+                threadId,
+                decision: "EnqueueFollowUp",
+              };
+            }),
+
+          DeliverToActiveTurn: ({ busyPolicy, command: sub }) =>
+            Effect.gen({ self: this }, function* () {
+              const ctrl = this.#activeControllers.get(threadId);
+              if (!ctrl) {
+                yield* this.#enqueueAndActivate(threadId, { kind: "submit", command: sub }, sub.commandId);
+                return {
+                  accepted: true,
+                  commandId: sub.commandId,
+                  threadId,
+                  decision: "EnqueueFollowUp",
+                };
+              }
+              const adapter = this.#deps.getAdapter(thread);
+              const steerItems = steerTextItems(sub.prompt, adapter.provider);
+              if (busyPolicy === "steer") {
+                ctrl.steer(steerItems);
+              } else if (busyPolicy === "preempt") {
+                if (sub.source === "user") {
+                  this.#recordFriction("user_interrupt_preempt", threadId, { prompt: sub.prompt });
+                }
+                yield* FiberMap.run(
+                  this.#watchFibers,
+                  `intr:${sub.commandId}`,
+                  ctrl.interrupt(InterruptRequest.PreemptStep({ steerItems })).pipe(Effect.asVoid),
+                );
+              } else {
+                // coalesce_or_steer
+                if (sub.source === "user") {
+                  this.#recordFriction("user_interrupt_coalesce", threadId, { prompt: sub.prompt });
+                }
+                yield* FiberMap.run(
+                  this.#watchFibers,
+                  `intr:${sub.commandId}`,
+                  ctrl
+                    .interrupt(
+                      InterruptRequest.Coalesce({
+                        mergedInput: adapter.promptInput(sub.prompt),
+                        fallback: "steer",
+                      }),
+                    )
+                    .pipe(Effect.asVoid),
+                );
+              }
+              return {
+                accepted: true,
+                commandId: sub.commandId,
+                threadId,
+                decision: "DeliverToActiveTurn",
+              };
+            }),
+
+          InterruptActiveTurn: ({ command: intr }) =>
+            Effect.gen({ self: this }, function* () {
+              const ctrl = this.#activeControllers.get(threadId);
+              if (!ctrl) {
+                return {
+                  accepted: false,
+                  commandId: intr.commandId,
+                  threadId,
+                  decision: "IgnoreStaleCommand",
+                  reason: "not_running",
+                };
+              }
+              const adapter = this.#deps.getAdapter(thread);
+              const req: InterruptRequest =
+                intr.mode === "abort_turn"
+                  ? InterruptRequest.AbortTurn(omitUndefined({ reason: intr.text }))
+                  : intr.mode === "preempt_step"
+                    ? InterruptRequest.PreemptStep(
+                        omitUndefined({
+                          steerItems: intr.text
+                            ? steerTextItems(intr.text, adapter.provider)
+                            : undefined,
+                        }),
+                      )
+                    : InterruptRequest.Coalesce({
+                        mergedInput: intr.text ? adapter.promptInput(intr.text) : [],
+                        fallback: "steer",
+                      });
+              if (intr.actorId === "user" && intr.mode === "coalesce") {
+                this.#recordFriction("user_interrupt_coalesce", threadId, { mode: intr.mode });
+              } else if (intr.actorId === "user" && intr.mode === "preempt_step") {
+                this.#recordFriction("user_interrupt_preempt", threadId, { mode: intr.mode });
+              }
+              yield* FiberMap.run(
+                this.#watchFibers,
+                `intr:${intr.commandId}`,
+                ctrl.interrupt(req).pipe(Effect.asVoid),
+              );
+              return {
+                accepted: true,
+                commandId: intr.commandId,
+                threadId,
+                decision: "InterruptActiveTurn",
+              };
+            }),
+
+          DropQueuedSubmissions: ({ commandId }) =>
+            Effect.gen({ self: this }, function* () {
+              const q = this.#activeQueues.get(threadId);
+              if (q) yield* Queue.clear(q);
+              const fresh = this.#deps.stateStore.getThread(threadId);
+              yield* this.syncThreadState(
+                threadId,
+                CellState.Idle({ turnCount: fresh?.turnCount ?? thread.turnCount }),
+                commandId,
+              );
+              return { accepted: true, commandId, threadId, decision: "DropQueuedSubmissions" };
+            }),
+
+          CancelSuspendedTurn: ({ commandId, turnId }) =>
+            Effect.gen({ self: this }, function* () {
+              this.#parkedFollowUps.delete(threadId);
+              yield* this.#clearWatchesForWatcher(threadId);
+              yield* Effect.ignore(
+                Effect.tryPromise(() => this.#deps.journalStore.stopTurn(threadId, turnId)),
+              );
+              const fresh = this.#deps.stateStore.getThread(threadId);
+              yield* this.syncThreadState(
+                threadId,
+                CellState.Idle({ turnCount: fresh?.turnCount ?? thread.turnCount }),
+                commandId,
+              );
+              return { accepted: true, commandId, threadId, decision: "CancelSuspendedTurn" };
+            }),
+
+          ResumeSuspendedTurn: ({ callId, commandId, output, turnId }) =>
+            Effect.gen({ self: this }, function* () {
+              yield* this.#clearWatchesForWatcher(threadId);
+              const parked = this.#parkedFollowUps.get(threadId);
+              this.#parkedFollowUps.delete(threadId);
+              yield* this.#enqueueAndActivate(
+                threadId,
+                { kind: "resume", commandId, turnId, callId, output },
+                commandId,
+                parked,
+              );
+              return { accepted: true, commandId, threadId, decision: "ResumeSuspendedTurn" };
+            }),
+
+          RewindHead: ({ abortRunningFirst, commandId, resetContextStart, toTurnId }) =>
+            Effect.gen({ self: this }, function* () {
+              if (abortRunningFirst) {
+                yield* this.#abortThreadForControl(threadId);
+              }
+              const session = yield* Effect.tryPromise(() =>
+                this.#deps.journalStore.getSession(threadId),
+              ).pipe(
+                Effect.mapError(
+                  () =>
+                    new DaemonKernelError(
+                      "invalid_arguments",
+                      `Thread '${threadId}' has no committed turns to rewind`,
+                    ),
+                ),
+              );
+              const turns = resolveTurns(session.records);
+              if (!turns.some((t) => t.turnId === toTurnId)) {
+                return yield* Effect.fail(
+                  new DaemonKernelError(
+                    "invalid_arguments",
+                    `Turn '${toTurnId}' does not exist in thread '${threadId}'`,
                   ),
                 );
               }
-            }
-            if (event.kind === "terminal") terminalStatusFromStream = event.status;
-          }),
-        );
+              this.#deps.stateStore.updateThread(threadId, {
+                headTurnId: toTurnId,
+                ...(resetContextStart
+                  ? { contextStartTurnId: toTurnId, frozenInstructions: null }
+                  : {}),
+              });
+              this.#recordFriction("user_rewind", threadId, { toTurnId });
+              const fresh = this.#deps.stateStore.getThread(threadId)!;
+              yield* this.syncThreadState(
+                threadId,
+                CellState.Idle({ turnCount: fresh.turnCount }),
+                commandId,
+              );
+              return { accepted: true, commandId, threadId, decision: "RewindHead" };
+            }),
 
-        const settledJob = yield* this.#sealDeliverableAndNotifyEffect(
-          job,
-          uncachedBudgetTripped ? "incomplete" : terminalStatusFromStream,
-          this.#now().toISOString(),
-        );
-        if (settledJob) this.#settleJobWaiters(settledJob);
+          ArchiveThread: ({ abortRunningFirst, commandId, exitKind }) =>
+            Effect.gen({ self: this }, function* () {
+              this.#parkedFollowUps.delete(threadId);
+              if (abortRunningFirst) {
+                yield* this.#abortThreadForControl(threadId);
+              }
+              yield* this.#clearWatchesForWatcher(threadId);
+              yield* this.syncThreadState(
+                threadId,
+                CellState.Archived({ exitKind }),
+                commandId,
+                { archivedAt: this.#deps.now().toISOString() },
+              );
+              return { accepted: true, commandId, threadId, decision: "ArchiveThread" };
+            }),
+        }),
+      );
+    }).pipe(
+      Effect.withSpan("thread.command.dispatch", {
+        attributes: { threadId, commandTag: command._tag },
       }),
-      (outcome) => {
-        if (outcome._tag !== "Failed" || !this.#deps.stateStore.isOpen) return;
-        const error = outcome.error;
-        const completedAt = this.#now().toISOString();
-        const reasonMsg = error instanceof Error ? error.message : String(error);
-        const failed = this.#deps.stateStore.settleRunningJob(jobId, {
-          status: "failed",
-          activeTurnId: null,
-          blockedReason: reasonMsg,
-          error: toErrorRecord(error),
-          completedAt,
-        });
-        if (failed) {
-          if (job.ownerBotId) {
-            this.#deps.triggerBatcher.enqueueBotSignal({
-              source: "worker",
-              kind: "worker_blocked",
-              targetBotId: job.ownerBotId,
-              deliveryPolicy: "notify",
-              ref: `job:${jobId}`,
-              payload: {
-                jobId,
-                status: "failed",
-                message: `Worker '${jobId}' failed: ${failed.blockedReason ?? "unknown error"}`,
-              },
-            });
-          }
-          this.#deps.eventBus.publish({
-            kind: "job_lifecycle",
-            jobId,
-            ...(job.ownerBotId ? { botId: job.ownerBotId } : {}),
-            payload: { status: "failed", error: failed.blockedReason ?? "error" },
-          });
-          this.#settleJobWaiters(failed);
-        } else {
-          const winner = this.#deps.stateStore.getJob(jobId);
-          if (winner) this.#settleJobWaiters(winner);
-        }
-      },
-      () => {
-        unregisterRouter?.();
-        this.#activeCells.delete(slot.cellKey);
-        this.#deps.watchdog.clearRun(jobId);
-        if (this.#deps.stateStore.isOpen) {
-          this.#deps.stateStore.removeSubscriptionsForSubscriber("job", jobId);
-          if (!this.#closing) this.resumeQueuedJobs();
-        }
-      },
     );
   }
 
-  #finalizeCancelledBeforeExecution(job: JobRecord): void {
-    if (!this.#deps.stateStore.isOpen) return;
-    const current = this.#deps.stateStore.getJob(job.jobId);
-    const cancelledJob =
-      current && (current.status === "queued" || current.status === "running")
-        ? this.#deps.stateStore.cancelActiveJob(job.jobId, {
-            completedAt: this.#now().toISOString(),
-          }).job
-        : (current ?? job);
-    this.#deps.eventBus.publish({
-      kind: "job_lifecycle",
-      jobId: job.jobId,
-      ...(job.ownerBotId ? { botId: job.ownerBotId } : {}),
-      payload: { status: "cancelled", model: job.binding.model },
+  /** Evaluates a `ThreadGateSpec` immediately against current states (level-triggered). */
+  evaluateGateSnapshot(gate: ThreadGateSpec): Effect.Effect<JsonObject | undefined> {
+    return Effect.gen({ self: this }, function* () {
+      const ids = gate.threadIds;
+      const stateMap = new Map<string, CellState>();
+      for (const id of ids) {
+        const row = this.#deps.stateStore.getThread(id);
+        if (!row) {
+          return {
+            ok: false,
+            error: { code: "unknown_thread", message: `Target thread '${id}' not found` },
+          };
+        }
+        const ref = this.#stateRefs.get(id);
+        stateMap.set(id, ref ? yield* SubscriptionRef.get(ref) : row.state);
+      }
+      if (!evaluateThreadGate(gate, stateMap)) return undefined;
+      return yield* this.#buildConvergencePayload(ids, stateMap);
     });
-    this.#settleJobWaiters(cancelledJob);
   }
 
-  #sealDeliverableAndNotifyEffect(
-    job: JobRecord,
-    rawTerminalStatus: WorkerJobStatus,
-    completedAt: string,
-  ): Effect.Effect<JobRecord | undefined, unknown> {
-    return tryPromiseEffect(async () => {
-      const { jobId, binding } = job;
-      const records = await this.#deps.journalStore.readJournal(jobId);
-      const lastTurn = resolveTurns(records).at(-1);
-      const committedRecord = [...records].reverse().find((r) => r.kind === "turn.committed");
-      const assistantText = committedRecord
-        ? extractPlainTurnText(committedRecord, binding.provider).assistantText
-        : "";
-
-      const blockedMatch = BLOCKED_MARKER_RE.exec(assistantText);
-      const finalStatus: TerminalWorkerJobStatus = blockedMatch
-        ? "blocked"
-        : rawTerminalStatus === "completed" ||
-            rawTerminalStatus === "incomplete" ||
-            rawTerminalStatus === "cancelled" ||
-            rawTerminalStatus === "failed"
-          ? rawTerminalStatus
-          : "completed";
-
-      const blockedReason = blockedMatch ? blockedMatch[1]!.trim() : undefined;
-      const summary = blockedReason
-        ? `BLOCKED: ${blockedReason}`
-        : extractSummaryLine(assistantText, `Job ${jobId} (${finalStatus})`);
-
-      const citedRefs = extractRelatedEntityRefs(assistantText).filter((r): r is EntityRef =>
-        isValidEntityRef(r),
-      );
-      const jobRef: EntityRef = `job:${jobId}`;
-      this.#deps.stateStore.recordEntityEdges(
-        citedRefs.map((toRef) => ({ fromRef: jobRef, relation: "cites" as const, toRef })),
-      );
-
-      const artifact: DeliverableArtifact = {
-        jobId,
-        ref: jobRef,
-        ...(job.ownerBotId ? { ownerBotId: job.ownerBotId } : {}),
-        ...(job.groupId ? { groupId: job.groupId } : {}),
-        visibility: job.visibility,
-        provider: binding.provider,
-        model: binding.model,
-        status: finalStatus,
-        summary,
-        ...(blockedReason ? { blockedReason } : {}),
-        content: assistantText || summary,
-        citedRefs,
-        ...(lastTurn?.usage ? { usage: lastTurn.usage.totals } : {}),
-        completedAt,
-      };
-      await writeJsonAtomically(
-        path.join(this.#deps.journalStore.jobDirectory(jobId), "deliverable.json"),
-        artifact,
-      );
-
-      const inlineSpill = formatInlineAndSpill({
-        ref: jobRef,
-        content: artifact.content,
-        summary,
-        relatedRefs: this.#deps.stateStore.getOneHopRelatedRefs(jobRef),
-        inlineBudgetChars: DEFAULT_RECALL_INLINE_BUDGET_CHARS,
+  /** Inspects child subagent status & latest Inline & Spill summary. */
+  inspectThreadSummary(threadId: string): Effect.Effect<JsonObject, DaemonKernelError> {
+    return Effect.gen({ self: this }, function* () {
+      const row = this.#deps.stateStore.getThread(threadId);
+      if (!row) {
+        return yield* Effect.fail(
+          new DaemonKernelError("unknown_thread", `Thread '${threadId}' not found`),
+        );
+      }
+      const ref = this.#stateRefs.get(threadId);
+      const state = ref ? yield* SubscriptionRef.get(ref) : row.state;
+      const answer = yield* this.#extractLatestAssistantText(row);
+      return omitUndefined({
+        thread_id: row.threadId,
+        parent_thread_id: row.parentThreadId,
+        provider: row.binding.provider,
+        model: row.binding.model,
+        objective: row.objective,
+        state: state as unknown as JsonObject,
+        ...formatSubagentSummaryInline(row.threadId, answer),
       });
+    });
+  }
 
-      const sealedJob = this.#deps.stateStore.settleRunningJob(jobId, {
-        status: finalStatus,
-        activeTurnId: null,
-        ...(blockedReason ? { blockedReason } : {}),
-        deliverableRef: jobRef,
-        deliverableSummary: summary,
-        deliverableSpilledChars: inlineSpill.spilledChars,
-        ...(lastTurn?.usage ? { usage: lastTurn.usage.totals } : {}),
-        completedAt,
-      });
-      if (!sealedJob) return this.#deps.stateStore.getJob(jobId);
+  // -------------------------------------------------------------------------
+  // Private Virtual Actor activation, turn burst & gate watch machinery
+  // -------------------------------------------------------------------------
 
-      if (job.ownerBotId) {
-        const isBlocked = finalStatus === "blocked";
-        const tag = isBlocked ? "worker_blocked" : "worker_deliverable";
-        this.#deps.triggerBatcher.enqueueBotSignal({
-          source: "worker",
-          kind: tag,
-          targetBotId: job.ownerBotId,
-          deliveryPolicy: isBlocked ? "notify" : job.deliveryPolicy,
-          ref: jobRef,
-          payload: {
-            jobId,
-            status: finalStatus,
-            summary,
-            ...(blockedReason ? { blockedReason } : {}),
-            spilledChars: inlineSpill.spilledChars,
-            formattedBlock: `<${tag} job=${JSON.stringify(jobId)} status=${JSON.stringify(finalStatus)}>\n${inlineSpill.formattedBlock}\n</${tag}>`,
-          },
-        });
+  #recordFriction(
+    kind: "user_interrupt_coalesce" | "user_interrupt_preempt" | "user_rewind",
+    threadId: string,
+    detail: JsonObject,
+  ): void {
+    this.#deps.stateStore.recordFrictionEvent({
+      kind,
+      actorId: "user",
+      targetRef: `thread:${threadId}` as EntityRef,
+      detail,
+    });
+  }
+
+  #abortThreadForControl(threadId: string): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const q = this.#activeQueues.get(threadId);
+      if (q) yield* Queue.clear(q);
+      const ctrl = this.#activeControllers.get(threadId);
+      if (ctrl) {
+        yield* Effect.ignore(ctrl.interrupt(InterruptRequest.AbortTurn({ reason: "control" })));
+      }
+      yield* FiberMap.remove(this.#activeFibers, threadId);
+      const session = yield* Effect.tryPromise(() =>
+        this.#deps.journalStore.getSession(threadId),
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (session?.inflight) {
+        yield* Effect.ignore(
+          Effect.tryPromise(() =>
+            this.#deps.journalStore.stopTurn(threadId, session.inflight!.turnId),
+          ),
+        );
+      }
+    });
+  }
+
+  #clearWatchesForWatcher(watcherThreadId: string): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const watches = this.#deps.stateStore.listActiveWatches(watcherThreadId);
+      for (const w of watches) {
+        yield* FiberMap.remove(this.#watchFibers, w.watchId);
+      }
+      this.#deps.stateStore.deleteWatchesForWatcher(watcherThreadId);
+    });
+  }
+
+  #enqueueAndActivate(
+    threadId: string,
+    work: QueuedWork,
+    causationCommandId: string,
+    trailingWork?: readonly QueuedWork[],
+  ): Effect.Effect<void, DaemonKernelError> {
+    return Effect.gen({ self: this }, function* () {
+      const existing = this.#activeQueues.get(threadId);
+      const queue = existing ?? (yield* Queue.unbounded<QueuedWork>());
+      if (!existing) {
+        this.#activeQueues.set(threadId, queue);
+      }
+      yield* Queue.offer(queue, work);
+      if (trailingWork) {
+        for (const extra of trailingWork) {
+          yield* Queue.offer(queue, extra);
+        }
       }
 
-      this.#deps.eventBus.publish({
-        kind: "job_lifecycle",
-        jobId,
-        ...(job.ownerBotId ? { botId: job.ownerBotId } : {}),
-        payload: { status: finalStatus, summary, spilledChars: inlineSpill.spilledChars },
-      });
-      return sealedJob;
+      if (!existing) {
+        const pendingCount = yield* Queue.size(queue);
+        yield* this.syncThreadState(
+          threadId,
+          CellState.Queued({ pendingCount: Math.max(1, pendingCount) }),
+          causationCommandId,
+        );
+        yield* FiberMap.run(
+          this.#activeFibers,
+          threadId,
+          this.#runActiveThreadLoop(threadId, queue),
+        );
+      }
     });
   }
 
-  #settleJobWaiters(job: JobRecord): void {
-    const waiters = this.#jobWaiters.get(job.jobId);
-    if (!waiters) return;
-    this.#jobWaiters.delete(job.jobId);
-    for (const waiter of waiters) Deferred.doneUnsafe(waiter, Effect.succeed(job));
+  #runActiveThreadLoop(
+    threadId: string,
+    queue: Queue.Queue<QueuedWork>,
+  ): Effect.Effect<void, never> {
+    return Effect.gen({ self: this }, function* () {
+      while (true) {
+        const currentRow = this.#deps.stateStore.getThread(threadId);
+        if (!currentRow || CellState.$is("Archived")(currentRow.state)) {
+          break;
+        }
+        if (Queue.sizeUnsafe(queue) === 0) {
+          yield* Effect.ignore(
+            this.syncThreadState(
+              threadId,
+              CellState.Idle({ turnCount: currentRow.turnCount }),
+            ),
+          );
+          if (Queue.sizeUnsafe(queue) > 0) {
+            continue;
+          }
+          if (this.#activeQueues.get(threadId) === queue) {
+            this.#activeQueues.delete(threadId);
+          }
+          break;
+        }
+        const nextWork = yield* Queue.take(queue);
+        const suspended = yield* this.#executeOneWorkItem(threadId, nextWork, queue);
+        if (suspended) {
+          break;
+        }
+      }
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen({ self: this }, function* () {
+          if (this.#activeQueues.get(threadId) === queue) {
+            this.#activeQueues.delete(threadId);
+            this.#activeControllers.delete(threadId);
+          }
+          yield* Queue.shutdown(queue);
+        }),
+      ),
+    );
+  }
+
+  #executeOneWorkItem(
+    threadId: string,
+    work: QueuedWork,
+    ownerQueue: Queue.Queue<QueuedWork>,
+  ): Effect.Effect<boolean, never> {
+    return Effect.gen({ self: this }, function* () {
+      let thread = this.#deps.stateStore.getThread(threadId);
+      if (!thread) return true;
+
+      const adapter = this.#deps.getAdapter(thread);
+      const toolHost = this.#deps.getToolHost(thread);
+      const ctrl = makeTurnChannelController();
+      this.#activeControllers.set(threadId, ctrl);
+
+      const causationCommandId =
+        work.kind === "submit" ? work.command.commandId : work.commandId;
+      let boardRevForCommit: number | undefined;
+      let turnIdForRun: string;
+      let channelMode: TurnChannelMode;
+
+      if (work.kind === "submit") {
+        const sub = work.command;
+        yield* Effect.tryPromise(() =>
+          this.#deps.journalStore.ensureThreadJournal(threadId, thread!.binding),
+        );
+
+        // Handle explicit frame rollover (refreshes frozenInstructions + advances contextStartTurnId)
+        if (sub.rollover === true) {
+          thread = this.#deps.stateStore.updateThread(threadId, {
+            contextStartTurnId: thread.headTurnId,
+            frozenInstructions: null,
+          });
+        }
+
+        // Freeze instructions once per context frame for Token-0 prefix cache stability
+        let frozenInstructions = thread.frozenInstructions;
+        let seenBoardRev = thread.seenBoardRev;
+        if (!frozenInstructions) {
+          const devPrompt = this.#deps.readDeveloperPrompt(thread);
+          if (thread.mountPolicy.mountPersonalMemory) {
+            const [memBlock, boardSnap] = yield* Effect.tryPromise(() =>
+              Promise.all([
+                this.#deps.memoryStore.buildEpochMemorySnapshot(),
+                this.#deps.boardStore.buildEpochBoardSnapshot(),
+              ]),
+            );
+            frozenInstructions = assembleFrozenFrameInstructions({
+              developerPrompt: devPrompt,
+              memoryPromptBlock: memBlock,
+              boardPromptBlock: boardSnap.promptBlock,
+            });
+            seenBoardRev = boardSnap.revision;
+          } else {
+            frozenInstructions = assembleFrozenFrameInstructions({
+              developerPrompt: devPrompt,
+            });
+          }
+          thread = this.#deps.stateStore.updateThread(threadId, {
+            frozenInstructions,
+            seenBoardRev,
+          });
+        }
+
+        // Dynamic tail: <board_delta> (if changed) + <live_state> (0 bytes if no active subagents)
+        let boardDelta: string | null = null;
+        if (thread.mountPolicy.mountWorkingBoardWrite) {
+          boardDelta = yield* Effect.tryPromise(() =>
+            this.#deps.boardStore.computeDeltaSince(thread!.seenBoardRev),
+          );
+          if (boardDelta !== null) {
+            boardRevForCommit = (yield* Effect.tryPromise(() =>
+              this.#deps.boardStore.read(),
+            )).revision;
+          }
+        }
+        const liveState = buildLiveStateXml(this.#deps.stateStore, threadId);
+        const envelopePrompt = composeTurnInputWithTail(
+          omitUndefined({
+            userPrompt: sub.prompt,
+            boardDelta,
+            liveState,
+          }),
+        );
+
+        const session = yield* Effect.tryPromise(() =>
+          this.#deps.journalStore.getSession(threadId),
+        );
+        const turns = resolveTurns(session.records);
+        turnIdForRun = `t_${randomUUID().slice(0, 12)}`;
+        const allowedRefSet = this.#buildAllowedRefSet(thread, sub.refs);
+        const toolContext: RunScopedToolContext = omitUndefined({
+          allowedCapabilities: new Set(toolHost.definitions.map((d) => d.capability)),
+          allowedRefs: allowedRefSet,
+        });
+
+        channelMode = TurnChannelMode.Start(
+          omitUndefined({
+            turnId: turnIdForRun,
+            turns,
+            parentTurnId: thread.headTurnId,
+            contextStartTurnId: thread.contextStartTurnId,
+            inputItems: adapter.promptInput(envelopePrompt),
+            developerPrompt: frozenInstructions,
+            foldTriggerChars: this.#deps.foldTriggerChars,
+            maxToolRounds: thread.maxToolRounds,
+            nextTurnId: () => `t_${randomUUID().slice(0, 12)}`,
+            toolHost,
+            toolContext,
+          }),
+        );
+      } else {
+        const session = yield* Effect.tryPromise(() =>
+          this.#deps.journalStore.getSession(threadId),
+        );
+        turnIdForRun = work.turnId;
+        const allowedRefSet = this.#buildAllowedRefSet(thread);
+        const toolContext: RunScopedToolContext = omitUndefined({
+          allowedCapabilities: new Set(toolHost.definitions.map((d) => d.capability)),
+          allowedRefs: allowedRefSet,
+        });
+        channelMode = TurnChannelMode.Resume(
+          omitUndefined({
+            session,
+            contextStartTurnId: thread.contextStartTurnId,
+            maxToolRounds: thread.maxToolRounds,
+            resolvedCall: { callId: work.callId, output: work.output },
+            toolHost,
+            toolContext,
+          }),
+        );
+      }
+
+      const sink = createJournalCommitSink(
+        omitUndefined({
+          stateStore: this.#deps.stateStore,
+          journalStore: this.#deps.journalStore,
+          eventHub: this.#deps.eventHub,
+          runtime: this.#deps.runtime,
+          now: this.#deps.now,
+          causationCommandId,
+          seenBoardRevAfterTurn: boardRevForCommit,
+        }),
+      );
+
+      yield* Effect.ignore(
+        this.syncThreadState(
+          threadId,
+          CellState.Running({
+            turnId: turnIdForRun,
+            stepIndex: 0,
+            wchan: WaitChannel.ProviderTtft(),
+            retired: emptyRetiredWork(),
+          }),
+          causationCommandId,
+        ),
+      );
+
+      const burstOutcome = yield* runScopedCellBurst(
+        runTurnChannel({
+          adapter,
+          journal: sink,
+          threadId,
+          controller: ctrl,
+          mode: channelMode,
+          onProgress: (update) =>
+            Match.value(update).pipe(
+              Match.tagsExhaustive({
+                State: ({ retired, stepIndex, turnId, wchan }) =>
+                  Effect.ignore(
+                    this.syncThreadState(
+                      threadId,
+                      CellState.Running({ turnId, stepIndex, wchan, retired }),
+                    ),
+                  ),
+                Delta: ({ delta, turnId }) =>
+                  this.#deps.eventHub.publishDelta({ threadId, turnId, delta }),
+                Event: () => Effect.void,
+              }),
+            ),
+        }).pipe(
+          Effect.withSpan("thread.turn.burst", {
+            attributes: { threadId, turnId: turnIdForRun },
+          }),
+        ),
+      );
+
+      this.#activeControllers.delete(threadId);
+
+      return yield* Match.value(burstOutcome).pipe(
+        Match.tagsExhaustive({
+          Completed: () => Effect.succeed(false),
+          Interrupted: () => Effect.succeed(false),
+          Failed: ({ error }) =>
+            Effect.gen({ self: this }, function* () {
+              const diag = adapter.formatErrorDiagnostic(error);
+              yield* Effect.ignore(
+                Effect.tryPromise(() =>
+                  sink.failTurnIfActive(threadId, turnIdForRun, diag),
+                ),
+              );
+              return false;
+            }),
+          Suspended: ({ callId, deadlineAt, reason }) =>
+            Effect.uninterruptible(
+              Effect.gen({ self: this }, function* () {
+                yield* Metric.update(suspensionsMetric, 1);
+                // Relinquish queue ownership BEFORE publishing Suspended so an immediate
+                // ResolveCall (from a watch or caller) cleanly allocates a fresh queue/fiber.
+                if (this.#activeQueues.get(threadId) === ownerQueue) {
+                  this.#activeQueues.delete(threadId);
+                }
+
+                let pendingWatch:
+                  | { readonly gate: ThreadGateSpec; readonly watchId: string }
+                  | undefined;
+                if (SuspendReason.$is("AwaitingThreads")(reason)) {
+                  const watchId = `watch_${randomUUID().slice(0, 12)}`;
+                  this.#deps.stateStore.createWatch(
+                    omitUndefined({
+                      watchId,
+                      watcherThreadId: threadId,
+                      callId,
+                      gate: reason.gate,
+                      deadlineAt,
+                    }),
+                  );
+                  pendingWatch = { watchId, gate: reason.gate };
+                }
+
+                yield* Effect.ignore(
+                  this.syncThreadState(
+                    threadId,
+                    CellState.Suspended(
+                      omitUndefined({
+                        turnId: turnIdForRun,
+                        pendingCallId: callId,
+                        reason,
+                        deadlineAt,
+                      }),
+                    ),
+                    causationCommandId,
+                  ),
+                );
+
+                if (pendingWatch) {
+                  yield* this.#attachGateWatch(
+                    threadId,
+                    pendingWatch.watchId,
+                    callId,
+                    pendingWatch.gate,
+                    deadlineAt,
+                  );
+                }
+                return true;
+              }),
+            ),
+        }),
+      );
+    }).pipe(
+      Effect.catch(() => Effect.succeed(false)),
+    );
+  }
+
+  #buildAllowedRefSet(
+    thread: ThreadRecord,
+    extraRefs?: readonly EntityRef[],
+  ): Set<string> | undefined {
+    if (thread.mountPolicy.mountPersonalMemory) return undefined;
+    const refs = new Set<string>();
+    for (const r of thread.mountPolicy.allowedRefs ?? []) refs.add(r);
+    for (const r of thread.mountPolicy.rubricRefs ?? []) refs.add(r);
+    for (const r of extraRefs ?? []) refs.add(r);
+    return refs;
+  }
+
+  #attachGateWatch(
+    watcherThreadId: string,
+    watchId: string,
+    callId: string,
+    gate: ThreadGateSpec,
+    deadlineAt?: string,
+  ): Effect.Effect<void> {
+    return FiberMap.run(
+      this.#watchFibers,
+      watchId,
+      Effect.gen({ self: this }, function* () {
+        const targetIds = gate.threadIds;
+        const refs: Array<[string, SubscriptionRef.SubscriptionRef<CellState>]> = [];
+        for (const id of targetIds) {
+          const ref = yield* this.getStateRef(id).pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (ref) refs.push([id, ref]);
+        }
+
+        const readAllStates = Effect.gen(function* () {
+          const map = new Map<string, CellState>();
+          for (const [id, ref] of refs) {
+            map.set(id, yield* SubscriptionRef.get(ref));
+          }
+          return map;
+        });
+
+        const checkNow = Effect.gen(function* () {
+          const states = yield* readAllStates;
+          return evaluateThreadGate(gate, states) ? states : undefined;
+        });
+
+        const waitForGate: Effect.Effect<
+          { readonly timedOut: false; readonly states: Map<string, CellState> },
+          never
+        > = Effect.gen(function* () {
+          const immediate = yield* checkNow;
+          if (immediate) return { timedOut: false as const, states: immediate };
+
+          const merged = Stream.mergeAll(
+            refs.map(([, ref]) => SubscriptionRef.changes(ref)),
+            { concurrency: "unbounded" },
+          );
+          let satisfied: Map<string, CellState> | undefined;
+          yield* merged.pipe(
+            Stream.takeUntilEffect(() =>
+              checkNow.pipe(
+                Effect.map((s) => {
+                  if (s) satisfied = s;
+                  return s !== undefined;
+                }),
+              ),
+            ),
+            Stream.runDrain,
+          );
+          return {
+            timedOut: false as const,
+            states: satisfied ?? (yield* readAllStates),
+          };
+        });
+
+        const outcome =
+          deadlineAt !== undefined
+            ? yield* Effect.gen(function* () {
+                const nowMs = yield* Clock.currentTimeMillis;
+                const delayMs = Math.max(0, Date.parse(deadlineAt) - nowMs);
+                return yield* Effect.raceFirst(
+                  waitForGate,
+                  Effect.sleep(Duration.millis(delayMs)).pipe(
+                    Effect.andThen(readAllStates),
+                    Effect.map((states) => ({ timedOut: true as const, states })),
+                  ),
+                );
+              })
+            : yield* waitForGate;
+
+        this.#deps.stateStore.deleteWatch(watchId);
+        const payload = yield* this.#buildConvergencePayload(
+          targetIds,
+          outcome.states,
+          outcome.timedOut,
+        );
+        yield* Effect.ignore(
+          this.dispatchCommand(
+            watcherThreadId,
+            ThreadCommand.ResolveCall({
+              commandId: `res_${randomUUID().slice(0, 12)}`,
+              callId,
+              output: payload,
+              source: outcome.timedOut ? "timeout" : "watch",
+            }),
+          ),
+        );
+      }).pipe(Effect.ignore),
+      { onlyIfMissing: true },
+    ).pipe(Effect.asVoid);
+  }
+
+  #buildConvergencePayload(
+    threadIds: readonly string[],
+    states: ReadonlyMap<string, CellState>,
+    timedOut = false,
+  ): Effect.Effect<JsonObject> {
+    return Effect.gen({ self: this }, function* () {
+      const results: JsonObject[] = [];
+      for (const id of threadIds) {
+        const row = this.#deps.stateStore.getThread(id);
+        const st = states.get(id) ?? row?.state;
+        const answer = row ? yield* this.#extractLatestAssistantText(row) : "";
+        const question =
+          st && CellState.$is("Suspended")(st) && SuspendReason.$is("AskingParent")(st.reason)
+            ? st.reason.question
+            : undefined;
+        results.push(
+          omitUndefined({
+            thread_id: id,
+            settled: isCellStateSettled(st),
+            state_tag: st?._tag ?? "Unknown",
+            question,
+            ...formatSubagentSummaryInline(id, answer),
+          }),
+        );
+      }
+      return {
+        ok: !timedOut,
+        timed_out: timedOut,
+        threads: results,
+      };
+    });
+  }
+
+  #extractLatestAssistantText(thread: ThreadRecord): Effect.Effect<string> {
+    return Effect.tryPromise(async () => {
+      const session = await this.#deps.journalStore.getSession(thread.threadId);
+      const turns = resolveTurns(session.records);
+      const latest = turns.at(-1);
+      if (!latest) return "";
+      const anatomy = analyzeTurn(latest, thread.binding.provider);
+      return anatomy.finalAnswers.map((a) => a.text).join("\n\n");
+    }).pipe(Effect.orElseSucceed(() => ""));
   }
 }

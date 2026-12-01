@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import {
   isErrnoCode,
-  type SessionSearchHit,
+  type ThreadSearchHit,
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import { parseInboxNoteDocument } from "./frontmatter.js";
@@ -16,8 +16,8 @@ export interface TranscriptSearchCard {
   readonly excerpt: string;
   readonly matchedQueries: readonly string[];
   readonly ref: string;
-  readonly sessionId: string;
   readonly source: "transcript";
+  readonly threadId: string;
   readonly title?: string;
   readonly turnId: string;
   readonly updatedAt: string;
@@ -29,15 +29,15 @@ export type TranscriptSearchPort = (
 ) => Promise<readonly TranscriptSearchCard[]> | readonly TranscriptSearchCard[];
 
 /**
- * Pure adapter converting a `TurnRunStore` / `RunJournalStore` FTS turn-search function
- * into a deduplicated `TranscriptSearchPort` for `MemoryStore`.
+ * Pure adapter converting a `turns_fts` search function into a deduplicated
+ * `TranscriptSearchPort` for `MemoryStore`.
  */
 export function createTranscriptSearchPort(
   searchTurns:
     | ((
         query: string,
         filter?: TurnSearchFilter,
-      ) => Promise<SessionSearchHit[]>)
+      ) => Promise<ThreadSearchHit[]>)
     | undefined,
 ): TranscriptSearchPort | undefined {
   if (!searchTurns) return undefined;
@@ -48,13 +48,13 @@ export function createTranscriptSearchPort(
   ): Promise<readonly TranscriptSearchCard[]> => {
     const byTurnKey = new Map<
       string,
-      { hit: SessionSearchHit; matchedQueries: Set<string> }
+      { hit: ThreadSearchHit; matchedQueries: Set<string> }
     >();
 
     for (const query of queries) {
       const hits = await searchTurns(query, { includeArchived: true, limit });
       for (const hit of hits) {
-        const key = `${hit.sessionId}/${hit.turnId}`;
+        const key = `${hit.threadId}/${hit.turnId}`;
         let entry = byTurnKey.get(key);
         if (!entry) {
           entry = { hit, matchedQueries: new Set() };
@@ -77,8 +77,8 @@ export function createTranscriptSearchPort(
             : `${chars.slice(0, 159).join("")}…`;
         return {
           source: "transcript" as const,
-          ref: `turn:${hit.sessionId}/${hit.turnId}`,
-          sessionId: hit.sessionId,
+          ref: `turn:${hit.threadId}/${hit.turnId}`,
+          threadId: hit.threadId,
           turnId: hit.turnId,
           ...(hit.title ? { title: hit.title } : {}),
           excerpt,

@@ -1,4 +1,4 @@
-import type { EntityRef, JsonObject } from "@mas-chat/protocol";
+import { omitUndefined, type EntityRef, type JsonObject } from "@mas-chat/protocol";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {
   SessionStateError,
@@ -88,14 +88,14 @@ export class GraphFrictionRepo {
         JSON.stringify(input.detail),
         nowIso,
       );
-    return {
+    return omitUndefined({
       eventId: Number(res.lastInsertRowid),
       kind: input.kind,
-      ...(input.actorId ? { actorId: input.actorId } : {}),
-      ...(input.targetRef ? { targetRef: input.targetRef } : {}),
+      actorId: input.actorId,
+      targetRef: input.targetRef,
       detail: input.detail,
       createdAt: nowIso,
-    };
+    });
   }
 
   countUnconsumedFrictionEvents(): number {
@@ -103,8 +103,7 @@ export class GraphFrictionRepo {
     if (!db) return 0;
     const row = db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM friction_events
-         WHERE consumed_by_dream_id IS NULL`,
+        "SELECT COUNT(*) AS cnt FROM friction_events WHERE consumed_by_dream_id IS NULL",
       )
       .get() as { cnt?: number } | undefined;
     return Number(row?.cnt ?? 0);
@@ -125,50 +124,30 @@ export class GraphFrictionRepo {
          LIMIT ?`,
       )
       .all(safeLimit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      eventId: Number(row.event_id),
-      kind: row.kind as FrictionEventKind,
-      ...(typeof row.actor_id === "string" ? { actorId: row.actor_id } : {}),
-      ...(typeof row.target_ref === "string"
-        ? { targetRef: row.target_ref as EntityRef }
-        : {}),
-      detail: JSON.parse(row.detail_json as string) as JsonObject,
-      createdAt: row.created_at as string,
-    }));
+    return rows.map((row) =>
+      omitUndefined({
+        eventId: Number(row.event_id),
+        kind: row.kind as FrictionEventKind,
+        actorId: typeof row.actor_id === "string" ? row.actor_id : undefined,
+        targetRef:
+          typeof row.target_ref === "string"
+            ? (row.target_ref as EntityRef)
+            : undefined,
+        detail: JSON.parse(row.detail_json as string) as JsonObject,
+        createdAt: row.created_at as string,
+      }),
+    );
   }
 
   markFrictionEventsConsumed(
     dreamId: string,
     eventIds: readonly number[],
-  ): number;
-  markFrictionEventsConsumed(
-    eventIds: readonly number[],
-    dreamId: string,
-  ): number;
-  markFrictionEventsConsumed(
-    first: string | readonly number[],
-    second: readonly number[] | string,
   ): number {
-    let rawDreamId: unknown;
-    let rawEventIds: unknown;
-    if (typeof first === "string") {
-      rawDreamId = first;
-      rawEventIds = second;
-    } else if (Array.isArray(first)) {
-      rawDreamId = second;
-      rawEventIds = first;
-    } else {
-      throw new SessionStateError(
-        "markFrictionEventsConsumed requires (dreamId, eventIds)",
-        "invalid_input",
-      );
-    }
-
-    const dreamId = storageBoundaryDecoders.reqNonEmptyString(
-      rawDreamId,
+    const cleanDreamId = storageBoundaryDecoders.reqNonEmptyString(
+      dreamId,
       "dreamId",
     );
-    if (!Array.isArray(rawEventIds)) {
+    if (!Array.isArray(eventIds)) {
       throw new SessionStateError(
         "eventIds must be an array of positive integer event IDs",
         "invalid_input",
@@ -176,9 +155,9 @@ export class GraphFrictionRepo {
     }
     const validatedIds: number[] = [];
     const seen = new Set<number>();
-    for (let i = 0; i < rawEventIds.length; i += 1) {
+    for (let i = 0; i < eventIds.length; i += 1) {
       const id = storageBoundaryDecoders.reqSafeInt(
-        rawEventIds[i],
+        eventIds[i],
         `eventIds[${i}]`,
         { min: 1 },
       );
@@ -187,8 +166,8 @@ export class GraphFrictionRepo {
         validatedIds.push(id);
       }
     }
-
     if (validatedIds.length === 0) return 0;
+
     const db = this.#kernelDb.writable();
     return this.#kernelDb.runInTransaction(() => {
       const stmt = db.prepare(
@@ -198,25 +177,9 @@ export class GraphFrictionRepo {
       );
       let consumedCount = 0;
       for (const id of validatedIds) {
-        consumedCount += Number(stmt.run(dreamId, id).changes);
+        consumedCount += Number(stmt.run(cleanDreamId, id).changes);
       }
       return consumedCount;
     });
-  }
-
-  getRecallHitCounts(): ReadonlyMap<EntityRef, number> {
-    const db = this.#kernelDb.openReadable();
-    if (!db) return new Map();
-    const rows = db
-      .prepare(
-        `SELECT target_ref, COUNT(*) AS hit_count
-         FROM friction_events
-         WHERE kind = 'recall_hit' AND target_ref IS NOT NULL
-         GROUP BY target_ref`,
-      )
-      .all() as Array<{ hit_count: number; target_ref: string }>;
-    return new Map(
-      rows.map((r) => [r.target_ref as EntityRef, Number(r.hit_count)]),
-    );
   }
 }

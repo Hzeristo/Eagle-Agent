@@ -57,12 +57,11 @@ export interface BoardRevisionBackend {
   ): void | Promise<void>;
 }
 
-export interface BoardMutationEvent {
-  readonly author?: string;
+export interface BoardExternalSyncOutcome {
   readonly changedSections: readonly string[];
   readonly delta: string | null;
   readonly fromRevision: number;
-  readonly kind: "patch" | "archive" | "external_sync";
+  readonly synced: boolean;
   readonly toRevision: number;
 }
 
@@ -77,10 +76,12 @@ export interface BoardSnapshot {
 
 export type BoardPatchOutcome =
   | {
+      readonly byteLength?: number;
       readonly changedSections: readonly string[];
       readonly content: string;
       readonly delta: string | null;
       readonly merged: boolean;
+      readonly mtimeMs?: number;
       readonly ok: true;
       readonly revision: number;
     }
@@ -94,7 +95,9 @@ export type BoardPatchOutcome =
 export interface BoardArchiveOutcome {
   readonly archivePath: string;
   readonly archiveRef: string;
+  readonly byteLength: number;
   readonly content: string;
+  readonly mtimeMs: number;
   readonly ok: true;
   readonly removedSectionSlug: string;
   readonly revision: number;
@@ -103,8 +106,6 @@ export interface BoardArchiveOutcome {
 export interface BoardStoreOptions {
   /** Root `<MAS_CHAT_DATA_DIR>` (working board lives at `<dataDirectory>/board/`). */
   readonly dataDirectory: string;
-  /** Optional mutation observer for fast-path kernel subscription routing & friction telemetry. */
-  readonly onMutation?: (event: BoardMutationEvent) => void;
   /** Optional SQLite-backed revision ring (defaults to `<boardRoot>/.revisions.json`). */
   readonly revisionBackend?: BoardRevisionBackend;
 }
@@ -131,13 +132,11 @@ function resolveBaseRevisionEntry(
 
 export class BoardStore {
   readonly boardRoot: string;
-  readonly #onMutation: ((event: BoardMutationEvent) => void) | undefined;
   readonly #revisionBackend: BoardRevisionBackend | undefined;
   #writeQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: BoardStoreOptions) {
     this.boardRoot = path.resolve(options.dataDirectory, "board");
-    this.#onMutation = options.onMutation;
     this.#revisionBackend = options.revisionBackend;
   }
 
@@ -315,6 +314,7 @@ export class BoardStore {
   async #loadWritableBoardState(): Promise<{
     boardPath: string;
     diskContent: string;
+    externalSync: BoardExternalSyncOutcome;
     state: BoardRevisionState;
   }> {
     await this.#ensureInitializedUnlocked();
@@ -331,6 +331,14 @@ export class BoardStore {
           updatedAt: new Date().toISOString(),
         },
       ],
+    };
+
+    let externalSync: BoardExternalSyncOutcome = {
+      synced: false,
+      fromRevision: state.currentRevision,
+      toRevision: state.currentRevision,
+      changedSections: [],
+      delta: null,
     };
 
     const latestEntry = state.history.at(-1);
@@ -360,17 +368,24 @@ export class BoardStore {
       const changedSections = curDoc.sections
         .filter((s) => prevMap.get(s.slug) !== s.body)
         .map((s) => s.slug);
-      this.#onMutation?.({
-        kind: "external_sync",
-        author: "external",
+      externalSync = {
+        synced: true,
         fromRevision: prevRev,
         toRevision: nextRev,
         changedSections,
         delta,
-      });
+      };
     }
 
-    return { boardPath, diskContent, state };
+    return { boardPath, diskContent, state, externalSync };
+  }
+
+  /** Synchronizes an external editor save on `BOARD.md` into the revision ring without observer callbacks. */
+  async syncExternalDiskEdit(): Promise<BoardExternalSyncOutcome> {
+    return this.#serialized(async () => {
+      const { externalSync } = await this.#loadWritableBoardState();
+      return externalSync;
+    });
   }
 
   async #appendArchiveEntry(
@@ -414,8 +429,8 @@ export class BoardStore {
     nextContent: string,
     nextState: BoardRevisionState,
     expectedRevision: number,
-  ): Promise<void> {
-    await writeTextAtomically(boardPath, nextContent);
+  ): Promise<{ byteLength: number; mtimeMs: number }> {
+    const written = await writeTextAtomically(boardPath, nextContent);
     try {
       await this.#writePersistedRevisions(nextState, expectedRevision);
     } catch (error) {
@@ -424,6 +439,7 @@ export class BoardStore {
       );
       throw error;
     }
+    return written;
   }
 
   async initialize(): Promise<void> {
@@ -570,7 +586,7 @@ export class BoardStore {
         ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
 
-      await this.#commitBoardWriteUnlocked(
+      const written = await this.#commitBoardWriteUnlocked(
         boardPath,
         diskContent,
         merged.content,
@@ -579,14 +595,6 @@ export class BoardStore {
       );
 
       const delta = buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev);
-      this.#onMutation?.({
-        kind: "patch",
-        ...(author ? { author } : {}),
-        fromRevision: headRev,
-        toRevision: nextRev,
-        changedSections: merged.changedSections,
-        delta,
-      });
 
       return {
         ok: true,
@@ -595,6 +603,8 @@ export class BoardStore {
         changedSections: merged.changedSections,
         content: merged.content,
         delta,
+        byteLength: written.byteLength,
+        mtimeMs: written.mtimeMs,
       };
     });
   }
@@ -700,23 +710,13 @@ export class BoardStore {
         ].slice(-MAX_RETAINED_BOARD_REVISIONS),
       };
 
-      await this.#commitBoardWriteUnlocked(
+      const written = await this.#commitBoardWriteUnlocked(
         boardPath,
         diskContent,
         merged.content,
         nextState,
         headRev,
       );
-
-      const delta = buildBoardDeltaFromDocs(headDoc, merged.doc, headRev, nextRev);
-      this.#onMutation?.({
-        kind: "archive",
-        ...(author ? { author } : {}),
-        fromRevision: headRev,
-        toRevision: nextRev,
-        changedSections: [targetSlug],
-        delta,
-      });
 
       return {
         ok: true,
@@ -725,6 +725,8 @@ export class BoardStore {
         archivePath,
         archiveRef,
         content: merged.content,
+        byteLength: written.byteLength,
+        mtimeMs: written.mtimeMs,
       };
     });
   }

@@ -1,406 +1,138 @@
 import { Effect } from "effect";
 import {
-  compilePythonToolStubs,
-  compileTypeScriptToolStubs,
-  composeLocalToolHost,
+  omitUndefined,
   tryPromiseEffect,
-  type BackendProvider,
-  type ComposeLocalToolHostOptions,
   type JsonObject,
-  type ProtocolToolSpec,
-  type RunBackend,
+  type ProviderAdapter,
   type SessionBinding,
-  type SessionSearchHit,
-  type SidecarGeneratedText,
-  type ToolCapabilityScope,
-  type ToolHubCatalogSnapshot,
-  type ToolHubHost,
-  type ToolInvocationHook,
-  type ToolPack,
-  type TurnDigestPromptSlice,
-  type TurnRunStore,
-  type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import {
   requireApiKey,
   resolveAmbientProvider,
-  SEED_READING_CRAFT_TOPIC_PATH,
   type AppConfig,
   type GeminiConfig,
-  type LocalWebToolsConfig,
   type OpenAIConfig,
   type ResolveAmbientProviderOptions,
 } from "@mas-chat/config";
-
-export { resolveAmbientProvider, type ResolveAmbientProviderOptions };
 import {
-  BoardStore,
-  createBoardToolPack,
-  createMemoryToolPack,
-  createTranscriptSearchPort,
-  MemoryStore,
-} from "@mas-chat/memory";
-import {
-  createOpenAIBackend,
-  createOpenAIDigestGenerator,
-  inspectOpenAIModels,
+  createOpenAIProviderAdapter,
+  type OpenAIAdapterDependencies,
   type OpenAIBackendConfig,
-  type OpenAIBackendDependencies,
 } from "@mas-chat/runtime-openai";
 import {
-  createGeminiBackend,
-  createGeminiDigestGenerator,
+  createGeminiProviderAdapter,
+  type GeminiAdapterDependencies,
   type GeminiBackendConfig,
-  type GeminiBackendDependencies,
 } from "@mas-chat/runtime-gemini";
-import { createWebToolPack, WEB_TOOL_SPECS } from "@mas-chat/web-tools";
 
-export type BackendRunStore = TurnRunStore & {
-  searchTurns?: (
-    query: string,
-    filter?: TurnSearchFilter,
-  ) => Promise<SessionSearchHit[]>;
-};
+export { resolveAmbientProvider, type ResolveAmbientProviderOptions };
 
 export interface BackendRequestObservers {
-  onGeminiRequest?: (request: JsonObject) => void;
-  onOpenAIRequest?: (request: JsonObject) => void;
-  onToolInvocationAttempt?: ToolInvocationHook;
+  readonly onGeminiRequest?: (request: JsonObject) => void;
+  readonly onOpenAIRequest?: (request: JsonObject) => void;
 }
 
-export type SidecarGeneratorReturn = string | SidecarGeneratedText | undefined;
-
-export type DigestGeneratorFn = (
-  slice: TurnDigestPromptSlice,
-  signal?: AbortSignal,
-) => Promise<SidecarGeneratorReturn>;
-
-export interface BackendFactories {
-  gemini(
+export interface BackendAdapterFactories {
+  readonly gemini: (
     config: GeminiBackendConfig,
-    dependencies: GeminiBackendDependencies,
-  ): RunBackend;
-  geminiDigest?(config: {
-    apiKey: string;
-    baseURL: string;
-    model: string;
-  }): DigestGeneratorFn;
-  openai(
+    dependencies?: GeminiAdapterDependencies,
+  ) => ProviderAdapter;
+  readonly openai: (
     config: OpenAIBackendConfig,
-    dependencies: OpenAIBackendDependencies,
-  ): RunBackend;
-  openaiDigest?(config: {
-    apiKey: string;
-    baseURL: string;
-    model: string;
-  }): DigestGeneratorFn;
+    dependencies?: OpenAIAdapterDependencies,
+  ) => ProviderAdapter;
 }
-
-export interface RoleToolHostOptions extends ComposeLocalToolHostOptions {
-  readonly extraPacks?: readonly ToolPack[];
-  readonly provider: BackendProvider;
-}
-
-export interface BackendRegistryStores {
-  readonly boardStore?: BoardStore;
-  readonly memoryStore?: MemoryStore;
-  readonly onToolInvocationAttempt?: ToolInvocationHook;
-}
-
-export type RoleToolHubHost = ToolHubHost & {
-  readonly specs: Readonly<Record<string, ProtocolToolSpec>>;
-};
 
 export interface BackendRegistry {
-  readonly boardStore: BoardStore;
-  close(): void;
-  compileSdkStubsForRole(
-    options: RoleToolHostOptions,
-    language?: "python" | "typescript",
-  ): string;
-  createToolHostForRole(options: RoleToolHostOptions): RoleToolHubHost | undefined;
-  describeToolCatalogForRole(options: RoleToolHostOptions): ToolHubCatalogSnapshot;
-  generateTurnDigest(
-    provider: BackendProvider,
-    slice: TurnDigestPromptSlice,
-    signal?: AbortSignal,
-  ): Promise<SidecarGeneratorReturn>;
-  get(binding: SessionBinding): RunBackend;
-  inspectOpenAIModels(): ReturnType<typeof inspectOpenAIModels>;
-  readonly memoryStore: MemoryStore;
+  get(binding: SessionBinding): ProviderAdapter;
   resetConnections(): Promise<void>;
   resetConnectionsEffect(): Effect.Effect<void>;
 }
 
-const DEFAULT_WORKER_CAPABILITIES: readonly ToolCapabilityScope[] = [
-  "public_web",
-  "graph_recall",
-];
-
-const factories: BackendFactories = {
-  openai: createOpenAIBackend,
-  gemini: createGeminiBackend,
-  openaiDigest: createOpenAIDigestGenerator,
-  geminiDigest: createGeminiDigestGenerator,
+const DEFAULT_FACTORIES: BackendAdapterFactories = {
+  openai: createOpenAIProviderAdapter,
+  gemini: createGeminiProviderAdapter,
 };
 
-function webConfigKey(web: LocalWebToolsConfig): string {
-  return JSON.stringify([web.directory, web.generalWeb, web.bakaTsuki]);
-}
-
-function stripWebToolsProfile<
+function stripProfileMeta<
   T extends (OpenAIConfig | GeminiConfig) & { apiKey: string },
->(
-  profile: T,
-): Omit<
-  T,
-  "localWebTools" | "apiKeySource" | "provider" | "api" | "titleModel"
-> {
-  const {
-    localWebTools: _web,
-    apiKeySource: _src,
-    provider: _prov,
-    api: _api,
-    titleModel: _title,
-    ...rest
-  } = profile;
+>(profile: T): Omit<T, "apiKeySource" | "provider" | "api"> {
+  const { apiKeySource: _s, provider: _p, api: _a, ...rest } = profile;
   return rest;
 }
 
-/** Readonly configuration in; no SDK construction or environment reads here. */
+/**
+ * Pure Layer 3 `SessionBinding -> ProviderAdapter` registry (`agent-event-architecture.md` §3.3).
+ * Zero persistence stores (`@mas-chat/storage`, `@mas-chat/memory`, `@mas-chat/web-tools`),
+ * zero SDK construction, lazy per-provider credential validation, and pooled connection reset.
+ */
 export function createBackendRegistry(
-  store: BackendRunStore,
   config: AppConfig,
-  implementations: BackendFactories = factories,
+  implementations: BackendAdapterFactories = DEFAULT_FACTORIES,
   observers: BackendRequestObservers = {},
-  extraToolPacks: readonly ToolPack[] = [],
-  stores?: BackendRegistryStores,
 ): BackendRegistry {
-  const profiles = config.providers;
-  const cached = new Map<string, RunBackend>();
-  const webPacks = new Map<string, ToolPack>();
-  const ownsMemoryStore = stores?.memoryStore === undefined;
-  const transcriptSearch = createTranscriptSearchPort(
-    store.searchTurns?.bind(store),
-  );
-  const memoryStore =
-    stores?.memoryStore ??
-    new MemoryStore({
-      dataDirectory: config.dataDirectory,
-      seedReadingCraftPath: SEED_READING_CRAFT_TOPIC_PATH,
-      ...(transcriptSearch ? { transcriptSearch } : {}),
-    });
-  const boardStore =
-    stores?.boardStore ??
-    new BoardStore({
-      dataDirectory: config.dataDirectory,
-    });
-  const memoryPack = createMemoryToolPack(memoryStore);
-  const boardPack = createBoardToolPack(boardStore);
-
+  const cached = new Map<string, ProviderAdapter>();
   let openai: (OpenAIConfig & { apiKey: string }) | undefined;
   let gemini: (GeminiConfig & { apiKey: string }) | undefined;
-  const digesters: Partial<Record<BackendProvider, DigestGeneratorFn>> = {};
 
-  function resolveWebPack(provider: BackendProvider): ToolPack | undefined {
-    const webCfg = profiles[provider].localWebTools;
-    if (!webCfg) return undefined;
-    const key = webConfigKey(webCfg);
-    let pack = webPacks.get(key);
-    if (!pack) {
-      pack = createWebToolPack(webCfg);
-      webPacks.set(key, pack);
-    }
-    return pack;
-  }
+  function get(binding: SessionBinding): ProviderAdapter {
+    const key = `${binding.provider}:${binding.api}:${binding.model}`;
+    const existing = cached.get(key);
+    if (existing) return existing;
 
-  function composeForRole(
-    options: RoleToolHostOptions,
-  ): RoleToolHubHost | undefined {
-    const webPack = resolveWebPack(options.provider);
-    const customPacks: ToolPack[] = [
-      ...extraToolPacks,
-      ...(options.extraPacks ?? []),
-    ];
-    const overriddenNames = new Set(
-      customPacks.flatMap((p) => p.definitions.map((d) => d.name)),
-    );
-    const builtinPacks = [
-      ...(webPack ? [webPack] : []),
-      memoryPack,
-      boardPack,
-    ].filter((pack) =>
-      pack.definitions.every((d) => !overriddenNames.has(d.name)),
-    );
-
-    const packs: ToolPack[] = [...builtinPacks, ...customPacks];
-    if (packs.length === 0) return undefined;
-
-    const invocationHook =
-      options.onToolInvocationAttempt ??
-      stores?.onToolInvocationAttempt ??
-      observers.onToolInvocationAttempt;
-    const effectiveOptions: ComposeLocalToolHostOptions = {
-      ...options,
-      ...(options.actor === "worker" &&
-      options.allowedCapabilities === undefined
-        ? { allowedCapabilities: DEFAULT_WORKER_CAPABILITIES }
-        : {}),
-      ...(invocationHook ? { onToolInvocationAttempt: invocationHook } : {}),
-    };
-
-    const host = composeLocalToolHost(packs, effectiveOptions);
-    if (host.definitions.length === 0 && host.sdkOperations.length === 0) {
-      return undefined;
-    }
-    return {
-      ...host,
-      specs: {
-        ...WEB_TOOL_SPECS,
-        ...(host.specs ?? {}),
-      },
-    };
-  }
-
-  const resetConnectionsEffect = (): Effect.Effect<void> =>
-    Effect.forEach(
-      cached.values(),
-      (backend) =>
-        tryPromiseEffect(() => Promise.resolve(backend.resetConnections?.())).pipe(
-          Effect.catch(() => Effect.void),
-        ),
-      { concurrency: "unbounded", discard: true },
-    );
-
-  return {
-    boardStore,
-    memoryStore,
-    resetConnectionsEffect,
-
-    close(): void {
-      for (const backend of cached.values()) {
-        void backend.resetConnections?.();
-      }
-      if (ownsMemoryStore) {
-        memoryStore.close();
-      }
-    },
-
-    async resetConnections(): Promise<void> {
-      await Promise.allSettled(
-        [...cached.values()].map((backend) =>
-          Promise.resolve(backend.resetConnections?.()),
-        ),
-      );
-    },
-
-    compileSdkStubsForRole(
-      options: RoleToolHostOptions,
-      language: "python" | "typescript" = "python",
-    ): string {
-      const host = composeForRole(options);
-      if (!host || host.sdkOperations.length === 0) return "";
-      return language === "python"
-        ? compilePythonToolStubs(host.sdkOperations)
-        : compileTypeScriptToolStubs(host.sdkOperations);
-    },
-
-    createToolHostForRole(
-      options: RoleToolHostOptions,
-    ): RoleToolHubHost | undefined {
-      return composeForRole(options);
-    },
-
-    describeToolCatalogForRole(
-      options: RoleToolHostOptions,
-    ): ToolHubCatalogSnapshot {
-      const host = composeForRole(options);
-      return host
-        ? host.describeCatalog()
-        : { topLevelTools: [], sdkOperations: [] };
-    },
-
-    get(binding: SessionBinding): RunBackend {
-      const key = JSON.stringify([
-        binding.provider,
-        binding.api,
-        binding.model,
-      ]);
-      const existing = cached.get(key);
-      if (existing) return existing;
-      const toolHost = composeForRole({
-        provider: binding.provider,
-        actor: "bot",
-      });
-      let backend: RunBackend;
-      if (binding.provider === "openai") {
-        openai ??= {
-          ...profiles.openai,
-          apiKey: requireApiKey(profiles.openai),
-        };
-        backend = implementations.openai(
-          { ...stripWebToolsProfile(openai), model: binding.model },
-          {
-            store,
-            ...(toolHost ? { toolHost } : {}),
-            ...(observers.onOpenAIRequest
-              ? {
-                  onRequest: (req) =>
-                    observers.onOpenAIRequest!(req as unknown as JsonObject),
-                }
-              : {}),
-          },
-        );
-      } else {
-        gemini ??= {
-          ...profiles.gemini,
-          apiKey: requireApiKey(profiles.gemini),
-        };
-        backend = implementations.gemini(
-          { ...stripWebToolsProfile(gemini), model: binding.model },
-          {
-            store,
-            ...(toolHost ? { toolHost } : {}),
-            ...(observers.onGeminiRequest
-              ? {
-                  onRequest: (req) =>
-                    observers.onGeminiRequest!(req as unknown as JsonObject),
-                }
-              : {}),
-          },
-        );
-      }
-      cached.set(key, backend);
-      return backend;
-    },
-
-    generateTurnDigest(
-      provider: BackendProvider,
-      slice: TurnDigestPromptSlice,
-      signal?: AbortSignal,
-    ): Promise<SidecarGeneratorReturn> {
-      const profile = profiles[provider];
-      if (!profile.titleModel || profile.apiKeySource === "missing") {
-        return Promise.resolve(undefined);
-      }
-      const build =
-        provider === "openai"
-          ? (implementations.openaiDigest ?? createOpenAIDigestGenerator)
-          : (implementations.geminiDigest ?? createGeminiDigestGenerator);
-      digesters[provider] ??= build({
-        apiKey: requireApiKey(profile),
-        baseURL: profile.baseURL,
-        model: profile.titleModel,
-      });
-      return digesters[provider]!(slice, signal);
-    },
-
-    inspectOpenAIModels() {
+    let adapter: ProviderAdapter;
+    if (binding.provider === "openai") {
       openai ??= {
-        ...profiles.openai,
-        apiKey: requireApiKey(profiles.openai),
+        ...config.providers.openai,
+        apiKey: requireApiKey(config.providers.openai),
       };
-      return inspectOpenAIModels(stripWebToolsProfile(openai));
-    },
-  };
+      adapter = implementations.openai(
+        { ...stripProfileMeta(openai), model: binding.model },
+        omitUndefined({
+          onRequest: observers.onOpenAIRequest
+            ? (req: unknown) => observers.onOpenAIRequest!(req as JsonObject)
+            : undefined,
+        }),
+      );
+    } else {
+      gemini ??= {
+        ...config.providers.gemini,
+        apiKey: requireApiKey(config.providers.gemini),
+      };
+      adapter = implementations.gemini(
+        { ...stripProfileMeta(gemini), model: binding.model },
+        omitUndefined({
+          onRequest: observers.onGeminiRequest
+            ? (req: unknown) => observers.onGeminiRequest!(req as JsonObject)
+            : undefined,
+        }),
+      );
+    }
+    cached.set(key, adapter);
+    return adapter;
+  }
+
+  function resetConnectionsEffect(): Effect.Effect<void> {
+    return Effect.forEach(
+      [...cached.values()],
+      (adapter) => {
+        const res = adapter.resetConnections?.();
+        if (!res) return Effect.void;
+        if (Effect.isEffect(res)) return Effect.ignore(res);
+        return Effect.ignore(tryPromiseEffect(() => Promise.resolve(res)));
+      },
+      { discard: true },
+    );
+  }
+
+  async function resetConnections(): Promise<void> {
+    await Promise.allSettled(
+      [...cached.values()].map(async (adapter) => {
+        const res = adapter.resetConnections?.();
+        if (res && !Effect.isEffect(res)) await res;
+      }),
+    );
+  }
+
+  return { get, resetConnections, resetConnectionsEffect };
 }

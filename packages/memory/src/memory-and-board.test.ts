@@ -30,7 +30,6 @@ const SEED_CRAFT_PATH = fileURLToPath(
 const tempRoots: string[] = [];
 
 afterEach(async () => {
-  MemoryStore.closeAll();
   await Promise.all(
     tempRoots
       .splice(0)
@@ -44,14 +43,12 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
-describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index", () => {
-  it("idempotently seeds reading-craft.md rubric, neutral MEMORY.md, and user.md without overwriting user edits", async () => {
+describe("@mas-chat/memory — 4-layer flat memory sandbox & zero-SQLite panorama cache", () => {
+  it("idempotently seeds reading-craft.md rubric, neutral MEMORY.md, and user.md without creating SQLite files", async () => {
     const dataDir = await makeTempDir();
-    const hits: string[] = [];
     const store = new MemoryStore({
       dataDirectory: dataDir,
       seedReadingCraftPath: SEED_CRAFT_PATH,
-      onRecallHit: (ev) => hits.push(`${ev.actor}:${ev.ref}:${ev.kind}`),
     });
 
     await store.initialize();
@@ -77,7 +74,7 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       end_line: 15,
       has_more: true,
     });
-    expect(hits).toEqual(["bot:mem:topics/reading-craft.md:rubric"]);
+    expect(await readdir(store.memoryRoot)).not.toContain(".dream");
 
     // User customizes user.md; re-initializing a fresh MemoryStore preserves user edits
     await store.writeManagedFile(
@@ -195,7 +192,7 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
         {
           source: "transcript",
           ref: "turn:s-1/t-9",
-          sessionId: "s-1",
+          threadId: "s-1",
           turnId: "t-9",
           title: "WA2 3907 共读",
           excerpt: `原话核对命中: ${queries.join(",")}`,
@@ -236,7 +233,7 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
 
     // Live ToolPack test: note collision disambiguation + panorama search + mechanical stub formatting
     const host = composeLocalToolHost([createMemoryToolPack(store)], {
-      actor: "bot",
+      threadId: "sess-a",
     });
 
     const n1 = await host.execute(
@@ -249,7 +246,7 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       },
       "inv-n1",
       undefined,
-      { sessionId: "sess-a", turnId: "turn-a" },
+      { threadId: "sess-a", turnId: "turn-a" },
     );
     const n2 = await host.execute(
       "memory",
@@ -318,47 +315,48 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       ),
     ).toContain("hits");
 
-    // Worker persona isolation:
-    // 1. Direct memory tool call by worker is denied
-    const workerCall = await createMemoryToolPack(store).execute(
+    // Subagent isolation:
+    // 1. Direct memory tool call without `personal_memory` capability is denied by ToolHubHost
+    const subagentHost = composeLocalToolHost([createMemoryToolPack(store)], {
+      allowedCapabilities: ["public_web"],
+      threadId: "j-1",
+    });
+    const subagentCall = await subagentHost.execute(
       "memory",
       { action: "index" },
-      {
-        actor: "worker",
-        invocationId: "w-1",
-        sessionId: "j-1",
-        turnId: "t-1",
-      },
+      "w-1",
+      undefined,
+      { threadId: "j-1", turnId: "t-1" },
     );
-    expect(workerCall).toMatchObject({
+    expect(subagentCall).toMatchObject({
       ok: false,
       error: { code: "capability_denied" },
     });
 
-    // 2. Worker readSpan (used by Slice 3 `recall` on `rubricRefs`) blocks personal `topic` & `user.md`,
+    // 2. Rubric-only readSpan (used by `recall` on `rubricRefs`) blocks personal `topic` & `user.md`,
     //    and ONLY permits `kind: "rubric"` explicitly authorized in `allowedRefs`!
     const allowedRubrics = new Set(["mem:topics/reading-craft.md"]);
     await expect(
       store.readSpan("user.md", {
-        actor: "worker",
+        rubricOnly: true,
         allowedRefs: new Set(["mem:user.md"]),
       }),
     ).rejects.toMatchObject({ code: "capability_denied" });
     await expect(
       store.readSpan("topics/wa2-coda.md", {
-        actor: "worker",
+        rubricOnly: true,
         allowedRefs: new Set(["mem:topics/wa2-coda.md"]),
       }),
     ).rejects.toMatchObject({ code: "capability_denied" });
     await expect(
       store.readSpan("topics/reading-craft.md", {
-        actor: "worker",
+        rubricOnly: true,
         allowedRefs: new Set(),
       }),
     ).rejects.toMatchObject({ code: "capability_denied" });
     await expect(
       store.readSpan("topics/reading-craft.md", {
-        actor: "worker",
+        rubricOnly: true,
         allowedRefs: allowedRubrics,
         startLine: 1,
         endLine: 10,
@@ -402,10 +400,10 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
       relatedRefs: ["board#当前焦点", "archive:2026-11#当前焦点"],
     });
 
-    // Unvalidated draft can NEVER be read by a Worker even if listed in allowedRefs
+    // Unvalidated draft can NEVER be read in rubricOnly mode even if listed in allowedRefs
     await expect(
       store.readSpan("topics/hand-draft.md", {
-        actor: "worker",
+        rubricOnly: true,
         allowedRefs: new Set(["mem:topics/hand-draft.md"]),
       }),
     ).rejects.toMatchObject({ code: "capability_denied" });
@@ -458,12 +456,12 @@ describe("@mas-chat/memory — 4-layer flat memory sandbox & FTS5 panorama index
     // Pure CQS proof: zero directories or files created inside emptyDataDir!
     expect(await readdir(emptyDataDir)).toEqual([]);
 
-    // Provenance closure: sourceSessionId + sourceTurnId -> turn:<sessionId>/<turnId>
+    // Provenance closure: sourceThreadId + sourceTurnId -> turn:<threadId>/<turnId>
     await roMemory.appendInboxNote({
       category: "project",
       slug: "provenance-check",
       content: "核对收件箱便签自动关联来源轮次指针。",
-      sourceSessionId: "sess-1",
+      sourceThreadId: "sess-1",
       sourceTurnId: "turn-9",
     });
     const postNoteIndex = await roMemory.inspectIndex();
@@ -598,8 +596,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
     const board = new BoardStore({ dataDirectory: dataDir });
     const pack = createBoardToolPack(board);
     const host = composeLocalToolHost([pack], {
-      actor: "bot",
-      actorId: "astra",
+      threadId: "astra",
     });
 
     const initial = await host.execute("board", { action: "read" }, "b-0");
@@ -773,7 +770,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
         {
           source: "transcript",
           ref: "turn:astra/t-1",
-          sessionId: "astra",
+          threadId: "astra",
           turnId: "t-1",
           title: "Contract test",
           excerpt: `Matched ${queries.join(",")}`,
@@ -859,7 +856,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
         section: "Focus",
         section_content: "- must reject",
       },
-      { actor: "bot", invocationId: "r-1", sessionId: "s", turnId: "t" },
+      { invocationId: "r-1", threadId: "s", turnId: "t" },
     );
     expect(badRevRes).toMatchObject({
       ok: false,
@@ -870,7 +867,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
     const badScopeRes = await rawMemPack.execute(
       "memory",
       { action: "search", queries: ["test"], scope: "unknown" },
-      { actor: "bot", invocationId: "r-2", sessionId: "s", turnId: "t" },
+      { invocationId: "r-2", threadId: "s", turnId: "t" },
     );
     expect(badScopeRes).toMatchObject({
       ok: false,
@@ -880,7 +877,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
     // 4. Full ToolHub contract test with validateReturns: true across ALL memory & board operations!
     const host = composeLocalToolHost(
       [createMemoryToolPack(store), createBoardToolPack(board)],
-      { actor: "bot", actorId: "astra", validateReturns: true },
+      { threadId: "astra", validateReturns: true },
     );
 
     const noteRes = await host.execute(
@@ -893,7 +890,7 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
       },
       "c-note",
       undefined,
-      { sessionId: "astra", turnId: "t-1" },
+      { threadId: "astra", turnId: "t-1" },
     );
     expect(noteRes.ok).toBe(true);
 
@@ -1073,8 +1070,8 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
       now: new Date("2026-11-28T01:00:00.000Z"),
     });
 
-    // Sync FTS5 index before snapshot so rollback also exercises open-DB resync
-    await store.syncIndex();
+    // Sync in-memory parse cache before snapshot so rollback also exercises cache resync
+    await store.syncCache();
 
     const snap = await store.createSnapshot("dream-p0-3d");
     expect(snap.inboxFiles).toEqual([preExistingNote.path]);
@@ -1126,20 +1123,17 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
     ).toHaveLength(0);
   });
 
-  it("separates raw CQS document reads (>200 lines, zero line prefixes), gates recall_hit strictly to bot|worker, and includes headContent on archiveSection conflict", async () => {
+  it("separates raw CQS document reads (>200 lines, zero line prefixes), enforces rubricOnly reads, and includes headContent on archiveSection conflict", async () => {
     const dataDir = await makeTempDir();
-    const hits: string[] = [];
     const store = new MemoryStore({
       dataDirectory: dataDir,
       seedReadingCraftPath: SEED_CRAFT_PATH,
-      onRecallHit: (ev) => hits.push(`${ev.actor}:${ev.ref}`),
     });
 
-    // Uninitialized virtual raw reads work without creating memory/ on disk or recording recall_hit
+    // Uninitialized virtual raw reads work without creating memory/ on disk
     const rawVirtualIndex = await store.readRawDocument("MEMORY.md");
     expect(rawVirtualIndex.content).toContain("# Memory Directory");
     expect(rawVirtualIndex.content).not.toMatch(/^1:\s/);
-    expect(hits).toEqual([]);
 
     // Write a 240-line topic file and verify readRawDocument returns all 240 lines unnumbered
     const bodyLines = Array.from(
@@ -1153,23 +1147,13 @@ describe("@mas-chat/memory — BOARD.md deterministic 3-way section merge, archi
     expect(rawDoc.lineCount).toBe(240);
     expect(rawDoc.content).toBe(fullTopic);
     expect(rawDoc.content).not.toContain("1: ---");
-    expect(hits).toEqual([]);
 
-    // user and dream reads must NEVER record recall_hit
-    await store.readSpan("topics/long-rubric.md", { actor: "user" });
-    await store.readSpan("topics/long-rubric.md", { actor: "dream" });
-    expect(hits).toEqual([]);
-
-    // bot and authorized worker reads DO record recall_hit
-    await store.readSpan("topics/long-rubric.md", { actor: "bot" });
-    await store.readSpan("topics/long-rubric.md", {
-      actor: "worker",
-      allowedRefs: new Set(["mem:topics/long-rubric.md"]),
-    });
-    expect(hits).toEqual([
-      "bot:mem:topics/long-rubric.md",
-      "worker:mem:topics/long-rubric.md",
-    ]);
+    await expect(
+      store.readSpan("topics/long-rubric.md", {
+        rubricOnly: true,
+        allowedRefs: new Set(["mem:topics/long-rubric.md"]),
+      }),
+    ).resolves.toMatchObject({ ok: true, ref: "mem:topics/long-rubric.md" });
 
     // BoardStore.archiveSection conflict includes headRevision, headContent, and conflicts
     const board = new BoardStore({ dataDirectory: dataDir });

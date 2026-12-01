@@ -42,7 +42,7 @@ const MemorySearchCardSchema = Schema.Struct({
 const TranscriptSearchCardSchema = Schema.Struct({
   source: Schema.Literal("transcript"),
   ref: Schema.String,
-  sessionId: Schema.String,
+  threadId: Schema.String,
   turnId: Schema.String,
   title: Schema.optionalKey(Schema.String),
   excerpt: Schema.String,
@@ -60,7 +60,7 @@ const CombinedHitSchema = Schema.Struct({
   matchedQueries: Schema.Array(Schema.String),
   matchLines: Schema.optionalKey(Schema.Array(LineMatchSchema)),
   lineCount: Schema.optionalKey(Schema.Int),
-  sessionId: Schema.optionalKey(Schema.String),
+  threadId: Schema.optionalKey(Schema.String),
   turnId: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
   excerpt: Schema.optionalKey(Schema.String),
@@ -266,7 +266,12 @@ export const memoryToolOperations: readonly ToolOperationSpec[] = [
   }),
 ];
 
-export function createMemoryToolPack(store: MemoryStore): ToolPack {
+export type MemoryToolStorePort = Pick<
+  MemoryStore,
+  "inspectIndex" | "readSpan" | "search" | "appendInboxNote"
+>;
+
+export function createMemoryToolPack(store: MemoryToolStorePort): ToolPack {
   return {
     name: "memory",
     definitions: [memoryToolDefinition],
@@ -277,16 +282,6 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
         return {
           ok: false,
           error: { code: "unknown_tool", message: `Unknown tool '${name}'` },
-        };
-      }
-      if (context.actor === "worker") {
-        return {
-          ok: false,
-          error: {
-            code: "capability_denied",
-            message:
-              "Background workers cannot access personal memory; use recall on authorized rubricRefs.",
-          },
         };
       }
 
@@ -325,10 +320,16 @@ export function createMemoryToolPack(store: MemoryStore): ToolPack {
           category: args.category as (typeof INBOX_CATEGORIES)[number],
           slug: args.slug as string,
           content: args.content as string,
-          ...(context.sessionId ? { sourceSessionId: context.sessionId } : {}),
+          ...(context.threadId ? { sourceThreadId: context.threadId } : {}),
           ...(context.turnId ? { sourceTurnId: context.turnId } : {}),
         });
-        return { ok: true, ...written };
+        return {
+          ok: true,
+          path: written.path,
+          ref: written.ref,
+          category: written.category,
+          createdAt: written.createdAt,
+        };
       } catch (error) {
         if (error instanceof MemorySandboxError) return error.toToolResult();
         return {
