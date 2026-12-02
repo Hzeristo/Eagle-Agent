@@ -701,6 +701,7 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & TurnChannel Tool Execution",
         if (streak >= 3) {
           return { blocked: true, message: "Repeated identical call blocked" };
         }
+        return undefined;
       },
     });
 

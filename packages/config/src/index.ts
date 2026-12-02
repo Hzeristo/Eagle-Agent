@@ -16,7 +16,6 @@ import {
   createPromptSource,
   DEFAULT_PROMPT_FILE_PATH,
   DEFAULT_SUBAGENT_PROMPT_FILE_PATH,
-  SEED_READING_CRAFT_TOPIC_PATH,
   type PromptProfile,
 } from "./prompt-file.js";
 

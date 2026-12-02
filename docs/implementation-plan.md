@@ -1,7 +1,7 @@
 # Schema v5.0 垂直切片台账与跨切片端口活性矩阵
 
 > **关联规范**：[capability-checklist.md](./capability-checklist.md)（全量 Agent 能力与防遗忘 Checkbox 北极星总表）、[daemon-architecture-design.md](./daemon-architecture-design.md)（总体架构与事件/安全契约）、[architecture-diagrams.md](./architecture-diagrams.md)（包分层 DAG 与状态时序图）、[agent-memory-design.md](./agent-memory-design.md)（四层记忆与 `BOARD.md`）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）、[technical-route.md](./technical-route.md)（ADR 台账）。  
-> **切片封板纪律**：功能切片（Slices 6–9）及缺口修复封板须满足 `pnpm run typecheck`、`pnpm test`（含属性测试与 [architecture-dag.test.ts](../packages/protocol/src/architecture-dag.test.ts) AST Gates 1–9）全绿，同步将 §2 对应预留端口翻转为 `🟢 Live`，并在 [capability-checklist.md](./capability-checklist.md) 中勾选已端到端贯通的条目。
+> **切片封板纪律**：功能切片（Slices 5.8–9）及缺口修复封板须满足 `pnpm run typecheck`、`pnpm test`（含属性测试与 [architecture-dag.test.ts](../packages/protocol/src/architecture-dag.test.ts) AST Gates 1–13）及 `.agents/plugins/step-audit/` 双路 Gemini 4 Neon 盲审全绿，同步将 §2 对应预留端口翻转为 `🟢 Live`，并在 [capability-checklist.md](./capability-checklist.md) 中勾选已端到端贯通的条目。
 
 ---
 
@@ -12,6 +12,7 @@
 | **Slices 1–5** | 双原生流式底座、8 态 `TurnStateMachine`（Gear 1–4）、四层扁平记忆与 `BOARD.md` 三路合并、`127.0.0.1` 单写者守护进程、薄 CLI 与三栏 Web 工作台 | 🟢 **已封板** | 单源 `WorkbenchStore` 投影 |
 | **Slices 5.5–5.6** | `typescript@7.0.2` 原生并行编译链、双端热连接池（OpenAI WS / Gemini Keep-Alive）、`Effect.Schema` SSOT 与 Gate 6 反双栈棘轮 | 🟢 **已封板** | `50,463` prod LOC |
 | **Slice 5.7** | **Schema v5 清洁架构重铸**：统一扁平 `Thread` 执行串、闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、纯函数 `TurnChannel`、`Schedule/TestClock`、零回调可观测性 `Layer`、物理清除 22 个旧双物种/旁路模块与薄客户端 `storage` 依赖 | 🟢 **已封板** | `41,870` prod LOC（-17.0%），44 files / 280 tests（含 PBT & Gates 1–9 全绿） |
+| **Slice 5.8** | **`Thread` 生命周期治理微切片组（[实施计划](./thread-lifecycle-remediation-plan.md)）**：`5.8.0` 13-Gate 死门禁与双路 Neon 盲审套件（🟢 已完成）→ `5.8.1` 存储私有化、四大 ocap Facets 与手动重命名 → `5.8.2` 受管 `AuxModelPool` 零阻塞自动命名 → `5.8.3` 声明式 `PromptRecipe` 上下文组装、授权持久化与自动换帧 | 🟡 **进行中（`5.8.0` 封板，待启 `5.8.1`）** | `tsconfig` 8 项严锁 + AST Gates 1–13 + `step-audit` |
 | **Slice 6** | `@mas-chat/sandbox-compute`（`Scope` 托管 `node --permission` + 系统隔离 Python + 只读 `PtcHostBridge` & 无状态单步 `llm_map` + `.d.ts`/`.pyi` SDK） | ⚪ **待启动** | 合龙 `sandbox_artifact`、`workspaces/` 与 `SandboxCpu` `wchan` |
 | **Slice 7** | `thread_watches` 跨重启冷恢复、标准系统 `Thread` 形态 `Dream` 巩固闭环、休眠感知 `WakeClock`（`Schedule.cron` + `schedules`）与自治唤醒 | ⚪ **待启动** | 闭合跨重启条件唤醒、`Dream` 执行串与合盖错峰补跑 |
 | **Slice 8** | 三级可治理 Action（`Action Outbox` 草稿箱 + 第四档 `approval_required` `ToolOutcome.Deferred` 审批单 + `local_vault_ro` 只读连接器） | ⚪ **待启动** | 合龙审批票据流与个人真实语境连接器 |

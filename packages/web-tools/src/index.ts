@@ -10,7 +10,6 @@ import {
   resolveWebToolDefinitions,
   resolveWebToolOperations,
   WEB_TOOL_TIMEOUT_MS,
-  type WebToolDefinition,
   type WebToolSelection,
 } from "./commands.js";
 import { loadGeneralUrls } from "./general-source.js";

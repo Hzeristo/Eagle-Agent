@@ -18,7 +18,6 @@ import {
   TurnProgressUpdate,
   type JsonObject,
   type NativeItem,
-  type NormalizedEvent,
   type RunConfigurationSnapshot,
 } from "@mas-chat/protocol";
 

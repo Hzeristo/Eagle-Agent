@@ -36,7 +36,6 @@ import {
   workspaceEventSeq,
   type EntityRef,
   type JsonObject,
-  type NativeItem,
   type ProviderAdapter,
   type RunScopedToolContext,
   type SessionMetadata,

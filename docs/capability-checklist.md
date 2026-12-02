@@ -11,6 +11,8 @@
 
 ## 1. 执行串（`Thread`）生命周期、命名、多模态与环境锚点
 
+> 本节与 §5 跨线程权限边界的微切片分步修复方案（**Slice 5.8：`5.8.0 → 5.8.3`**）见 [thread-lifecycle-remediation-plan.md](./thread-lifecycle-remediation-plan.md)。
+
 - [x] 创建永久绑定 `provider + api + model` 的常驻根执行串与隔离子执行串，统一落盘 `state.sqlite` `threads` 表与 `threads/<threadId>/turns.jsonl`。
 - [x] 解锁 `OPENAI_MAX_OUTPUT_TOKENS` / `GEMINI_MAX_OUTPUT_TOKENS` 配置硬锁（支持单轮超长文本逐句转述与长篇跨源对勘）。
 - [x] 显式换帧 `Submit({ rollover: true })`：前移 `contextStartTurnId` 并重新抓取最新磁盘 `MEMORY.md` + `BOARD.md` 刷新 `frozenInstructions`（零有损摘要垫片，旧帧原话按需 `recall`）。

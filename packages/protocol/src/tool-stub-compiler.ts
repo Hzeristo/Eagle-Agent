@@ -1,6 +1,5 @@
 import type { JsonObject } from "./index.js";
 import type {
-  LocalToolHost,
   PtcRunFailure,
   ToolOperationSpec,
 } from "./tool-host.js";

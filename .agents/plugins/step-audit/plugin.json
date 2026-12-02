@@ -1,0 +1,11 @@
+{
+  "name": "step-audit",
+  "displayName": "Step-by-Step Blind Architecture Audit",
+  "version": "1.0.0",
+  "description": "Enforces pre-step Mermaid + architectural rationale and post-step dual Gemini 4 Neon (flash) zero-context blind audits over tests, predicates, crash windows, and prompt cache invariants.",
+  "suggestedPrompts": [
+    "Use /step-audit to present the pre-code contract Mermaid and architectural rationale for the next step",
+    "Use /step-audit to run the dual Gemini 4 Neon blind audit on current uncommitted changes",
+    "Extract an AST-verified Mermaid class diagram for the modified modules"
+  ]
+}
