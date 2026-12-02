@@ -54,7 +54,7 @@ function summarizeActiveSubagentState(state: CellState): string | undefined {
 }
 
 /**
- * Pure CQS `<live_state>` snapshot builder (`agent-event-architecture.md` & `AGENTS.md`).
+ * Pure CQS `<live_state>` snapshot builder (`docs/daemon-architecture-design.md` §3.2 & `AGENTS.md`).
  * Strictly emits **0 bytes (`undefined`)** whenever the current `Thread` has no active
  * background child `Subagent`s — never injects unrelated sibling root threads.
  */

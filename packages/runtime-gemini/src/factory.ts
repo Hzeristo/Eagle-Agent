@@ -18,7 +18,7 @@ export interface GeminiAdapterDependencies {
 }
 
 /**
- * Stateless Gemini `ProviderAdapter` factory (`agent-event-architecture.md` §3.3).
+ * Stateless Gemini `ProviderAdapter` factory (`docs/daemon-architecture-design.md` §2.2).
  * Owns SDK client & Keep-Alive transport internally with ZERO `TurnRunStore` dependency.
  */
 export function createGeminiProviderAdapter(

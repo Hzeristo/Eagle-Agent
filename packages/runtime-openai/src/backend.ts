@@ -396,7 +396,7 @@ function streamOpenAIStep(
 }
 
 /**
- * Stateless Layer 2 OpenAI Responses `ProviderAdapter` (`agent-event-architecture.md` §3.3).
+ * Stateless Layer 2 OpenAI Responses `ProviderAdapter` (`docs/daemon-architecture-design.md` §2.2 & §4.1).
  * Holds ZERO `TurnRunStore` / `@mas-chat/storage` reference and preserves `store: false`,
  * `encrypted_content`, `commentary`/`final_answer` `phase`, and `sequence_number` cursors end-to-end.
  */

@@ -17,7 +17,7 @@ import type { ProtocolToolSpec } from "./tool-specs.js";
 import type { JsonObject } from "./types.js";
 import { isJsonObject, omitUndefined } from "./utils.js";
 
-/** Capability-governed local tool scopes (`daemon-architecture-design.md` §4.3). */
+/** Capability-governed local tool scopes (`docs/daemon-architecture-design.md` §4.2). */
 export type ToolCapabilityScope =
   | "public_web"
   | "personal_memory"

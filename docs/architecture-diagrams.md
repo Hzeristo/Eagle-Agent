@@ -1,16 +1,15 @@
 # 架构边界、状态生命周期与数据流全景图
 
-> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张结构、并发时序与守门决策流图**（包依赖有向无环图、`TurnStateMachine` 全双工状态迁移图、单轮并发背压与落盘时序图、同心三环多 `Thread` 执行串内核数据流图、四层记忆守门与 `BOARD.md` 三路合并决策流图，以及 Schema v5.0 统一 `Thread (AgentCell)` 状态迁移、代数挂起恢复与响应式监听状态图）。  
-> - **术语边界**：图中 `Thread` 均指**一条 Agent 执行串 / 会话轨迹**（`threads/<threadId>/turns.jsonl`），而非操作系统线程（`worker_threads`）；  
-> - **严禁在此维护手绘 UML 接口/方法签名图**（以 `packages/protocol/src/*.ts` 编译器类型为唯一权威）；  
-> - **跨切片字段是否空转**不在图中连线，统一由 `docs/implementation-plan.md` §2.2「跨切片协议字段与端口活性矩阵」跟踪；  
-> - 图 1 的分层依赖方向由 `packages/protocol/src/architecture-dag.test.ts` 在每次 `pnpm test` 时自动扫描全仓 `package.json` 与 AST 强制锁死。
+> **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张拓扑、状态机与并发时序图**。  
+> - **零手抄签名**：具体接口/Schema 以 `packages/protocol/src/*.ts` 编译器真源为准；核心文字规范见 [daemon-architecture-design.md](./daemon-architecture-design.md)；跨切片预留槽位见 [implementation-plan.md](./implementation-plan.md) §2；  
+> - **术语边界**：图中 `Thread` 均指持久化 Agent 执行串（`threads/<threadId>/turns.jsonl`），而非 OS 线程；  
+> - **机器锁死**：图 1 的分层依赖与全仓 9 道反胶水约束由 [`packages/protocol/src/architecture-dag.test.ts`](../packages/protocol/src/architecture-dag.test.ts) 在每次 `pnpm test` 时自动校验。
 
 ---
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为当前已落地包（Slice 1–5.6 已封板，Slice 5.7 执行破坏性收口），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。任何同层互引、跨层逆向引用、越权直连厂商 SDK、薄客户端直连内核/存储库、双栈并发逃逸、手写 `_tag` 级联分支或裸定时器均由 `architecture-dag.test.ts`（现行 Gates 1–6 已在线，Slice 5.7 合龙至 9 道 AST 门禁）红灯拦截。
+实线节点为已封板包（Slices 1–5.7），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。依赖方向严格自上而下（仅允许向更低 Layer 引用）：
 
 ```mermaid
 flowchart TB
@@ -24,11 +23,11 @@ flowchart TB
     LOOPBACK["@mas-chat/loopback (Loopback Perimeter, Schedule Discovery & Stream Proxy)"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Pure Markdown 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
-    STORE["@mas-chat/storage (Kernel-Only Schema v5 state.sqlite + Thread RunJournalStore + Schedule Lease)"]
+    STORE["@mas-chat/storage (Kernel-Only Schema v5 state.sqlite + Thread RunJournalStore)"]
     SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
-  subgraph L2["Layer 2 — 原生双引擎薄协议流适配器（彼此隔离 / 无损保真原生结构）"]
+  subgraph L2["Layer 2 — 原生双引擎薄协议流适配器（彼此隔离 / 无损保真原生结构 / 零存储依赖）"]
     RTOA["@mas-chat/runtime-openai (Official openai SDK / Responses store:false + Warm WS Pool)"]
     RTGM["@mas-chat/runtime-gemini (Official @google/genai SDK / Interactions store:true + Keep-Alive Pool)"]
   end
@@ -38,10 +37,10 @@ flowchart TB
   end
 
   subgraph L4["Layer 4 — 统一 Thread 事件微内核与函数式可观测性（零厂商 SDK）"]
-    CORE["@mas-chat/daemon-core (DaemonKernel / Thread AgentCell & Mailbox [5.7] / ThreadMountPolicy ToolHost / SubscriptionRef / Observability Layer)"]
+    CORE["@mas-chat/daemon-core (DaemonKernel / Thread AgentCell / ThreadMountPolicy ToolHost / SubscriptionRef / Observability Layer)"]
   end
 
-  subgraph L5["Layer 5 — 端应用入口（零厂商 SDK；state.sqlite 仅归 daemon 独占，cli/web 薄客户端不依赖 storage）"]
+  subgraph L5["Layer 5 — 端应用入口（零厂商 SDK；state.sqlite 仅归 daemon 独占，cli/web 薄客户端零 storage 依赖）"]
     DAEMON["@mas-chat/daemon (127.0.0.1:4319 Single-Writer HTTP + Stream SSE)"]
     WEB["@mas-chat/web (127.0.0.1:8787 Thin Loopback Gateway & Full-TS 3-Pane Workbench)"]
     CLI["@mas-chat/cli (Thin HTTP/SSE Client)"]
@@ -88,21 +87,20 @@ flowchart TB
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**硬性架构红线**（由 `packages/protocol/src/architecture-dag.test.ts` 9 道 AST 门禁实时锁死，详见 [agent-event-architecture.md](./agent-event-architecture.md)）：
-1. `@mas-chat/protocol` 严禁引入任何厂商 SDK、Node 专属 I/O、模块级可变单例或硬编码具名业务工具（唯一允许外部运行时依赖为无子依赖标准库 `["effect"]`）；全仓跨端共享的 `SafeIdSchema` 与客户端纯展示快照 DTO 统一收敛于此；全仓生产源码严禁模块级有状态 `/g` 或 `/y` 正则单例。
-2. `@mas-chat/loopback` 仅依赖 `@mas-chat/protocol`、`@mas-chat/config` 与 `effect`；`state.sqlite`（`@mas-chat/storage`）严格只归服务端内核与守护进程（`daemon-core` + `apps/daemon`）持有——`runtime-openai`、`runtime-gemini`、`backends`、`apps/cli` 与 `apps/web` 在 `dependencies` 与 `devDependencies` 中均严禁依赖 `@mas-chat/storage`（`apps/daemon` 亦不再直连 `@mas-chat/memory` 或 `@mas-chat/runtime-*`，白板/记忆路由统一经 `DaemonKernel` 受管方法调用）；且全仓所有包必须具备独立 `tsconfig.test.json`（DOM 类型库严格隔离在 `@mas-chat/web`）。
-3. `@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 严禁互相引用，严禁直接依赖 `@mas-chat/web-tools`、`@mas-chat/memory` 或 `@mas-chat/storage`，且不持有 `TurnRunStore`（Layer 2 仅暴露无状态 `ProviderFrame` 流与 `open/resume/cancel`，单轮里程碑落盘统一由 Layer 4 驱动 `TurnChannel` 对接 `RunJournalStore`）；除这两个包外全仓严禁出现 `openai` 或 `@google/genai`。
-4. **反双栈、函数式纯度与反胶水棘轮（Gates 6–9）**：
-   - **Gate 6（已在线）**：`Layer 0 / 1 / 3 / 4` 与 `apps/daemon` 生产源码严禁 `Effect.run*` 逃逸（唯一持有 `ManagedRuntime`），服务端与内核各层严禁裸 `new AbortController()`，`@mas-chat/{protocol,storage,daemon-core}` 严禁裸 `new Promise(...)` Waiter，已退役模块路径永久禁止复活；
-   - **Gate 7（Slice 5.7）**：状态机与控制协议核心模块严禁对 `Data.TaggedEnum` 手写级联 `if (x._tag === ...)` 或缺省 `default:` 的 `switch`，强制经 `Match.tagsExhaustive` 穷尽匹配；
-   - **Gate 8（Slice 5.7）**：`Layer 0–4` 及服务端应用（`apps/daemon`、`apps/cli`）生产源码严禁裸调 `setTimeout` / `setInterval`（除 `SleepWakeMonitor` 物理挂钟跳变探针单点豁免外），所有退避、轮询、空闲淘汰、锁续期与日程统一走 `Effect` `Schedule` + `Clock`；
-   - **Gate 9（Slice 5.7）**：禁止 `@mas-chat/{storage,memory,web-tools}` 的 `*Store` / 数据库连接构造选项声明 `onXxx` 回调钩子，禁止薄客户端依赖 `@mas-chat/storage`，禁止在 `@mas-chat/protocol` 的 4 种 `WorkspaceEvent` 之外私设跨包 SSE 事件类型，并永久封禁全部 22 个已物理删除的旧模块路径。
+**AST 架构棘轮速查表（`architecture-dag.test.ts` Gates 1–9）**：
+
+| Gate | 机器强制约束摘要 |
+| --- | --- |
+| **Gate 1–2** | 严格单向 `PACKAGE_LAYER_RANK`；`@mas-chat/protocol` 唯一运行时外部依赖为 `["effect"]`；`openai` / `@google/genai` 仅限各自 Layer 2 包；`@mas-chat/storage`（含 `devDependencies`）仅限 `daemon-core` 与 `apps/daemon` 依赖；DOM 类型库仅限 `@mas-chat/web` |
+| **Gate 3–5** | `@mas-chat/protocol` 禁 Node I/O 与硬编码业务工具名；生产源码禁模块级有状态 `/g`、`/y` 正则单例；薄客户端禁引内核/后端/运行时 |
+| **Gate 6** | 服务端仅 `apps/daemon` 持有唯一 `ManagedRuntime`（禁内部 `Effect.run*` 逃逸）；禁裸 `new AbortController()` 与内核层裸 `new Promise` Waiter |
+| **Gate 7** | 核心协议与状态机模块严禁手写 `_tag` 级联 `if/else` 或含模糊 `default:` 的 `switch`，强制 `Match.tagsExhaustive` |
+| **Gate 8** | `Layer 0–4` 与 `apps/{daemon,cli}` 禁裸 `setTimeout` / `setInterval`（仅 `SleepWakeMonitor` 挂钟跳变探针单点豁免），统一走 `Schedule` + `Clock` |
+| **Gate 9** | 禁 `storage/memory/web-tools` 的 `*Store` 声明 `onXxx` 构造回调；禁私设 4 类 `WorkspaceEvent` 之外的跨包 SSE 事件；永久封禁已退役模块路径复活 |
 
 ---
 
-## 2. 单轮 8 状态 `TurnStateMachine` 与四档交互控制（Gear 1–4 + `Scope` 终结收口）
-
-双原生薄流适配器共享 `@mas-chat/protocol` 纯函数八态状态机与 `TurnChannel`（双层 `Effect` `Scope`：`turnScope` + 每步旋转的 `stepScope`）。无论正常完结、网络/鉴权抛错、`YieldGateSignal` 代数挂起还是外层 `Fiber` 中断，`Effect.acquireUseRelease` 终结器均确定性收束至终态并释放全部底层连接与资源。
+## 2. 单轮 8 状态 `TurnStateMachine` 与四档交互控制（Gear 1–4 + `Scope` 收口）
 
 ```mermaid
 stateDiagram-v2
@@ -144,13 +142,11 @@ stateDiagram-v2
   TERMINAL --> [*]
 ```
 
-> **Gear 2（步间顺滑注入 `steer`）说明**：在除 `CANCELLING_TURN` 与 `TERMINAL` 外的任意状态收到 `Submit(steer / coalesce_or_steer)`，均暂存至当轮步边界缓冲而不打断当前步流或本地只读工具；待自然抵达 `STEP_BOUNDARY` 时统一包裹 `<steer_update>` 注入下一段 `interactionIndex + 1`。
+> **Gear 2（`steer`）**：在非取消/终态收到 `Submit(steer / coalesce_or_steer)` 时暂存至步边界缓冲，抵达 `STEP_BOUNDARY` 时包裹 `<steer_update>` 注入 `interactionIndex + 1`。
 
 ---
 
-## 3. 单轮流式管道（`TurnChannel`）、只读并发批处理与代数挂起落盘时序图
-
-展示 Layer 2 薄 `ProviderFrame` 流适配器（无损携带原生结构）与 Layer 0 `TurnChannel` 零逐帧 `fsync` 归约、5 个恢复里程碑落盘点（`inflight.json`）、只读工具 `Effect.forEach(..., { concurrency: "unbounded" })` 并发执行、`ToolOutcome.Deferred -> YieldGateSignal` 代数冷挂起以及 `turns.jsonl` 单行封存的完整闭环：
+## 3. 单轮流式管道（`TurnChannel`）、只读并发批处理与代数挂起时序图
 
 ```mermaid
 sequenceDiagram
@@ -208,22 +204,20 @@ sequenceDiagram
 
 ---
 
-## 4. Schema v5.0 同心三环架构：统一 `Thread` 微内核（Ring 0）、受控算力舱（Ring 1）与原生系统服务环（Ring 2）
-
-展示系统如何在坚守「严禁裸宿主机 Shell、严禁跨根线程私聊、严禁明文凭据入上下文」的前提下，将统一 `Thread (AgentCell)` 微内核与正交可观测性层（Ring 0）、零外网近存算力舱（Ring 1）及桌面 OS 原生系统服务借力与带外审批闸门（Ring 2）分层闭合：
+## 4. 同心三环运行时数据流（Ring 0 微内核 ⊕ Ring 1 算力舱 ⊕ Ring 2 系统桥）
 
 ```mermaid
 flowchart LR
   subgraph Inputs["输入与感知源"]
     USER["User (Web Workbench / Thin CLI)"]
-    ADAPTER["TriggerSourceAdapter [Extension Slot] (FSEvents / Sensor / Cron Schedule)"]
+    ADAPTER["TriggerSourceAdapter [Slices 7-9] (FSEvents / Sensor / Cron Schedule)"]
   end
 
-  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核 [Slice 5.7 Clean-Slate]"]
+  subgraph Ring0["Ring 0 — @mas-chat/daemon-core + state.sqlite 微内核"]
     BUS["CQRS Command Ingress + FiberMap<ThreadId> + PubSub<WorkspaceEvent>"]
     ROOT_A["Root Resident Thread A (e.g. gpt-6-astra, maxToolRounds=6, Personal Memory ON)"]
     ROOT_B["Root Resident Thread B (e.g. gemini-4-argon, maxToolRounds=6, Personal Memory ON)"]
-    SUB_POOL["Isolated Subagent & System Threads (parentThreadId=Some | Dream, Same or Cross-Provider, Personal Memory OFF by default, maxToolRounds=24)"]
+    SUB_POOL["Isolated Subagent & System Threads (parentThreadId!=null | Dream, Same or Cross-Provider, Personal Memory OFF, maxToolRounds=24)"]
     OBS["Observability & Journal Commit Layer (Tracer Spans / Metrics / Zero Store Callbacks)"]
   end
 
@@ -239,19 +233,19 @@ flowchart LR
   subgraph Sandbox["MAS_CHAT_DATA_DIR 受管状态层"]
     BOARD["board/BOARD.md + archive/YYYY-MM.md (<=120 lines, 3-Way Section Merge + fs.watch)"]
     MEM_IDX["memory/MEMORY.md (<=200 lines Neutral 1-Hop Router)"]
-    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ (Pure Markdown + mtimeMs/size Cache, 0 SQLite)"]
-    SQLITE["state.sqlite (threads / thread_watches / entity_edges / friction_events / turns_fts / usage_ledger — 0 Queue/Event Tables)"]
-    JOURNALS["threads/<threadId>/turns.jsonl (session.created + turn.committed ONLY + headTurnId Rewind + 180k Mechanical Folding)"]
+    TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ (Pure Markdown + mtimeMs/size Cache)"]
+    SQLITE["state.sqlite (threads / thread_watches / entity_edges / friction_events / turns_fts / usage_ledger)"]
+    JOURNALS["threads/<threadId>/turns.jsonl (session.created + turn.committed + headTurnId Rewind + 180k Folding)"]
     ARTIFACTS["web-documents/* & artifacts/* + workspaces/* [Slice 6]"]
   end
 
-  USER -->|"POST /commands (202: Submit | Interrupt | ResolveCall | Rewind) & Single GET /api/events"| BUS
+  USER -->|"POST /commands (202) & Single GET /api/events"| BUS
   ADAPTER -->|"Debounced ResourceChanged / Scheduled Submit"| BUS
   BUS -->|"Virtual Actor Wake"| ROOT_A
   BUS -->|"Virtual Actor Wake"| ROOT_B
   BUS -->|"Direct Inspect / Steer / ResolveCall"| SUB_POOL
 
-  ROOT_A -->|"subagent.spawn(same or cross-provider) / send / steer / await_threads"| SUB_POOL
+  ROOT_A -->|"subagent.spawn / send / steer / await_threads"| SUB_POOL
   SUB_POOL -->|"Capability-Locked recall(refs U rubricRefs U runMinted) + web-tools"| TOPICS
   ROOT_A -.->|"workbench_exec (Read-Only PTC)"| PTC
   SUB_POOL -.->|"workbench_exec (Compute + Stateless llm_map)"| PTC
@@ -259,12 +253,12 @@ flowchart LR
   PTC -.->|"Read-Only Telemetry & Vault Queries"| OS_RO
   ROOT_A -.->|"mutability == approval_required (ToolOutcome.Deferred)"| APPROVAL
   USER -.->|"Out-of-Band Biometric / UI Approve -> ResolveCall"| APPROVAL
-  SUB_POOL -->|"SubscriptionRef<CellState>.changes (All | Quorum | FirstSuspended) -> ResolveCall"| ROOT_A
+  SUB_POOL -->|"SubscriptionRef<CellState>.changes -> ResolveCall"| ROOT_A
 
   ROOT_A <-->|"board patch/archive + tail board_delta (Frozen Top Instructions)"| BOARD
   ROOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
 
-  ROOT_A <-->|"Broad Panorama Search + Span Read + Append Inbox"| MEM_IDX
+  ROOT_A <-->|"Panorama Search + Span Read + Append Inbox"| MEM_IDX
   MEM_IDX --- TOPICS
   ROOT_A -->|"Seal Native Turns & SteerTurnPart"| JOURNALS
   SUB_POOL -->|"Seal Native Turns & Pending function_call"| JOURNALS
@@ -281,8 +275,6 @@ flowchart LR
 ---
 
 ## 5. 四层扁平记忆守门与 `BOARD.md` 小节级三路合并决策流
-
-展示 `@mas-chat/memory` 如何在沙箱文件边界同时保证「严格单层扁平披露、默认零个人画像泄漏至隔离 Subagent、手工编辑容错」与「`BOARD.md` 亚毫秒级三路自动合入 vs 语义覆写冲突拦截」：
 
 ```mermaid
 flowchart TB
@@ -339,9 +331,7 @@ flowchart TB
 
 ---
 
-## 6. Schema v5.0 统一 `Thread (AgentCell)` 状态迁移、代数挂起恢复与 `wchan ⊕ retired` 状态面（Slice 5.7+）
-
-展示根常驻线程与隔离 Subagent 线程如何共用同一套 `Data.TaggedEnum` 驱动的 `AgentCell` 状态机、`FiberMap<ThreadId>` 按需活化信箱与 5 种 `ThreadCommand`，以 `ToolOutcome.Deferred -> ResolveCall` 和 `SubscriptionRef<CellState>` 流组合替代旧版正则阻塞、信号表与一次性任务表（详规见 [agent-event-architecture.md](./agent-event-architecture.md)）：
+## 6. 统一 `Thread (AgentCell)` 状态迁移与冷挂起恢复生命周期
 
 ```mermaid
 stateDiagram-v2

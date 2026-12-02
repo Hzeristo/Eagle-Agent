@@ -1,6 +1,8 @@
 # Personal Agent 路线审视与 Claude Code 记忆架构参考
 
-状态：Reference（架构锚点文档，指导后续 Personal Agent 演进与 Memory 子系统设计）  
+> **冷归档说明（Cold Reference）**：本文档保存立项阶段的开源竞品对标与 2026 前沿记忆论文全文消融审计证据，**常规代码开发与功能切片无需读取本文档**。现行工程契约请直接查阅 [`../agent-memory-design.md`](../agent-memory-design.md)。
+
+状态：Reference（立项与消融实证归档）  
 日期：2026-11-27（增补 2026 年末渐进式披露与前沿记忆论文全文消融审计）  
 
 ---

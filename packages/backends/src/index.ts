@@ -62,7 +62,7 @@ function stripProfileMeta<
 }
 
 /**
- * Pure Layer 3 `SessionBinding -> ProviderAdapter` registry (`agent-event-architecture.md` §3.3).
+ * Pure Layer 3 `SessionBinding -> ProviderAdapter` registry (`docs/daemon-architecture-design.md` §2.2).
  * Zero persistence stores (`@mas-chat/storage`, `@mas-chat/memory`, `@mas-chat/web-tools`),
  * zero SDK construction, lazy per-provider credential validation, and pooled connection reset.
  */

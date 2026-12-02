@@ -548,7 +548,7 @@ function fetchCancelledOrTerminalSnapshotEffect(
 }
 
 /**
- * Stateless Layer 2 Gemini Interactions `ProviderAdapter` (`agent-event-architecture.md` §3.3).
+ * Stateless Layer 2 Gemini Interactions `ProviderAdapter` (`docs/daemon-architecture-design.md` §2.2 & §4.1).
  * Holds ZERO `TurnRunStore` / `@mas-chat/storage` reference and preserves `store: true`,
  * `ThoughtStep.signature`, opaque `event_id` cursors, and server-confirmed cancellation.
  */

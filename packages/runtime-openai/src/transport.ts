@@ -42,7 +42,7 @@ async function* mapStream(
 }
 
 /**
- * Official-SDK Responses transport (`docs/personal-agent-v5-design.md` §3.1):
+ * Official-SDK Responses transport (`docs/daemon-architecture-design.md` §4.1):
  * - Routes `background: true` durable runs through server-detached HTTP SSE (`responses.create` /
  *   `retrieve` cursor resume / `cancel`) so 30-minute disconnect durability stays intact;
  * - Routes foreground (`background !== true`) bursts through the persistent `/v1/responses`

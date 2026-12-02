@@ -117,7 +117,7 @@ const DEFAULT_SUBAGENT_MOUNT_POLICY: ThreadMountPolicy = {
 };
 
 /**
- * Unified Schema v5 Daemon Kernel (`agent-event-architecture.md` §3–§5).
+ * Unified Schema v5 Daemon Kernel (`docs/daemon-architecture-design.md` §2–§3).
  * Owns `StateStore`, flat `RunJournalStore`, pure `MemoryStore` & `BoardStore`,
  * single workspace-wide `SnapshotStore`, stateless `BackendRegistry`,
  * managed board/memory write chokepoint (self-write fingerprint + `fs.watch` debounce),

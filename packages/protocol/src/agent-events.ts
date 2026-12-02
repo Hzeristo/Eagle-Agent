@@ -203,7 +203,7 @@ export function isCellStateAskingParentOrSettled(
   );
 }
 
-/** Pure level-triggered `ThreadGateSpec` evaluator (`agent-event-architecture.md` §4.2). */
+/** Pure level-triggered `ThreadGateSpec` evaluator (`docs/daemon-architecture-design.md` §3.1). */
 export function evaluateThreadGate(
   gate: ThreadGateSpec,
   states: ReadonlyMap<string, CellState>,
@@ -423,7 +423,7 @@ const archiveDecision = (
 
 /**
  * Total, pure `(CellState, ThreadCommand)` reducer eliminating client TOCTOU `409` races
- * (`agent-event-architecture.md` §3.2). Implemented strictly via `Match.tagsExhaustive`.
+ * (`docs/daemon-architecture-design.md` §2.1). Implemented strictly via `Match.tagsExhaustive`.
  */
 export function decideCellCommand(
   state: CellState,

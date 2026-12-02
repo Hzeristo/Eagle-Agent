@@ -1833,7 +1833,7 @@ function runResumeMode(
 }
 
 /**
- * Pure Layer 0 single-turn reducer & local-tool / suspension pipeline (`agent-event-architecture.md` §3.3).
+ * Pure Layer 0 single-turn reducer & local-tool / suspension pipeline (`docs/daemon-architecture-design.md` §2.2).
  * Drives OpenAI & Gemini stateless `ProviderFrame` adapters over the 5 `inflight.json` milestones,
  * `read_only` parallel batching, `identicalCallStreak >= 3` circuit breaking, Gear 1–4 `Scope`
  * preemption/cancellation, and `ToolOutcome.Deferred -> YieldGateSignal` algebraic cold suspension.

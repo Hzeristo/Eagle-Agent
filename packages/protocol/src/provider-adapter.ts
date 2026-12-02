@@ -175,7 +175,7 @@ export interface ProviderCancelResult {
 }
 
 /**
- * Stateless Layer 2 native SDK stream adapter (`agent-event-architecture.md` §3.3).
+ * Stateless Layer 2 native SDK stream adapter (`docs/daemon-architecture-design.md` §2.2).
  * Holds ZERO persistence store and preserves provider-native items end-to-end.
  */
 export interface ProviderAdapter {

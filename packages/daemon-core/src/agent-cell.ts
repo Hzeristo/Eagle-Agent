@@ -446,7 +446,7 @@ export interface AgentCellEngineDeps {
 }
 
 /**
- * On-demand Virtual Actor engine (`agent-event-architecture.md` §4):
+ * On-demand Virtual Actor engine (`docs/daemon-architecture-design.md` §3.1):
  * - Single `FiberMap<ThreadId>` hosting active turns ONLY (`0` Fibers / `0` Queues when Idle/Suspended/Archived);
  * - Per-thread `SubscriptionRef<CellState>` driving zero-polling level-triggered `ThreadGateSpec` convergence;
  * - Closed 5-variant `ThreadCommand` CQRS reducer via `decideCellCommand` (`Match.tagsExhaustive`).

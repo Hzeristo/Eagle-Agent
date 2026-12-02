@@ -118,7 +118,7 @@ function buildWebSocketCreateEvent(
 }
 
 /**
- * Persistent `/v1/responses` WebSocket lease pool (`docs/personal-agent-v5-design.md` §3.1)
+ * Persistent `/v1/responses` WebSocket lease pool (`docs/daemon-architecture-design.md` §4.1)
  * backed by `Effect` `Deferred` single-flight handshakes, `Queue`-multiplexed `stream_id` lanes,
  * and `Effect.sleep` virtualized-clock idle eviction (zero raw `setTimeout`).
  */

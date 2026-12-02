@@ -78,7 +78,7 @@
 
 ## 架构与目录
 
-系统由独占持有 `state.sqlite` 内核库的本地单写者守护进程（`apps/daemon`）与不直连 SQLite 的薄客户端（`apps/web`、`apps/cli`）组成，双端客户端仅经 `127.0.0.1` HTTP 控制面与唯一 `GET /api/events` SSE 通道同时连接同一守护进程工作（Slice 5.7 正将旧 Bot/Job 双轨端点收口为统一 `Thread` 契约，详规见 [implementation-plan.md](docs/implementation-plan.md)）：
+系统由独占持有 `state.sqlite` 内核库的本地单写者守护进程（`apps/daemon`）与不直连 SQLite 的薄客户端（`apps/web`、`apps/cli`）组成，双端客户端仅经 `127.0.0.1` HTTP 控制面与唯一 `GET /api/events` SSE 通道同时连接同一守护进程工作（详规见 [daemon-architecture-design.md](docs/daemon-architecture-design.md)）：
 
 ```text
 apps/
@@ -161,8 +161,6 @@ pnpm web
 
 ### CLI
 
-> 注：Slice 5.7 正将旧版 `bot / say / review / job` 子命令统一收口至 `thread` 命令族（含 CQRS 提交、轮中介入、跨供应商异构 Subagent 委派与人工 `rewind`）；可通过 `--help` 查看当前生效子命令。
-
 ```sh
 pnpm run build
 pnpm run cli --help
@@ -187,13 +185,11 @@ pnpm test
 
 ## 文档
 
-- [系统总体架构规范](docs/daemon-architecture-design.md)
-- [全 Agent 事件驱动架构规范](docs/agent-event-architecture.md)
-- [Schema v5.0 演进规范](docs/personal-agent-v5-design.md)
-- [架构边界与状态数据流图](docs/architecture-diagrams.md)
-- [四层个人记忆与 `BOARD.md` 设计](docs/agent-memory-design.md) · [开源路线与记忆架构参考](docs/agent-memory-reference.md)
-- [`180k` 跨轮上下文折叠设计](docs/context-folding-design.md)
-- [实施计划与破坏性清理清单](docs/implementation-plan.md) · [技术路线决策记录（ADR）](docs/technical-route.md)
+- [系统总体架构规范（同心三环 / 闭合事件微内核 / 安全门禁）](docs/daemon-architecture-design.md)
+- [架构边界与状态数据流全景图](docs/architecture-diagrams.md)
+- [四层个人记忆、`BOARD.md` 与 `Dream` 巩固规范](docs/agent-memory-design.md) · [开源路线与记忆消融参考（冷归档）](docs/reference/agent-memory-reference.md)
+- [`180k` 跨轮上下文折叠规范](docs/context-folding-design.md)
+- [垂直切片台账与端口活性矩阵](docs/implementation-plan.md) · [技术路线决策记录（ADR）](docs/technical-route.md)
 
 ---
 
@@ -205,7 +201,7 @@ pnpm test
 - [x] 纯文本四层个人记忆、`friction_events` 纠偏记录与 `BOARD.md` 小节级三路合并
 - [x] `127.0.0.1` 单写者守护进程（`state.sqlite` WAL）、薄 CLI 与 TypeScript 三栏桌面控制台
 - [x] TypeScript 7 原生并行编译链、`Effect.Schema` 单一真源契约与 AST 架构边界门禁（Gates 1–6）
-- [ ] **Slice 5.7**：闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、统一 `Thread` 执行串、纯函数 `TurnChannel`、`Schedule/TestClock`、零回调可观测性 `Layer`、AST Gates 7–9 与属性测试（PBT）
+- [x] **Slice 5.7**：闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、统一 `Thread` 执行串、纯函数 `TurnChannel`、`Schedule/TestClock`、零回调可观测性 `Layer`、AST Gates 7–9 与属性测试（PBT）
 - [ ] **Slice 6**：`@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）、只读宿主 SDK 桥与无状态单步 `llm_map`
 - [ ] **Slice 7**：`thread_watches` 跨重启汇合冷恢复、基于标准系统 `Thread` 的 `Dream` 记忆巩固闭环与休眠感知日程（`WakeClock`）
 - [ ] **Slice 8**：行动草稿箱（`Action Outbox`）、第四档敏感操作带外审批（`ApprovalGate`）与本地只读资料库连接器（`vault:`）

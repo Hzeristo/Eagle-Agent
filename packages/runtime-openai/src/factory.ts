@@ -47,7 +47,7 @@ export async function inspectOpenAIModels(config: OpenAIBackendConfig) {
 }
 
 /**
- * Stateless OpenAI `ProviderAdapter` factory (`agent-event-architecture.md` §3.3).
+ * Stateless OpenAI `ProviderAdapter` factory (`docs/daemon-architecture-design.md` §2.2).
  * Owns SDK client & warm WebSocket pool internally with ZERO `TurnRunStore` dependency.
  */
 export function createOpenAIProviderAdapter(
