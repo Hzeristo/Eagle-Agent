@@ -11,15 +11,15 @@
 
 ## 1. 执行串（`Thread`）生命周期、命名、多模态与环境锚点
 
-> 本节与 §5 跨线程权限边界的微切片分步修复方案（**Slice 5.8：`5.8.0 → 5.8.3`**）见 [thread-lifecycle-remediation-plan.md](./thread-lifecycle-remediation-plan.md)。
+> 本节与 §5 跨线程权限边界及异步结果回流的微切片分步修复方案（**Slice 5.8：`5.8.0 → 5.8.4`**）见 [thread-lifecycle-remediation-plan.md](./thread-lifecycle-remediation-plan.md)。
 
 - [x] 创建永久绑定 `provider + api + model` 的常驻根执行串与隔离子执行串，统一落盘 `state.sqlite` `threads` 表与 `threads/<threadId>/turns.jsonl`。
 - [x] 解锁 `OPENAI_MAX_OUTPUT_TOKENS` / `GEMINI_MAX_OUTPUT_TOKENS` 配置硬锁（支持单轮超长文本逐句转述与长篇跨源对勘）。
 - [x] 显式换帧 `Submit({ rollover: true })`：前移 `contextStartTurnId` 并重新抓取最新磁盘 `MEMORY.md` + `BOARD.md` 刷新 `frozenInstructions`（零有损摘要垫片，旧帧原话按需 `recall`）。
 - [ ] **[待实现 · Session 讨论遗漏]** **客观时空环境锚点（Situational Date/Timezone Envelope）**：目前组装请求时未注入当前本地日期、星期与时区，模型对「今天/上周/近期」处于时间失明状态；需在帧冻结头注入本地日期（帧内逐字节不变，零破前缀缓存）。
-- [ ] **[重构退化]** **执行串标题生成与手动重命名**：Slice 5.7 移除日志内 `session.titled` 后，同步缺失了写往 `state.sqlite` `threads.title` 的首轮自动标题（或首句摘要回退）以及 `PATCH /api/threads/:id`、CLI `thread rename` 与 Web 侧栏内联改名，导致未手填标题的新建会话永久显示为裸 ID `thr_xxxxxxxxxxxx`。
+- [ ] **[重构退化 · Slice 5.8.1 已完成手动改名与 `title_source` 锁，待 Slice 5.8.3 合龙首轮自动命名]** **执行串标题生成与手动重命名**：`PATCH /api/threads/:id`、CLI `thread rename`、`WorkbenchApiClient.renameThread` 与 `AutoTitleSink`（`title_source` 防覆写）已于 Slice 5.8.1 贯通；待 Slice 5.8.2 收敛异步回流入口、Slice 5.8.3 接通 `AuxModelPool` 首轮零阻塞自动标题及 Web 侧栏内联改名。
 - [ ] **[现网缺口]** **自动无感换帧双触发器**：`AgentCellEngine` 目前仅处理显式 `rollover === true`，尚未实现规范约定的 ① 常驻根执行串 `Idle > 2h` 且期间 `BOARD.md` 或 `memory/` 版本推进自动换帧；② 单帧累积明文字符超 `240k` 硬顶自动换帧。
-- [ ] **[现网缺口 · Bug]** **`GET /api/inspect/:threadId` 换帧与分支游标对齐**：`inspect-routes.ts` 调用 `inspectSessionContext` 时漏传 `thread.contextStartTurnId` 及默认 `thread.headTurnId`，导致换帧或 `Rewind` 后的上下文水位与冷热解剖失真。
+- [x] **`GET /api/inspect/:threadId` 换帧与分支游标对齐**：`UserWorkbenchFacet.inspectThreadContext` 显式透传 `thread.contextStartTurnId` 与默认 `thread.headTurnId`，并修复显式换帧 `contextStartTurnId` 推进与跨帧 `Rewind` 游标复位。
 - [ ] **[待实现 · Session 讨论遗漏]** **单轮触及输出上限（`status === "incomplete"` / `max_output_tokens`）时的无缝续写动作**。
 - [ ] **[待实现 · Session 讨论遗漏]** **多模态图片与截图输入**：支持在 Web 输入框粘贴/拖拽及 CLI 传入本地图片（如游戏 CG、论文图表、桌面截图），经安全持久化引用映射为 OpenAI `input_image` 与 Gemini 原生 `image` 内容块（补齐共读分析 CG 构图视线与日常识图场景）。
 

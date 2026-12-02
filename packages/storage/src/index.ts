@@ -36,6 +36,7 @@ export {
   toThreadSummarySnapshot,
   type BoardSqlRevisionEntry,
   type BoardSqlRevisionState,
+  type CommitTurnHeadInput,
   type CreateThreadInput,
   type DataDirectoryFormatState,
   type EntityEdgeRecord,
@@ -45,17 +46,11 @@ export {
   type FrictionEventRecord,
   type IndexCommittedTurnInput,
   type ListThreadsFilter,
+  type OwnedChildThreadRecord,
   type RecordUsageInput,
   type SessionStateErrorCode,
   type ThreadRecord,
   type ThreadWatchRecord,
-  type UpdateThreadPatch,
+  type TransitionCellStateOptions,
   type UsageLedgerEntry,
 } from "./state-store.js";
-export type {
-  RunSession,
-  StoredSessionSnapshot,
-  TurnCheckpoint,
-  TurnJournalPort,
-  TurnOutputCommit,
-} from "@mas-chat/protocol";

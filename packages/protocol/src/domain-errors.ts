@@ -94,6 +94,14 @@ export const INBOX_CATEGORIES = exhaustiveTuple<InboxCategory>()([
   "reference",
 ]);
 
+export type MemorySearchScope = "memory" | "transcripts" | "all";
+
+export const MEMORY_SEARCH_SCOPES = exhaustiveTuple<MemorySearchScope>()([
+  "memory",
+  "transcripts",
+  "all",
+]);
+
 export type FrameRolloverReason = "idle" | "ceiling" | "manual";
 
 export const FRAME_ROLLOVER_REASONS = exhaustiveTuple<FrameRolloverReason>()([

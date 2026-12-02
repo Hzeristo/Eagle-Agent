@@ -220,6 +220,8 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     ];
 
     const report = inspectSessionContext(records, binding, {
+      contextStartTurnId: null,
+      headTurnId: null,
       developerPrompt: "Single-body system prompt",
       foldTriggerChars: 4_000,
     });
@@ -241,6 +243,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     // Context Frame Rollover slices active frame from contextStartTurnId cleanly
     const rolledReport = inspectSessionContext(records, binding, {
       contextStartTurnId: "t3",
+      headTurnId: null,
       foldTriggerChars: 4_000,
     });
     expect(rolledReport.contextStartTurnId).toBe("t3");

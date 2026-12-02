@@ -1,5 +1,4 @@
 import { Effect, Stream } from "effect";
-import { publicConfig } from "@mas-chat/config";
 import {
   assertSafeId,
   omitUndefined,
@@ -23,35 +22,12 @@ export const handleSystemRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { config, kernel, runtime, sseCleanups, startedAt } = deps;
+  const { closeServer, onShutdownRequested, runtime, sseCleanups, startedAt, workbench } =
+    deps;
 
   if (method === "GET" && pathname === "/api/status") {
-    const prompt = config.readPrompt();
-    const subagentPrompt = config.readSubagentPrompt();
-    const threads = kernel.listThreads({ includeArchived: true });
-    const usage = kernel.getUsageSummary();
-    const cursor = kernel.getEventStreamCursor();
-    const activeFibers = await kernel.activeFiberCount();
-
-    sendJson(res, 200, {
-      ok: true,
-      pid: process.pid,
-      startedAt,
-      dataDirectory: config.dataDirectory,
-      promptVersion: prompt.version,
-      subagentPromptVersion: subagentPrompt.version,
-      config: publicConfig(config),
-      dailySubagentBudgetUsd: config.daemon.dailySubagentBudgetUsd,
-      foldTriggerChars: config.foldTriggerChars,
-      frameCeilingChars: config.daemon.frameCeilingChars,
-      activeFibers,
-      activeQueues: kernel.activeQueueCount(),
-      unconsumedFrictionCount:
-        kernel.stateStore.countUnconsumedFrictionEvents(),
-      threads,
-      usage,
-      cursor,
-    });
+    const status = await workbench.getRuntimeStatus(startedAt);
+    sendJson(res, 200, { ok: true, ...status });
     return true;
   }
 
@@ -78,7 +54,7 @@ export const handleSystemRoutes: SubRouteHandler = async (
     const threadId = threadIdRaw ? assertSafeId(threadIdRaw) : undefined;
     const wantHandshake = queryOptBoolean(url, "handshake") === true;
 
-    const cursor = kernel.getEventStreamCursor();
+    const cursor = workbench.getEventStreamCursor();
     const oldest = cursor.oldestReplaySeq ?? cursor.latestSeq + 1;
     const resetRequired =
       afterSeq !== undefined &&
@@ -102,13 +78,17 @@ export const handleSystemRoutes: SubRouteHandler = async (
               if (
                 !writer.writeFrame({
                   event: "stream_handshake",
-                  data: { ...cursor, afterSeq: afterSeq ?? cursor.latestSeq, resetRequired },
+                  data: {
+                    ...cursor,
+                    afterSeq: afterSeq ?? cursor.latestSeq,
+                    resetRequired,
+                  },
                 })
               ) {
                 return;
               }
             }
-            const stream = kernel.subscribeEvents(
+            const stream = workbench.subscribeEvents(
               omitUndefined({ afterSeq, threadId }),
             );
             yield* stream.pipe(
@@ -133,11 +113,9 @@ export const handleSystemRoutes: SubRouteHandler = async (
   }
 
   if (method === "POST" && pathname === "/api/shutdown") {
-    sendJson(res, 200, { ok: true, shuttingDown: true });
-    setImmediate(() => {
-      deps.onShutdownRequested?.();
-      void deps.closeServer();
-    });
+    sendJson(res, 202, { ok: true, shuttingDown: true });
+    onShutdownRequested?.();
+    void closeServer();
     return true;
   }
 

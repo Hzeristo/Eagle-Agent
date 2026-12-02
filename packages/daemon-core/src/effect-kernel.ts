@@ -215,6 +215,7 @@ export function capabilitiesForMountPolicy(
 
 export const DAEMON_KERNEL_ERROR_CODES = [
   "unknown_thread",
+  "unknown_subagent",
   "thread_archived",
   "thread_conflict",
   "daily_budget_exceeded",
@@ -229,6 +230,7 @@ function classifyDaemonKernelError(
 ): DomainErrorCategory {
   switch (code) {
     case "unknown_thread":
+    case "unknown_subagent":
       return "not_found";
     case "ref_not_authorized":
       return "forbidden";

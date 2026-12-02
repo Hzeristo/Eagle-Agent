@@ -2,7 +2,7 @@ import {
   CellState,
   extractInlineEntityRefs,
   SuspendReason,
-  ThreadCommand,
+  UserThreadCommand,
   type ProjectedTurn,
   type ThreadSummarySnapshot,
 } from "@mas-chat/protocol";
@@ -264,10 +264,9 @@ export function createCenterPaneController(options: {
     try {
       await api.dispatchThreadCommand(
         threadId,
-        ThreadCommand.Submit({
+        UserThreadCommand.Submit({
           commandId: makeCommandId(),
           prompt,
-          source: "user",
           busyPolicy,
           ...(rollover ? { rollover: true } : {}),
         }),
@@ -286,10 +285,9 @@ export function createCenterPaneController(options: {
     try {
       await api.dispatchThreadCommand(
         threadId,
-        ThreadCommand.Interrupt({
+        UserThreadCommand.Interrupt({
           commandId: makeCommandId(),
           mode,
-          actorId: "user",
           ...(text ? { text } : {}),
         }),
       );
@@ -419,7 +417,7 @@ export function createCenterPaneController(options: {
           void api
             .dispatchThreadCommand(
               thread.threadId,
-              ThreadCommand.Rewind({
+              UserThreadCommand.Rewind({
                 commandId: makeCommandId(),
                 toTurnId,
               }),

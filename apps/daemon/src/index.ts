@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 
 import { loadConfig } from "@mas-chat/config";
-import { isErrnoCode } from "@mas-chat/protocol";
 import { parseDaemonCliArgs } from "./cli-args.js";
 import { startDaemonServer } from "./server.js";
 
 for (const stream of [process.stdout, process.stderr]) {
-  stream.on("error", (error) => {
-    if (!isErrnoCode(error, "EPIPE")) {
+  stream.on("error", (error: NodeJS.ErrnoException) => {
+    if (error?.code !== "EPIPE") {
       throw error;
     }
   });

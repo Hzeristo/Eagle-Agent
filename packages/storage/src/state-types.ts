@@ -17,6 +17,7 @@ import {
   type ThreadGateSpec,
   type ThreadMountPolicy,
   type ThreadSummarySnapshot,
+  type ThreadTitleSource,
   type TokenUsage,
 } from "@mas-chat/protocol";
 
@@ -123,7 +124,7 @@ export interface ThreadRecord {
   readonly contextStartTurnId: string | null;
   readonly createdAt: string;
   readonly foldedThroughTurnId: string | null;
-  readonly frozenInstructions?: string;
+  readonly frozenInstructions: string | null;
   readonly headTurnId: string | null;
   readonly maxToolRounds: number;
   readonly mountPolicy: ThreadMountPolicy;
@@ -134,8 +135,20 @@ export interface ThreadRecord {
   readonly state: CellState;
   readonly threadId: string;
   readonly title?: string;
+  readonly titleSource?: ThreadTitleSource;
   readonly turnCount: number;
   readonly updatedAt: string;
+}
+
+declare const OWNED_CHILD_WITNESS: unique symbol;
+
+/**
+ * Unforgeable SQL-verified witness type minted solely by `ThreadsRepo.getOwnedChildThread(parentId, childId)`
+ * after proving `threads.parent_thread_id = parentId` in SQLite.
+ */
+export interface OwnedChildThreadRecord extends ThreadRecord {
+  readonly [OWNED_CHILD_WITNESS]: true;
+  readonly parentThreadId: string;
 }
 
 export function toThreadSummarySnapshot(
@@ -145,6 +158,7 @@ export function toThreadSummarySnapshot(
     threadId: row.threadId,
     parentThreadId: row.parentThreadId,
     title: row.title,
+    titleSource: row.titleSource,
     objective: row.objective,
     binding: row.binding,
     state: row.state,

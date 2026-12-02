@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Effect, Stream } from "effect";
+import { Deferred, Effect, Stream } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadConfig } from "@mas-chat/config";
 import {
@@ -14,7 +14,6 @@ import {
   type RunConfigurationSnapshot,
 } from "@mas-chat/protocol";
 import { parseDaemonCliArgs } from "./cli-args.js";
-import { DaemonLeaseError } from "./lease.js";
 import { startDaemonServer, type DaemonServerHandle } from "./server.js";
 import { SleepWakeMonitor } from "./sleep-monitor.js";
 
@@ -32,6 +31,10 @@ function makeFakeConfig(provider: BackendProvider, instructions?: string): RunCo
 function makeFakeAdapter(
   provider: BackendProvider,
   replyText: (prompt: string) => string,
+  parkGate?: {
+    readonly parked: Deferred.Deferred<void>;
+    readonly release: Deferred.Deferred<void>;
+  },
 ): ProviderAdapter {
   let seq = 0;
   return {
@@ -94,6 +97,31 @@ function makeFakeAdapter(
               phase: "final_answer",
               content: [{ type: "output_text", text }],
             };
+      if (parkGate && rawPrompt.includes("PARK_HTTP_STREAM")) {
+        return Stream.concat(
+          Stream.make(
+            ProviderFrame.Created({ status: "in_progress", responseId }),
+            ProviderFrame.TextDelta({
+              itemId: `msg_${seq}`,
+              phase: "final_answer",
+              delta: text,
+              responseId,
+            }),
+          ),
+          Stream.fromEffect(
+            Deferred.succeed(parkGate.parked, undefined).pipe(
+              Effect.andThen(Deferred.await(parkGate.release)),
+              Effect.as(
+                ProviderFrame.StepCompleted({
+                  status: "completed",
+                  responseId,
+                  items: [item],
+                }),
+              ),
+            ),
+          ),
+        );
+      }
       return Stream.make(
         ProviderFrame.Created({ status: "in_progress", responseId }),
         ProviderFrame.TextDelta({
@@ -144,7 +172,13 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
     }
   });
 
-  async function bootDaemon(replyText: (prompt: string) => string = (p) => `Echo: ${p}`) {
+  async function bootDaemon(
+    replyText: (prompt: string) => string = (p) => `Echo: ${p}`,
+    parkGate?: {
+      readonly parked: Deferred.Deferred<void>;
+      readonly release: Deferred.Deferred<void>;
+    },
+  ) {
     const dir = await mkdtemp(path.join(os.tmpdir(), "mas-chat-v5-daemon-"));
     tempDirs.push(dir);
     const config = loadConfig({
@@ -161,8 +195,8 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
       port: 0,
       enableFsWatcher: false,
       adapterFactories: {
-        openai: () => makeFakeAdapter("openai", replyText),
-        gemini: () => makeFakeAdapter("gemini", replyText),
+        openai: () => makeFakeAdapter("openai", replyText, parkGate),
+        gemini: () => makeFakeAdapter("gemini", replyText, parkGate),
       },
     });
     handles.push(handle);
@@ -198,12 +232,12 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
     });
     expect(badOrigin.status).toBe(403);
 
-    // Second daemon on same dataDir -> DaemonLeaseError(daemon_already_running)
+    // Second daemon on same dataDir -> DaemonKernel/Lease error (daemon_already_running)
     await expect(
       startDaemonServer(config, { host: "127.0.0.1", port: 0, enableFsWatcher: false }),
     ).rejects.toMatchObject({
       code: "daemon_already_running",
-    } satisfies Partial<DaemonLeaseError>);
+    });
 
     // Retired v4 endpoints must 404
     for (const retired of [
@@ -273,12 +307,31 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
     const created = (await createRes.json()) as { thread: { threadId: string } };
     const threadId = created.thread.threadId;
 
+    // Reject forged parentThreadId / mountPolicy on POST /api/threads (root threads only)
+    const forgedChildCreate = await authedFetch(handle, "/api/threads", {
+      method: "POST",
+      body: JSON.stringify({ parentThreadId: threadId, title: "Forged Subagent" }),
+    });
+    expect(forgedChildCreate.status).toBe(400);
+
+    const forgedPolicyCreate = await authedFetch(handle, "/api/threads", {
+      method: "POST",
+      body: JSON.stringify({
+        title: "Forged Policy",
+        mountPolicy: {
+          mountPersonalMemory: false,
+          mountWorkingBoardWrite: false,
+          mountSubagentControl: true,
+        },
+      }),
+    });
+    expect(forgedPolicyCreate.status).toBe(400);
+
     const cmdRes = await authedFetch(handle, `/api/threads/${threadId}/commands`, {
       method: "POST",
       body: JSON.stringify({
         _tag: "Submit",
         prompt: "Test pure CQRS pipeline",
-        source: "user",
         busyPolicy: "queue",
       }),
     });
@@ -287,12 +340,49 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
     expect(cmdJson.ok).toBe(true);
     expect(cmdJson.decision).toBe("StartTurn");
 
-    // Reject malformed command fail-closed (400)
+    // Reject malformed command AND privileged internal fields (source / autoHop / actorId) fail-closed (400)
     const badCmd = await authedFetch(handle, `/api/threads/${threadId}/commands`, {
       method: "POST",
       body: JSON.stringify({ _tag: "Bogus" }),
     });
     expect(badCmd.status).toBe(400);
+
+    for (const spoofedCmd of [
+      { _tag: "Submit", prompt: "Spoof parent", source: "parent", busyPolicy: "queue" },
+      { _tag: "Submit", prompt: "Spoof autoHop", autoHop: 2, busyPolicy: "queue" },
+      { _tag: "Interrupt", mode: "abort_turn", actorId: "parent_spoof" },
+    ]) {
+      const spoofRes = await authedFetch(handle, `/api/threads/${threadId}/commands`, {
+        method: "POST",
+        body: JSON.stringify(spoofedCmd),
+      });
+      expect(spoofRes.status).toBe(400);
+    }
+
+    // PATCH /api/threads/:id renames thread immediately and sets titleSource = "user"
+    const patchTitleRes = await authedFetch(handle, `/api/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: "Renamed Over Loopback" }),
+    });
+    expect(patchTitleRes.status).toBe(200);
+    const patchedBody = (await patchTitleRes.json()) as {
+      thread: { title: string; titleSource: string };
+    };
+    expect(patchedBody.thread.title).toBe("Renamed Over Loopback");
+    expect(patchedBody.thread.titleSource).toBe("user");
+
+    // Blank title -> 400; unknown thread -> 404
+    const blankRename = await authedFetch(handle, `/api/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: "   " }),
+    });
+    expect(blankRename.status).toBe(400);
+
+    const missingRename = await authedFetch(handle, "/api/threads/thr_missing_404", {
+      method: "PATCH",
+      body: JSON.stringify({ title: "Valid Title" }),
+    });
+    expect(missingRename.status).toBe(404);
 
     // Wait for TurnCommitted over SSE
     await waitUntil(() => receivedFrames.some((f) => f.event === "TurnCommitted"));
@@ -305,6 +395,23 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
 
     const inspect = await authedFetch(handle, `/api/inspect/${threadId}`);
     expect(inspect.status).toBe(200);
+    const inspectBody = (await inspect.json()) as {
+      ok: boolean;
+      report: {
+        headTurnId: string | null;
+        sessionId: string;
+        systemInstructionChars: number;
+        turns: Array<{ turnId: string }>;
+      };
+    };
+    expect(inspectBody.ok).toBe(true);
+    expect(inspectBody.report.sessionId).toBe(threadId);
+    expect(inspectBody.report.turns.length).toBe(1);
+    expect(inspectBody.report.headTurnId).toBe(detail.turns[0]!.turnId);
+    expect(inspectBody.report.systemInstructionChars).toBeGreaterThan(0);
+
+    const inspectMissing = await authedFetch(handle, "/api/inspect/thr_missing_404");
+    expect(inspectMissing.status).toBe(404);
 
     const search = (await (await authedFetch(handle, "/api/search?q=CQRS")).json()) as {
       hits: Array<{ threadId: string }>;
@@ -358,6 +465,143 @@ describe("apps/daemon Schema v5 Pure CQRS Integration", () => {
     expect(eventNames.has("TurnStreamDelta")).toBe(true);
     expect(eventNames.has("TurnCommitted")).toBe(true);
     expect(eventNames.has("WorkspaceResourceChanged")).toBe(true);
+
+    sseAbort.abort();
+    await ssePump;
+  });
+
+  it("renames threads non-blockingly over HTTP PATCH during active Running (preserving SSE Running { stepIndex, wchan, retired }) and Archived states", async () => {
+    const parked = Effect.runSync(Deferred.make<void>());
+    const release = Effect.runSync(Deferred.make<void>());
+    const { handle } = await bootDaemon(() => "Streaming chunk", {
+      parked,
+      release,
+    });
+
+    const sseAbort = new AbortController();
+    const sseRes = await fetch(`${handle.endpoint.baseUrl}/api/events`, {
+      headers: { Authorization: `Bearer ${handle.endpoint.token}` },
+      signal: sseAbort.signal,
+    });
+    const receivedFrames: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const ssePump = (async () => {
+      const reader = sseRes.body!.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const block = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            let eventName = "message";
+            let dataLine = "";
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) eventName = line.slice(6).trim();
+              if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+            }
+            if (dataLine) {
+              receivedFrames.push({
+                event: eventName,
+                data: JSON.parse(dataLine) as Record<string, unknown>,
+              });
+            }
+          }
+        }
+      } catch {
+        // Expected on abort
+      }
+    })();
+
+    const createdRes = await authedFetch(handle, "/api/threads", {
+      method: "POST",
+      body: JSON.stringify({ backend: "openai" }),
+    });
+    const { thread: created } = (await createdRes.json()) as {
+      thread: { threadId: string };
+    };
+    const threadId = created.threadId;
+
+    await authedFetch(handle, `/api/threads/${threadId}/commands`, {
+      method: "POST",
+      body: JSON.stringify({
+        _tag: "Submit",
+        prompt: "PARK_HTTP_STREAM",
+        busyPolicy: "queue",
+      }),
+    });
+
+    await Effect.runPromise(Deferred.await(parked));
+    let preRenameState: Record<string, unknown> | undefined;
+    await waitUntil(async () => {
+      const r = await authedFetch(handle, `/api/threads/${threadId}`);
+      const json = (await r.json()) as {
+        thread: { state: Record<string, unknown> };
+      };
+      if (
+        json.thread.state._tag === "Running" &&
+        (json.thread.state.wchan as Record<string, unknown>)?._tag === "ProviderStream"
+      ) {
+        preRenameState = json.thread.state;
+        return true;
+      }
+      return false;
+    });
+
+    // PATCH while stream is parked -> 0ms non-blocking response preserving exact Running { turnId, stepIndex, wchan, retired }!
+    const patchRunning = await authedFetch(handle, `/api/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: "Live Running HTTP Title" }),
+    });
+    expect(patchRunning.status).toBe(200);
+    const patchRunningJson = (await patchRunning.json()) as {
+      thread: { state: Record<string, unknown>; title: string; titleSource: string };
+    };
+    expect(patchRunningJson.thread.title).toBe("Live Running HTTP Title");
+    expect(patchRunningJson.thread.titleSource).toBe("user");
+    expect(patchRunningJson.thread.state).toEqual(preRenameState);
+
+    await waitUntil(() =>
+      receivedFrames.some((f) => {
+        if (f.event !== "ThreadStateChanged") return false;
+        const t = f.data.thread as Record<string, unknown> | undefined;
+        return (
+          t?.threadId === threadId &&
+          t?.title === "Live Running HTTP Title" &&
+          t?.titleSource === "user" &&
+          JSON.stringify(t?.state) === JSON.stringify(preRenameState)
+        );
+      }),
+    );
+
+    Effect.runSync(Deferred.succeed(release, undefined));
+    await waitUntil(() => receivedFrames.some((f) => f.event === "TurnCommitted"));
+
+    // Archive and then PATCH while Archived -> 200 OK preserving Archived state
+    await authedFetch(handle, `/api/threads/${threadId}/commands`, {
+      method: "POST",
+      body: JSON.stringify({ _tag: "Archive", exitKind: "completed" }),
+    });
+    await waitUntil(async () => {
+      const r = await authedFetch(handle, `/api/threads/${threadId}`);
+      const json = (await r.json()) as { thread: { state: { _tag: string } } };
+      return json.thread.state._tag === "Archived";
+    });
+
+    const patchArchived = await authedFetch(handle, `/api/threads/${threadId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title: "Final Archived HTTP Title" }),
+    });
+    expect(patchArchived.status).toBe(200);
+    const patchArchivedJson = (await patchArchived.json()) as {
+      thread: { state: { _tag: string }; title: string; titleSource: string };
+    };
+    expect(patchArchivedJson.thread.title).toBe("Final Archived HTTP Title");
+    expect(patchArchivedJson.thread.titleSource).toBe("user");
+    expect(patchArchivedJson.thread.state._tag).toBe("Archived");
 
     sseAbort.abort();
     await ssePump;

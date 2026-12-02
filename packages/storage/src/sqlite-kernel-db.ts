@@ -103,6 +103,7 @@ const V5_SCHEMA_DDL = `
     parent_thread_id TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
     source_turn_ref TEXT,
     title TEXT,
+    title_source TEXT CHECK (title_source IN ('user', 'auto') OR title_source IS NULL),
     objective TEXT,
     provider TEXT NOT NULL,
     api TEXT NOT NULL,
@@ -225,6 +226,7 @@ const V5_SCHEMA_DDL = `
 export class SqliteKernelDb {
   readonly dbPath: string;
   #db: DatabaseSync | undefined;
+  #isReadOnly = false;
   #txDepth = 0;
 
   constructor(dbPath: string) {
@@ -242,11 +244,14 @@ export class SqliteKernelDb {
   openReadable(): DatabaseSync | undefined {
     if (this.#db) return this.#db;
     if (!existsSync(this.dbPath)) return undefined;
-    return this.openAndEnsureSchema();
+    const db = new DatabaseSync(this.dbPath, { readOnly: true });
+    this.#db = db;
+    this.#isReadOnly = true;
+    return db;
   }
 
   writable(): DatabaseSync {
-    if (!this.#db) {
+    if (!this.#db || this.#isReadOnly) {
       throw new SessionStateError(
         "StateStore.initialize() must be called before executing write commands",
         "conflict",
@@ -256,10 +261,24 @@ export class SqliteKernelDb {
   }
 
   openAndEnsureSchema(): DatabaseSync {
-    if (this.#db) return this.#db;
+    if (this.#db && !this.#isReadOnly) return this.#db;
+    if (this.#db && this.#isReadOnly) {
+      this.#db.close();
+      this.#db = undefined;
+      this.#isReadOnly = false;
+    }
     const db = new DatabaseSync(this.dbPath);
     db.exec(V5_SCHEMA_DDL);
+    const cols = db.prepare("PRAGMA table_info(threads)").all() as Array<{
+      name?: unknown;
+    }>;
+    if (!cols.some((c) => c.name === "title_source")) {
+      db.exec(
+        "ALTER TABLE threads ADD COLUMN title_source TEXT CHECK (title_source IN ('user', 'auto') OR title_source IS NULL)",
+      );
+    }
     this.#db = db;
+    this.#isReadOnly = false;
     return db;
   }
 
@@ -314,6 +333,7 @@ export class SqliteKernelDb {
       // Ignore double-close.
     } finally {
       this.#db = undefined;
+      this.#isReadOnly = false;
       this.#txDepth = 0;
     }
   }

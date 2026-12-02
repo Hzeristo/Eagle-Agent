@@ -65,7 +65,6 @@ async function runThreadSubmit(
     _tag: "Submit",
     commandId,
     prompt: parsed.prompt,
-    source: "user",
     busyPolicy: parsed.busyPolicy,
     refs: parsed.refs.length > 0 ? parsed.refs : undefined,
     rollover: parsed.rollover ? true : undefined,
@@ -178,7 +177,6 @@ export async function runThreadCommand(
       const noAutoStart = cli.flag("--no-autostart");
       const title = cli.optString("--title");
       const objective = cli.optString("--objective");
-      const parentRaw = cli.optString("--parent");
       const backendRaw = cli.optString("--backend");
       const model = cli.optString("--model");
       const maxToolRounds = cli.optInt("--max-rounds", { min: 1, max: 64 });
@@ -188,7 +186,6 @@ export async function runThreadCommand(
         noAutoStart,
         title,
         objective,
-        parentThreadId: parentRaw ? assertSafeId(parentRaw) : undefined,
         backend: backendRaw ? parseBackend(backendRaw) : undefined,
         model,
         maxToolRounds,
@@ -204,7 +201,6 @@ export async function runThreadCommand(
       omitUndefined({
         title: parsed.title,
         objective: parsed.objective,
-        parentThreadId: parsed.parentThreadId,
         backend: parsed.backend,
         model: parsed.model,
         maxToolRounds: parsed.maxToolRounds,
@@ -215,6 +211,36 @@ export async function runThreadCommand(
       process.stdout.write(`${JSON.stringify(thread, null, 2)}\n`);
     } else {
       process.stdout.write(`Created ${formatThreadRow(thread)}\n`);
+    }
+    return;
+  }
+
+  if (sub === "rename") {
+    const parsed = runWithCliArgs(rest, (cli) => {
+      const asJson = cli.flag("--json");
+      const noAutoStart = cli.flag("--no-autostart");
+      const [rawId, title] = cli.leadAndRestText("thread-id", "title");
+      return {
+        asJson,
+        noAutoStart,
+        threadId: assertSafeId(rawId),
+        title,
+      };
+    });
+
+    const client = await connectDaemonClient(config, {
+      autoStart: !parsed.noAutoStart,
+    });
+    const res = await client.requestJson(
+      "PATCH",
+      `/api/threads/${encodeURIComponent(parsed.threadId)}`,
+      { title: parsed.title },
+    );
+    const thread = res.thread as unknown as ThreadSummarySnapshot;
+    if (parsed.asJson) {
+      process.stdout.write(`${JSON.stringify(thread, null, 2)}\n`);
+    } else {
+      process.stdout.write(`Renamed ${formatThreadRow(thread)}\n`);
     }
     return;
   }
@@ -273,7 +299,6 @@ export async function runThreadCommand(
         _tag: "Interrupt",
         commandId: `cmd_${randomUUID().slice(0, 12)}`,
         mode: parsed.mode,
-        actorId: "user",
         text: parsed.text,
       }),
     );
@@ -308,7 +333,6 @@ export async function runThreadCommand(
         _tag: "ResolveCall",
         commandId: `cmd_${randomUUID().slice(0, 12)}`,
         callId: parsed.callId,
-        source: "user",
         output,
       },
     );

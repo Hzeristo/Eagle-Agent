@@ -160,38 +160,43 @@ export const threadToolOperations: readonly ToolOperationSpec[] = [
   }),
 ];
 
-export interface ThreadToolsPort {
-  abortSubagent(input: {
-    readonly actorThreadId: string;
-    readonly archive?: boolean;
-    readonly threadId: string;
-  }): Promise<JsonObject>;
-  evaluateGateImmediate(
-    watcherThreadId: string,
-    gate: ThreadGateSpec,
-  ): Promise<JsonObject | undefined>;
-  hasParentThread(threadId: string): boolean;
-  inspectSubagents(input: {
-    readonly parentThreadId: string;
-    readonly threadId?: string;
-  }): Promise<JsonObject>;
-  sendToSubagent(input: {
-    readonly busyPolicy: "queue" | "steer" | "preempt";
-    readonly parentThreadId: string;
-    readonly prompt: string;
-    readonly refs?: readonly EntityRef[];
-    readonly threadId: string;
-  }): Promise<JsonObject>;
-  spawnSubagent(input: {
-    readonly allowedRefs?: readonly EntityRef[];
-    readonly model?: string;
-    readonly objective?: string;
-    readonly parentThreadId: string;
-    readonly provider?: BackendProvider;
-    readonly rubricRefs?: readonly EntityRef[];
-    readonly sourceTurnRef?: EntityRef;
-    readonly task: string;
-  }): Promise<JsonObject>;
+export interface SpawnChildSpec {
+  readonly allowedRefs: readonly EntityRef[] | null;
+  readonly model?: string;
+  readonly objective?: string;
+  readonly provider?: BackendProvider;
+  readonly rubricRefs: readonly EntityRef[] | null;
+  readonly sourceTurnRef?: EntityRef;
+  readonly task: string;
+}
+
+/**
+ * Unforgeable child-thread capability witness minted solely by `ParentSubagentFacet.resolveOwnedChild`
+ * after SQLite confirms `child.parent_thread_id === callerThreadId`.
+ * Physically exposes ONLY parent-sanctioned child operations (zero `rewind`, zero `rename`).
+ */
+export interface OwnedChildFacet {
+  archiveChild(): Promise<JsonObject>;
+  inspect(): Promise<JsonObject>;
+  interruptFromParent(): Promise<JsonObject>;
+  submitFromParent(
+    prompt: string,
+    busyPolicy: "queue" | "steer" | "preempt",
+    refs: readonly EntityRef[] | null,
+  ): Promise<JsonObject>;
+  readonly threadId: string;
+}
+
+/**
+ * Per-thread Object-Capability Facet closed over a fixed `parentThreadId`.
+ * Eliminates cross-thread ID spoofing and `_watcherId` parameter swallowing by construction.
+ */
+export interface ParentSubagentFacet {
+  evaluateOwnedGate(gate: ThreadGateSpec): Promise<JsonObject | undefined>;
+  hasParent(): boolean;
+  listOwnedChildren(): Promise<JsonObject[]>;
+  resolveOwnedChild(childThreadId: string): Promise<OwnedChildFacet>;
+  spawnAndSubmitChild(spec: SpawnChildSpec): Promise<JsonObject>;
 }
 
 function toolErr(code: string, message: string): ToolOutcome {
@@ -218,7 +223,7 @@ export function formatSubagentSummaryInline(
   });
 }
 
-export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
+export function createThreadToolPack(facet: ParentSubagentFacet): ToolPack {
   return {
     name: "thread_tools",
     definitions: [
@@ -236,8 +241,7 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
       try {
         if (name === "ask_parent") {
           const args = decodeAskParentArgs(rawArgs);
-          const hasParent = port.hasParentThread(context.threadId);
-          const reason = hasParent
+          const reason = facet.hasParent()
             ? SuspendReason.AskingParent(
                 omitUndefined({
                   question: args.question,
@@ -269,7 +273,7 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
                 ? ThreadGateSpec.FirstSuspended({ threadIds: args.thread_ids })
                 : ThreadGateSpec.All({ threadIds: args.thread_ids });
 
-          const immediate = await port.evaluateGateImmediate(context.threadId, gate);
+          const immediate = await facet.evaluateOwnedGate(gate);
           if (immediate !== undefined) {
             return ToolOutcome.Immediate({ output: immediate });
           }
@@ -291,9 +295,8 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
           if (!task) {
             return toolErr("invalid_arguments", "subagent(action='spawn') requires 'task'");
           }
-          const out = await port.spawnSubagent(
+          const out = await facet.spawnAndSubmitChild(
             omitUndefined({
-              parentThreadId: context.threadId,
               sourceTurnRef:
                 context.threadId && context.turnId
                   ? (`turn:${context.threadId}/${context.turnId}` as EntityRef)
@@ -302,21 +305,21 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
               objective: args.objective,
               provider: args.provider,
               model: args.model,
-              allowedRefs: args.refs,
-              rubricRefs: args.rubric_refs,
+              allowedRefs: args.refs ?? null,
+              rubricRefs: args.rubric_refs ?? null,
             }),
           );
           return ToolOutcome.Immediate({ output: out });
         }
 
         if (args.action === "status") {
-          const out = await port.inspectSubagents(
-            omitUndefined({
-              parentThreadId: context.threadId,
-              threadId: args.thread_id,
-            }),
-          );
-          return ToolOutcome.Immediate({ output: out });
+          if (args.thread_id) {
+            const child = await facet.resolveOwnedChild(args.thread_id);
+            const item = await child.inspect();
+            return ToolOutcome.Immediate({ output: { ok: true, subagent: item } });
+          }
+          const subagents = await facet.listOwnedChildren();
+          return ToolOutcome.Immediate({ output: { ok: true, subagents } });
         }
 
         if (!args.thread_id) {
@@ -326,14 +329,12 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
           );
         }
 
+        const child = await facet.resolveOwnedChild(args.thread_id);
+
         if (args.action === "abort") {
-          const out = await port.abortSubagent(
-            omitUndefined({
-              actorThreadId: context.threadId,
-              threadId: args.thread_id,
-              archive: args.archive,
-            }),
-          );
+          const out = args.archive
+            ? await child.archiveChild()
+            : await child.interruptFromParent();
           return ToolOutcome.Immediate({ output: out });
         }
 
@@ -350,14 +351,10 @@ export function createThreadToolPack(port: ThreadToolsPort): ToolPack {
               ? "preempt"
               : "steer"
             : "queue";
-        const out = await port.sendToSubagent(
-          omitUndefined({
-            parentThreadId: context.threadId,
-            threadId: args.thread_id,
-            prompt,
-            refs: args.refs,
-            busyPolicy,
-          }),
+        const out = await child.submitFromParent(
+          prompt,
+          busyPolicy,
+          args.refs ?? null,
         );
         return ToolOutcome.Immediate({ output: out });
       } catch (error) {

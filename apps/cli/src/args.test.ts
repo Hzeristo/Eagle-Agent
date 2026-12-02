@@ -260,4 +260,168 @@ describe("Self-sealing CLI argument scope (`apps/cli/src/args.ts`)", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("dispatches `thread rename` via PATCH /api/threads/:id and omits privileged `source` on `thread submit`", async () => {
+    const tmpDataDir = path.resolve(
+      `/tmp/mas-chat-cli-rename-${process.pid}-${Date.now()}`,
+    );
+    const seenRequests: Array<{
+      body: Record<string, unknown>;
+      method: string;
+      url: string;
+    }> = [];
+
+    const server = http.createServer((req, res) => {
+      if (req.headers.authorization !== "Bearer cli-test-token") {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/ping") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            pid: process.pid,
+            dataDirectory: tmpDataDir,
+          }),
+        );
+        return;
+      }
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+        seenRequests.push({
+          method: req.method ?? "GET",
+          url: req.url ?? "",
+          body,
+        });
+        if (req.method === "PATCH") {
+          if (req.url === "/api/threads/thr_missing") {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: { code: "unknown_thread", message: "Thread not found" },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              thread: {
+                threadId: "thr_cli_1",
+                parentThreadId: null,
+                title: body.title,
+                titleSource: "user",
+                binding: {
+                  provider: "openai",
+                  api: "responses",
+                  model: "gpt-5.4",
+                },
+                state: { _tag: "Idle", turnCount: 0 },
+                turnCount: 0,
+                createdAt: "2026-12-01T00:00:00.000Z",
+                updatedAt: "2026-12-01T00:00:00.000Z",
+              },
+            }),
+          );
+          return;
+        }
+        res.writeHead(202, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            accepted: true,
+            commandId: body.commandId ?? "cmd_1",
+            threadId: "thr_cli_1",
+            decision: "StartTurn",
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const fsPromises = await import("node:fs/promises");
+    await fsPromises.mkdir(tmpDataDir, { recursive: true });
+    try {
+      const addr = server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      await fsPromises.writeFile(
+        path.join(tmpDataDir, "daemon.json"),
+        JSON.stringify({
+          pid: process.pid,
+          host: "127.0.0.1",
+          port: addr.port,
+          baseUrl,
+          token: "cli-test-token",
+          startedAt: "2026-12-01T00:00:00.000Z",
+          dataDirectory: tmpDataDir,
+        }),
+        { mode: 0o600 },
+      );
+
+      const cliCfg = loadConfig({
+        envFileName: ".nonexistent.env",
+        env: {
+          MAS_CHAT_BACKEND: "openai",
+          OPENAI_API_KEY: "test-key",
+          MAS_CHAT_DATA_DIR: tmpDataDir,
+        },
+      });
+
+      await runCliMain(
+        [
+          "thread",
+          "rename",
+          "thr_cli_1",
+          "My",
+          "Updated",
+          "Title",
+          "--json",
+          "--no-autostart",
+        ],
+        cliCfg,
+      );
+      await runCliMain(
+        ["thread", "submit", "thr_cli_1", "Hello world", "--no-autostart"],
+        cliCfg,
+      );
+
+      expect(seenRequests[0]).toEqual({
+        method: "PATCH",
+        url: "/api/threads/thr_cli_1",
+        body: { title: "My Updated Title" },
+      });
+      expect(seenRequests[1]?.method).toBe("POST");
+      expect(seenRequests[1]?.url).toBe("/api/threads/thr_cli_1/commands");
+      expect(seenRequests[1]?.body._tag).toBe("Submit");
+      expect("source" in (seenRequests[1]?.body ?? {})).toBe(false);
+
+      // Missing title positional fails before making any HTTP call
+      await expect(
+        runCliMain(
+          ["thread", "rename", "thr_cli_1", "--no-autostart"],
+          cliCfg,
+        ),
+      ).rejects.toThrow(/title is required/);
+      expect(seenRequests.length).toBe(2);
+
+      // Upstream 404 propagates structured error message
+      await expect(
+        runCliMain(
+          ["thread", "rename", "thr_missing", "New Title", "--no-autostart"],
+          cliCfg,
+        ),
+      ).rejects.toThrow(/Thread not found/);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fsPromises.rm(tmpDataDir, { recursive: true, force: true });
+    }
+  });
 });

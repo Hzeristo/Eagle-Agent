@@ -10,12 +10,14 @@ import {
   type SessionBinding,
   type ThreadGateSpec,
   type ThreadMountPolicy,
+  type ThreadTitleSource,
 } from "@mas-chat/protocol";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {
   SessionStateError,
   storageBoundaryDecoders,
   toSessionBinding,
+  type OwnedChildThreadRecord,
   type ThreadRecord,
   type ThreadWatchRecord,
 } from "../state-types.js";
@@ -57,6 +59,10 @@ function mapThreadRow(row: Record<string, unknown>): ThreadRecord {
         ? (row.source_turn_ref as EntityRef)
         : undefined,
     title: typeof row.title === "string" ? row.title : undefined,
+    titleSource:
+      row.title_source === "user" || row.title_source === "auto"
+        ? (row.title_source as ThreadTitleSource)
+        : undefined,
     objective: typeof row.objective === "string" ? row.objective : undefined,
     binding: toSessionBinding(
       row.provider as string,
@@ -77,7 +83,7 @@ function mapThreadRow(row: Record<string, unknown>): ThreadRecord {
     frozenInstructions:
       typeof row.frozen_instructions === "string"
         ? row.frozen_instructions
-        : undefined,
+        : null,
     seenBoardRev: Number(row.seen_board_rev ?? 0),
     mountPolicy: decodeJsonColumn(
       ThreadMountPolicySchema,
@@ -110,11 +116,11 @@ function mapWatchRow(row: Record<string, unknown>): ThreadWatchRecord {
 
 export interface CreateThreadInput {
   readonly binding: SessionBinding;
-  readonly frozenInstructions?: string;
+  readonly frozenInstructions: string | null;
   readonly maxToolRounds?: number;
   readonly mountPolicy: ThreadMountPolicy;
   readonly objective?: string;
-  readonly parentThreadId?: string | null;
+  readonly parentThreadId: string | null;
   readonly seenBoardRev?: number;
   readonly sourceTurnRef?: EntityRef;
   readonly state?: CellState;
@@ -122,19 +128,18 @@ export interface CreateThreadInput {
   readonly title?: string;
 }
 
-export interface UpdateThreadPatch {
-  readonly archivedAt?: string | null;
-  readonly contextStartTurnId?: string | null;
-  readonly foldedThroughTurnId?: string | null;
-  readonly frozenInstructions?: string | null;
-  readonly headTurnId?: string | null;
-  readonly mountPolicy?: ThreadMountPolicy;
-  readonly objective?: string | null;
+export interface CommitTurnHeadInput {
+  readonly contextStartTurnId: string | null;
+  readonly foldedThroughTurnId: string | null;
+  readonly headTurnId: string;
   readonly seenBoardRev?: number;
-  readonly state?: CellState;
-  readonly title?: string | null;
-  readonly turnCount?: number;
-  readonly updatedAt?: string;
+  readonly turnCount: number;
+  readonly updatedAt: string;
+}
+
+export interface TransitionCellStateOptions {
+  readonly archivedAt?: string | null;
+  readonly expectedUpdatedAt?: string;
 }
 
 export interface ListThreadsFilter {
@@ -154,7 +159,7 @@ export class ThreadsRepo {
 
   createThread(input: CreateThreadInput): ThreadRecord {
     assertSafeId(input.threadId);
-    const parentThreadId = input.parentThreadId ?? null;
+    const parentThreadId = input.parentThreadId;
     if (parentThreadId !== null) assertSafeId(parentThreadId);
     const maxToolRounds = storageBoundaryDecoders.reqSafeInt(
       input.maxToolRounds ?? (parentThreadId === null ? 6 : 24),
@@ -166,6 +171,14 @@ export class ThreadsRepo {
       "seenBoardRev",
       { min: 0 },
     );
+    const initialTitle =
+      input.title !== undefined
+        ? storageBoundaryDecoders.reqNonEmptyString(input.title, "title", {
+            maxLength: 160,
+          })
+        : null;
+    const initialTitleSource: ThreadTitleSource | null =
+      initialTitle !== null ? "user" : null;
     const initialState = input.state ?? CellState.Idle({ turnCount: 0 });
     const nowIso = this.#now().toISOString();
     const db = this.#kernelDb.writable();
@@ -180,24 +193,25 @@ export class ThreadsRepo {
     try {
       db.prepare(
         `INSERT INTO threads (
-           thread_id, parent_thread_id, source_turn_ref, title, objective,
+           thread_id, parent_thread_id, source_turn_ref, title, title_source, objective,
            provider, api, model, state_json, max_tool_rounds,
            head_turn_id, context_start_turn_id, folded_through_turn_id,
            frozen_instructions, seen_board_rev, mount_policy_json,
            turn_count, created_at, updated_at, archived_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, 0, ?, ?, NULL)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, 0, ?, ?, NULL)`,
       ).run(
         input.threadId,
         parentThreadId,
         input.sourceTurnRef ?? null,
-        input.title ?? null,
+        initialTitle,
+        initialTitleSource,
         input.objective ?? null,
         input.binding.provider,
         input.binding.api,
         input.binding.model,
         JSON.stringify(initialState),
         maxToolRounds,
-        input.frozenInstructions ?? null,
+        input.frozenInstructions,
         seenBoardRev,
         JSON.stringify(input.mountPolicy),
         nowIso,
@@ -223,6 +237,22 @@ export class ThreadsRepo {
       .prepare("SELECT * FROM threads WHERE thread_id = ?")
       .get(threadId) as Record<string, unknown> | undefined;
     return row ? mapThreadRow(row) : undefined;
+  }
+
+  getOwnedChildThread(
+    parentThreadId: string,
+    childThreadId: string,
+  ): OwnedChildThreadRecord | undefined {
+    assertSafeId(parentThreadId);
+    assertSafeId(childThreadId);
+    const db = this.#kernelDb.openReadable();
+    if (!db) return undefined;
+    const row = db
+      .prepare(
+        "SELECT * FROM threads WHERE thread_id = ? AND parent_thread_id = ?",
+      )
+      .get(childThreadId, parentThreadId) as Record<string, unknown> | undefined;
+    return row ? (mapThreadRow(row) as OwnedChildThreadRecord) : undefined;
   }
 
   listThreads(filter: ListThreadsFilter = {}): ThreadRecord[] {
@@ -255,10 +285,67 @@ export class ThreadsRepo {
     return rows.map(mapThreadRow);
   }
 
-  updateThread(
+  commitTurnHead(threadId: string, input: CommitTurnHeadInput): ThreadRecord {
+    assertSafeId(threadId);
+    assertSafeId(input.headTurnId);
+    if (input.contextStartTurnId !== null) {
+      assertSafeId(input.contextStartTurnId);
+    }
+    if (input.foldedThroughTurnId !== null) {
+      assertSafeId(input.foldedThroughTurnId);
+    }
+    const turnCount = storageBoundaryDecoders.reqSafeInt(
+      input.turnCount,
+      "turnCount",
+      { min: 0 },
+    );
+    const db = this.#kernelDb.writable();
+    if (!this.getThread(threadId)) {
+      throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
+    }
+
+    if (input.seenBoardRev !== undefined) {
+      const rev = storageBoundaryDecoders.reqSafeInt(
+        input.seenBoardRev,
+        "seenBoardRev",
+        { min: 0 },
+      );
+      db.prepare(
+        `UPDATE threads
+            SET head_turn_id = ?, context_start_turn_id = ?, turn_count = ?,
+                folded_through_turn_id = ?, seen_board_rev = ?, updated_at = ?
+          WHERE thread_id = ?`,
+      ).run(
+        input.headTurnId,
+        input.contextStartTurnId,
+        turnCount,
+        input.foldedThroughTurnId,
+        rev,
+        input.updatedAt,
+        threadId,
+      );
+    } else {
+      db.prepare(
+        `UPDATE threads
+            SET head_turn_id = ?, context_start_turn_id = ?, turn_count = ?,
+                folded_through_turn_id = ?, updated_at = ?
+          WHERE thread_id = ?`,
+      ).run(
+        input.headTurnId,
+        input.contextStartTurnId,
+        turnCount,
+        input.foldedThroughTurnId,
+        input.updatedAt,
+        threadId,
+      );
+    }
+    return this.getThread(threadId)!;
+  }
+
+  transitionCellState(
     threadId: string,
-    patch: UpdateThreadPatch,
-    expectedUpdatedAt?: string,
+    state: CellState,
+    options?: TransitionCellStateOptions,
   ): ThreadRecord {
     assertSafeId(threadId);
     const db = this.#kernelDb.writable();
@@ -266,6 +353,7 @@ export class ThreadsRepo {
     if (!existing) {
       throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
     }
+    const expectedUpdatedAt = options?.expectedUpdatedAt;
     if (
       expectedUpdatedAt !== undefined &&
       existing.updatedAt !== expectedUpdatedAt
@@ -276,62 +364,131 @@ export class ThreadsRepo {
       );
     }
 
-    const sets: string[] = [];
-    const values: Array<string | number | null> = [];
-    const push = (col: string, val: string | number | null): void => {
-      sets.push(`${col} = ?`);
-      values.push(val);
-    };
-
-    if (patch.title !== undefined) push("title", patch.title);
-    if (patch.objective !== undefined) push("objective", patch.objective);
-    if (patch.state !== undefined) push("state_json", JSON.stringify(patch.state));
-    if (patch.headTurnId !== undefined) push("head_turn_id", patch.headTurnId);
-    if (patch.contextStartTurnId !== undefined) {
-      push("context_start_turn_id", patch.contextStartTurnId);
-    }
-    if (patch.foldedThroughTurnId !== undefined) {
-      push("folded_through_turn_id", patch.foldedThroughTurnId);
-    }
-    if (patch.frozenInstructions !== undefined) {
-      push("frozen_instructions", patch.frozenInstructions);
-    }
-    if (patch.seenBoardRev !== undefined) {
-      push(
-        "seen_board_rev",
-        storageBoundaryDecoders.reqSafeInt(patch.seenBoardRev, "seenBoardRev", {
-          min: 0,
-        }),
-      );
-    }
-    if (patch.mountPolicy !== undefined) {
-      push("mount_policy_json", JSON.stringify(patch.mountPolicy));
-    }
-    if (patch.turnCount !== undefined) {
-      push(
-        "turn_count",
-        storageBoundaryDecoders.reqSafeInt(patch.turnCount, "turnCount", {
-          min: 0,
-        }),
-      );
-    }
-    if (patch.archivedAt !== undefined) push("archived_at", patch.archivedAt);
-    push("updated_at", patch.updatedAt ?? this.#now().toISOString());
-
-    values.push(threadId);
-    let sql = `UPDATE threads SET ${sets.join(", ")} WHERE thread_id = ?`;
+    const nowIso = this.#now().toISOString();
+    const stateJson = JSON.stringify(state);
+    const hasArchivedPatch = options?.archivedAt !== undefined;
+    const sql = hasArchivedPatch
+      ? `UPDATE threads SET state_json = ?, archived_at = ?, updated_at = ? WHERE thread_id = ?${expectedUpdatedAt !== undefined ? " AND updated_at = ?" : ""}`
+      : `UPDATE threads SET state_json = ?, updated_at = ? WHERE thread_id = ?${expectedUpdatedAt !== undefined ? " AND updated_at = ?" : ""}`;
+    const args: Array<string | null> = hasArchivedPatch
+      ? [stateJson, options.archivedAt ?? null, nowIso, threadId]
+      : [stateJson, nowIso, threadId];
     if (expectedUpdatedAt !== undefined) {
-      sql += " AND updated_at = ?";
-      values.push(expectedUpdatedAt);
+      args.push(expectedUpdatedAt);
     }
-    const res = db.prepare(sql).run(...values);
+    const res = db.prepare(sql).run(...args);
     if (Number(res.changes) !== 1) {
       throw new SessionStateError(
-        `Thread '${threadId}' update failed CAS precondition`,
+        `Thread '${threadId}' state transition failed CAS precondition`,
         "conflict",
       );
     }
     return this.getThread(threadId)!;
+  }
+
+  rewindHead(
+    threadId: string,
+    toTurnId: string,
+    resetContextStart: boolean,
+  ): ThreadRecord {
+    assertSafeId(threadId);
+    assertSafeId(toTurnId);
+    const db = this.#kernelDb.writable();
+    if (!this.getThread(threadId)) {
+      throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
+    }
+    const nowIso = this.#now().toISOString();
+    if (resetContextStart) {
+      db.prepare(
+        `UPDATE threads
+            SET head_turn_id = ?, context_start_turn_id = ?, frozen_instructions = NULL, updated_at = ?
+          WHERE thread_id = ?`,
+      ).run(toTurnId, toTurnId, nowIso, threadId);
+    } else {
+      db.prepare(
+        `UPDATE threads SET head_turn_id = ?, updated_at = ? WHERE thread_id = ?`,
+      ).run(toTurnId, nowIso, threadId);
+    }
+    return this.getThread(threadId)!;
+  }
+
+  resetFrameForRollover(threadId: string): ThreadRecord {
+    assertSafeId(threadId);
+    const db = this.#kernelDb.writable();
+    if (!this.getThread(threadId)) {
+      throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
+    }
+    const nowIso = this.#now().toISOString();
+    db.prepare(
+      `UPDATE threads
+          SET frozen_instructions = NULL, folded_through_turn_id = NULL, updated_at = ?
+        WHERE thread_id = ?`,
+    ).run(nowIso, threadId);
+    return this.getThread(threadId)!;
+  }
+
+  sealFrozenFrame(
+    threadId: string,
+    frozenInstructions: string,
+    seenBoardRev: number,
+  ): ThreadRecord {
+    assertSafeId(threadId);
+    const instructions = storageBoundaryDecoders.reqNonEmptyString(
+      frozenInstructions,
+      "frozenInstructions",
+    );
+    const rev = storageBoundaryDecoders.reqSafeInt(
+      seenBoardRev,
+      "seenBoardRev",
+      { min: 0 },
+    );
+    const db = this.#kernelDb.writable();
+    if (!this.getThread(threadId)) {
+      throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
+    }
+    const nowIso = this.#now().toISOString();
+    db.prepare(
+      `UPDATE threads
+          SET frozen_instructions = ?, seen_board_rev = ?, updated_at = ?
+        WHERE thread_id = ?`,
+    ).run(instructions, rev, nowIso, threadId);
+    return this.getThread(threadId)!;
+  }
+
+  setUserTitle(threadId: string, title: string): ThreadRecord {
+    assertSafeId(threadId);
+    const normalized = storageBoundaryDecoders.reqNonEmptyString(
+      title.replace(/[\r\n]+/g, " "),
+      "title",
+      { maxLength: 160 },
+    );
+    const db = this.#kernelDb.writable();
+    if (!this.getThread(threadId)) {
+      throw new SessionStateError(`Thread '${threadId}' not found`, "not_found");
+    }
+    const nowIso = this.#now().toISOString();
+    db.prepare(
+      `UPDATE threads
+          SET title = ?, title_source = 'user', updated_at = ?
+        WHERE thread_id = ?`,
+    ).run(normalized, nowIso, threadId);
+    return this.getThread(threadId)!;
+  }
+
+  trySetAutoTitle(threadId: string, title: string): ThreadRecord | undefined {
+    assertSafeId(threadId);
+    const normalized = title.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+    if (normalized.length === 0) return undefined;
+    const db = this.#kernelDb.writable();
+    const nowIso = this.#now().toISOString();
+    const res = db
+      .prepare(
+        `UPDATE threads
+            SET title = ?, title_source = 'auto', updated_at = ?
+          WHERE thread_id = ? AND (title IS NULL OR title_source != 'user')`,
+      )
+      .run(normalized, nowIso, threadId);
+    return Number(res.changes) === 1 ? this.getThread(threadId) : undefined;
   }
 
   createWatch(input: {

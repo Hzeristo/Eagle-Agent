@@ -55,7 +55,7 @@ export class DaemonHttpClient {
   }
 
   async requestJson<T extends JsonObject = JsonObject>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PATCH",
     routePath: string,
     body?: JsonObject,
     signal?: AbortSignal,

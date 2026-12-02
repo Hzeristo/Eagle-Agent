@@ -22,7 +22,6 @@
     "@mas-chat/daemon-core": "workspace:*",
     "@mas-chat/loopback": "workspace:*",
     "@mas-chat/protocol": "workspace:*",
-    "@mas-chat/storage": "workspace:*",
     "effect": "^4.1.7"
   }
 }

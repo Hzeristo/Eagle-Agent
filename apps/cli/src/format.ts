@@ -6,7 +6,8 @@ export const USAGE = `MAS Chat — Lock-Free Thin Client (Schema v5 Pure CQRS Da
 Usage:
   mas-chat daemon <start|stop|status> [--foreground] [--json]
   mas-chat thread list [--all] [--roots] [--parent <thread-id>] [--json]
-  mas-chat thread create [--title <title>] [--objective <text>] [--parent <thread-id>] [--backend openai|gemini] [--model <model>] [--json]
+  mas-chat thread create [--title <title>] [--objective <text>] [--backend openai|gemini] [--model <model>] [--json]
+  mas-chat thread rename <thread-id> [--json] <title...>
   mas-chat thread show <thread-id> [--json]
   mas-chat thread submit <thread-id> [--rollover] [--busy queue|steer|preempt|coalesce_or_steer] [--ref <entity-ref>...] [--wait] [--json] <prompt...>
   mas-chat say <thread-id> [--rollover] [--busy queue|steer|preempt|coalesce_or_steer] [--ref <entity-ref>...] [--no-wait] [--json] <prompt...>

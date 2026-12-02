@@ -1,6 +1,6 @@
 import {
   isJsonObject,
-  ThreadCommand,
+  UserThreadCommand,
   WorkspaceEvent,
   type ProjectedTurn,
   type SessionContextInspection,
@@ -169,7 +169,7 @@ async function archiveThread(threadId: string): Promise<void> {
   try {
     await api.dispatchThreadCommand(
       threadId,
-      ThreadCommand.Archive({
+      UserThreadCommand.Archive({
         commandId: `cmd_arch_${Date.now().toString(36)}`,
         exitKind: "completed",
       }),

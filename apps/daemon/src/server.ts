@@ -2,7 +2,9 @@ import http from "node:http";
 import { Effect, Layer, ManagedRuntime } from "effect";
 import type { AppConfig } from "@mas-chat/config";
 import {
+  acquireDaemonLease,
   DaemonKernel,
+  type DaemonEndpointMetadata,
   type DaemonKernelOptions,
   type KernelRuntime,
 } from "@mas-chat/daemon-core";
@@ -13,10 +15,6 @@ import {
   sendDaemonError,
   sendJson,
 } from "./http-utils.js";
-import {
-  acquireDaemonLease,
-  type DaemonEndpointMetadata,
-} from "./lease.js";
 import { createDaemonRouteHandler } from "./routes.js";
 import { SleepWakeMonitor } from "./sleep-monitor.js";
 
@@ -60,35 +58,28 @@ export async function startDaemonServer(
   const runtime: KernelRuntime =
     options.runtime ?? ManagedRuntime.make(Layer.empty);
 
-  const kernel = new DaemonKernel({
-    ...options,
-    config,
-    runtime,
-    enableFsWatcher: options.enableFsWatcher ?? true,
-  });
-
   const sseCleanups = new Set<() => void>();
   let closed = false;
   let closingPromise: Promise<void> | undefined;
+  let kernel: DaemonKernel | undefined;
+  let server: http.Server | undefined;
 
   const sleepMonitor = new SleepWakeMonitor(
     omitUndefined({
       intervalMs: options.sleepCheckIntervalMs,
       driftThresholdMs: options.sleepDriftThresholdMs,
       onWakeDetected: () => {
-        if (closed) return;
+        if (closed || !kernel) return;
+        const activeKernel = kernel;
         return runtime.runPromise(
           Effect.gen(function* () {
             yield* tryPromiseEffect(() => lease.touch());
-            yield* tryPromiseEffect(() => kernel.resetProviderConnections());
-            yield* tryPromiseEffect(() => kernel.reconcileOnStartup());
+            yield* tryPromiseEffect(() => activeKernel.handleSystemWake());
           }),
         );
       },
     }),
   );
-
-  let server: http.Server | undefined;
 
   function closeServer(): Promise<void> {
     if (closingPromise) return closingPromise;
@@ -100,7 +91,10 @@ export async function startDaemonServer(
           for (const cleanup of [...sseCleanups]) {
             cleanup();
           }
-          yield* tryPromiseEffect(() => kernel.close());
+          if (kernel) {
+            const activeKernel = kernel;
+            yield* tryPromiseEffect(() => activeKernel.close());
+          }
           if (server) {
             server.closeAllConnections();
             yield* Effect.callback<void>((resume) => {
@@ -114,38 +108,42 @@ export async function startDaemonServer(
     return closingPromise;
   }
 
-  const dispatchRoute = createDaemonRouteHandler(
-    omitUndefined({
-      closeServer,
-      config,
-      kernel,
-      runtime,
-      onShutdownRequested: options.onShutdownRequested,
-      sseCleanups,
-      startedAt,
-    }),
-  );
-
-  async function handleRequest(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-  ): Promise<void> {
-    const url = enforceLoopbackZeroTrust(req, lease.token);
-    if ((req.method ?? "GET") === "GET" && url.pathname === "/api/ping") {
-      sendJson(res, 200, {
-        ok: true,
-        pid: process.pid,
-        startedAt,
-        dataDirectory: config.dataDirectory,
-      });
-      return;
-    }
-    await dispatchRoute(req, res, url);
-  }
-
   try {
-    await kernel.initialize();
-    await kernel.reconcileOnStartup();
+    kernel = await DaemonKernel.boot({
+      ...options,
+      config,
+      runtime,
+      enableFsWatcher: options.enableFsWatcher ?? true,
+    });
+
+    const dispatchRoute = createDaemonRouteHandler(
+      omitUndefined({
+        closeServer,
+        config,
+        workbench: kernel.workbench,
+        runtime,
+        onShutdownRequested: options.onShutdownRequested,
+        sseCleanups,
+        startedAt,
+      }),
+    );
+
+    async function handleRequest(
+      req: http.IncomingMessage,
+      res: http.ServerResponse,
+    ): Promise<void> {
+      const url = enforceLoopbackZeroTrust(req, lease.token);
+      if ((req.method ?? "GET") === "GET" && url.pathname === "/api/ping") {
+        sendJson(res, 200, {
+          ok: true,
+          pid: process.pid,
+          startedAt,
+          dataDirectory: config.dataDirectory,
+        });
+        return;
+      }
+      await dispatchRoute(req, res, url);
+    }
 
     server = http.createServer((req, res) => {
       void handleRequest(req, res).catch((error: unknown) => {

@@ -1,5 +1,8 @@
-import { MEMORY_SEARCH_SCOPES } from "@mas-chat/daemon-core";
-import { INBOX_CATEGORIES, omitUndefined } from "@mas-chat/protocol";
+import {
+  INBOX_CATEGORIES,
+  MEMORY_SEARCH_SCOPES,
+  omitUndefined,
+} from "@mas-chat/protocol";
 import { readJsonBody, sendJson } from "../http-utils.js";
 import {
   bodyDecoders,
@@ -16,10 +19,10 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { kernel } = deps;
+  const { workbench } = deps;
 
   if (method === "GET" && pathname === "/api/board") {
-    const board = await kernel.readBoard();
+    const board = await workbench.board.read();
     sendJson(res, 200, { ok: true, board });
     return true;
   }
@@ -44,7 +47,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const author =
       bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
 
-    const outcome = await kernel.patchBoard(
+    const outcome = await workbench.board.patch(
       omitUndefined({
         baseRevision,
         content,
@@ -79,7 +82,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const summaryNote = bodyDecoders.optString(body.summaryNote, "summaryNote");
     const author =
       bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
-    const archived = await kernel.archiveBoardSection(
+    const archived = await workbench.board.archiveSection(
       omitUndefined({ section, baseRevision, summaryNote, author }),
     );
     sendJson(res, 200, archived);
@@ -87,14 +90,14 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
   }
 
   if (method === "GET" && pathname === "/api/memory/index") {
-    const index = await kernel.inspectMemory();
+    const index = await workbench.memory.inspectIndex();
     sendJson(res, 200, { ok: true, ...index });
     return true;
   }
 
   if (method === "GET" && pathname === "/api/memory/file") {
     const relPath = queryReqNonEmptyString(url, "path");
-    const doc = await kernel.readMemoryDocument(relPath);
+    const doc = await workbench.memory.readDocument(relPath);
     sendJson(res, 200, { ok: true, ...doc });
     return true;
   }
@@ -103,7 +106,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const relPath = queryReqNonEmptyString(url, "path");
     const startLine = queryOptSafeInt(url, "startLine", { min: 1 });
     const endLine = queryOptSafeInt(url, "endLine", { min: 1 });
-    const span = await kernel.readMemorySpan(
+    const span = await workbench.memory.readSpan(
       relPath,
       omitUndefined({ startLine, endLine }),
     );
@@ -119,7 +122,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     });
     const scope =
       bodyDecoders.optEnum(body.scope, "scope", MEMORY_SEARCH_SCOPES) ?? "all";
-    const result = await kernel.searchMemory(queries, { scope });
+    const result = await workbench.memory.search(queries, { scope });
     sendJson(res, 200, { ok: true, scope, ...result });
     return true;
   }
@@ -137,7 +140,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     });
     const author =
       bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
-    const note = await kernel.appendMemoryInboxNote({
+    const note = await workbench.memory.appendInboxNote({
       category,
       slug,
       content,
@@ -153,7 +156,7 @@ export const handleBoardAndMemoryRoutes: SubRouteHandler = async (
     const content = bodyDecoders.reqString(body.content, "content");
     const author =
       bodyDecoders.optNonEmptyString(body.author, "author") ?? "user";
-    const written = await kernel.writeMemoryFile(relPath, content, author);
+    const written = await workbench.memory.writeFile(relPath, content, author);
     sendJson(res, 200, { ok: true, ...written });
     return true;
   }

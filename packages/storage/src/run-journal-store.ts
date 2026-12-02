@@ -357,7 +357,11 @@ export class RunJournalStore implements TurnJournalPort {
       });
 
       entry.snapshot = updated;
-      if (checkpoint.flush === true || acquiredResponseId) {
+      if (
+        checkpoint.flush === true ||
+        acquiredResponseId ||
+        checkpoint.pendingDeferredCall !== undefined
+      ) {
         await writeJsonAtomically(this.inflightPath(threadId), updated);
         entry.dirty = false;
       } else {

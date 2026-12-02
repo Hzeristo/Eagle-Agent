@@ -1,5 +1,6 @@
 import path from "node:path";
 import type {
+  CellState,
   EntityRef,
   JsonObject,
   ThreadGateSpec,
@@ -16,9 +17,10 @@ import {
 import { GraphFrictionRepo } from "./repos/graph-friction-repo.js";
 import {
   ThreadsRepo,
+  type CommitTurnHeadInput,
   type CreateThreadInput,
   type ListThreadsFilter,
-  type UpdateThreadPatch,
+  type TransitionCellStateOptions,
 } from "./repos/threads-repo.js";
 import {
   ensureV5DataDirectoryFormat,
@@ -30,6 +32,7 @@ import type {
   EntityEdgeRelation,
   FrictionEventKind,
   FrictionEventRecord,
+  OwnedChildThreadRecord,
   ThreadRecord,
   ThreadWatchRecord,
   UsageLedgerEntry,
@@ -53,22 +56,24 @@ export {
   type FrameRolloverReason,
   type FrictionEventKind,
   type FrictionEventRecord,
+  type OwnedChildThreadRecord,
   type SessionStateErrorCode,
   type ThreadRecord,
   type ThreadWatchRecord,
   type UsageLedgerEntry,
 } from "./state-types.js";
 export type {
+  CommitTurnHeadInput,
   CreateThreadInput,
   IndexCommittedTurnInput,
   ListThreadsFilter,
   RecordUsageInput,
-  UpdateThreadPatch,
+  TransitionCellStateOptions,
 };
 
 /**
  * Single-writer Schema v5 SQLite kernel store (`<MAS_CHAT_DATA_DIR>/state.sqlite`).
- * Strictly owned by Layer 4 (`daemon-core`) & Layer 5 (`apps/daemon`); zero `onXxx` observer callbacks.
+ * Sole custodian in the workspace is `@mas-chat/daemon-core`; zero `onXxx` observer callbacks.
  */
 export class StateStore {
   readonly rootDirectory: string;
@@ -115,15 +120,51 @@ export class StateStore {
   getThread(threadId: string): ThreadRecord | undefined {
     return this.#threads.getThread(threadId);
   }
+  getOwnedChildThread(
+    parentThreadId: string,
+    childThreadId: string,
+  ): OwnedChildThreadRecord | undefined {
+    return this.#threads.getOwnedChildThread(parentThreadId, childThreadId);
+  }
   listThreads(filter?: ListThreadsFilter): ThreadRecord[] {
     return this.#threads.listThreads(filter);
   }
-  updateThread(
+  commitTurnHead(threadId: string, input: CommitTurnHeadInput): ThreadRecord {
+    return this.#threads.commitTurnHead(threadId, input);
+  }
+  transitionCellState(
     threadId: string,
-    patch: UpdateThreadPatch,
-    expectedUpdatedAt?: string,
+    state: CellState,
+    options?: TransitionCellStateOptions,
   ): ThreadRecord {
-    return this.#threads.updateThread(threadId, patch, expectedUpdatedAt);
+    return this.#threads.transitionCellState(threadId, state, options);
+  }
+  rewindHead(
+    threadId: string,
+    toTurnId: string,
+    resetContextStart: boolean,
+  ): ThreadRecord {
+    return this.#threads.rewindHead(threadId, toTurnId, resetContextStart);
+  }
+  resetFrameForRollover(threadId: string): ThreadRecord {
+    return this.#threads.resetFrameForRollover(threadId);
+  }
+  sealFrozenFrame(
+    threadId: string,
+    frozenInstructions: string,
+    seenBoardRev: number,
+  ): ThreadRecord {
+    return this.#threads.sealFrozenFrame(
+      threadId,
+      frozenInstructions,
+      seenBoardRev,
+    );
+  }
+  setUserTitle(threadId: string, title: string): ThreadRecord {
+    return this.#threads.setUserTitle(threadId, title);
+  }
+  trySetAutoTitle(threadId: string, title: string): ThreadRecord | undefined {
+    return this.#threads.trySetAutoTitle(threadId, title);
   }
   createWatch(input: {
     readonly callId: string;

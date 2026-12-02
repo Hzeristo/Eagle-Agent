@@ -341,6 +341,122 @@ export const ThreadCommandSchema: Schema.Codec<ThreadCommand> = Schema.Union([
   }),
 ]) as unknown as Schema.Codec<ThreadCommand>;
 
+/**
+ * Narrow external user-plane command algebra (`POST /api/threads/:id/commands`).
+ * Physically omits privileged `source`, `autoHop`, and `actorId` fields so external
+ * HTTP/CLI callers can never spoof `"parent"`/`"watch"` authority or `autoHop` counters.
+ */
+export type UserThreadCommand = Data.TaggedEnum<{
+  Submit: {
+    readonly busyPolicy: BusySubmitPolicy;
+    readonly commandId: string;
+    readonly prompt: string;
+    readonly refs?: readonly EntityRef[];
+    readonly rollover?: boolean;
+  };
+  Interrupt: {
+    readonly commandId: string;
+    readonly mode: ThreadInterruptMode;
+    readonly text?: string;
+  };
+  ResolveCall: {
+    readonly callId: string;
+    readonly commandId: string;
+    readonly output: JsonObject;
+  };
+  Rewind: {
+    readonly commandId: string;
+    readonly resetContextStart?: boolean;
+    readonly toTurnId: string;
+  };
+  Archive: {
+    readonly commandId: string;
+    readonly exitKind?: ThreadExitKind;
+  };
+}>;
+export const UserThreadCommand = Data.taggedEnum<UserThreadCommand>();
+
+export const UserThreadCommandSchema: Schema.Codec<UserThreadCommand> =
+  Schema.Union([
+    Schema.TaggedStruct("Submit", {
+      commandId: SafeIdSchema,
+      prompt: NonEmptyTrimmedSchema,
+      refs: Schema.optional(EntityRefArraySchema),
+      busyPolicy: BusySubmitPolicySchema,
+      rollover: Schema.optional(Schema.Boolean),
+    }),
+    Schema.TaggedStruct("Interrupt", {
+      commandId: SafeIdSchema,
+      mode: ThreadInterruptModeSchema,
+      text: Schema.optional(Schema.String),
+    }),
+    Schema.TaggedStruct("ResolveCall", {
+      commandId: SafeIdSchema,
+      callId: NonEmptyTrimmedSchema,
+      output: Schema.JsonObject,
+    }),
+    Schema.TaggedStruct("Rewind", {
+      commandId: SafeIdSchema,
+      toTurnId: SafeIdSchema,
+      resetContextStart: Schema.optional(Schema.Boolean),
+    }),
+    Schema.TaggedStruct("Archive", {
+      commandId: SafeIdSchema,
+      exitKind: Schema.optional(ThreadExitKindSchema),
+    }),
+  ]) as unknown as Schema.Codec<UserThreadCommand>;
+
+export function toInternalUserThreadCommand(
+  command: UserThreadCommand,
+): ThreadCommand {
+  return Match.value(command).pipe(
+    Match.tagsExhaustive({
+      Submit: (sub) =>
+        ThreadCommand.Submit(
+          omitUndefined({
+            commandId: sub.commandId,
+            prompt: sub.prompt,
+            source: "user" as const,
+            busyPolicy: sub.busyPolicy,
+            refs: sub.refs,
+            rollover: sub.rollover,
+          }),
+        ),
+      Interrupt: (intr) =>
+        ThreadCommand.Interrupt(
+          omitUndefined({
+            commandId: intr.commandId,
+            mode: intr.mode,
+            text: intr.text,
+            actorId: "user",
+          }),
+        ),
+      ResolveCall: (res) =>
+        ThreadCommand.ResolveCall({
+          commandId: res.commandId,
+          callId: res.callId,
+          output: res.output,
+          source: "user",
+        }),
+      Rewind: (rew) =>
+        ThreadCommand.Rewind(
+          omitUndefined({
+            commandId: rew.commandId,
+            toTurnId: rew.toTurnId,
+            resetContextStart: rew.resetContextStart,
+          }),
+        ),
+      Archive: (arch) =>
+        ThreadCommand.Archive(
+          omitUndefined({
+            commandId: arch.commandId,
+            exitKind: arch.exitKind,
+          }),
+        ),
+    }),
+  );
+}
+
 export type CellCommandDecision = Data.TaggedEnum<{
   StartTurn: {
     readonly command: Extract<ThreadCommand, { readonly _tag: "Submit" }>;
@@ -630,10 +746,15 @@ export const SessionBindingSchema: Schema.Codec<SessionBinding> = Schema.Union([
   }),
 ]) as unknown as Schema.Codec<SessionBinding>;
 
+export const THREAD_TITLE_SOURCES = ["user", "auto"] as const;
+export type ThreadTitleSource = (typeof THREAD_TITLE_SOURCES)[number];
+export const ThreadTitleSourceSchema = Schema.Literals(THREAD_TITLE_SOURCES);
+
 export const ThreadSummarySnapshotSchema = Schema.Struct({
   threadId: SafeIdSchema,
   parentThreadId: Schema.NullOr(SafeIdSchema),
   title: Schema.optional(Schema.String),
+  titleSource: Schema.optional(ThreadTitleSourceSchema),
   objective: Schema.optional(Schema.String),
   binding: SessionBindingSchema,
   state: CellStateSchema,

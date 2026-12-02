@@ -197,7 +197,7 @@ export function sliceTurnPathFromContextStart(
   const startIdx = pathTurns.findIndex(
     (turn) => turn.turnId === contextStartTurnId,
   );
-  return startIdx >= 0 ? pathTurns.slice(startIdx) : [...pathTurns];
+  return startIdx >= 0 ? pathTurns.slice(startIdx) : [];
 }
 
 /**

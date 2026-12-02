@@ -3,8 +3,7 @@ import {
   assertSafeId,
   decodeWithSchema,
   omitUndefined,
-  ThreadCommandSchema,
-  ThreadMountPolicySchema,
+  UserThreadCommandSchema,
 } from "@mas-chat/protocol";
 import {
   BadRequestError,
@@ -32,7 +31,7 @@ export const handleThreadRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { config, kernel } = deps;
+  const { config, workbench } = deps;
 
   if (method === "GET" && pathname === "/api/threads") {
     const includeArchived = queryOptBoolean(url, "includeArchived");
@@ -44,7 +43,7 @@ export const handleThreadRoutes: SubRouteHandler = async (
         : parentThreadIdRaw !== undefined
           ? assertSafeId(parentThreadIdRaw)
           : undefined;
-    const threads = kernel.listThreads(
+    const threads = await workbench.listThreads(
       omitUndefined({ includeArchived, parentThreadId }),
     );
     sendJson(res, 200, { ok: true, threads });
@@ -53,18 +52,28 @@ export const handleThreadRoutes: SubRouteHandler = async (
 
   if (method === "POST" && pathname === "/api/threads") {
     const body = await readJsonBody(req);
-    const threadIdRaw = bodyDecoders.optNonEmptyString(body.threadId, "threadId");
+    if (body.parentThreadId !== undefined && body.parentThreadId !== null) {
+      throw new BadRequestError(
+        "parentThreadId is not permitted on POST /api/threads; child subagents are spawned via subagent tool",
+      );
+    }
+    if (body.mountPolicy !== undefined) {
+      throw new BadRequestError(
+        "mountPolicy cannot be overridden via POST /api/threads",
+      );
+    }
+    const threadIdRaw = bodyDecoders.optNonEmptyString(
+      body.threadId,
+      "threadId",
+    );
     const threadId = threadIdRaw ? assertSafeId(threadIdRaw) : undefined;
-    const parentRaw =
-      body.parentThreadId === null
-        ? null
-        : bodyDecoders.optNonEmptyString(body.parentThreadId, "parentThreadId");
-    const parentThreadId =
-      typeof parentRaw === "string"
-        ? assertSafeId(parentRaw)
-        : parentRaw;
-    const title = bodyDecoders.optNonEmptyString(body.title, "title");
-    const objective = bodyDecoders.optNonEmptyString(body.objective, "objective");
+    const title = bodyDecoders.optNonEmptyString(body.title, "title", {
+      maxLength: 160,
+    });
+    const objective = bodyDecoders.optNonEmptyString(
+      body.objective,
+      "objective",
+    );
     const maxToolRounds = bodyDecoders.optSafeInt(
       body.maxToolRounds,
       "maxToolRounds",
@@ -75,25 +84,14 @@ export const handleThreadRoutes: SubRouteHandler = async (
       body.provider ?? body.backend,
       body.model,
     );
-    const mountPolicy =
-      body.mountPolicy !== undefined
-        ? decodeWithSchema(
-            ThreadMountPolicySchema,
-            body.mountPolicy,
-            failBadRequest,
-            "mountPolicy",
-          )
-        : undefined;
 
-    const thread = await kernel.createThread(
+    const thread = await workbench.createRootThread(
       omitUndefined({
         threadId,
-        parentThreadId,
         title,
         objective,
         binding,
         maxToolRounds,
-        mountPolicy,
       }),
     );
     sendJson(res, 201, { ok: true, thread });
@@ -111,24 +109,35 @@ export const handleThreadRoutes: SubRouteHandler = async (
         ? { ...rawBody, commandId: `cmd_${randomUUID().slice(0, 12)}` }
         : rawBody;
     const command = decodeWithSchema(
-      ThreadCommandSchema,
+      UserThreadCommandSchema,
       withCommandId,
       failBadRequest,
       "command",
     );
-    const receipt = await kernel.dispatchCommand(threadId, command);
+    const receipt = await workbench.dispatchUserCommand(threadId, command);
     sendJson(res, 202, { ok: receipt.accepted, ...receipt });
     return true;
   }
 
   const detailMatch = /^\/api\/threads\/([^/]+)$/.exec(pathname);
-  if (method === "GET" && detailMatch) {
+  if (detailMatch) {
     const threadId = assertSafeId(
       safeDecodePathParam(detailMatch[1]!, "threadId"),
     );
-    const detail = await kernel.getThreadDetail(threadId);
-    sendJson(res, 200, { ok: true, ...detail });
-    return true;
+    if (method === "GET") {
+      const detail = await workbench.getThreadDetail(threadId);
+      sendJson(res, 200, { ok: true, ...detail });
+      return true;
+    }
+    if (method === "PATCH") {
+      const body = await readJsonBody(req);
+      const title = bodyDecoders.reqNonEmptyString(body.title, "title", {
+        maxLength: 160,
+      });
+      const thread = await workbench.renameThread(threadId, title);
+      sendJson(res, 200, { ok: true, thread });
+      return true;
+    }
   }
 
   return false;

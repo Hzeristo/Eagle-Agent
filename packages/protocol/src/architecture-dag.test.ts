@@ -528,13 +528,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
             `${manifest.name} (${dir} ${fieldName}) must not depend on '${sdk}'`,
           ).not.toContain(sdk);
         }
-        if (
-          manifest.name !== "@mas-chat/daemon-core" &&
-          manifest.name !== "@mas-chat/daemon"
-        ) {
+        if (manifest.name !== "@mas-chat/daemon-core") {
           expect(
             deps,
-            `Only @mas-chat/daemon-core and @mas-chat/daemon may depend on '@mas-chat/storage' (${manifest.name} ${fieldName})`,
+            `Only @mas-chat/daemon-core may depend on '@mas-chat/storage' (${manifest.name} ${fieldName})`,
           ).not.toContain("@mas-chat/storage");
         }
         if (manifest.name === "@mas-chat/daemon") {
@@ -1648,11 +1645,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         }
       }
     }
-    assertShrinkOnlyBaseline(
-      "Gate 10a (sole @mas-chat/storage custody)",
+    expect(
       storageDepHits,
-      new Set(["apps/daemon/package.json:dependencies:@mas-chat/storage"]),
-    );
+      "Gate 10a violation: @mas-chat/daemon-core is the sole target custodian of @mas-chat/storage",
+    ).toEqual([]);
 
     // 10b: Zero cross-package pass-through re-exports, zero wildcard `import *` / `export *` bypasses, & narrow Layer 1–4 barrel exports
     const crossPkgReexports: string[] = [];
@@ -1760,8 +1756,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       new Set([
         "packages/backends/src/index.ts->@mas-chat/config",
         "packages/config/src/index.ts->@mas-chat/protocol",
-        "packages/daemon-core/src/index.ts->@mas-chat/memory",
-        "packages/storage/src/index.ts->@mas-chat/protocol",
       ]),
     );
 
@@ -1815,53 +1809,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
 
     const shrinkOnlyBarrelBaseline = new Set<string>([
       "@mas-chat/backends:resolveAmbientProvider",
-      ...[
-        "AgentCellEngine",
-        "CapApprovalGate",
-        "CapGraphRecall",
-        "CapLocalVaultRo",
-        "CapPersonalMemory",
-        "CapPublicWeb",
-        "CapSandboxArtifact",
-        "CapSubagentControl",
-        "CapSuspendGate",
-        "CapWorkingBoardRead",
-        "CapWorkingBoardWrite",
-        "DAEMON_KERNEL_ERROR_CODES",
-        "DAEMON_TOOL_SPECS",
-        "DEFAULT_RECALL_INLINE_BUDGET_CHARS",
-        "DaemonKernelError",
-        "KernelBudgetExceededError",
-        "KernelCapabilityDeniedError",
-        "KernelConflictError",
-        "KernelInputValidationError",
-        "WorkspaceEventHub",
-        "YieldGateSignal",
-        "analyzeSelectiveWorkflowStatic",
-        "askParentToolDefinition",
-        "assembleFrozenFrameInstructions",
-        "awaitThreadsToolDefinition",
-        "buildLiveStateXml",
-        "capabilitiesForMountPolicy",
-        "composeTurnInputWithTail",
-        "createRecallToolPack",
-        "createThreadToolPack",
-        "estimateUsageCostUsd",
-        "executeSelectiveWorkflowEffect",
-        "formatSubagentSummaryInline",
-        "makeKernelRuntime",
-        "makePtcReadOnlyCapabilityContext",
-        "makeRootCapabilityContext",
-        "makeSubagentCapabilityContext",
-        "modifyOptionalEffect",
-        "modifyTraversalEffect",
-        "recallToolDefinition",
-        "runScopedCellBurst",
-        "steerTextItems",
-        "subagentToolDefinition",
-        "threadToolOperations",
-        "trackForkedFiber",
-      ].map((s) => `@mas-chat/daemon-core:${s}`),
       ...[
         "INBOX_CATEGORIES",
         "MAX_BOARD_BYTES",
@@ -1967,7 +1914,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         "SAFE_ID",
         "SCHEMA_VERSION_V5",
         "SESSION_STATE_ERROR_CODES",
-        "SessionStateError",
         "acquirePidSafeFileLockEffect",
         "assertSafeId",
         "ensureV5DataDirectoryFormat",
@@ -2022,34 +1968,8 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       new Set([
         "apps/cli/src/format.ts:call:readPrompt",
         "apps/cli/src/format.ts:call:readSubagentPrompt",
-        "apps/daemon/src/index.ts:call:isErrnoCode",
-        "apps/daemon/src/index.ts:import:isErrnoCode",
-        "apps/daemon/src/routes/inspect-routes.ts:call:inspectSessionContext",
-        "apps/daemon/src/routes/inspect-routes.ts:call:isErrnoCode",
-        "apps/daemon/src/routes/inspect-routes.ts:call:readPrompt",
-        "apps/daemon/src/routes/inspect-routes.ts:call:readSubagentPrompt",
-        "apps/daemon/src/routes/inspect-routes.ts:import:inspectSessionContext",
-        "apps/daemon/src/routes/inspect-routes.ts:import:isErrnoCode",
-        "apps/daemon/src/routes/system-routes.ts:call:readPrompt",
-        "apps/daemon/src/routes/system-routes.ts:call:readSubagentPrompt",
         "apps/web/src/server.ts:call:readPrompt",
         "apps/web/src/server.ts:call:readSubagentPrompt",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.activeQueueCount->this.engine.activeQueueCount",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.boardStore",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.getEventStreamCursor->this.eventHub.cursor",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.inspectMemory->this.memoryStore.inspectIndex",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.journalStore",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.memoryStore",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.readMemoryDocument->this.memoryStore.readRawDocument",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.readMemorySpan->this.memoryStore.readSpan",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.resetProviderConnections->this.backends.resetConnections",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.searchMemory->this.memoryStore.search",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.searchTurns->this.stateStore.searchTurns",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.snapshotStore",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.stateStore",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel.subscribeEvents->this.eventHub.subscribeStream",
-        "packages/daemon-core/src/kernel.ts:DaemonKernel:public_constructor",
-        "packages/storage/src/repos/threads-repo.ts:UpdateThreadPatch",
       ]),
     );
   });
@@ -2327,10 +2247,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "Gate 11a,b,d (zero _param swallowing, mandatory port-bag destructuring, zero hollow tool returns)",
       plumbingHits,
       new Set([
-        "packages/daemon-core/src/kernel.ts:undestructured_port_bag:abortSubagent(input)",
-        "packages/daemon-core/src/kernel.ts:undestructured_port_bag:sendToSubagent(input)",
-        "packages/daemon-core/src/kernel.ts:undestructured_port_bag:spawnSubagent(input)",
-        "packages/daemon-core/src/kernel.ts:underscore_param:evaluateGateImmediate._watcherId",
         "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:ask_parent",
         "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:await_threads",
         "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:subagent",
@@ -2573,7 +2489,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     for (const w of workspaces) {
       const isPackage = w.dir.startsWith("packages/");
       for (const file of w.prodFiles) {
-        if (!isPackage && file.content.includes("ThreadCommandSchema")) {
+        if (!isPackage && /\bThreadCommandSchema\b/.test(file.content)) {
           extPrivilegedImports.push(`${file.relPath}:import:ThreadCommandSchema`);
         }
         for (const hit of scanAntiMaskingAndRoleTheater(
@@ -2595,35 +2511,21 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "Gate 12b violation: never pass pseudo-role / auth-bypass flags (mint narrow Object-Capability Facets instead)",
     ).toEqual([]);
 
-    assertShrinkOnlyBaseline(
-      "Gate 12a (forbid privileged ThreadCommandSchema in external apps/*)",
+    expect(
       extPrivilegedImports,
-      new Set(["apps/daemon/src/routes/thread-routes.ts:import:ThreadCommandSchema"]),
-    );
+      "Gate 12a violation: external apps/* must never import internal privileged ThreadCommandSchema (use UserThreadCommandSchema)",
+    ).toEqual([]);
 
     assertShrinkOnlyBaseline(
       "Gate 12c (forbid ?: default-value masking on internal cursor/authority/policy contracts; require explicit T | null)",
       optionalMaskingViolations,
       new Set([
-        "packages/daemon-core/src/kernel.ts:optional_masking:CreateThreadOptions.mountPolicy?",
-        "packages/daemon-core/src/kernel.ts:optional_masking:CreateThreadOptions.parentThreadId?",
-        "packages/daemon-core/src/thread-tools.ts:optional_masking:input.allowedRefs?",
-        "packages/daemon-core/src/thread-tools.ts:optional_masking:input.rubricRefs?",
         "packages/memory/src/memory-store.ts:optional_masking:options.allowedRefs?",
         "packages/protocol/src/provider-adapter.ts:optional_masking:PrepareInitialStepInput.contextStartTurnId?",
         "packages/protocol/src/provider-adapter.ts:optional_masking:RestoreInflightStepInput.contextStartTurnId?",
-        "packages/protocol/src/session-inspector.ts:optional_masking:InspectSessionContextOptions.contextStartTurnId?",
-        "packages/protocol/src/session-inspector.ts:optional_masking:InspectSessionContextOptions.headTurnId?",
         "packages/protocol/src/tool-host.ts:optional_masking:ComposeToolHostOptions.allowedRefs?",
         "packages/protocol/src/tool-host.ts:optional_masking:ToolInvocationContext.allowedRefs?",
         "packages/runtime-openai/src/request.ts:optional_masking:BuildOpenAIInputOptions.contextStartTurnId?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:CreateThreadInput.frozenInstructions?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:CreateThreadInput.parentThreadId?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:UpdateThreadPatch.contextStartTurnId?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:UpdateThreadPatch.frozenInstructions?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:UpdateThreadPatch.headTurnId?",
-        "packages/storage/src/repos/threads-repo.ts:optional_masking:UpdateThreadPatch.mountPolicy?",
-        "packages/storage/src/state-types.ts:optional_masking:ThreadRecord.frozenInstructions?",
       ]),
     );
   });

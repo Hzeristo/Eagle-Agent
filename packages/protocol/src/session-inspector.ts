@@ -40,12 +40,12 @@ export interface InspectedTurnContext extends TurnAnatomy {
 }
 
 export interface InspectSessionContextOptions {
-  contextStartTurnId?: string | null;
-  customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
-  developerPrompt?: string | null;
-  foldTriggerChars?: number | null;
-  headTurnId?: string | null;
-  inflight?: InflightTurnSnapshot;
+  readonly contextStartTurnId: string | null;
+  readonly customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
+  readonly developerPrompt?: string | null;
+  readonly foldTriggerChars?: number | null;
+  readonly headTurnId: string | null;
+  readonly inflight?: InflightTurnSnapshot;
 }
 
 export interface SessionLedgerBucket extends TokenUsage {
@@ -90,24 +90,21 @@ export interface SessionContextInspection {
 export function inspectSessionContext(
   records: readonly JournalRecord[],
   binding: SessionBinding,
-  options: InspectSessionContextOptions = {},
+  options: InspectSessionContextOptions,
 ): SessionContextInspection {
   const sessionId = records[0]?.sessionId ?? "unknown";
   const allTurns = resolveTurns(records, options.inflight);
   const hidden = hiddenTransportAttempts(allTurns);
   const visibleTurns = allTurns.filter((turn) => !hidden.has(turn.turnId));
 
-  let head = options.headTurnId;
-  if (head === undefined) {
-    head = visibleTurns.at(-1)?.turnId ?? null;
-  }
+  const head = options.headTurnId ?? visibleTurns.at(-1)?.turnId ?? null;
   const fullPathTurns =
     head === null
       ? []
       : turnPathFromTurns(allTurns, head).filter(
           (turn) => !hidden.has(turn.turnId),
         );
-  const contextStartTurnId = options.contextStartTurnId ?? null;
+  const contextStartTurnId = options.contextStartTurnId;
   const pathTurns = sliceTurnPathFromContextStart(
     fullPathTurns,
     contextStartTurnId,

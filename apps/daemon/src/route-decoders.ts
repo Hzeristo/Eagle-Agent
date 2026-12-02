@@ -4,7 +4,7 @@ import {
   sessionBinding,
   type AppConfig,
 } from "@mas-chat/config";
-import type { DaemonKernel, KernelRuntime } from "@mas-chat/daemon-core";
+import type { KernelRuntime, UserWorkbenchFacet } from "@mas-chat/daemon-core";
 import {
   createSchemaDecoders,
   type BackendProvider,
@@ -17,11 +17,11 @@ import { BadRequestError } from "./http-utils.js";
 export interface DaemonRouteDependencies {
   readonly closeServer: () => Promise<void>;
   readonly config: AppConfig;
-  readonly kernel: DaemonKernel;
   readonly onShutdownRequested?: () => void;
   readonly runtime: KernelRuntime;
   readonly sseCleanups: Set<() => void>;
   readonly startedAt: string;
+  readonly workbench: UserWorkbenchFacet;
 }
 
 export type SubRouteHandler = (

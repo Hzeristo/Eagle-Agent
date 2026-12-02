@@ -1,9 +1,11 @@
 import type { AppConfig } from "@mas-chat/config";
-import { INBOX_CATEGORIES, omitUndefined } from "@mas-chat/protocol";
+import {
+  INBOX_CATEGORIES,
+  MEMORY_SEARCH_SCOPES,
+  omitUndefined,
+} from "@mas-chat/protocol";
 import { runWithCliArgs, splitCliSubcommand } from "../args.js";
 import { connectDaemonClient } from "../daemon-client.js";
-
-const MEMORY_SEARCH_SCOPES = ["all", "memory", "transcripts"] as const;
 
 export async function runBoardCommand(
   config: AppConfig,

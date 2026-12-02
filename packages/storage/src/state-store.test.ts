@@ -80,21 +80,53 @@ describe("@mas-chat/storage — Schema v5 StateStore (threads, watches, SAVEPOIN
     try {
       const root = store.createThread({
         threadId: "root-main",
+        parentThreadId: null,
+        frozenInstructions: null,
         title: "Resident Thread",
         binding: { provider: "openai", api: "responses", model: "gpt-5.4" },
         mountPolicy: ROOT_POLICY,
         maxToolRounds: 6,
       });
       expect(root.parentThreadId).toBeNull();
+      expect(root.titleSource).toBe("user");
       expect(toThreadSummarySnapshot(root)).toMatchObject({
         threadId: "root-main",
         parentThreadId: null,
+        title: "Resident Thread",
+        titleSource: "user",
         state: { _tag: "Idle", turnCount: 0 },
       });
+
+      const untitledRoot = store.createThread({
+        threadId: "root-untitled",
+        parentThreadId: null,
+        frozenInstructions: null,
+        binding: { provider: "openai", api: "responses", model: "gpt-5.4" },
+        mountPolicy: ROOT_POLICY,
+      });
+      expect(untitledRoot.title).toBeUndefined();
+      expect(untitledRoot.titleSource).toBeUndefined();
+
+      // Auto-title succeeds when untitled and updates if still 'auto', but NEVER overwrites 'user'
+      const autoTitled = store.trySetAutoTitle("root-untitled", "  雪原对勘笔记\n副行  ");
+      expect(autoTitled?.title).toBe("雪原对勘笔记 副行");
+      expect(autoTitled?.titleSource).toBe("auto");
+
+      const autoUpdated = store.trySetAutoTitle("root-untitled", "雪原对勘笔记（修订自动标题）");
+      expect(autoUpdated?.title).toBe("雪原对勘笔记（修订自动标题）");
+      expect(autoUpdated?.titleSource).toBe("auto");
+
+      const userRenamed = store.setUserTitle("root-untitled", "冬马雪原定稿");
+      expect(userRenamed.title).toBe("冬马雪原定稿");
+      expect(userRenamed.titleSource).toBe("user");
+      expect(store.trySetAutoTitle("root-untitled", "滞后小模型标题")).toBeUndefined();
+      expect(store.getThread("root-untitled")?.title).toBe("冬马雪原定稿");
+      expect(store.trySetAutoTitle("root-main", "不应覆盖初始手动标题")).toBeUndefined();
 
       const sub = store.createThread({
         threadId: "sub-1",
         parentThreadId: "root-main",
+        frozenInstructions: null,
         sourceTurnRef: "turn:root-main/t-1",
         objective: "Verify chapter 3907 citations",
         binding: {
@@ -106,8 +138,14 @@ describe("@mas-chat/storage — Schema v5 StateStore (threads, watches, SAVEPOIN
         maxToolRounds: 24,
       });
       expect(sub.parentThreadId).toBe("root-main");
-      expect(store.listThreads({ parentThreadId: null })).toHaveLength(1);
+      expect(store.listThreads({ parentThreadId: null })).toHaveLength(2);
       expect(store.listThreads({ parentThreadId: "root-main" })).toHaveLength(1);
+
+      // SQL ownership witness check: rejects root threads, foreign children, and self
+      expect(store.getOwnedChildThread("root-main", "sub-1")?.threadId).toBe("sub-1");
+      expect(store.getOwnedChildThread("root-main", "root-untitled")).toBeUndefined();
+      expect(store.getOwnedChildThread("root-untitled", "sub-1")).toBeUndefined();
+      expect(store.getOwnedChildThread("root-main", "root-main")).toBeUndefined();
 
       const gate = ThreadGateSpec.All({ threadIds: ["sub-1"] });
       const suspendedState = CellState.Suspended({
@@ -115,21 +153,41 @@ describe("@mas-chat/storage — Schema v5 StateStore (threads, watches, SAVEPOIN
         pendingCallId: "call-await-1",
         reason: SuspendReason.AwaitingThreads({ gate }),
       });
-      const updated = store.updateThread(
-        "root-main",
-        { state: suspendedState, headTurnId: "t-1", turnCount: 1 },
-        root.updatedAt,
-      );
+      const headCommitted = store.commitTurnHead("root-main", {
+        headTurnId: "t-1",
+        contextStartTurnId: null,
+        turnCount: 1,
+        foldedThroughTurnId: null,
+        updatedAt: "2026-12-01T00:00:10.000Z",
+      });
+      const updated = store.transitionCellState("root-main", suspendedState, {
+        expectedUpdatedAt: headCommitted.updatedAt,
+      });
       expect(updated.state).toEqual(suspendedState);
 
       // Stale CAS expectedUpdatedAt MUST throw conflict
       expect(() =>
-        store.updateThread(
-          "root-main",
-          { title: "Stale write" },
-          root.updatedAt,
-        ),
+        store.transitionCellState("root-main", CellState.Idle({ turnCount: 1 }), {
+          expectedUpdatedAt: headCommitted.updatedAt,
+        }),
       ).toThrow(SessionStateError);
+
+      // Frame freeze & reset invariants clear frozenInstructions now and commit contextStartTurnId atomically on commitTurnHead
+      const sealed = store.sealFrozenFrame("root-main", "Frozen v1", 3);
+      expect(sealed.frozenInstructions).toBe("Frozen v1");
+      expect(sealed.seenBoardRev).toBe(3);
+      const rolled = store.resetFrameForRollover("root-main");
+      expect(rolled.contextStartTurnId).toBeNull();
+      expect(rolled.frozenInstructions).toBeNull();
+      const rolledCommitted = store.commitTurnHead("root-main", {
+        headTurnId: "t-2",
+        contextStartTurnId: "t-2",
+        turnCount: 2,
+        foldedThroughTurnId: null,
+        updatedAt: "2026-12-01T00:00:20.000Z",
+      });
+      expect(rolledCommitted.contextStartTurnId).toBe("t-2");
+      expect(rolledCommitted.headTurnId).toBe("t-2");
 
       const watch = store.createWatch({
         watchId: "watch-1",
@@ -204,12 +262,15 @@ describe("@mas-chat/storage — Schema v5 StateStore (threads, watches, SAVEPOIN
     try {
       store.createThread({
         threadId: "root-1",
+        parentThreadId: null,
+        frozenInstructions: null,
         binding: { provider: "openai", api: "responses", model: "gpt-5.4" },
         mountPolicy: ROOT_POLICY,
       });
       store.createThread({
         threadId: "sub-1",
         parentThreadId: "root-1",
+        frozenInstructions: null,
         binding: {
           provider: "gemini",
           api: "interactions",

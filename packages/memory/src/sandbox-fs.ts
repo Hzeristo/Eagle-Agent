@@ -7,11 +7,15 @@ import {
   createSchemaDecoders,
   exhaustiveTuple,
   isErrnoCode,
+  MEMORY_SEARCH_SCOPES,
   type CodedDomainError,
   type DomainErrorCategory,
   type JsonObject,
+  type MemorySearchScope,
   type SchemaBoundaryDecoders,
 } from "@mas-chat/protocol";
+
+export { MEMORY_SEARCH_SCOPES, type MemorySearchScope };
 
 export type MemoryErrorCode =
   | "already_exists"
@@ -39,9 +43,6 @@ export const MEMORY_ERROR_CODES = exhaustiveTuple<MemoryErrorCode>()([
   "not_found",
   "path_escape",
 ]);
-
-export const MEMORY_SEARCH_SCOPES = ["memory", "transcripts", "all"] as const;
-export type MemorySearchScope = (typeof MEMORY_SEARCH_SCOPES)[number];
 
 function classifyMemoryErrorCode(code: MemoryErrorCode): DomainErrorCategory {
   switch (code) {

@@ -2,7 +2,7 @@ import {
   isJsonObject,
   parseSseStream,
   type JsonObject,
-  type ThreadCommand,
+  type UserThreadCommand,
   type WorkspaceEvent,
 } from "@mas-chat/protocol";
 
@@ -61,8 +61,9 @@ export interface WorkbenchApiClient {
   }): () => void;
   dispatchThreadCommand(
     threadId: string,
-    command: ThreadCommand,
+    command: UserThreadCommand,
   ): Promise<JsonObject>;
+  renameThread(threadId: string, title: string): Promise<JsonObject>;
   requestJson<T = JsonObject>(
     url: string,
     init?: {
@@ -132,12 +133,19 @@ export function createWorkbenchApiClient(
 
   function dispatchThreadCommand(
     threadId: string,
-    command: ThreadCommand,
+    command: UserThreadCommand,
   ): Promise<JsonObject> {
     return requestJson(
       `/api/threads/${encodeURIComponent(threadId)}/commands`,
       { method: "POST", body: command },
     );
+  }
+
+  function renameThread(threadId: string, title: string): Promise<JsonObject> {
+    return requestJson(`/api/threads/${encodeURIComponent(threadId)}`, {
+      method: "PATCH",
+      body: { title },
+    });
   }
 
   function connectWorkspaceEvents(options: {
@@ -230,6 +238,7 @@ export function createWorkbenchApiClient(
   return {
     requestJson,
     dispatchThreadCommand,
+    renameThread,
     connectWorkspaceEvents,
   };
 }

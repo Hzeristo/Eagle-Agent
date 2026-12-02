@@ -1,15 +1,12 @@
 import {
   assertNever,
   assertSafeId,
-  inspectSessionContext,
-  isErrnoCode,
   isJsonObject,
   omitUndefined,
   type DomainErrorCategory,
   type JsonObject,
 } from "@mas-chat/protocol";
 import {
-  NotFoundError,
   readJsonBody,
   safeDecodePathParam,
   sendJson,
@@ -61,7 +58,7 @@ export const handleInspectRoutes: SubRouteHandler = async (
   pathname,
   url,
 ) => {
-  const { config, kernel } = deps;
+  const { workbench } = deps;
 
   if (method === "POST" && pathname === "/api/recall") {
     const body = await readJsonBody(req);
@@ -71,7 +68,7 @@ export const handleInspectRoutes: SubRouteHandler = async (
       min: 1,
       max: 12_000,
     });
-    const result = await kernel.recall(omitUndefined({ ref, offset, limit }));
+    const result = await workbench.recall(omitUndefined({ ref, offset, limit }));
     sendJson(
       res,
       result.ok === false ? statusForRecallFailure(result) : 200,
@@ -85,14 +82,10 @@ export const handleInspectRoutes: SubRouteHandler = async (
     const threadId = assertSafeId(
       safeDecodePathParam(inspectMatch[1]!, "threadId"),
     );
-    const thread = kernel.stateStore.getThread(threadId);
-    if (!thread) {
-      throw new NotFoundError(`Unknown thread '${threadId}'`);
-    }
-
-    const headTurnId = queryOptNonEmptyString(url, "head");
+    const headRaw = queryOptNonEmptyString(url, "head");
+    const headTurnId = headRaw !== undefined ? assertSafeId(headRaw) : null;
     const rawFold = queryRawParam(url, "foldTrigger");
-    let foldTriggerChars: number | null | undefined = config.foldTriggerChars;
+    let foldTriggerChars: number | null | undefined;
     if (rawFold !== undefined) {
       const normalized = rawFold.trim().toLowerCase();
       if (["off", "none", "0", "false"].includes(normalized)) {
@@ -102,33 +95,9 @@ export const handleInspectRoutes: SubRouteHandler = async (
       }
     }
 
-    let snapshot;
-    try {
-      snapshot = await kernel.journalStore.getSession(threadId);
-    } catch (error) {
-      if (isErrnoCode(error, "ENOENT")) {
-        throw new NotFoundError(`Thread '${threadId}' has no journal yet`);
-      }
-      throw error;
-    }
-
-    const activePrompt =
-      thread.parentThreadId === null
-        ? config.readPrompt()
-        : config.readSubagentPrompt();
-    const systemInstructions =
-      thread.frozenInstructions ?? activePrompt.developerPrompt;
-    const customSpecs = kernel.composeToolHostForThread(thread).specs;
-
-    const report = inspectSessionContext(
-      snapshot.records,
-      snapshot.metadata.binding,
-      omitUndefined({
-        headTurnId,
-        customSpecs,
-        foldTriggerChars,
-        developerPrompt: systemInstructions,
-      }),
+    const report = await workbench.inspectThreadContext(
+      threadId,
+      omitUndefined({ headTurnId, foldTriggerChars }),
     );
     sendJson(res, 200, { ok: true, report });
     return true;
@@ -140,7 +109,7 @@ export const handleInspectRoutes: SubRouteHandler = async (
     const threadId = threadIdRaw ? assertSafeId(threadIdRaw) : undefined;
     const includeArchived = queryOptBoolean(url, "includeArchived");
     const limit = queryOptSafeInt(url, "limit", { min: 1, max: 200 });
-    const hits = kernel.searchTurns(
+    const hits = workbench.searchTurns(
       q,
       omitUndefined({ threadId, includeArchived, limit }),
     );
@@ -150,7 +119,7 @@ export const handleInspectRoutes: SubRouteHandler = async (
 
   if (method === "GET" && pathname === "/api/usage") {
     const day = queryOptNonEmptyString(url, "day");
-    const usage = kernel.getUsageSummary(day);
+    const usage = workbench.getUsageSummary(day);
     sendJson(res, 200, { ok: true, usage });
     return true;
   }

@@ -29,11 +29,31 @@ describe("WorkbenchApiClient (Schema v5 Pure WorkspaceEvent SSE)", () => {
   it("attaches x-mas-workbench-token header on JSON & command requests", async () => {
     let seenHeaders: HeadersInit | undefined;
     let seenUrl = "";
+    let seenMethod = "";
+    let seenBody = "";
     const client = createWorkbenchApiClient({
       getToken: () => "wb-secret-token",
       fetchImpl: async (input, init) => {
         seenUrl = String(input);
+        seenMethod = String(init?.method ?? "GET");
+        seenBody = typeof init?.body === "string" ? init.body : "";
         seenHeaders = init?.headers;
+        if (seenMethod === "PATCH") {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              thread: {
+                threadId: "thr_1",
+                title: "Renamed Session",
+                titleSource: "user",
+              },
+            }),
+            {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
         return new Response(JSON.stringify({ ok: true, accepted: true }), {
           status: 202,
           headers: { "Content-Type": "application/json" },
@@ -45,14 +65,33 @@ describe("WorkbenchApiClient (Schema v5 Pure WorkspaceEvent SSE)", () => {
       _tag: "Submit",
       commandId: "cmd_1",
       prompt: "Hello",
-      source: "user",
       busyPolicy: "queue",
     });
     expect(res.ok).toBe(true);
     expect(seenUrl).toBe("/api/threads/thr_1/commands");
+    expect(seenMethod).toBe("POST");
     expect((seenHeaders as Record<string, string>)[WORKBENCH_TOKEN_HEADER]).toBe(
       "wb-secret-token",
     );
+
+    const renameRes = await client.renameThread("thr_1", "Renamed Session");
+    expect(seenUrl).toBe("/api/threads/thr_1");
+    expect(seenMethod).toBe("PATCH");
+    expect(JSON.parse(seenBody)).toEqual({ title: "Renamed Session" });
+    expect((seenHeaders as Record<string, string>)["Content-Type"]).toBe(
+      "application/json",
+    );
+    expect((seenHeaders as Record<string, string>)[WORKBENCH_TOKEN_HEADER]).toBe(
+      "wb-secret-token",
+    );
+    expect(renameRes).toEqual({
+      ok: true,
+      thread: {
+        threadId: "thr_1",
+        title: "Renamed Session",
+        titleSource: "user",
+      },
+    });
   });
 
   it("delivers handshake, boot-change resync trigger, and unsequenced TurnStreamDelta + sequenced WorkspaceEvents", async () => {
