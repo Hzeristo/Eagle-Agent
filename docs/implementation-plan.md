@@ -1,7 +1,7 @@
 # Schema v5.0 垂直切片台账与跨切片端口活性矩阵
 
-> **关联规范**：[daemon-architecture-design.md](./daemon-architecture-design.md)（总体架构与事件/安全契约）、[architecture-diagrams.md](./architecture-diagrams.md)（包分层 DAG 与状态时序图）、[agent-memory-design.md](./agent-memory-design.md)（四层记忆与 `BOARD.md`）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）、[technical-route.md](./technical-route.md)（ADR 台账）。  
-> **切片封板纪律**：功能切片（Slices 6–9）封板须满足 `pnpm run typecheck`、`pnpm test`（含属性测试与 [architecture-dag.test.ts](../packages/protocol/src/architecture-dag.test.ts) AST Gates 1–9）全绿，并将 §2 中对应预留端口翻转为 `🟢 Live`。
+> **关联规范**：[capability-checklist.md](./capability-checklist.md)（全量 Agent 能力与防遗忘 Checkbox 北极星总表）、[daemon-architecture-design.md](./daemon-architecture-design.md)（总体架构与事件/安全契约）、[architecture-diagrams.md](./architecture-diagrams.md)（包分层 DAG 与状态时序图）、[agent-memory-design.md](./agent-memory-design.md)（四层记忆与 `BOARD.md`）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）、[technical-route.md](./technical-route.md)（ADR 台账）。  
+> **切片封板纪律**：功能切片（Slices 6–9）及缺口修复封板须满足 `pnpm run typecheck`、`pnpm test`（含属性测试与 [architecture-dag.test.ts](../packages/protocol/src/architecture-dag.test.ts) AST Gates 1–9）全绿，同步将 §2 对应预留端口翻转为 `🟢 Live`，并在 [capability-checklist.md](./capability-checklist.md) 中勾选已端到端贯通的条目。
 
 ---
 

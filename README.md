@@ -189,6 +189,7 @@ pnpm test
 - [架构边界与状态数据流全景图](docs/architecture-diagrams.md)
 - [四层个人记忆、`BOARD.md` 与 `Dream` 巩固规范](docs/agent-memory-design.md) · [开源路线与记忆消融参考（冷归档）](docs/reference/agent-memory-reference.md)
 - [`180k` 跨轮上下文折叠规范](docs/context-folding-design.md)
+- [Agent 能力与架构全景 Checklist（防遗忘北极星总表）](docs/capability-checklist.md)
 - [垂直切片台账与端口活性矩阵](docs/implementation-plan.md) · [技术路线决策记录（ADR）](docs/technical-route.md)
 
 ---

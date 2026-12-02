@@ -15,6 +15,7 @@
   - 4-layer Markdown memory, `BOARD.md` 3-way merge & `Dream` consolidation -> `docs/agent-memory-design.md`
   - `180k` monotonic cold-turn folding & prefix-cache math -> `docs/context-folding-design.md`
   - Cross-slice Field Liveness Matrix (§2) & Slices 6–9 checklists -> `docs/implementation-plan.md`
+  - End-to-end Agent capability, gap & architecture checkbox ledger -> `docs/capability-checklist.md`
   - Architecture Decision Records (historical rationale) -> `docs/technical-route.md`
 
 ## Product & security boundary
