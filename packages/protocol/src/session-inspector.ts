@@ -11,7 +11,7 @@ import {
 } from "./folding.js";
 import type { ProtocolToolSpec } from "./tool-specs.js";
 import {
-  hiddenTransportAttempts,
+  hiddenCoalescedAttempts,
   resolveTurns,
   sliceTurnPathFromContextStart,
   turnPathFromTurns,
@@ -45,7 +45,7 @@ export interface InspectSessionContextOptions {
   readonly developerPrompt?: string | null;
   readonly foldTriggerChars?: number | null;
   readonly headTurnId: string | null;
-  readonly inflight?: InflightTurnSnapshot;
+  readonly inflight?: InflightTurnSnapshot | null;
 }
 
 export interface SessionLedgerBucket extends TokenUsage {
@@ -93,11 +93,11 @@ export function inspectSessionContext(
   options: InspectSessionContextOptions,
 ): SessionContextInspection {
   const sessionId = records[0]?.sessionId ?? "unknown";
-  const allTurns = resolveTurns(records, options.inflight);
-  const hidden = hiddenTransportAttempts(allTurns);
-  const visibleTurns = allTurns.filter((turn) => !hidden.has(turn.turnId));
+  const inflight = options.inflight ?? undefined;
+  const allTurns = resolveTurns(records, inflight);
+  const hidden = hiddenCoalescedAttempts(allTurns);
 
-  const head = options.headTurnId ?? visibleTurns.at(-1)?.turnId ?? null;
+  const head = inflight !== undefined ? inflight.turnId : options.headTurnId;
   const fullPathTurns =
     head === null
       ? []

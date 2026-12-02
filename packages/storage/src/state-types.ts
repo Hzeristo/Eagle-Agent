@@ -1,23 +1,28 @@
 import * as Data from "effect/Data";
 import {
   assertNever,
+  committedBaseCoords,
   createSchemaDecoders,
   FRAME_ROLLOVER_REASONS,
   InvalidSafeIdError,
   omitUndefined,
+  projectStaticMountPolicy,
+  threadTitleColumns,
+  type ActiveTurnDisposition,
   type BackendProvider,
-  type CellState,
   type CodedDomainError,
   type DomainErrorCategory,
   type EntityRef,
   type FrameRolloverReason,
+  type InflightTurnSnapshot,
   type JsonObject,
+  type PersistedThreadSnapshot,
   type SchemaBoundaryDecoders,
   type SessionBinding,
+  type Thread,
   type ThreadGateSpec,
   type ThreadMountPolicy,
   type ThreadSummarySnapshot,
-  type ThreadTitleSource,
   type TokenUsage,
 } from "@mas-chat/protocol";
 
@@ -36,20 +41,16 @@ export const SESSION_STATE_ERROR_CODES = [
   "conflict",
   "corrupt_state",
   "migration_required",
-  "turn_ownership_lost",
   "invalid_input",
 ] as const;
 export type SessionStateErrorCode = (typeof SESSION_STATE_ERROR_CODES)[number];
 
-function classifySessionStateErrorCode(
-  code: SessionStateErrorCode,
-): DomainErrorCategory {
+function classifySessionStateErrorCode(code: SessionStateErrorCode): DomainErrorCategory {
   switch (code) {
     case "not_found":
       return "not_found";
     case "conflict":
     case "migration_required":
-    case "turn_ownership_lost":
       return "conflict";
     case "corrupt_state":
       return "unprocessable";
@@ -69,11 +70,7 @@ export class SessionStateError
   implements CodedDomainError
 {
   constructor(message: string, code: SessionStateErrorCode) {
-    super({
-      code,
-      domainCategory: classifySessionStateErrorCode(code),
-      message,
-    });
+    super({ code, domainCategory: classifySessionStateErrorCode(code), message });
   }
 }
 
@@ -96,76 +93,55 @@ export class JournalCorruptionError
   }
 }
 
-export const storageBoundaryDecoders: SchemaBoundaryDecoders =
-  createSchemaDecoders((msg) => {
-    throw new SessionStateError(msg, "invalid_input");
-  });
+export const storageBoundaryDecoders: SchemaBoundaryDecoders = createSchemaDecoders((msg) => {
+  throw new SessionStateError(msg, "invalid_input");
+});
 
-export function toSessionBinding(
-  provider: string,
-  api: string,
-  model: string,
-): SessionBinding {
+export function toSessionBinding(provider: string, api: string, model: string): SessionBinding {
   if (provider === "openai" && api === "responses") {
     return { provider: "openai", api: "responses", model };
   }
   if (provider === "gemini" && api === "interactions") {
     return { provider: "gemini", api: "interactions", model };
   }
-  throw new SessionStateError(
-    `Invalid persisted SessionBinding (${provider}/${api}/${model})`,
-    "corrupt_state",
-  );
+  throw new SessionStateError(`Invalid persisted SessionBinding (${provider}/${api}/${model})`, "corrupt_state");
 }
 
-export interface ThreadRecord {
-  readonly archivedAt?: string;
-  readonly binding: SessionBinding;
-  readonly contextStartTurnId: string | null;
-  readonly createdAt: string;
-  readonly foldedThroughTurnId: string | null;
-  readonly frozenInstructions: string | null;
-  readonly headTurnId: string | null;
-  readonly maxToolRounds: number;
-  readonly mountPolicy: ThreadMountPolicy;
-  readonly objective?: string;
-  readonly parentThreadId: string | null;
-  readonly seenBoardRev: number;
-  readonly sourceTurnRef?: EntityRef;
-  readonly state: CellState;
-  readonly threadId: string;
-  readonly title?: string;
-  readonly titleSource?: ThreadTitleSource;
-  readonly turnCount: number;
-  readonly updatedAt: string;
-}
+/**
+ * Full coupled SQLite thread snapshot decoded from `state.sqlite` `threads` table.
+ */
+export type PersistedThreadRecord = PersistedThreadSnapshot;
 
 declare const OWNED_CHILD_WITNESS: unique symbol;
 
 /**
- * Unforgeable SQL-verified witness type minted solely by `ThreadsRepo.getOwnedChildThread(parentId, childId)`
+ * Unforgeable SQL-verified witness minted solely by `ThreadsRepo.getOwnedChildThread(parentId, childId)`
  * after proving `threads.parent_thread_id = parentId` in SQLite.
  */
-export interface OwnedChildThreadRecord extends ThreadRecord {
+export interface OwnedChildThreadRecord extends PersistedThreadRecord {
   readonly [OWNED_CHILD_WITNESS]: true;
   readonly parentThreadId: string;
 }
 
-export function toThreadSummarySnapshot(
-  row: ThreadRecord,
-): ThreadSummarySnapshot {
+export function toThreadSummarySnapshot(row: PersistedThreadRecord): ThreadSummarySnapshot {
+  const { headTurnId, sealed } = committedBaseCoords(row.base);
+  const { title, titleSource } = threadTitleColumns(row.titleState);
+  const mountPolicy: ThreadMountPolicy = omitUndefined({
+    ...projectStaticMountPolicy(row.capabilities),
+    allowedRefs: row.authorizedRefs === null ? undefined : [...row.authorizedRefs].sort(),
+  });
   return omitUndefined({
     threadId: row.threadId,
     parentThreadId: row.parentThreadId,
-    title: row.title,
-    titleSource: row.titleSource,
-    objective: row.objective,
+    title: title ?? undefined,
+    titleSource: titleSource ?? undefined,
+    objective: row.objective ?? undefined,
     binding: row.binding,
     state: row.state,
-    headTurnId: row.headTurnId,
-    contextStartTurnId: row.contextStartTurnId,
-    seenBoardRev: row.seenBoardRev,
-    mountPolicy: row.mountPolicy,
+    headTurnId,
+    contextStartTurnId: sealed?.startTurnId ?? null,
+    seenBoardRev: sealed?.seenBoardRev ?? 0,
+    mountPolicy,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   });
@@ -176,8 +152,18 @@ export interface ThreadWatchRecord {
   readonly createdAt: string;
   readonly deadlineAt?: string;
   readonly gate: ThreadGateSpec;
-  readonly watchId: string;
+  readonly watchEpoch: number;
   readonly watcherThreadId: string;
+  readonly watchId: string;
+}
+
+export interface ReconciledThreadEntry {
+  readonly hydratedThread: Thread;
+  readonly inflight: InflightTurnSnapshot | null;
+  readonly inflightDisposition: ActiveTurnDisposition | null;
+  readonly record: PersistedThreadRecord;
+  readonly rolledForwardTurnId: string | null;
+  readonly watch: ThreadWatchRecord | null;
 }
 
 export interface BoardSqlRevisionEntry {
@@ -192,12 +178,7 @@ export interface BoardSqlRevisionState {
   readonly history: readonly BoardSqlRevisionEntry[];
 }
 
-export type EntityEdgeRelation =
-  | "cites"
-  | "reads"
-  | "produces"
-  | "updates"
-  | "spawns";
+export type EntityEdgeRelation = "cites" | "reads" | "produces" | "updates" | "spawns";
 
 export interface EntityEdgeRecord {
   readonly createdAt: string;
@@ -233,6 +214,7 @@ export interface UsageLedgerEntry {
   readonly ledgerId: number;
   readonly model: string;
   readonly provider: BackendProvider;
+  readonly stepEpoch?: number;
   readonly threadId: string;
   readonly turnId?: string;
   readonly usage: TokenUsage;

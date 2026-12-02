@@ -348,7 +348,7 @@ export function evaluateFoldWatermarkWindow(
   );
   let persistedWatermarkIdx = -1;
   for (const turn of pathTurns) {
-    const recorded = turn.configuration.foldedThroughTurnId;
+    const recorded = turn.frame.foldedThroughTurnId;
     if (typeof recorded === "string") {
       const idx = indexById.get(recorded);
       if (idx !== undefined && idx > persistedWatermarkIdx)

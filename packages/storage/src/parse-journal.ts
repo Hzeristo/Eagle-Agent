@@ -1,13 +1,18 @@
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  EntityRefSchema,
   isJsonObject,
   JOURNAL_SCHEMA_VERSION,
+  RetiredWorkSchema,
   SessionBindingSchema,
   SuspendReasonSchema,
   TERMINAL_STATUSES,
+  ThreadCommand,
+  ThreadCommandSchema,
   TokenUsageSchema,
   TurnUsageSchema,
+  WaitChannelSchema,
   type BackendProvider,
   type InflightTurnSnapshot,
   type JournalRecord,
@@ -16,75 +21,139 @@ import { JournalCorruptionError, SessionStateError } from "./state-types.js";
 
 const JsonObjectSchema = Schema.Unknown.pipe(Schema.refine(isJsonObject));
 const NonEmptyStr = Schema.String.check(Schema.isMinLength(1));
-const SafeNonNegInt = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isGreaterThanOrEqualTo(0),
-);
-const SafeSignedCursor = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isGreaterThanOrEqualTo(-1),
-);
+const SafeNonNegInt = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0));
+const SafePosInt = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
+const SafeSignedCursor = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(-1));
 const TerminalStatusSchema = Schema.Literals(TERMINAL_STATUSES);
-const InflightStatusSchema = Schema.Literals([
-  "queued",
-  "in_progress",
-  ...TERMINAL_STATUSES,
-] as const);
+const InflightStatusSchema = Schema.Literal("in_progress");
 
 const LineageSchema = Schema.Struct({
   parentTurnId: Schema.NullOr(NonEmptyStr),
   fork: Schema.optional(
     Schema.Struct({
-      kind: Schema.Literals([
-        "edit",
-        "retry",
-        "coalesce",
-        "transport_fallback",
-      ] as const),
+      kind: Schema.Literals(["edit", "retry", "coalesce"] as const),
       sourceTurnId: NonEmptyStr,
     }),
   ),
 });
 
+const TurnFrameCoordinatesSchema = Schema.Struct({
+  startTurnId: NonEmptyStr,
+  frozenInstructions: Schema.String,
+  foldedThroughTurnId: Schema.NullOr(NonEmptyStr),
+  seenBoardRev: SafeNonNegInt,
+});
+
+const PersistedFramePlanSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("open_fresh"),
+    startTurnId: NonEmptyStr,
+    frozenInstructions: Schema.String,
+    seenBoardRev: SafeNonNegInt,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("advance_sealed"),
+    startTurnId: NonEmptyStr,
+    frozenInstructions: Schema.String,
+    foldedThroughTurnId: Schema.NullOr(NonEmptyStr),
+    seenBoardRev: SafeNonNegInt,
+  }),
+]);
+
+const StepUsageRecordSchema = Schema.Struct({
+  stepEpoch: SafePosInt,
+  usage: TokenUsageSchema,
+});
+
 const TurnCommittedPayloadSchema = Schema.Struct({
   startedAt: Schema.String,
+  frame: TurnFrameCoordinatesSchema,
   inputItems: Schema.Array(JsonObjectSchema),
   outputItems: Schema.Array(JsonObjectSchema),
   status: TerminalStatusSchema,
   responseId: Schema.optional(Schema.String),
   response: Schema.optional(JsonObjectSchema),
   usage: Schema.optional(TurnUsageSchema),
+  stepUsages: Schema.optional(Schema.Array(StepUsageRecordSchema)),
   error: Schema.optional(JsonObjectSchema),
   aborted: Schema.optional(Schema.Literal(true)),
+});
+
+const SubmitCommandSchema = ThreadCommandSchema.pipe(
+  Schema.refine(
+    (cmd): cmd is Extract<ThreadCommand, { readonly _tag: "Submit" }> =>
+      ThreadCommand.$is("Submit")(cmd),
+  ),
+);
+
+const InflightToolResultSchema = Schema.Struct({
+  callId: NonEmptyStr,
+  item: JsonObjectSchema,
+});
+
+const ProviderFunctionCallSchema = Schema.Struct({
+  callId: NonEmptyStr,
+  itemId: NonEmptyStr,
+  name: NonEmptyStr,
+  rawArguments: Schema.Unknown,
+  nativeCallItem: JsonObjectSchema,
+});
+
+const PersistedDraftPhaseSchema = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("awaiting_model"),
+    responseId: Schema.NullOr(NonEmptyStr),
+    visibleTextEmitted: Schema.Boolean,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("awaiting_tools"),
+    responseId: NonEmptyStr,
+    pendingCalls: Schema.Array(ProviderFunctionCallSchema),
+    stepItems: Schema.Array(JsonObjectSchema),
+    toolResults: Schema.Array(InflightToolResultSchema),
+  }),
+]);
+
+const PersistedLoopStateSchema = Schema.Struct({
+  lastKey: Schema.NullOr(Schema.String),
+  streak: SafeNonNegInt,
+  seenCallIds: Schema.Array(Schema.String),
 });
 
 const PendingDeferredCallSchema = Schema.Struct({
   callId: NonEmptyStr,
   reason: SuspendReasonSchema,
   deadlineAt: Schema.optional(Schema.String),
+  watchEpoch: Schema.optional(SafeNonNegInt),
+  parkedFollowUps: Schema.Array(SubmitCommandSchema),
 });
 
 const InflightPayloadSchema = Schema.Struct({
   startedAt: Schema.String,
   updatedAt: Schema.String,
+  authorizedRefs: Schema.NullOr(Schema.Array(EntityRefSchema)),
   status: InflightStatusSchema,
+  stepEpoch: SafePosInt,
+  framePlan: PersistedFramePlanSchema,
+  draftPhase: PersistedDraftPhaseSchema,
   interactionIndex: SafeNonNegInt,
-  eventIndex: SafeSignedCursor,
   lastSequenceNumber: SafeSignedCursor,
   inputItems: Schema.Array(JsonObjectSchema),
   prefix: Schema.Array(JsonObjectSchema),
   reducedItems: Schema.Array(JsonObjectSchema),
-  toolResults: Schema.Array(
-    Schema.Struct({ callId: NonEmptyStr, item: JsonObjectSchema }),
-  ),
+  toolResults: Schema.Array(InflightToolResultSchema),
   responseId: Schema.optional(Schema.String),
   providerEventId: Schema.optional(Schema.String),
   providerState: Schema.optional(JsonObjectSchema),
   diagnostic: Schema.optional(JsonObjectSchema),
-  interactionUsages: Schema.optional(
-    Schema.Array(Schema.NullOr(TokenUsageSchema)),
-  ),
+  stepUsages: Schema.Array(StepUsageRecordSchema),
   pendingDeferredCall: Schema.optional(PendingDeferredCallSchema),
+  retired: RetiredWorkSchema,
+  seenDocRefs: Schema.Array(Schema.String),
+  loopState: PersistedLoopStateSchema,
+  pendingSteers: Schema.Array(JsonObjectSchema),
+  pendingFollowUps: Schema.Array(SubmitCommandSchema),
+  wchan: WaitChannelSchema,
 });
 
 function matchesSchema<A>(schema: Schema.Decoder<A>, value: unknown): boolean {
@@ -98,28 +167,29 @@ function isValidLineage(value: unknown, turnIds: ReadonlySet<string>): boolean {
   return parent === null || turnIds.has(parent);
 }
 
+function isValidFrameCoordinates(
+  value: unknown,
+  currentTurnId: string,
+  committedTurnIds: ReadonlySet<string>,
+): boolean {
+  const decoded = Schema.decodeUnknownOption(TurnFrameCoordinatesSchema)(value);
+  if (Option.isNone(decoded)) return false;
+  const { foldedThroughTurnId, startTurnId } = decoded.value;
+  if (startTurnId !== currentTurnId && !committedTurnIds.has(startTurnId)) return false;
+  if (foldedThroughTurnId !== null && !committedTurnIds.has(foldedThroughTurnId)) return false;
+  return true;
+}
+
 export function isValidRunConfig(
   value: unknown,
   provider: BackendProvider,
-  turnIds: ReadonlySet<string>,
 ): boolean {
   if (!isJsonObject(value)) return false;
-  if (
-    value.foldedThroughTurnId !== undefined &&
-    value.foldedThroughTurnId !== null &&
-    (typeof value.foldedThroughTurnId !== "string" ||
-      !turnIds.has(value.foldedThroughTurnId))
-  ) {
-    return false;
-  }
   return (
     typeof value.background === "boolean" &&
     typeof value.model === "string" &&
     value.stream === true &&
-    (value.store === false ||
-      (provider === "gemini" &&
-        value.background === true &&
-        value.store === true))
+    (value.store === false || (provider === "gemini" && value.background === true && value.store === true))
   );
 }
 
@@ -128,10 +198,7 @@ function failCorrupt(message: string): never {
 }
 
 /** Sole `Effect.Schema` validation boundary for Schema v5 `turns.jsonl` (`session.created` + `turn.committed` only). */
-export function parseJournal(
-  text: string,
-  expectedThreadId?: string,
-): JournalRecord[] {
+export function parseJournal(text: string, expectedThreadId?: string): JournalRecord[] {
   const hasCompleteLastLine = text.length === 0 || text.endsWith("\n");
   const lines = text.split("\n");
   const records: JournalRecord[] = [];
@@ -162,16 +229,12 @@ export function parseJournal(
     }
     threadId ??= value.sessionId;
     if (value.sessionId !== threadId) {
-      failCorrupt(
-        `Journal for ${threadId} contains record for ${value.sessionId}`,
-      );
+      failCorrupt(`Journal for ${threadId} contains record for ${value.sessionId}`);
     }
 
     if (value.kind === "session.created") {
       if (records.length !== 0) failCorrupt("Duplicate thread creation record");
-      const binding = Schema.decodeUnknownOption(SessionBindingSchema)(
-        value.binding,
-      );
+      const binding = Schema.decodeUnknownOption(SessionBindingSchema)(value.binding);
       if (Option.isNone(binding)) failCorrupt("Invalid persisted session binding");
       provider = binding.value.provider;
       records.push(value as unknown as JournalRecord);
@@ -183,20 +246,13 @@ export function parseJournal(
     }
 
     if (value.kind === "turn.committed") {
-      if (typeof value.turnId !== "string" || !value.turnId) {
-        failCorrupt("Invalid persisted turn ID");
-      }
-      if (turnIds.has(value.turnId)) {
-        failCorrupt(`Turn ${value.turnId} has duplicate commit`);
-      }
-      if (!isValidLineage(value.lineage, turnIds)) {
-        failCorrupt(`Turn ${value.turnId} references an unknown parent`);
-      }
-      if (!isValidRunConfig(value.configuration, provider, turnIds)) {
-        failCorrupt("Invalid persisted request configuration");
-      }
-      if (!matchesSchema(TurnCommittedPayloadSchema, value)) {
-        failCorrupt("Invalid persisted committed turn");
+      if (typeof value.turnId !== "string" || !value.turnId) failCorrupt("Invalid persisted turn ID");
+      if (turnIds.has(value.turnId)) failCorrupt(`Turn ${value.turnId} has duplicate commit`);
+      if (!isValidLineage(value.lineage, turnIds)) failCorrupt(`Turn ${value.turnId} references an unknown parent`);
+      if (!isValidRunConfig(value.configuration, provider)) failCorrupt("Invalid persisted request configuration");
+      if (!matchesSchema(TurnCommittedPayloadSchema, value)) failCorrupt("Invalid persisted committed turn");
+      if (!isValidFrameCoordinates(value.frame, value.turnId, turnIds)) {
+        failCorrupt(`Turn ${value.turnId} has invalid self-contained frame coordinates`);
       }
       turnIds.add(value.turnId);
       records.push(value as unknown as JournalRecord);
@@ -233,22 +289,27 @@ export function parseInflight(
     );
   }
   if (value.sessionId !== expectedThreadId) {
-    failCorrupt(
-      `Inflight checkpoint for ${expectedThreadId} contains ${String(value.sessionId)}`,
-    );
+    failCorrupt(`Inflight checkpoint for ${expectedThreadId} contains ${String(value.sessionId)}`);
   }
-  if (typeof value.turnId !== "string" || !value.turnId) {
-    failCorrupt("Invalid persisted inflight turn ID");
-  }
+  if (typeof value.turnId !== "string" || !value.turnId) failCorrupt("Invalid persisted inflight turn ID");
   if (committedTurnIds.has(value.turnId)) return undefined;
   if (!isValidLineage(value.lineage, committedTurnIds)) {
     failCorrupt(`Inflight turn ${value.turnId} references an unknown parent`);
   }
-  if (!isValidRunConfig(value.configuration, provider, committedTurnIds)) {
+  if (!isValidRunConfig(value.configuration, provider)) {
     failCorrupt("Invalid persisted request configuration");
   }
-  if (!matchesSchema(InflightPayloadSchema, value)) {
-    failCorrupt("Invalid persisted inflight turn state");
+  const decoded = Schema.decodeUnknownOption(InflightPayloadSchema)(value);
+  if (Option.isNone(decoded)) failCorrupt("Invalid persisted inflight turn state");
+  if (decoded.value.pendingDeferredCall !== undefined && decoded.value.draftPhase.kind !== "awaiting_tools") {
+    failCorrupt(`Suspended inflight turn ${value.turnId} must have awaiting_tools phase`);
+  }
+  const plan = decoded.value.framePlan;
+  if (plan.startTurnId !== value.turnId && !committedTurnIds.has(plan.startTurnId)) {
+    failCorrupt(`Inflight turn ${value.turnId} references unknown frame startTurnId`);
+  }
+  if (plan.kind === "advance_sealed" && plan.foldedThroughTurnId !== null && !committedTurnIds.has(plan.foldedThroughTurnId)) {
+    failCorrupt(`Inflight turn ${value.turnId} references unknown foldedThroughTurnId`);
   }
 
   return value as unknown as InflightTurnSnapshot;

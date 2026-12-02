@@ -1,139 +1,214 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyModelStepResult,
   assertEntityRef,
+  canCoalesceDraft,
   composeLocalToolHost,
+  createThread,
+  decideThreadCommand,
   DEFAULT_INLINE_CHAR_BUDGET,
+  deriveFramePlan,
   EntityRefError,
-  EvaluatedInterruptDecision,
   extractInlineEntityRefs,
   formatInlineAndSpill,
-  InterruptOutcome,
-  InterruptRequest,
   isValidEntityRef,
+  ModelStepResult,
   normalizeSteerNativeItems,
   parseEntityRef,
   partitionToolCallsByMutability,
-  TurnStateMachine,
+  recordFirstVisibleText,
+  recordModelResponseId,
+  ThreadCommand,
+  TrajectoryState,
   unwrapSteerText,
   wrapSteerText,
   type LocalToolDefinition,
+  type RunConfigurationSnapshot,
   type ToolPack,
 } from "./index.js";
 
-describe("Layer 0 Protocol Infrastructure (TurnStateMachine, EntityRef v5 & ToolPack)", () => {
-  describe("8-state TurnStateMachine & Gear 1-4 exhaustive ADT semantics", () => {
-    it("allows Gear 1 coalesce only in Phase 0 before visible text and supports atomic fallback once text streams", () => {
-      const fsm = new TurnStateMachine();
-      expect(fsm.inspect()).toMatchObject({
-        phase: "PREPARING",
-        interactionIndex: 0,
-        visibleChars: 0,
-        canCoalesce: true,
+const testConfig: RunConfigurationSnapshot = {
+  model: "gpt-6-astra",
+  background: true,
+  stream: true,
+  store: false,
+  tools: [],
+};
+
+describe("Layer 0 Protocol Infrastructure (Coupled Thread Gear 1-4, EntityRef v5 & ToolPack)", () => {
+  describe("Coupled Thread algebra Gear 1-4 & steer wrapping", () => {
+    it("allows Gear 1 coalesce only on step 0 before visible text, locks on first text, and supports Gear 2 steer + Gear 3 preempt", () => {
+      const now = "2026-12-01T00:00:00.000Z";
+      let thread = createThread({
+        threadId: "root-gear",
+        parentThreadId: null,
+        sourceTurnRef: null,
+        binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+        title: null,
+        objective: null,
+        mountPersonalMemory: true,
+        mountWorkingBoardWrite: true,
+        mountSubagentControl: true,
+        allowedRefs: null,
+        rubricRefs: [],
+        createdAt: now,
       });
 
-      fsm.turnStarted("turn-0", 0);
-      fsm.responseIdAssigned("resp-0");
-      expect(fsm.inspect()).toMatchObject({
-        phase: "STEP_QUEUED_OR_THINKING",
+      const startPlan = decideThreadCommand(
+        thread,
+        ThreadCommand.Submit({
+          commandId: "cmd-0",
+          prompt: "Initial prompt",
+          source: "user",
+          busyPolicy: "coalesce_or_steer",
+        }),
+        now,
+      );
+      expect(startPlan._tag).toBe("StartTurn");
+      if (startPlan._tag !== "StartTurn") throw new Error("expected StartTurn");
+      const started = startPlan.apply({
         turnId: "turn-0",
-        responseId: "resp-0",
-        canCoalesce: true,
+        inputItems: [{ role: "user", content: "Initial prompt" }],
+        configuration: testConfig,
+        framePlan: deriveFramePlan(thread.trajectory.base, {
+          turnId: "turn-0",
+          freshInstructions: "sys",
+          currentBoardRev: 0,
+          nextFoldedThroughTurnId: null,
+          rollover: false,
+        }),
       });
+      expect(started.stepEpoch).toBe(1);
+      thread = started.thread;
 
-      const c1 = fsm.evaluateInterrupt(
-        InterruptRequest.Coalesce({
-          mergedInput: [{ role: "user", content: "Merged prompt" }],
-        }),
-      );
-      expect(c1).toEqual(
-        EvaluatedInterruptDecision.Coalesce({
-          mergedInput: [{ role: "user", content: "Merged prompt" }],
-        }),
-      );
-      expect(fsm.phase).toBe("CANCELLING_TURN");
+      const respRecorded = recordModelResponseId(thread, "turn-0", 1, "resp-0", now);
+      expect(respRecorded.applied).toBe(true);
+      thread = respRecorded.thread;
+      expect(TrajectoryState.$is("Running")(thread.trajectory)).toBe(true);
+      if (TrajectoryState.$is("Running")(thread.trajectory)) {
+        expect(canCoalesceDraft(thread.trajectory.draft)).toBe(true);
+      }
 
-      fsm.coalesceRestarted("turn-1", 0);
-      expect(fsm.inspect()).toMatchObject({
-        phase: "STEP_QUEUED_OR_THINKING",
+      // Gear 1 Coalesce via decideThreadCommand(coalesce_or_steer) succeeds before visible text
+      const coalPlan = decideThreadCommand(
+        thread,
+        ThreadCommand.Submit({
+          commandId: "cmd-1",
+          prompt: "Merged prompt",
+          source: "user",
+          busyPolicy: "coalesce_or_steer",
+        }),
+        now,
+      );
+      expect(coalPlan._tag).toBe("Coalesce");
+      if (coalPlan._tag !== "Coalesce") throw new Error("expected Coalesce");
+      const coalesced = coalPlan.apply({
         turnId: "turn-1",
-        visibleChars: 0,
-        canCoalesce: true,
-      });
-
-      fsm.visibleTextDelta(4);
-      expect(fsm.inspect()).toMatchObject({
-        phase: "STEP_STREAMING_TEXT",
-        visibleChars: 4,
-        canCoalesce: false,
-      });
-
-      expect(
-        fsm.evaluateInterrupt(
-          InterruptRequest.Coalesce({
-            mergedInput: [{ role: "user", content: "Too late" }],
-          }),
-        ),
-      ).toEqual(
-        EvaluatedInterruptDecision.Immediate({
-          outcome: InterruptOutcome.Rejected({
-            phase: "STEP_STREAMING_TEXT",
-            reason: "visible_text_already_emitted",
-          }),
+        inputItems: [{ role: "user", content: "Merged prompt" }],
+        configuration: testConfig,
+        framePlan: deriveFramePlan(thread.trajectory.base, {
+          turnId: "turn-1",
+          freshInstructions: "sys",
+          currentBoardRev: 0,
+          nextFoldedThroughTurnId: null,
+          rollover: false,
         }),
-      );
-
-      expect(
-        fsm.evaluateInterrupt(
-          InterruptRequest.Coalesce({
-            fallback: "steer",
-            mergedInput: [{ role: "user", content: "Downgraded steer" }],
-          }),
-        ),
-      ).toEqual(
-        EvaluatedInterruptDecision.Immediate({
-          outcome: InterruptOutcome.Steered({
-            queuedCount: 1,
-            downgradedFromCoalesce: true,
-          }),
-        }),
-      );
-      expect(fsm.pendingSteerCount).toBe(1);
-
-      expect(
-        fsm.evaluateInterrupt(
-          InterruptRequest.Coalesce({
-            fallback: "preempt_step",
-            mergedInput: [{ role: "user", content: "Upgraded preempt" }],
-          }),
-        ),
-      ).toEqual(
-        EvaluatedInterruptDecision.PreemptStep({
-          interactionIndex: 0,
-          downgradedFromCoalesce: true,
-        }),
-      );
-      expect(fsm.phase).toBe("PREEMPTING_STEP");
-      expect(fsm.pendingSteerCount).toBe(2);
-
-      fsm.enterStepBoundary();
-      expect(fsm.phase).toBe("STEP_BOUNDARY");
-      const drained = fsm.drainSteerQueue();
-      expect(drained).toHaveLength(2);
-      expect(fsm.pendingSteerCount).toBe(0);
-
-      fsm.beginNextStep(1);
-      expect(fsm.inspect()).toMatchObject({
-        phase: "STEP_QUEUED_OR_THINKING",
-        interactionIndex: 1,
-        canCoalesce: false,
       });
+      expect(coalesced.invalidatedStep).toEqual({ turnId: "turn-0", stepEpoch: 1 });
+      expect(coalesced.nextStepEpoch).toBe(2);
+      expect(coalesced.cancelledRecord.status).toBe("cancelled");
+      expect(coalesced.cancelledRecord.turnId).toBe("turn-0");
+      thread = coalesced.thread;
 
-      fsm.markTerminal("completed");
-      expect(fsm.steer([{ role: "user", content: "After terminal" }])).toEqual({
-        accepted: false,
-        queuedCount: 0,
-        reason: "already_terminal",
-      });
+      // Once visible text streams, coalesce_or_steer automatically downgrades to Gear 2 Steer!
+      const firstText = recordFirstVisibleText(thread, "turn-1", 2);
+      expect(firstText.applied).toBe(true);
+      thread = firstText.thread;
+      expect(recordFirstVisibleText(thread, "turn-1", 2).applied).toBe(false);
+
+      // Bare Interrupt(coalesce) without text after visible text is cleanly Ignored(coalesce_window_closed)
+      const rejectedCoalesce = decideThreadCommand(
+        thread,
+        ThreadCommand.Interrupt({
+          commandId: "cmd-intr-coal",
+          mode: "coalesce",
+          actorId: "user",
+        }),
+        now,
+      );
+      expect(rejectedCoalesce._tag).toBe("Ignored");
+
+      // coalesce_or_steer Submit after visible text routes to Gear 2 Steer
+      const steerPlan = decideThreadCommand(
+        thread,
+        ThreadCommand.Submit({
+          commandId: "cmd-steer",
+          prompt: "Downgraded steer",
+          source: "user",
+          busyPolicy: "coalesce_or_steer",
+        }),
+        now,
+      );
+      expect(steerPlan._tag).toBe("Steer");
+      if (steerPlan._tag !== "Steer") throw new Error("expected Steer");
+      thread = steerPlan.apply(
+        normalizeSteerNativeItems([{ role: "user", content: "Downgraded steer" }], "openai"),
+      ).thread;
+
+      // Gear 3 Preempt advances interactionIndex, invalidates epoch 2, drains steers + new steer into prefix
+      const preemptPlan = decideThreadCommand(
+        thread,
+        ThreadCommand.Submit({
+          commandId: "cmd-preempt",
+          prompt: "Upgraded preempt",
+          source: "user",
+          busyPolicy: "preempt",
+        }),
+        now,
+      );
+      expect(preemptPlan._tag).toBe("Preempt");
+      if (preemptPlan._tag !== "Preempt") throw new Error("expected Preempt");
+      const preempted = preemptPlan.apply(
+        normalizeSteerNativeItems([{ role: "user", content: "Upgraded preempt" }], "openai"),
+        [],
+      );
+      expect(preempted.invalidatedStep).toEqual({ turnId: "turn-1", stepEpoch: 2 });
+      expect(preempted.nextStepEpoch).toBe(3);
+      thread = preempted.thread;
+      if (TrajectoryState.$is("Running")(thread.trajectory)) {
+        expect(thread.trajectory.draft.interactionIndex).toBe(1);
+        expect(thread.trajectory.draft.pendingSteers).toHaveLength(0);
+        expect(thread.trajectory.draft.prefix).toHaveLength(2);
+        expect(canCoalesceDraft(thread.trajectory.draft)).toBe(false);
+      }
+
+      // Finishing step 1 completes the turn and advances CommittedBase; Interrupt on Idle is Ignored
+      const completed = applyModelStepResult(
+        thread,
+        ModelStepResult.Completed({
+          turnId: "turn-1",
+          stepEpoch: 3,
+          status: "completed",
+          items: [{ type: "message", role: "assistant", phase: "final_answer", content: "Done" }],
+          responseId: "resp-1",
+          response: null,
+          diagnostic: null,
+          usage: null,
+        }),
+        now,
+      );
+      expect(completed._tag).toBe("FinishedTurn");
+      if (completed._tag === "FinishedTurn") {
+        expect(completed.advancesBase).toBe(true);
+        thread = completed.thread;
+      }
+      expect(
+        decideThreadCommand(
+          thread,
+          ThreadCommand.Interrupt({ commandId: "cmd-late", mode: "preempt_step", actorId: "user" }),
+          now,
+        )._tag,
+      ).toBe("Ignored");
     });
 
     it("wraps and unwraps <steer_update> idempotently across OpenAI and Gemini native items", () => {
@@ -339,6 +414,7 @@ describe("Layer 0 Protocol Infrastructure (TurnStateMachine, EntityRef v5 & Tool
       const subagentHost = composeLocalToolHost(packs, {
         threadId: "sub-1",
         allowedCapabilities: ["public_web", "graph_recall"],
+        allowedRefs: null,
       });
       expect(subagentHost.definitions.map((d) => d.name)).toEqual([
         "read_web",

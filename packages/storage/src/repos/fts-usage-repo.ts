@@ -27,6 +27,7 @@ export interface RecordUsageInput {
   readonly estimatedCostUsd: number;
   readonly model: string;
   readonly provider: BackendProvider;
+  readonly stepEpoch?: number | null;
   readonly threadId: string;
   readonly turnId?: string;
   readonly usage: TokenUsage;
@@ -46,17 +47,12 @@ export class FtsUsageRepo {
     if (!input.userText && !input.assistantText) return;
     this.#kernelDb.runInTransaction(() => {
       const existing = db
-        .prepare(
-          "SELECT rowid FROM turns_fts_meta WHERE thread_id = ? AND turn_id = ?",
-        )
+        .prepare("SELECT rowid FROM turns_fts_meta WHERE thread_id = ? AND turn_id = ?")
         .get(input.threadId, input.turnId) as { rowid: number } | undefined;
       if (existing) {
         db.prepare("DELETE FROM turns_fts WHERE rowid = ?").run(existing.rowid);
-        db.prepare("DELETE FROM turns_fts_meta WHERE rowid = ?").run(
-          existing.rowid,
-        );
+        db.prepare("DELETE FROM turns_fts_meta WHERE rowid = ?").run(existing.rowid);
       }
-
       const res = db
         .prepare(
           `INSERT INTO turns_fts_meta (
@@ -75,9 +71,11 @@ export class FtsUsageRepo {
           input.createdAt,
           input.archived ? 1 : 0,
         );
-      db.prepare(
-        "INSERT INTO turns_fts (rowid, user_text, assistant_text) VALUES (?, ?, ?)",
-      ).run(Number(res.lastInsertRowid), input.userText, input.assistantText);
+      db.prepare("INSERT INTO turns_fts (rowid, user_text, assistant_text) VALUES (?, ?, ?)").run(
+        Number(res.lastInsertRowid),
+        input.userText,
+        input.assistantText,
+      );
     });
   }
 
@@ -124,14 +122,7 @@ export class FtsUsageRepo {
            ORDER BY created_at DESC, rowid DESC
            LIMIT ?`,
         )
-        .all(
-          includeArchived ? 1 : 0,
-          targetThreadId,
-          targetThreadId,
-          needle,
-          needle,
-          limit,
-        ) as SearchRow[];
+        .all(includeArchived ? 1 : 0, targetThreadId, targetThreadId, needle, needle, limit) as SearchRow[];
       return rows.map(mapRow);
     }
 
@@ -147,33 +138,33 @@ export class FtsUsageRepo {
          ORDER BY bm25(turns_fts), m.created_at DESC
          LIMIT ?`,
       )
-      .all(
-        escapeFtsPhrase(trimmed),
-        includeArchived ? 1 : 0,
-        targetThreadId,
-        targetThreadId,
-        limit,
-      ) as SearchRow[];
+      .all(escapeFtsPhrase(trimmed), includeArchived ? 1 : 0, targetThreadId, targetThreadId, limit) as SearchRow[];
     return ftsRows.map(mapRow);
   }
 
-  recordUsage(input: RecordUsageInput): UsageLedgerEntry {
+  /**
+   * Idempotent billing insertion keyed by `(thread_id, turn_id, step_epoch)` when both
+   * `turnId` and `stepEpoch` are present; returns `true` iff a new ledger row was inserted.
+   */
+  recordUsageIdempotent(input: RecordUsageInput): { readonly entry: UsageLedgerEntry | null; readonly inserted: boolean } {
     const db = this.#kernelDb.writable();
     const createdAt = input.createdAt ?? this.#now().toISOString();
     const dayUtc = createdAt.slice(0, 10);
+    const stepEpoch = input.stepEpoch ?? null;
     const res = db
       .prepare(
-        `INSERT INTO usage_ledger (
-           day_utc, thread_id, turn_id, provider, model,
+        `INSERT OR IGNORE INTO usage_ledger (
+           day_utc, thread_id, turn_id, step_epoch, provider, model,
            input_tokens, cached_input_tokens, reasoning_tokens,
            visible_output_tokens, tool_use_tokens, total_tokens,
            estimated_cost_usd, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         dayUtc,
         input.threadId,
         input.turnId ?? null,
+        stepEpoch,
         input.provider,
         input.model,
         input.usage.inputTokens,
@@ -185,22 +176,27 @@ export class FtsUsageRepo {
         input.estimatedCostUsd,
         createdAt,
       );
-    return omitUndefined({
-      ledgerId: Number(res.lastInsertRowid),
-      dayUtc,
-      threadId: input.threadId,
-      turnId: input.turnId,
-      provider: input.provider,
-      model: input.model,
-      usage: input.usage,
-      estimatedCostUsd: input.estimatedCostUsd,
-      createdAt,
-    });
+    if (Number(res.changes) !== 1) {
+      return { inserted: false, entry: null };
+    }
+    return {
+      inserted: true,
+      entry: omitUndefined({
+        ledgerId: Number(res.lastInsertRowid),
+        dayUtc,
+        threadId: input.threadId,
+        turnId: input.turnId,
+        stepEpoch: stepEpoch ?? undefined,
+        provider: input.provider,
+        model: input.model,
+        usage: input.usage,
+        estimatedCostUsd: input.estimatedCostUsd,
+        createdAt,
+      }),
+    };
   }
 
-  getDailySubagentCostUsd(
-    dayUtc = this.#now().toISOString().slice(0, 10),
-  ): number {
+  getDailySubagentCostUsd(dayUtc = this.#now().toISOString().slice(0, 10)): number {
     const db = this.#kernelDb.openReadable();
     if (!db) return 0;
     const row = db
@@ -236,16 +232,8 @@ export class FtsUsageRepo {
     `;
     const rows = (
       dayUtc
-        ? db
-            .prepare(
-              `${baseSelect} WHERE u.day_utc = ? GROUP BY u.thread_id, u.provider, u.model ORDER BY u.thread_id ASC`,
-            )
-            .all(dayUtc)
-        : db
-            .prepare(
-              `${baseSelect} GROUP BY u.thread_id, u.provider, u.model ORDER BY u.thread_id ASC`,
-            )
-            .all()
+        ? db.prepare(`${baseSelect} WHERE u.day_utc = ? GROUP BY u.thread_id, u.provider, u.model ORDER BY u.thread_id ASC`).all(dayUtc)
+        : db.prepare(`${baseSelect} GROUP BY u.thread_id, u.provider, u.model ORDER BY u.thread_id ASC`).all()
     ) as Array<{
       cached_input_tokens: number;
       call_count: number;

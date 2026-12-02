@@ -47,26 +47,27 @@ export const makeManagedAbortSignal: Effect.Effect<ManagedAbortSignal> =
   });
 
 /**
- * Acquires a `Scope`-bound `ManagedAbortSignal` that releases cleanly on `Exit.Success`
- * and aborts immediately when the enclosing `Scope` closes on interruption, failure, or `YieldGateSignal`.
+ * Acquires a `Scope`-bound `ManagedAbortSignal` that releases cleanly ONLY when
+ * `isFinishedCleanly()` is `true`, and aborts immediately on any premature `Scope.close`
+ * (including `Scope.close(stepScope, Exit.void)` preemption) or fiber interruption.
  */
-export const acquireScopedAbortSignal: Effect.Effect<
-  ManagedAbortSignal,
-  never,
-  Scope.Scope
-> = Effect.acquireRelease(makeManagedAbortSignal, (managed, exit) =>
-  Exit.isSuccess(exit) ? managed.release() : managed.abort(),
-);
+export function acquireStepAbortSignal(
+  isFinishedCleanly: () => boolean,
+): Effect.Effect<ManagedAbortSignal, never, Scope.Scope> {
+  return Effect.acquireRelease(makeManagedAbortSignal, (managed) =>
+    isFinishedCleanly() ? managed.release() : managed.abort(),
+  );
+}
 
 export function awaitAbortSignal(
   signal: AbortSignal,
-): Effect.Effect<never, unknown> {
-  return Effect.callback<never, unknown>((resume) => {
+): Effect.Effect<never, never> {
+  return Effect.callback<never, never>((resume) => {
     if (signal.aborted) {
-      resume(Effect.fail(signal.reason));
+      resume(Effect.interrupt);
       return;
     }
-    const onAbort = (): void => resume(Effect.fail(signal.reason));
+    const onAbort = (): void => resume(Effect.interrupt);
     signal.addEventListener("abort", onAbort, { once: true });
     return Effect.sync(() => signal.removeEventListener("abort", onAbort));
   });

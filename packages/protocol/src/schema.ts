@@ -394,7 +394,7 @@ function serializeCanonicalInner(value: unknown, seen: Set<object>): string {
   }
 }
 
-/** Deterministic sorted-key JSON serializer for `TurnChannel` loop fingerprinting. */
+/** Deterministic sorted-key JSON serializer for identical tool-call loop fingerprinting. */
 export function canonicalJsonStringify(value: unknown): string {
   return serializeCanonicalInner(value, new Set<object>());
 }

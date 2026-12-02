@@ -26,12 +26,20 @@ const openaiConfig: RunConfigurationSnapshot = {
   tools: [],
 };
 
+const defaultFrame = (startTurnId: string) => ({
+  startTurnId,
+  frozenInstructions: "Single-body system prompt",
+  foldedThroughTurnId: null,
+  seenBoardRev: 0,
+});
+
 describe("Canonical TurnAnatomy and SessionContextInspection", () => {
   it("parses OpenAI and Gemini native items into strongly-typed UI-free TurnPart unions", () => {
     const openaiTurn: ResolvedTurn = {
       turnId: "oa-1",
       parentTurnId: null,
       lineage: { parentTurnId: null },
+      frame: defaultFrame("oa-1"),
       startedAt: "2026-11-26T00:00:00.000Z",
       at: "2026-11-26T00:00:05.000Z",
       status: "completed",
@@ -140,6 +148,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:01.000Z",
         at: "2026-11-26T00:00:02.000Z",
         lineage: { parentTurnId: null },
+        frame: defaultFrame("t1"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q1" }] }],
@@ -172,6 +181,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:04.000Z",
         at: "2026-11-26T00:00:05.000Z",
         lineage: { parentTurnId: "t1" },
+        frame: defaultFrame("t1"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q2" }] }],
@@ -199,6 +209,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:06.000Z",
         at: "2026-11-26T00:00:07.000Z",
         lineage: { parentTurnId: "t2" },
+        frame: defaultFrame("t1"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q3" }] }],
@@ -212,6 +223,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:08.000Z",
         at: "2026-11-26T00:00:09.000Z",
         lineage: { parentTurnId: "t3" },
+        frame: defaultFrame("t1"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q4" }] }],
@@ -221,11 +233,12 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
 
     const report = inspectSessionContext(records, binding, {
       contextStartTurnId: null,
-      headTurnId: null,
+      headTurnId: "t4",
       developerPrompt: "Single-body system prompt",
       foldTriggerChars: 4_000,
     });
 
+    expect(report.headTurnId).toBe("t4");
     expect(report.systemInstructionChars).toBe("Single-body system prompt".length);
     expect("sidecars" in report.billing).toBe(false);
     expect(report.watermark.nextFoldedThroughTurnId).toBe("t1");
@@ -243,11 +256,51 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     // Context Frame Rollover slices active frame from contextStartTurnId cleanly
     const rolledReport = inspectSessionContext(records, binding, {
       contextStartTurnId: "t3",
-      headTurnId: null,
+      headTurnId: "t4",
       foldTriggerChars: 4_000,
     });
     expect(rolledReport.contextStartTurnId).toBe("t3");
     expect(rolledReport.turns.map((t) => t.turnId)).toEqual(["t3", "t4"]);
+
+    // Genesis (headTurnId: null) MUST NOT fall through to abandoned cancelled/failed audit leaves
+    const genesisWithCancelledLeaf: JournalRecord[] = [
+      records[0]!,
+      {
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "turn.committed",
+        sessionId: "s-inspect",
+        turnId: "t-aborted",
+        startedAt: "2026-11-26T00:00:01.000Z",
+        at: "2026-11-26T00:00:02.000Z",
+        lineage: { parentTurnId: null },
+        frame: defaultFrame("t-aborted"),
+        configuration: gemCfg,
+        status: "cancelled",
+        aborted: true,
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Aborted Q" }] }],
+        outputItems: [],
+        usage: {
+          interactions: [],
+          totals: {
+            inputTokens: 120,
+            cachedInputTokens: 0,
+            reasoningTokens: 0,
+            toolUseTokens: 0,
+            visibleOutputTokens: 0,
+            totalTokens: 120,
+          },
+        },
+      },
+    ];
+    const genesisReport = inspectSessionContext(genesisWithCancelledLeaf, binding, {
+      contextStartTurnId: null,
+      headTurnId: null,
+      foldTriggerChars: 4_000,
+    });
+    expect(genesisReport.headTurnId).toBeNull();
+    expect(genesisReport.turns).toEqual([]);
+    expect(genesisReport.billing.branch.totalTokens).toBe(0);
+    expect(genesisReport.billing.abandoned.totalTokens).toBe(120);
   });
 
   it("keeps PROTOCOL_TOOL_SPECS pure (hosted tools only) and formats IoC customSpecs + generic fallback stubs", () => {

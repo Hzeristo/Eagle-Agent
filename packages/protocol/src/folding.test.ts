@@ -94,14 +94,17 @@ function makeOpenAITurn(
     turnId,
     parentTurnId,
     lineage: { parentTurnId },
+    frame: {
+      startTurnId: parentTurnId === null ? turnId : "t1",
+      frozenInstructions: "system prompt",
+      foldedThroughTurnId: options.foldedThroughTurnId ?? null,
+      seenBoardRev: 0,
+    },
     startedAt: "2026-11-26T00:00:00.000Z",
     at: "2026-11-26T00:00:05.000Z",
     status: "completed",
     configuration: {
       ...openaiConfig,
-      ...(options.foldedThroughTurnId === undefined
-        ? {}
-        : { foldedThroughTurnId: options.foldedThroughTurnId }),
     },
     inputItems: [{ role: "user", content: options.userText ?? `Ask ${turnId}` }],
     outputItems,
@@ -174,14 +177,17 @@ function makeGeminiTurn(
     turnId,
     parentTurnId,
     lineage: { parentTurnId },
+    frame: {
+      startTurnId: parentTurnId === null ? turnId : "t1",
+      frozenInstructions: "system prompt",
+      foldedThroughTurnId: options.foldedThroughTurnId ?? null,
+      seenBoardRev: 0,
+    },
     startedAt: "2026-11-26T00:00:00.000Z",
     at: "2026-11-26T00:00:05.000Z",
     status: "completed",
     configuration: {
       ...geminiConfig,
-      ...(options.foldedThroughTurnId === undefined
-        ? {}
-        : { foldedThroughTurnId: options.foldedThroughTurnId }),
     },
     inputItems: [
       {

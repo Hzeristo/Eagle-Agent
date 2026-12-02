@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 
 import {
   buildFoldedHistoryFromTurns,
-  classifyActiveTurn,
+  classifyInflightTurn,
   composeTurnInputEnvelope,
+  emptyIdenticalCallLoopState,
+  emptyRetiredWork,
   encodeBoardDeltaXml,
   extractPlainTurnText,
   JOURNAL_SCHEMA_VERSION,
@@ -13,12 +15,13 @@ import {
   SuspendReason,
   TurnHistoryError,
   turnPathFromTurns,
+  WaitChannel,
   type BackendProvider,
   type InflightTurnSnapshot,
   type JournalRecord,
   type RunConfigurationSnapshot,
-  type SessionMetadata,
 } from "./index.js";
+import { projectSanitizedTurns } from "./turn-projection.js";
 
 function replayHistory(
   records: readonly JournalRecord[],
@@ -51,6 +54,58 @@ const configuration: RunConfigurationSnapshot = {
   include: [],
 };
 
+const defaultFrame = (startTurnId: string) => ({
+  startTurnId,
+  frozenInstructions: "system prompt",
+  foldedThroughTurnId: null,
+  seenBoardRev: 0,
+});
+
+const defaultFramePlan = (startTurnId: string) => ({
+  kind: "open_fresh" as const,
+  startTurnId,
+  frozenInstructions: "system prompt",
+  seenBoardRev: 0,
+});
+
+function makeTestInflight(
+  turnId: string,
+  overrides: Partial<InflightTurnSnapshot> = {},
+): InflightTurnSnapshot {
+  return {
+    schemaVersion: JOURNAL_SCHEMA_VERSION,
+    sessionId: "session-1",
+    turnId,
+    stepEpoch: 1,
+    startedAt: base.at,
+    updatedAt: base.at,
+    authorizedRefs: null,
+    lineage: { parentTurnId: null },
+    framePlan: defaultFramePlan(turnId),
+    draftPhase: {
+      kind: "awaiting_model",
+      responseId: null,
+      visibleTextEmitted: false,
+    },
+    configuration,
+    inputItems: [],
+    interactionIndex: 0,
+    status: "in_progress",
+    lastSequenceNumber: -1,
+    prefix: [],
+    reducedItems: [],
+    toolResults: [],
+    stepUsages: [],
+    retired: emptyRetiredWork(),
+    seenDocRefs: [],
+    loopState: emptyIdenticalCallLoopState(),
+    pendingSteers: [],
+    pendingFollowUps: [],
+    wchan: WaitChannel.ProviderTtft(),
+    ...overrides,
+  };
+}
+
 describe("stateless history replay, envelope hygiene, and turn classification", () => {
   it.each(["retry", "edit"] as const)(
     "keeps a completed root %s independent of earlier completed turns",
@@ -78,6 +133,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
               ? { fork: { kind, sourceTurnId: "root" } }
               : {}),
           },
+          frame: defaultFrame(turnId === "old-followup" ? "root" : turnId),
           inputItems: [{ role: "user", content: `${turnId} question` }],
           configuration,
           responseId: `resp-${turnId}`,
@@ -142,6 +198,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "turn-1",
         startedAt: base.at,
         lineage: { parentTurnId: null },
+        frame: defaultFrame("turn-1"),
         inputItems: [{ type: "message", role: "user", content: "Question" }],
         configuration,
         responseId: "resp_1",
@@ -166,24 +223,16 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         kind: "session.created",
       },
     ];
-    const inflight: InflightTurnSnapshot = {
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      sessionId: "session-1",
-      turnId: "turn-open",
-      startedAt: base.at,
-      updatedAt: base.at,
-      lineage: { parentTurnId: null },
-      configuration,
+    const inflight = makeTestInflight("turn-open", {
       inputItems: [{ type: "message", role: "user", content: "Question" }],
-      interactionIndex: 0,
-      status: "in_progress",
-      eventIndex: 0,
       lastSequenceNumber: 0,
       responseId: "resp-open",
-      prefix: [],
-      reducedItems: [],
-      toolResults: [],
-    };
+      draftPhase: {
+        kind: "awaiting_model",
+        responseId: "resp-open",
+        visibleTextEmitted: false,
+      },
+    });
 
     expect(
       latestCompletedTurnIdFromTurns(resolveTurns(records, inflight)),
@@ -206,6 +255,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "turn-aborted",
         startedAt: base.at,
         lineage: { parentTurnId: null },
+        frame: defaultFrame("turn-aborted"),
         inputItems: [
           { type: "message", role: "user", content: "Not delivered" },
         ],
@@ -233,6 +283,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "root",
         startedAt: base.at,
         lineage: { parentTurnId: null },
+        frame: defaultFrame("root"),
         inputItems: [{ type: "message", role: "user", content: "Root" }],
         configuration,
         responseId: "resp-root",
@@ -247,6 +298,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "failed",
         startedAt: base.at,
         lineage: { parentTurnId: "root" },
+        frame: defaultFrame("root"),
         inputItems: [{ type: "message", role: "user", content: "Try this" }],
         configuration,
         status: "failed",
@@ -262,6 +314,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
           parentTurnId: "root",
           fork: { kind: "retry", sourceTurnId: "failed" },
         },
+        frame: defaultFrame("root"),
         inputItems: [{ type: "message", role: "user", content: "Try this" }],
         configuration,
         responseId: "resp-retry",
@@ -279,6 +332,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
           parentTurnId: "root",
           fork: { kind: "edit", sourceTurnId: "retry" },
         },
+        frame: defaultFrame("root"),
         inputItems: [
           { type: "message", role: "user", content: "Edited question" },
         ],
@@ -310,72 +364,60 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
     ]);
   });
 
-  it("classifies attachable, suspended, unknown continuation, and unrecoverable active turns", () => {
-    const metaBase: SessionMetadata = {
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      sessionId: "session-1",
-      binding: {
-        provider: "gemini",
-        api: "interactions",
-        model: "gemini-4-argon",
-      },
-      status: "queued",
-      lastEventIndex: 0,
-      lastSequenceNumber: -1,
-      createdAt: base.at,
-      updatedAt: base.at,
-      activeTurnId: "t1",
-    };
-    const baseInflight: InflightTurnSnapshot = {
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      sessionId: "session-1",
-      turnId: "t1",
-      startedAt: base.at,
-      updatedAt: base.at,
-      lineage: { parentTurnId: null },
+  it("classifies attachable, suspended, and unrecoverable inflight turns strictly from inflight snapshot (no cross-turn responseId bleed)", () => {
+    const baseInflight = makeTestInflight("t1", {
       configuration: { ...configuration, store: true },
-      inputItems: [],
-      interactionIndex: 0,
-      status: "queued",
-      eventIndex: 0,
-      lastSequenceNumber: -1,
-      prefix: [],
-      reducedItems: [],
-      toolResults: [],
-    };
-    const bgTurn = resolveTurns(
-      [{ ...base, kind: "session.created", binding: metaBase.binding }],
-      baseInflight,
-    );
-    const fgTurn = resolveTurns(
-      [{ ...base, kind: "session.created", binding: metaBase.binding }],
-      {
-        ...baseInflight,
-        configuration: { ...configuration, background: false },
-      },
-    );
+    });
 
+    expect(classifyInflightTurn(undefined)).toBeUndefined();
+    expect(classifyInflightTurn({ ...baseInflight, responseId: "task-1" })).toBe("attachable");
     expect(
-      classifyActiveTurn({ ...metaBase, responseId: "task-1" }, bgTurn),
-    ).toBe("attachable");
-    expect(
-      classifyActiveTurn(metaBase, bgTurn, {
+      classifyInflightTurn({
         ...baseInflight,
+        draftPhase: {
+          kind: "awaiting_tools",
+          responseId: "task-1",
+          pendingCalls: [],
+          stepItems: [],
+          toolResults: [],
+        },
         pendingDeferredCall: {
           callId: "call-ask-1",
           reason: SuspendReason.AskingParent({ question: "Need scope?" }),
+          parkedFollowUps: [],
         },
       }),
     ).toBe("suspended");
+    expect(classifyInflightTurn({ ...baseInflight, interactionIndex: 1 })).toBe("unrecoverable");
     expect(
-      classifyActiveTurn({ ...metaBase, interactionIndex: 1 }, bgTurn),
-    ).toBe("unrecoverable");
-    expect(classifyActiveTurn(metaBase, bgTurn)).toBe("unrecoverable");
+      classifyInflightTurn({ ...baseInflight, interactionIndex: 1, responseId: "task-cont-1" }),
+    ).toBe("attachable");
     expect(
-      classifyActiveTurn({ ...metaBase, responseId: "resp-1" }, fgTurn),
+      classifyInflightTurn({
+        ...baseInflight,
+        interactionIndex: 1,
+        draftPhase: {
+          kind: "awaiting_tools",
+          responseId: "task-cont-1",
+          pendingCalls: [],
+          stepItems: [],
+          toolResults: [],
+        },
+        pendingDeferredCall: {
+          callId: "call-ask-cont",
+          reason: SuspendReason.AskingParent({ question: "Continue?" }),
+          parkedFollowUps: [],
+        },
+      }),
+    ).toBe("suspended");
+    expect(classifyInflightTurn(baseInflight)).toBe("unrecoverable");
+    expect(
+      classifyInflightTurn({
+        ...baseInflight,
+        responseId: "resp-1",
+        configuration: { ...configuration, background: false },
+      }),
     ).toBe("unrecoverable");
-    const { activeTurnId: _none, ...idle } = metaBase;
-    expect(classifyActiveTurn(idle, bgTurn)).toBeUndefined();
   });
 
   it("composes and strips minimal <board_delta> and <live_state> envelopes bijectively", () => {
@@ -404,6 +446,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "t1",
         startedAt: base.at,
         lineage: { parentTurnId: "missing-parent" },
+        frame: defaultFrame("t1"),
         inputItems: [{ role: "user", content: "Q" }],
         configuration,
         status: "completed",
@@ -432,6 +475,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "a",
         startedAt: base.at,
         lineage: { parentTurnId: "b" },
+        frame: defaultFrame("a"),
         inputItems: [],
         configuration,
         status: "completed",
@@ -443,6 +487,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "b",
         startedAt: base.at,
         lineage: { parentTurnId: "a" },
+        frame: defaultFrame("a"),
         inputItems: [],
         configuration,
         status: "completed",
@@ -475,6 +520,7 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
         turnId: "t1",
         startedAt: base.at,
         lineage: { parentTurnId: null },
+        frame: defaultFrame("t1"),
         inputItems: [
           { type: "user_input", content: [{ type: "text", text: "Hi" }] },
         ],
@@ -494,5 +540,74 @@ describe("stateless history replay, envelope hygiene, and turn classification", 
       userText: "Hi",
       assistantText: "Hello",
     });
+
+    // projectSanitizedTurns: strict explicit headTurnId + active inflight + orthogonal trailing leaf control
+    const genesisInflight = makeTestInflight("t-live-0", {
+      configuration: { ...configuration, store: true },
+      inputItems: [{ type: "user_input", content: [{ type: "text", text: "Live genesis" }] }],
+    });
+    expect(
+      projectSanitizedTurns(base.sessionId, "gemini", [records[0]!], genesisInflight, null).map((t) => t.turnId),
+    ).toEqual(["t-live-0"]);
+
+    const recordsWithFailedLeaf: JournalRecord[] = [
+      ...records,
+      {
+        ...base,
+        kind: "turn.committed",
+        turnId: "t2-coalesced",
+        startedAt: base.at,
+        lineage: { parentTurnId: "t1" },
+        frame: defaultFrame("t1"),
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Draft" }] }],
+        configuration: { ...configuration, store: true },
+        status: "cancelled",
+        aborted: true,
+        outputItems: [],
+      },
+      {
+        ...base,
+        kind: "turn.committed",
+        turnId: "t2-failed",
+        startedAt: base.at,
+        lineage: { parentTurnId: "t1", fork: { kind: "coalesce", sourceTurnId: "t2-coalesced" } },
+        frame: defaultFrame("t1"),
+        inputItems: [{ type: "user_input", content: [{ type: "text", text: "Merged prompt" }] }],
+        configuration: { ...configuration, store: true },
+        status: "failed",
+        error: { code: "upstream_500" },
+        outputItems: [],
+      },
+    ];
+    expect(
+      projectSanitizedTurns(base.sessionId, "gemini", recordsWithFailedLeaf, null, "t1").map((t) => t.turnId),
+    ).toEqual(["t1"]);
+    expect(
+      projectSanitizedTurns(base.sessionId, "gemini", recordsWithFailedLeaf, null, "t1", {
+        includeTrailingAuditLeaf: true,
+      }).map((t) => t.turnId),
+    ).toEqual(["t1", "t2-failed"]);
+    // Genesis with only abandoned leaf returns [] unless includeTrailingAuditLeaf is requested
+    const genesisAbandonedLeaf = {
+      ...base,
+      kind: "turn.committed" as const,
+      turnId: "t0-cancelled",
+      startedAt: base.at,
+      lineage: { parentTurnId: null },
+      frame: defaultFrame("t0-cancelled"),
+      inputItems: [{ type: "user_input", content: [{ type: "text", text: "Aborted" }] }],
+      configuration: { ...configuration, store: true },
+      status: "cancelled" as const,
+      aborted: true as const,
+      outputItems: [],
+    };
+    expect(
+      projectSanitizedTurns(base.sessionId, "gemini", [records[0]!, genesisAbandonedLeaf], null, null),
+    ).toEqual([]);
+    expect(
+      projectSanitizedTurns(base.sessionId, "gemini", [records[0]!, genesisAbandonedLeaf], null, null, {
+        includeTrailingAuditLeaf: true,
+      }).map((t) => t.turnId),
+    ).toEqual(["t0-cancelled"]);
   });
 });

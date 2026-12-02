@@ -1,13 +1,14 @@
-import type { SuspendReason } from "./agent-events.js";
-import type { ToolActivityDescriptor } from "./anatomy.js";
-import type { SourceCitation } from "./citations.js";
-import type { ToolInvocationContext } from "./tool-host.js";
+import type {
+  RetiredWork,
+  SuspendReason,
+  ThreadCommand,
+  WaitChannel,
+} from "./agent-events.js";
+import type { EntityRef } from "./entities.js";
 import type { TokenUsage, TurnUsage } from "./usage.js";
 
 export type JsonPrimitive = boolean | number | string | null;
-
 export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
-
 export interface JsonObject {
   [key: string]: JsonValue;
 }
@@ -41,17 +42,33 @@ export type TerminalStatus = Extract<
 >;
 
 export type AssistantMessagePhase = "commentary" | "final_answer" | "unknown";
-
 export type ToolStatus = "in_progress" | "searching" | "completed" | "failed";
 
 export interface RunConfigurationSnapshot extends JsonObject {
   background: boolean;
-  foldedThroughTurnId?: string | null;
   instructions?: string;
   model: string;
   store: boolean;
   stream: true;
   tools: JsonObject[];
+}
+
+/** Self-contained context-frame coordinates committed on every `turn.committed` record for 1:1 `Rewind`. */
+export interface TurnFrameCoordinates extends JsonObject {
+  foldedThroughTurnId: string | null;
+  frozenInstructions: string;
+  seenBoardRev: number;
+  startTurnId: string;
+}
+
+/** Persisted wire form of `FramePlan` stored in `inflight.json` for cold crash recovery. */
+export type PersistedFramePlan =
+  | { readonly frozenInstructions: string; readonly kind: "open_fresh"; readonly seenBoardRev: number; readonly startTurnId: string }
+  | { readonly foldedThroughTurnId: string | null; readonly frozenInstructions: string; readonly kind: "advance_sealed"; readonly seenBoardRev: number; readonly startTurnId: string };
+
+export interface StepUsageRecord {
+  readonly stepEpoch: number;
+  readonly usage: TokenUsage;
 }
 
 interface JournalRecordBase {
@@ -65,11 +82,7 @@ export interface SessionCreatedRecord extends JournalRecordBase {
   kind: "session.created";
 }
 
-export type TurnForkKind =
-  | "edit"
-  | "retry"
-  | "coalesce"
-  | "transport_fallback";
+export type TurnForkKind = "edit" | "retry" | "coalesce";
 
 export interface TurnForkMetadata extends JsonObject {
   kind: TurnForkKind;
@@ -86,9 +99,9 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   aborted?: true;
   configuration: RunConfigurationSnapshot;
   error?: JsonObject;
+  frame: TurnFrameCoordinates;
   inputItems: NativeItem[];
   kind: "turn.committed";
-  lastEventIndex?: number;
   lastSequenceNumber?: number;
   lineage: TurnLineage;
   outputItems: NativeItem[];
@@ -96,61 +109,89 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   responseId?: string;
   startedAt: string;
   status: TerminalStatus;
+  stepUsages?: readonly StepUsageRecord[];
   turnId: string;
   usage?: TurnUsage;
 }
 
 export type JournalRecord = SessionCreatedRecord | TurnCommittedRecord;
 
+export interface ProviderFunctionCall {
+  readonly callId: string;
+  readonly itemId: string;
+  readonly name: string;
+  readonly nativeCallItem: NativeItem;
+  readonly rawArguments: unknown;
+}
+
 export interface InflightToolResult {
   callId: string;
   item: NativeItem;
 }
 
+export type PersistedDraftPhase =
+  | {
+      readonly kind: "awaiting_model";
+      readonly responseId: string | null;
+      readonly visibleTextEmitted: boolean;
+    }
+  | {
+      readonly kind: "awaiting_tools";
+      readonly pendingCalls: readonly ProviderFunctionCall[];
+      readonly responseId: string;
+      readonly stepItems: readonly NativeItem[];
+      readonly toolResults: readonly InflightToolResult[];
+    };
+
+export interface PersistedLoopState {
+  readonly lastKey: string | null;
+  readonly seenCallIds: readonly string[];
+  readonly streak: number;
+}
+
 export interface InflightDeferredCall {
   readonly callId: string;
   readonly deadlineAt?: string;
+  readonly parkedFollowUps: readonly Extract<ThreadCommand, { readonly _tag: "Submit" }>[];
   readonly reason: SuspendReason;
+  readonly watchEpoch?: number;
 }
 
-/** Ephemeral recovery checkpoint for an active or suspended turn (unlinked once sealed to turns.jsonl). */
+/**
+ * Lossless recovery checkpoint for active `Running` or `Suspended` turns (`docs/daemon-architecture-design.md` §2.2).
+ * Forms a 1:1 roundtrip bijection with `(TurnDraft | PausedTurnDraft + SuspendGate)` via `hydrateThreadFromPersistence`.
+ */
 export interface InflightTurnSnapshot {
+  authorizedRefs: readonly EntityRef[] | null;
   configuration: RunConfigurationSnapshot;
   diagnostic?: JsonObject;
-  eventIndex: number;
+  draftPhase: PersistedDraftPhase;
+  framePlan: PersistedFramePlan;
   inputItems: NativeItem[];
   interactionIndex: number;
-  interactionUsages?: (TokenUsage | null)[];
   lastSequenceNumber: number;
   lineage: TurnLineage;
+  loopState: PersistedLoopState;
   pendingDeferredCall?: InflightDeferredCall;
+  pendingFollowUps: Extract<ThreadCommand, { readonly _tag: "Submit" }>[];
+  pendingSteers: NativeItem[];
   prefix: NativeItem[];
   providerEventId?: string;
   providerState?: JsonObject;
   reducedItems: NativeItem[];
   responseId?: string;
+  retired: RetiredWork;
   schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
+  seenDocRefs: string[];
   sessionId: string;
   startedAt: string;
-  status: Exclude<RunStatus, "idle">;
+  status: "in_progress";
+  stepEpoch: number;
+  stepUsages: readonly StepUsageRecord[];
   toolResults: InflightToolResult[];
   turnId: string;
   updatedAt: string;
-}
-
-export interface SessionMetadata {
-  activeTurnId?: string;
-  binding: SessionBinding;
-  createdAt: string;
-  interactionIndex?: number;
-  lastEventIndex: number;
-  lastSequenceNumber: number;
-  providerEventId?: string;
-  responseId?: string;
-  schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
-  sessionId: string;
-  status: RunStatus;
-  updatedAt: string;
+  wchan: WaitChannel;
 }
 
 export interface TurnSearchFilter {
@@ -170,119 +211,10 @@ export interface ThreadSearchHit {
   userText: string;
 }
 
-interface NormalizedEventBase {
-  eventIndex?: number;
-  responseId?: string;
-  /** Provider sequence cursor when emitted by a sequenced provider (OpenAI). */
-  sequenceNumber?: number;
-  sourceType: string;
-}
-
-export interface LifecycleNormalizedEvent extends NormalizedEventBase {
-  kind: "lifecycle";
-  status: Exclude<RunStatus, "idle">;
-}
-
-export interface ReasoningNormalizedEvent extends NormalizedEventBase {
-  delta?: string;
-  expandable?: boolean;
-  itemId: string;
-  kind: "reasoning";
-}
-
-export interface AssistantTextNormalizedEvent extends NormalizedEventBase {
-  delta?: string;
-  itemId: string;
-  kind: "assistant_text";
-  phase: AssistantMessagePhase;
-}
-
-export interface ToolNormalizedEvent extends NormalizedEventBase {
-  callId?: string;
-  descriptor?: ToolActivityDescriptor;
-  itemId: string;
-  kind: "tool";
-  name?: string;
-  parentCallId?: string;
-  status: ToolStatus;
-  toolType: string;
-}
-
-export interface AnnotationNormalizedEvent extends NormalizedEventBase {
-  annotation: JsonObject;
-  itemId: string;
-  kind: "annotation";
-}
-
-export interface CitationsNormalizedEvent extends NormalizedEventBase {
-  citations: SourceCitation[];
-  itemId: string;
-  kind: "citations";
-}
-
-export interface TerminalNormalizedEvent extends NormalizedEventBase {
-  kind: "terminal";
-  status: TerminalStatus;
-}
-
-export interface ErrorNormalizedEvent extends NormalizedEventBase {
-  error: JsonObject;
-  kind: "error";
-}
-
-export interface UnknownNormalizedEvent extends NormalizedEventBase {
-  kind: "unknown";
-  raw: JsonObject;
-}
-
-export type NormalizedEvent =
-  | LifecycleNormalizedEvent
-  | ReasoningNormalizedEvent
-  | AssistantTextNormalizedEvent
-  | ToolNormalizedEvent
-  | AnnotationNormalizedEvent
-  | CitationsNormalizedEvent
-  | TerminalNormalizedEvent
-  | ErrorNormalizedEvent
-  | UnknownNormalizedEvent;
-
 /** Parsed once on demand; never retained permanently in idle memory. */
 export interface RunSession {
   inflight?: InflightTurnSnapshot;
-  metadata: SessionMetadata;
   records: JournalRecord[];
-}
-
-export interface StoredSessionSnapshot extends RunSession {
-  archived: boolean;
-}
-
-export type RunScopedToolContext = Partial<
-  Omit<ToolInvocationContext, "invocationId" | "threadId" | "turnId">
->;
-
-export interface TurnCheckpoint {
-  diagnostic?: JsonObject;
-  flush?: boolean;
-  interactionIndex?: number;
-  pendingDeferredCall?: InflightDeferredCall | null;
-  providerEventId?: string;
-  providerState?: JsonObject;
-  reducedItems?: NativeItem[];
-  responseId?: string;
-  sequenceNumber?: number;
-  status: RunStatus;
-  usage?: TokenUsage;
-}
-
-export interface TurnOutputCommit {
-  interactionIndex?: number;
-  items: NativeItem[];
-  now?: Date;
-  response?: JsonObject;
-  responseId?: string;
-  status: TerminalStatus;
-  usage?: TokenUsage;
 }
 
 export interface ResolvedTurn {
@@ -290,6 +222,7 @@ export interface ResolvedTurn {
   at: string;
   configuration: RunConfigurationSnapshot;
   error?: JsonObject;
+  frame: TurnFrameCoordinates;
   inputItems: NativeItem[];
   lineage: TurnLineage;
   outputItems: NativeItem[];

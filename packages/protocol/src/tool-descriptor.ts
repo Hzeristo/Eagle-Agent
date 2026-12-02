@@ -39,7 +39,7 @@ export function resolveCanonicalToolName(
 
 /**
  * Extracts compact, whitelisted structured telemetry from tool arguments and results.
- * Safe for live `ToolNormalizedEvent` without leaking code, raw text bodies, or secrets.
+ * Safe for live tool activity projection without leaking code, raw text bodies, or secrets.
  */
 export function extractToolActivityDescriptor(options: {
   arguments?: JsonObject;
