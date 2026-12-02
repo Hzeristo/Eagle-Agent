@@ -3,18 +3,18 @@
 > **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张拓扑、状态机与并发时序图**。  
 > - **零手抄签名**：具体接口/Schema 以 `packages/protocol/src/*.ts` 编译器真源为准；核心文字规范见 [daemon-architecture-design.md](./daemon-architecture-design.md)；跨切片预留槽位见 [implementation-plan.md](./implementation-plan.md) §2；  
 > - **术语边界**：图中 `Thread` 均指持久化 Agent 执行串（`threads/<threadId>/turns.jsonl`），而非 OS 线程；  
-> - **机器锁死**：图 1 的分层依赖与全仓 9 道反胶水约束由 [`packages/protocol/src/architecture-dag.test.ts`](../packages/protocol/src/architecture-dag.test.ts) 在每次 `pnpm test` 时自动校验。
+> - **机器锁死**：图 1 的分层依赖与全仓 13 道反胶水约束由 [`packages/protocol/src/architecture-dag.test.ts`](../packages/protocol/src/architecture-dag.test.ts) 在每次 `pnpm test` 时自动校验。
 
 ---
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为已封板包（Slices 1–5.7），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。依赖方向严格自上而下（仅允许向更低 Layer 引用）：
+实线节点为已封板包（Slices 1–5.8），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。依赖方向严格自上而下（仅允许向更低 Layer 引用）：
 
 ```mermaid
 flowchart TB
   subgraph L0["Layer 0 — 纯协议与只读配置（零厂商 SDK / 零全局可变状态 / 唯一底层标准库 effect）"]
-    PROTO["@mas-chat/protocol (Pure ADT FSM / TurnChannel / YieldGateSignal / Effect.Schema SSOT / EntityRef / Folding)"]
+    PROTO["@mas-chat/protocol (Pure Thread State Algebra / Stateless Step Operators / Effect.Schema SSOT / EntityRef / Folding)"]
     CFG["@mas-chat/config (Dual-Provider Env, Daemon Guardrails & Prompt Loader)"]
     CFG --> PROTO
   end
@@ -23,7 +23,7 @@ flowchart TB
     LOOPBACK["@mas-chat/loopback (Loopback Perimeter, Schedule Discovery & Stream Proxy)"]
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Pure Markdown 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
-    STORE["@mas-chat/storage (Kernel-Only Schema v5 state.sqlite + Thread RunJournalStore)"]
+    STORE["@mas-chat/storage (Unified Thread Persistence: turns.jsonl + inflight.json + Schema v5 state.sqlite)"]
     SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
@@ -36,11 +36,11 @@ flowchart TB
     BACKENDS["@mas-chat/backends (Pure SessionBinding -> ProviderAdapter Factory Registry)"]
   end
 
-  subgraph L4["Layer 4 — 统一 Thread 事件微内核与函数式可观测性（零厂商 SDK）"]
-    CORE["@mas-chat/daemon-core (DaemonKernel / Thread AgentCell / ThreadMountPolicy ToolHost / SubscriptionRef / Observability Layer)"]
+  subgraph L4["Layer 4 — 统一 Thread 微内核、常驻 AgentCell 与函数式可观测性（零厂商 SDK）"]
+    CORE["@mas-chat/daemon-core (DaemonKernel / Resident AgentCell / SubscriptionRef<Thread> / ocap Facets)"]
   end
 
-  subgraph L5["Layer 5 — 端应用入口（零厂商 SDK；state.sqlite 仅归 daemon 独占，cli/web 薄客户端零 storage 依赖）"]
+  subgraph L5["Layer 5 — 端应用入口（零厂商 SDK；@mas-chat/storage 仅归 daemon-core 独占，apps/* 零 storage 依赖）"]
     DAEMON["@mas-chat/daemon (127.0.0.1:4319 Single-Writer HTTP + Stream SSE)"]
     WEB["@mas-chat/web (127.0.0.1:8787 Thin Loopback Gateway & Full-TS 3-Pane Workbench)"]
     CLI["@mas-chat/cli (Thin HTTP/SSE Client)"]
@@ -80,126 +80,100 @@ flowchart TB
   DAEMON --> CFG
   DAEMON --> LOOPBACK
   DAEMON --> PROTO
-  DAEMON --> STORE
   WEB -.->|"HTTP/SSE (daemon.json :4319)"| DAEMON
   CLI -.->|"HTTP/SSE (daemon.json :4319)"| DAEMON
 
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**AST 架构棘轮速查表（`architecture-dag.test.ts` Gates 1–9）**：
+**AST 架构棘轮速查表（`architecture-dag.test.ts` Gates 1–13）**：
 
 | Gate | 机器强制约束摘要 |
 | --- | --- |
-| **Gate 1–2** | 严格单向 `PACKAGE_LAYER_RANK`；`@mas-chat/protocol` 唯一运行时外部依赖为 `["effect"]`；`openai` / `@google/genai` 仅限各自 Layer 2 包；`@mas-chat/storage`（含 `devDependencies`）仅限 `daemon-core` 与 `apps/daemon` 依赖；DOM 类型库仅限 `@mas-chat/web` |
-| **Gate 3–5** | `@mas-chat/protocol` 禁 Node I/O 与硬编码业务工具名；生产源码禁模块级有状态 `/g`、`/y` 正则单例；薄客户端禁引内核/后端/运行时 |
+| **Gate 1–2** | 严格单向 `PACKAGE_LAYER_RANK`；`@mas-chat/protocol` 唯一运行时外部依赖为 `["effect"]`；`openai` / `@google/genai` 仅限各自 Layer 2 包；`@mas-chat/storage` 唯一工作区消费方锁死为 `@mas-chat/daemon-core`；DOM 类型库仅限 `@mas-chat/web` |
+| **Gate 3–5** | `@mas-chat/protocol` 禁 Node I/O 与硬编码业务工具名；生产源码禁模块级有状态 `/g`、`/y` 正则单例；薄客户端禁引内核/后端/运行时；全仓强制 8 项严格编译标志 |
 | **Gate 6** | 服务端仅 `apps/daemon` 持有唯一 `ManagedRuntime`（禁内部 `Effect.run*` 逃逸）；禁裸 `new AbortController()` 与内核层裸 `new Promise` Waiter |
 | **Gate 7** | 核心协议与状态机模块严禁手写 `_tag` 级联 `if/else` 或含模糊 `default:` 的 `switch`，强制 `Match.tagsExhaustive` |
 | **Gate 8** | `Layer 0–4` 与 `apps/{daemon,cli}` 禁裸 `setTimeout` / `setInterval`（仅 `SleepWakeMonitor` 挂钟跳变探针单点豁免），统一走 `Schedule` + `Clock` |
 | **Gate 9** | 禁 `storage/memory/web-tools` 的 `*Store` 声明 `onXxx` 构造回调；禁私设 4 类 `WorkspaceEvent` 之外的跨包 SSE 事件；永久封禁已退役模块路径复活 |
+| **Gate 10–13** | 协调器 `*Store` 强制 `#private`、生命周期宿主 `private constructor`、禁全可选 `Update*Patch` 宽表补丁、禁 `_param` 吞参与 `AppConfig` 100% 活性、外围窄能力 Facet（禁 `apps/*` 引 `ThreadCommandSchema` 与伪角色字段）、严格 CQS/CQRS 与 `protocol` 默认纯代数隔离 |
 
 ---
 
-## 2. 单轮 8 状态 `TurnStateMachine` 与四档交互控制（Gear 1–4 + `Scope` 收口）
+## 2. `Thread` 整体耦合状态代数（`CommittedBase × 4-State Trajectory`）
+
+历史位置、上下文帧与执行状态合成为不可拆散的嵌套代数和类型（物理根绝空历史挂帧、半途换帧毁缓存、回退游标越界与 `TurnRunner / Burst / Attempt` 多层嵌套）：
 
 ```mermaid
-stateDiagram-v2
-  [*] --> PREPARING: open turnScope
-  PREPARING --> STEP_QUEUED_OR_THINKING: turnStarted(turnId, idx=0)
-  [*] --> STEP_QUEUED_OR_THINKING: resume/attach(visibleChars==0)
-  [*] --> STEP_STREAMING_TEXT: resume/attach(visibleChars>0)
+flowchart TB
+  subgraph ThreadTruth["Thread 纯值完整内存实体 (SubscriptionRef<Thread>)"]
+    ID["ThreadIdentity (不可变)<br/>threadId · parentThreadId · binding · maxToolRounds · mountPolicy"]
+    TITLE["ThreadTitleState (正交三态)<br/>Untitled | AutoTitled(title) | UserTitled(title)"]
 
-  STEP_QUEUED_OR_THINKING --> STEP_STREAMING_TEXT: visibleTextDelta(chars>0)
-  STEP_QUEUED_OR_THINKING --> EXECUTING_LOCAL_TOOLS: requiresAction / functionCalls
-  STEP_STREAMING_TEXT --> EXECUTING_LOCAL_TOOLS: requiresAction / functionCalls
+    subgraph Traj["TrajectoryState (4 顶层运行态 · 包裹只读 CommittedBase)"]
+      BASE["CommittedBase (已提交基座)<br/>• Genesis (0 轮: 无 headTurnId, 无 ContextFrame)<br/>• Branched { headTurnId, turnCount, frame }:<br/>  - SealedFrame { startTurnId, frozenInstructions, foldedThroughTurnId, seenBoardRev }<br/>  - RolloverArmed (显式 Rewind+换帧预约)"]
 
-  STEP_QUEUED_OR_THINKING --> CANCELLING_TURN: Gear 1 coalesce (idx==0 & visibleChars==0)
-  CANCELLING_TURN --> STEP_QUEUED_OR_THINKING: coalesceRestarted(replacementTurnId, idx=0)
+      IDLE["Idle { base }<br/>(0 Fiber / 0 Socket / 0 Timer)"]
+      RUN["Running { base (只读冻结), draft }<br/>• parentTurnId === head(base)<br/>• framePlan: OpenFreshFrame | AdvanceSealedFrame<br/>• stepEpoch + phase (ModelStep | ToolStep)<br/>• pendingSteers + pendingFollowUps"]
+      SUSP["Suspended { base (只读冻结), paused, gate }<br/>• 保留完整 paused 草稿与 framePlan<br/>• pendingCallId + reason + watchEpoch? + parkedFollowUps"]
+      ARCH["Archived { base, archivedAt, exitKind, diagnostic }"]
+    end
+  end
 
-  STEP_STREAMING_TEXT --> PREEMPTING_STEP: Gear 3 preempt_step (closes stepScope only)
-  STEP_QUEUED_OR_THINKING --> PREEMPTING_STEP: Gear 3 preempt_step (idx>0)
-  EXECUTING_LOCAL_TOOLS --> PREEMPTING_STEP: Gear 3 preempt_step (synthesizes code=preempted for unfinished call_id)
-
-  PREEMPTING_STEP --> STEP_BOUNDARY: cancel active step & seal 0..k-1 prefix
-  EXECUTING_LOCAL_TOOLS --> STEP_BOUNDARY: all Immediate batch toolResults persisted
-  STEP_STREAMING_TEXT --> STEP_BOUNDARY: step completed & pendingSteerCount > 0
-  STEP_QUEUED_OR_THINKING --> STEP_BOUNDARY: step completed & pendingSteerCount > 0
-
-  STEP_BOUNDARY --> STEP_QUEUED_OR_THINKING: drain <steer_update> -> beginInteraction(idx+1) -> open fresh stepScope
-
-  PREPARING --> CANCELLING_TURN: Gear 4 abort_turn
-  STEP_QUEUED_OR_THINKING --> CANCELLING_TURN: Gear 4 abort_turn
-  STEP_STREAMING_TEXT --> CANCELLING_TURN: Gear 4 abort_turn
-  EXECUTING_LOCAL_TOOLS --> CANCELLING_TURN: Gear 4 abort_turn
-  STEP_BOUNDARY --> CANCELLING_TURN: Gear 4 abort_turn
-  PREEMPTING_STEP --> CANCELLING_TURN: Gear 4 abort_turn
-
-  STEP_QUEUED_OR_THINKING --> TERMINAL: terminal step (pendingSteerCount==0)
-  STEP_STREAMING_TEXT --> TERMINAL: terminal step (pendingSteerCount==0)
-  EXECUTING_LOCAL_TOOLS --> TERMINAL: tool_round_limit / identicalCallStreak>=3 / YieldGateSignal(Deferred)
-  CANCELLING_TURN --> TERMINAL: remote cancel or localStop sealed
-  PREPARING --> TERMINAL: Scope finalizer settles cleanly on error/interrupt
-  TERMINAL --> [*]
+  IDLE -->|"Submit -> 派生 parentTurnId & framePlan, 派发首步 ModelStep"| RUN
+  RUN -->|"最终文本 Step Completed -> 唯一原子前滚 base"| IDLE
+  RUN -->|"Abort / Fail / Coalesce -> 写旁支审计叶子, 退回原 base"| IDLE
+  RUN <-->|"ToolStep Deferred / ResolveCall (或 WatchStep 回流)"| SUSP
+  SUSP -->|"Interrupt(abort_turn) -> 丢弃 paused, 退回原 base"| IDLE
+  IDLE & RUN & SUSP -->|"Rewind(T) -> 从记录 T 自包含坐标 1:1 还原 Branched"| IDLE
+  IDLE & RUN & SUSP -->|"Archive"| ARCH
 ```
 
-> **Gear 2（`steer`）**：在非取消/终态收到 `Submit(steer / coalesce_or_steer)` 时暂存至步边界缓冲，抵达 `STEP_BOUNDARY` 时包裹 `<steer_update>` 注入 `interactionIndex + 1`。
+> **Gear 1–4 在单步状态代数下的直接映射**：
+> - **Gear 1（`coalesce`）**：`stepIndex === 0 && visibleChars === 0` 时推进 `stepEpoch`、替换 `draft` 输入重派 `ModelStep`（旧 `Scope` 由 `AgentCell` 后台异步关闭）；
+> - **Gear 2（`steer`）**：追加至 `draft.pendingSteers` 纯数组，当前 `Step` 回流后自动拼入 `<steer_update>` 进入下一 `ModelStep`；
+> - **Gear 3（`preempt_step`）**：推进 `stepEpoch`（若在 `ToolStep` 则为未结调用合成 `preempted` 结果），拼入 `<steer_update>` 立即派发下一 `ModelStep`；
+> - **Gear 4（`abort_turn`）**：推进纪元并异步关闭当前 `Scope`（后台任务执行远端 `cancelStep`），写旁支 `cancelled` 审计叶子，无损退回原 `Idle { base }`。
 
 ---
 
-## 3. 单轮流式管道（`TurnChannel`）、只读并发批处理与代数挂起时序图
+## 3. 常驻 `AgentCell` 与同构单发 `Step` 异步回流时序图
 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant Caller as AgentCell Loop (runScopedCellBurst)
-  participant Chan as TurnChannel (@mas-chat/protocol)
-  participant Store as RunJournalStore (inflight.json / turns.jsonl)
-  participant SDK as Thin ProviderFrame Adapter (OpenAI / Gemini)
-  participant Tools as LocalToolHost (ToolPacks)
+  participant Caller as User / Parent Facet
+  participant Cell as Resident AgentCell (Gate + SubscriptionRef<Thread>)
+  participant Step as Stateless Step Fiber (ModelStep / ToolStep / WatchStep)
+  participant SDK as ProviderFrame Adapter / LocalToolHost
+  participant Store as Unified Thread Storage (turns.jsonl + inflight.json + state.sqlite)
 
-  Caller->>Chan: runScopedCellBurst(TurnChannel)
-  Chan->>Store: beginTurn (Milestone 1: create inflight.json, wchan=ProviderTtft)
-  Chan->>SDK: open(nativeRequest, stepScope) -> Stream<ProviderFrame>
+  Caller->>Cell: Submit(prompt)
+  Note over Cell: 纯函数跃迁 Idle -> Running(draft, stepEpoch=1)<br/>刷写 Milestone 1 inflight.json & 广播 ThreadStateChanged
+  Cell->>Step: fork ModelStep(stepEpoch=1) in stepScope
 
-  SDK-->>Chan: ProviderFrame.Created(responseId / taskId)
-  Chan->>Store: checkpointTurn (Milestone 2: persist responseId + cursor, wchan=ProviderStream)
-  Chan-->>Caller: WorkspaceEvent.ThreadStateChanged(wchan=ProviderStream)
+  Step->>SDK: openStep(nativeRequest) -> Stream<ProviderFrame>
+  SDK-->>Step: Created(responseId) + ReasoningDelta / TextDelta
+  Step-->>Cell: StepCursorAcquired(stepEpoch=1, responseId) -> Milestone 2 inflight.json
+  Step-->>Caller: 瞬态旁路广播 TurnStreamDelta (零 fsync)
+  SDK-->>Step: StepCompleted(items, functionCalls)
+  Step->>Cell: 回流 ModelStepFinished(stepEpoch=1, ToolCalls)
 
-  loop Streaming Reasoning & Commentary / Text
-    SDK-->>Chan: ProviderFrame (ReasoningDelta / TextDelta)
-    Note over Chan: Pure ADT Reduce in RAM (zero per-delta disk fsync)
-    Chan-->>Caller: WorkspaceEvent.TurnStreamDelta
+  Note over Cell: 校验 stepEpoch==1 命中 -> 切换 phase=ToolStep(stepEpoch=2)<br/>刷写 Milestone 3 inflight.json
+  Cell->>Step: fork ToolStep(stepEpoch=2)
+  Step->>SDK: read_only 并行 / state_mutating 串行执行工具
+
+  alt 全部返回 ToolOutcome.Immediate
+    Step->>Cell: 回流 ToolStepFinished(stepEpoch=2, ImmediateOutputs)
+    Note over Cell: 拼入工具结果与 pendingSteers (<steer_update>)<br/>刷写 Milestone 4 inflight.json -> fork 下一 ModelStep(stepEpoch=3)
+  else 命中 ToolOutcome.Deferred (ask_parent / await_threads)
+    Step->>Cell: 回流 ToolStepFinished(stepEpoch=2, Deferred(callId, reason))
+    Note over Cell: 纯状态跃迁 Running -> Suspended(base, paused, gate)<br/>刷写 pendingDeferredCall 至 inflight.json (0 执行纤程; AwaitingThreads 则派发 WatchStep)
   end
 
-  alt Step Requests Immediate Read/Write Tools
-    SDK-->>Chan: ProviderFrame.FunctionCalls + StepCompleted(nativeItems)
-    Chan->>Store: checkpointTurn(flush=true, wchan=ToolIo)
-    Note over Chan,Tools: partitionToolCallsByMutability(name, args.action)
-    par Contiguous mutability == "read_only" batch
-      Chan->>Tools: execute(call_1, stepScope)
-      Chan->>Tools: execute(call_2, stepScope)
-    and Serial state_mutating / append_only batch
-      Chan->>Tools: execute(call_3, stepScope)
-    end
-    Tools-->>Chan: ToolOutcome.Immediate(output) (+ increment retired counters)
-    Chan->>Store: recordToolResult (Milestone 3: durable per call_id)
-    Chan->>Store: beginInteraction(idx+1, prefix + <steer_update>) (Milestone 4)
-    Chan->>SDK: continuation open(full local native history, store:false / no prev_id)
-  else Tool Returns ToolOutcome.Deferred (ask_parent / await_threads / approval_required)
-    Tools-->>Chan: ToolOutcome.Deferred(reason, deadlineMs?)
-    Chan->>Store: flush pending function_call(callId) to inflight.json
-    Chan-->>Caller: fail(YieldGateSignal(callId, reason)) -> close Scope (0 RAM / 0 Socket)
-    Note over Caller: SubscriptionRef -> CellState.Suspended(pendingCallId, reason)
-  end
-
-  alt Mid-Stream Mailbox Delivers Preempt / Coalesce / Abort
-    Caller->>Chan: close stepScope / turnScope (+ server cancel if background)
-  end
-
-  SDK-->>Chan: ProviderFrame.StepCompleted (final step)
-  Chan->>Store: recordTurnOutput (Milestone 5: append 1 line to turns.jsonl & unlink inflight.json)
-  Note over Store: JournalCommitSink atomically updates usage_ledger + turns_fts + entity_edges
-  Chan-->>Caller: WorkspaceEvent.TurnCommitted
+  Note over Cell,Step: 最终 ModelStep 回流 Completed(finalItems, usage)
+  Cell->>Store: 1. 追加 turns.jsonl (自包含帧坐标) & 删除 inflight.json<br/>2. 单事务 saveThreadSnapshot(Branched) + fts + usage + edges
+  Cell-->>Caller: TurnCommitted -> ThreadStateChanged(Idle)
 ```
 
 ---
@@ -331,31 +305,28 @@ flowchart TB
 
 ---
 
-## 6. 统一 `Thread (AgentCell)` 状态迁移与冷挂起恢复生命周期
+## 6. 常驻 `AgentCell` 4 态生命周期与纪元解耦（0 空闲执行资源）
 
 ```mermaid
 stateDiagram-v2
-  state "Idle (0 Active Fiber / 0 RAM Queue / headTurnId & contextStartTurnId Ready)" as IDLE
-  state "Queued (Waiting Concurrency Permit)" as QUEUED
-  state "Running (Active Scope + wchan: ProviderTtft|ProviderStream|ToolIo|SandboxCpu + Monotonic retired)" as RUNNING
-  state "Suspended (0 Fiber / 0 Socket: Pending function_call[callId] — AskingParent | AskingUser | AwaitingThreads | AwaitingApproval)" as SUSPENDED
-  state "Archived (ExitKind: completed | stalled | cancelled | budget_exhausted | faulted)" as ARCHIVED
+  state "Idle { base: Genesis | Branched } (常驻轻量 AgentCell · 0 Fiber / 0 Socket / 0 Timer)" as IDLE
+  state "Running { base (只读冻结), draft, stepEpoch } (单发 ModelStep | ToolStep + wchan + retired)" as RUNNING
+  state "Suspended { base (只读冻结), paused, gate } (0 执行纤程: Pending callId + 可选 WatchStep)" as SUSPENDED
+  state "Archived { base, archivedAt, exitKind } (只读历史与检索保留 · 终结状态迁移)" as ARCHIVED
 
-  [*] --> IDLE: POST /api/threads (Root Seat)
-  [*] --> QUEUED: subagent.spawn (Initial Submit Enqueued)
+  [*] --> IDLE: createRootThread / spawnChild
+  IDLE --> IDLE: Rewind(toTurnId) 从记录自包含坐标精确还原 Branched
 
-  IDLE --> QUEUED: ThreadCommand.Submit
-  IDLE --> IDLE: ThreadCommand.Rewind(toTurnId) moves headTurnId pointer (Raw turns.jsonl Intact)
+  IDLE --> RUNNING: Submit -> 构造 draft(framePlan) & 派发首步 ModelStep
+  RUNNING --> RUNNING: ModelStep <-> ToolStep 单步回流推进 / Gear 1-3 (coalesce | steer | preempt)
+  RUNNING --> SUSPENDED: ToolStep 回流 ToolOutcome.Deferred -> 落盘 inflight.json
 
-  QUEUED --> RUNNING: FiberMap Activates Loop & Acquires Permit / Warm Lease
+  SUSPENDED --> RUNNING: ResolveCall / WatchStep(watchEpoch) 命中纪元 -> 派发下一 ModelStep
+  SUSPENDED --> IDLE: Interrupt(abort_turn) / Rewind -> 丢弃 paused 退回 base
 
-  RUNNING --> RUNNING: Read-Only Parallel Batch / Submit(coalesce_or_steer) / Interrupt(preempt_step)
-  RUNNING --> SUSPENDED: ToolOutcome.Deferred -> YieldGateSignal -> Seal Pending Call & Close Scope
-
-  SUSPENDED --> QUEUED: ThreadCommand.ResolveCall(callId, output) [Parent/User Reply | SubscriptionRef Gate | Approval | Timeout]
-
-  RUNNING --> IDLE: TurnCommitted & Mailbox Empty (Fiber Exits FiberMap -> 0 RAM)
-  RUNNING --> ARCHIVED: ThreadCommand.Archive or Subagent Terminal ExitKind
-  SUSPENDED --> ARCHIVED: ThreadCommand.Archive / Interrupt(abort_turn)
+  RUNNING --> IDLE: 终态 Completed 原子前滚 Branched (或 Abort/Fail 写旁支叶子退回原 base)
+  IDLE --> ARCHIVED: Archive
+  RUNNING --> ARCHIVED: Archive (异步关闭旧 stepScope)
+  SUSPENDED --> ARCHIVED: Archive (异步关闭旧 watchScope)
   ARCHIVED --> [*]
 ```
