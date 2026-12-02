@@ -133,7 +133,7 @@
 - [ ] **[待实现 · Slice 8 · Session 讨论场景]** **只读宿主机健康探针（`host_telemetry`）**：以无 Shell 固定 `argv`（如 macOS `vm_stat` / `sysctl` / 磁盘与负载快照 JSON 化）封装为 `mutability: "read_only"` 工具，可直接进入只读 PTC 做本机性能定量诊断。
 - [ ] **[待实现 · Slice 8]** **本地知识仓只读连接器（`local_vault_ro` / `vault:`）**：基于 `vaults.json` 用户显式白名单与敏感路径硬黑名单（死拦 `~/.ssh`、`~/.aws`、`~/.gnupg`、钥匙串、浏览器 Profile、`.env*`、`*.pem`），借力原生只读服务实现毫秒级全文索引与富文档脱壳（macOS Spotlight `mdfind`/`mdls`、`textutil`、Apple `Vision` 本地神经引擎 OCR、Linux `plocate`/`rg`/`pdftotext`、Windows Search/OCR，以及 `node:sqlite` `READONLY` 直连 Zotero / Apple Books 等本地库），并预留个人日程/待办只读连接器扩展口。
 - [ ] **[待实现 · Slice 8]** **行动草稿箱（`Action Outbox` / `outbox_items` 表）**：把“后台准备动作”与“执行外部副作用”物理拆开——支持静默写入带清晰 `preview / diff` 的回复草稿、整理补丁或工作流/配置修订草案，支持人类一键采纳执行、修改后执行或驳回（驳回自动写入 `friction_events(disposition_rejected)`）。
-- [ ] **[待实现 · Slice 8 · Session 讨论场景]** **第四档带外特权审批闸门（`ApprovalGate` / `approval_tickets` 表）**：`mutability: "approval_required"` 物理禁入 PTC 脚本，仅限顶层调用；触发即返回 `ToolOutcome.Deferred(AwaitingApproval)` 零驻留冷挂起，经 Web 审批卡、CLI 或系统级原生生物鉴权弹窗（macOS Touch ID / `SecurityAgent`、Windows Hello、Linux `pkexec`）一次性拍板具体意图票据（零密码入上下文、零裸 Shell），以 `execFile(bin, fixedArgv, { shell: false, env: sanitizedEnv })` 幂等执行后投递 `ResolveCall` 唤醒原线程续跑。
+- [ ] **[待实现 · Slice 8 · Session 讨论场景]** **第四档带外特权审批闸门（`ApprovalGate` / `approval_tickets` 表）**：`mutability: "approval_required"` 物理禁入 PTC 脚本，仅限顶层调用；工具步内保持零预落库副作用仅返回纯意图 `ToolOutcome.Deferred(AwaitingApproval)`，随 `Thread` 进入/离开 `Suspended` 在 `saveThreadSnapshot` 单事务内原子物化与核销 `approval_tickets`，经 Web 审批卡、CLI 或系统级原生生物鉴权弹窗（macOS Touch ID / `SecurityAgent`、Windows Hello、Linux `pkexec`）一次性拍板具体意图票据（零密码入上下文、零裸 Shell），以 `execFile(bin, fixedArgv, { shell: false, env: sanitizedEnv })` 幂等执行后投递 `ResolveCall` 唤醒原线程续跑。
 
 ---
 

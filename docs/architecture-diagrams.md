@@ -107,72 +107,74 @@ flowchart TB
 ```mermaid
 flowchart TB
   subgraph ThreadTruth["Thread 纯值完整内存实体 (SubscriptionRef<Thread>)"]
-    ID["ThreadIdentity (不可变)<br/>threadId · parentThreadId · binding · maxToolRounds · mountPolicy"]
+    ID["ThreadIdentity (终生不可变)<br/>threadId · parentThreadId · binding · maxToolRounds · 静态能力开关 · rubricRefs"]
     TITLE["ThreadTitleState (正交三态)<br/>Untitled | AutoTitled(title) | UserTitled(title)"]
+    AUTH["authorizedRefs (正交单调授权集)<br/>null (个人记忆全开) | ReadonlySet&lt;EntityRef&gt; (随 Submit.refs / Resume / ToolStep.mintedRefs 单调并入)"]
 
     subgraph Traj["TrajectoryState (4 顶层运行态 · 包裹只读 CommittedBase)"]
       BASE["CommittedBase (已提交基座)<br/>• Genesis (0 轮: 无 headTurnId, 无 ContextFrame)<br/>• Branched { headTurnId, turnCount, frame }:<br/>  - SealedFrame { startTurnId, frozenInstructions, foldedThroughTurnId, seenBoardRev }<br/>  - RolloverArmed (显式 Rewind+换帧预约)"]
 
       IDLE["Idle { base }<br/>(0 Fiber / 0 Socket / 0 Timer)"]
-      RUN["Running { base (只读冻结), draft }<br/>• parentTurnId === head(base)<br/>• framePlan: OpenFreshFrame | AdvanceSealedFrame<br/>• stepEpoch + phase (ModelStep | ToolStep)<br/>• pendingSteers + pendingFollowUps"]
-      SUSP["Suspended { base (只读冻结), paused, gate }<br/>• 保留完整 paused 草稿与 framePlan<br/>• pendingCallId + reason + watchEpoch? + parkedFollowUps"]
+      RUN["Running { base (只读冻结), draft }<br/>• turnId + parentTurnId === head(base)<br/>• framePlan: OpenFreshFrame | AdvanceSealedFrame<br/>• 全生命周期单调 stepEpoch + phase (ModelStep | ToolStep)<br/>• pendingSteers + pendingFollowUps"]
+      SUSP["Suspended { base (只读冻结), paused, gate }<br/>• 保留完整 paused 草稿与 framePlan<br/>• pendingCallId + reason (强校验 ThreadIdentity) + watchEpoch? + parkedFollowUps"]
       ARCH["Archived { base, archivedAt, exitKind, diagnostic }"]
     end
   end
 
-  IDLE -->|"Submit -> 派生 parentTurnId & framePlan, 派发首步 ModelStep"| RUN
+  IDLE -->|"Submit -> 并入 refs, 派生 parentTurnId & framePlan, 派发 ModelStep"| RUN
   RUN -->|"最终文本 Step Completed -> 唯一原子前滚 base"| IDLE
   RUN -->|"Abort / Fail / Coalesce -> 写旁支审计叶子, 退回原 base"| IDLE
-  RUN <-->|"ToolStep Deferred / ResolveCall (或 WatchStep 回流)"| SUSP
-  SUSP -->|"Interrupt(abort_turn) -> 丢弃 paused, 退回原 base"| IDLE
+  RUN <-->|"纯意图 Deferred (同事务物化 watch/ticket) / ResolveCall 或 Submit 唤醒 (并入 refs)"| SUSP
+  SUSP -->|"Interrupt(abort_turn) -> 同事务核销 watch/ticket, 退回原 base"| IDLE
   IDLE & RUN & SUSP -->|"Rewind(T) -> 从记录 T 自包含坐标 1:1 还原 Branched"| IDLE
-  IDLE & RUN & SUSP -->|"Archive"| ARCH
+  IDLE & RUN & SUSP -->|"Archive (级联归档未完结子线程)"| ARCH
 ```
 
-> **Gear 1–4 在单步状态代数下的直接映射**：
-> - **Gear 1（`coalesce`）**：`stepIndex === 0 && visibleChars === 0` 时推进 `stepEpoch`、替换 `draft` 输入重派 `ModelStep`（旧 `Scope` 由 `AgentCell` 后台异步关闭）；
+> **Gear 1–4 与三域一致性映射**：
+> - **门内串行 + 同步落盘（域 1 & 域 2）**：所有状态跃迁、5 里程碑 `inflight.json`、`turns.jsonl` 追加与 `saveThreadSnapshot`（含 `thread_watches` 原子派生及 `(thread_id, turn_id, step_epoch)` 幂等记账）均在 `AgentCell` 单线程门内同步完成；流式 `TurnStreamDelta` 与流内高频 `wchan` 仅走内存广播、零写 SQLite；
+> - **Gear 1（`coalesce`）**：`stepIndex === 0 && visibleChars === 0` 时单调递增 `stepEpoch`、替换 `draft` 输入重派 `ModelStep`（旧 `stepScope` 异步关闭，内聚 `onInterrupt -> cancelStep`）；
 > - **Gear 2（`steer`）**：追加至 `draft.pendingSteers` 纯数组，当前 `Step` 回流后自动拼入 `<steer_update>` 进入下一 `ModelStep`；
-> - **Gear 3（`preempt_step`）**：推进 `stepEpoch`（若在 `ToolStep` 则为未结调用合成 `preempted` 结果），拼入 `<steer_update>` 立即派发下一 `ModelStep`；
-> - **Gear 4（`abort_turn`）**：推进纪元并异步关闭当前 `Scope`（后台任务执行远端 `cancelStep`），写旁支 `cancelled` 审计叶子，无损退回原 `Idle { base }`。
+> - **Gear 3（`preempt_step`）**：单调递增 `stepEpoch`（若在 `ToolStep` 则为未结调用合成 `preempted` 结果），拼入 `<steer_update>` 立即派发下一 `ModelStep`；
+> - **Gear 4（`abort_turn`）**：单调递增 `stepEpoch` 并后台异步关闭当前 `stepScope`（`runModelStep` 终结器自行完成远端 `cancelStep`），门内同步写旁支 `cancelled` 审计叶子并无损退回原 `Idle { base }`。
 
 ---
 
-## 3. 常驻 `AgentCell` 与同构单发 `Step` 异步回流时序图
+## 3. 常驻 `AgentCell`、三域一致性与单调纪元 `Step` 异步回流时序图
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant Caller as User / Parent Facet
-  participant Cell as Resident AgentCell (Gate + SubscriptionRef<Thread>)
+  participant Cell as Resident AgentCell (1-Permit Gate + Monotonic Epoch + SubscriptionRef<Thread>)
   participant Step as Stateless Step Fiber (ModelStep / ToolStep / WatchStep)
-  participant SDK as ProviderFrame Adapter / LocalToolHost
+  participant SDK as ProviderFrame Adapter / Self-Contained ToolHost
   participant Store as Unified Thread Storage (turns.jsonl + inflight.json + state.sqlite)
 
-  Caller->>Cell: Submit(prompt)
-  Note over Cell: 纯函数跃迁 Idle -> Running(draft, stepEpoch=1)<br/>刷写 Milestone 1 inflight.json & 广播 ThreadStateChanged
-  Cell->>Step: fork ModelStep(stepEpoch=1) in stepScope
+  Caller->>Cell: Submit(prompt, refs)
+  Note over Cell,Store: 门内同步: Idle -> Running(turnId, stepEpoch=E1), 单调并入 authorizedRefs<br/>刷写 Milestone 1 inflight.json + saveThreadSnapshot -> 广播 ThreadStateChanged
+  Cell->>Step: fork ModelStep(turnId, stepEpoch=E1) in stepScope (注册 onInterrupt -> cancelStep)
 
   Step->>SDK: openStep(nativeRequest) -> Stream<ProviderFrame>
   SDK-->>Step: Created(responseId) + ReasoningDelta / TextDelta
-  Step-->>Cell: StepCursorAcquired(stepEpoch=1, responseId) -> Milestone 2 inflight.json
-  Step-->>Caller: 瞬态旁路广播 TurnStreamDelta (零 fsync)
-  SDK-->>Step: StepCompleted(items, functionCalls)
-  Step->>Cell: 回流 ModelStepFinished(stepEpoch=1, ToolCalls)
+  Step-->>Cell: StepCursorAcquired(turnId, E1, responseId) -> 命中纪元则刷写 Milestone 2 inflight.json
+  Step-->>Caller: 瞬态旁路广播 TurnStreamDelta (零写 SQLite, 失配纪元静默丢弃)
+  SDK-->>Step: StepCompleted(items, functionCalls, usage)
+  Step->>Cell: 回流唯一终态包 ModelStepFinished(turnId, E1, ToolCalls, usage)
 
-  Note over Cell: 校验 stepEpoch==1 命中 -> 切换 phase=ToolStep(stepEpoch=2)<br/>刷写 Milestone 3 inflight.json
-  Cell->>Step: fork ToolStep(stepEpoch=2)
-  Step->>SDK: read_only 并行 / state_mutating 串行执行工具
+  Note over Cell,Store: 校验 (turnId, E1) 命中 -> 推进 phase=ToolStep(stepEpoch=E2)<br/>刷写 Milestone 3 inflight.json (后续任何重发 E1 均失配丢弃)
+  Cell->>Step: fork ToolStep(turnId, stepEpoch=E2, readonly authorizedRefs)
+  Step->>SDK: read_only 并行 / state_mutating 串行 (零旁路回调, Deferred 前零持久写)
 
   alt 全部返回 ToolOutcome.Immediate
-    Step->>Cell: 回流 ToolStepFinished(stepEpoch=2, ImmediateOutputs)
-    Note over Cell: 拼入工具结果与 pendingSteers (<steer_update>)<br/>刷写 Milestone 4 inflight.json -> fork 下一 ModelStep(stepEpoch=3)
-  else 命中 ToolOutcome.Deferred (ask_parent / await_threads)
-    Step->>Cell: 回流 ToolStepFinished(stepEpoch=2, Deferred(callId, reason))
-    Note over Cell: 纯状态跃迁 Running -> Suspended(base, paused, gate)<br/>刷写 pendingDeferredCall 至 inflight.json (0 执行纤程; AwaitingThreads 则派发 WatchStep)
+    Step->>Cell: 纯值回流 ToolStepFinished(turnId, E2, outputs, mintedRefs, retiredDelta)
+    Note over Cell,Store: 命中 E2 -> 单调并入 mintedRefs, 拼入工具结果与 pendingSteers (<steer_update>)<br/>刷写 Milestone 4 inflight.json -> fork 下一 ModelStep(turnId, stepEpoch=E3)
+  else 命中纯意图 ToolOutcome.Deferred (ask_parent / ask_user / await_threads / approval)
+    Step->>Cell: 纯值回流 ToolStepFinished(turnId, E2, Deferred(callId, reason), mintedRefs)
+    Note over Cell,Store: 校验 reason 匹配 ThreadIdentity -> Running -> Suspended(base, paused, gate)<br/>门内同步写 inflight.json + saveThreadSnapshot (同事务原子物化 thread_watches / ticket)
   end
 
   Note over Cell,Step: 最终 ModelStep 回流 Completed(finalItems, usage)
-  Cell->>Store: 1. 追加 turns.jsonl (自包含帧坐标) & 删除 inflight.json<br/>2. 单事务 saveThreadSnapshot(Branched) + fts + usage + edges
+  Cell->>Store: 门内同步: 1. 追加 turns.jsonl (自包含帧坐标) & 删 inflight.json<br/>2. 单事务 saveThreadSnapshot(Branched) + fts + 幂等 usage + edges
   Cell-->>Caller: TurnCommitted -> ThreadStateChanged(Idle)
 ```
 
@@ -220,14 +222,14 @@ flowchart LR
   BUS -->|"Direct Inspect / Steer / ResolveCall"| SUB_POOL
 
   ROOT_A -->|"subagent.spawn / send / steer / await_threads"| SUB_POOL
-  SUB_POOL -->|"Capability-Locked recall(refs U rubricRefs U runMinted) + web-tools"| TOPICS
+  SUB_POOL -->|"Capability-Locked recall(authorizedRefs) + web-tools"| TOPICS
   ROOT_A -.->|"workbench_exec (Read-Only PTC)"| PTC
   SUB_POOL -.->|"workbench_exec (Compute + Stateless llm_map)"| PTC
   PTC -.->|"executeSdkOperation(read_only) & Emit artifact:"| ARTIFACTS
   PTC -.->|"Read-Only Telemetry & Vault Queries"| OS_RO
-  ROOT_A -.->|"mutability == approval_required (ToolOutcome.Deferred)"| APPROVAL
+  ROOT_A -.->|"mutability == approval_required (Pure Deferred -> Suspended Ticket)"| APPROVAL
   USER -.->|"Out-of-Band Biometric / UI Approve -> ResolveCall"| APPROVAL
-  SUB_POOL -->|"SubscriptionRef<CellState>.changes -> ResolveCall"| ROOT_A
+  SUB_POOL -->|"SubscriptionRef<Thread>.changes -> WatchStep(watchEpoch)"| ROOT_A
 
   ROOT_A <-->|"board patch/archive + tail board_delta (Frozen Top Instructions)"| BOARD
   ROOT_B <-->|"Cross-Provider Continuity ONLY via Human-Readable Markdown"| BOARD
@@ -319,14 +321,14 @@ stateDiagram-v2
 
   IDLE --> RUNNING: Submit -> 构造 draft(framePlan) & 派发首步 ModelStep
   RUNNING --> RUNNING: ModelStep <-> ToolStep 单步回流推进 / Gear 1-3 (coalesce | steer | preempt)
-  RUNNING --> SUSPENDED: ToolStep 回流 ToolOutcome.Deferred -> 落盘 inflight.json
-
-  SUSPENDED --> RUNNING: ResolveCall / WatchStep(watchEpoch) 命中纪元 -> 派发下一 ModelStep
-  SUSPENDED --> IDLE: Interrupt(abort_turn) / Rewind -> 丢弃 paused 退回 base
+  RUNNING --> SUSPENDED: ToolStep 回流纯意图 Deferred -> 同事务落盘 inflight.json + watches/ticket
+  
+  SUSPENDED --> RUNNING: ResolveCall / Submit(并入 refs) / WatchStep(watchEpoch) 命中纪元 -> 派发下一 ModelStep
+  SUSPENDED --> IDLE: Interrupt(abort_turn) / Rewind -> 同事务核销 watches/ticket 退回 base
 
   RUNNING --> IDLE: 终态 Completed 原子前滚 Branched (或 Abort/Fail 写旁支叶子退回原 base)
-  IDLE --> ARCHIVED: Archive
-  RUNNING --> ARCHIVED: Archive (异步关闭旧 stepScope)
-  SUSPENDED --> ARCHIVED: Archive (异步关闭旧 watchScope)
+  IDLE --> ARCHIVED: Archive (级联归档未完结子线程)
+  RUNNING --> ARCHIVED: Archive (异步关闭旧 stepScope + 级联归档子线程)
+  SUSPENDED --> ARCHIVED: Archive (同事务核销 watches + 级联归档子线程)
   ARCHIVED --> [*]
 ```

@@ -52,31 +52,33 @@
 
 ---
 
-### Slice 5.8.2（Step 2 · 分 `5.8.2a` / `5.8.2b` 两小刀推进）— `Thread` 整体耦合状态代数、单发 `Step` 异步回流与常驻 `AgentCell`（`Thread` Coupled State Algebra, Single-Step Ingress & Resident `AgentCell`）
+### Slice 5.8.2（Step 2 · 分 `5.8.2a` / `5.8.2b` 两小刀推进）— `Thread` 整体耦合状态代数、三域一致性、单发 `Step` 纪元回流与常驻 `AgentCell`（`Thread` Coupled State Algebra, Single-Step Ingress & Resident `AgentCell`）
 
-- **核心原则**：拒绝继续靠新增互斥锁、内部回调 Facet、二道贩子协调器或手工清理清单维持旧引擎——重新确立三大基础语义：
-  1. **`Thread` 整体合法状态代数（消灭独立可变字段）**：
-     - 拆分正交 `ThreadIdentity`（不可变）+ `ThreadTitleState`（`Untitled | AutoTitled | UserTitled`）+ **耦合轨迹状态 `TrajectoryState`**；
-     - 顶层运行态从 5 态精简为 **4 态（`Idle | Running | Suspended | Archived`，砍除冗余顶层 `Queued`）**；
-     - 历史位置与上下文帧合体为只读基座 **`CommittedBase`**：`Genesis`（0 轮：无 `headTurnId`、无 `ContextFrame`） | `Branched { headTurnId, turnCount, frame: SealedFrame | RolloverArmed }`；`Running / Suspended` 内嵌只读冻结的 `base`，所有未完结换帧、折叠水位与白板水位均存于 `draft.framePlan`（`OpenFreshFrame | AdvanceSealedFrame`），**唯有 `completed` 结轮才原子前滚 `base`**（`cancelled / failed / incomplete / coalesce` 仅写 `turns.jsonl` 旁支审计叶子并入账 `usage_ledger`，绝不污染主干或摧毁旧帧缓存；UI 是否附加展示末尾失败/取消叶子由只读投影层正交独立决定）；
+- **核心原则**：拒绝继续靠新增互斥锁、内部回调 Facet、二道贩子协调器或手工清理清单维持旧引擎——重新确立四大基础语义：
+  1. **`Thread` 整体合法状态代数（`Identity × TitleState × AuthorizedRefs × TrajectoryState`）**：
+     - 将静态拓扑与动态授权物理拆开：不可变 `ThreadIdentity`（创建时一次性绑定 `threadId / parentThreadId / sourceTurnRef / binding / objective / maxToolRounds / createdAt` 及静态能力布尔开关 + `rubricRefs`）+ `ThreadTitleState`（`Untitled | AutoTitled | UserTitled`）+ 单调持久授权集 `authorizedRefs: ReadonlySet<EntityRef> | null`（随创建、`Submit.refs`、`Suspended -> Running` 恢复补发 `refs` 及纪元命中的 `ToolStep.mintedRefs` 单调并入）+ **耦合轨迹状态 `TrajectoryState`**；
+     - 顶层运行态从 5 态精简为 **4 态（`Idle | Running | Suspended | Archived`，砍除冗余顶层 `Queued`）**，并在纯跃迁守卫中强制 `SuspendReason` 与 `ThreadIdentity` 对齐（`AskingParent` 仅限 `parentThreadId !== null`；`AskingUser` 仅限 `parentThreadId === null`；`AwaitingThreads` 仅限 `mountSubagentControl === true`；`AwaitingApproval` 仅限 `mountApprovalGate === true`）；
+     - 历史位置与上下文帧合体为只读基座 **`CommittedBase`**：`Genesis`（0 轮：无 `headTurnId`、无 `ContextFrame`） | `Branched { headTurnId, turnCount, frame: SealedFrame | RolloverArmed }`；`Running / Suspended` 内嵌只读冻结的 `base`，所有未完结换帧、折叠水位与白板水位均存于 `draft.framePlan`（`OpenFreshFrame | AdvanceSealedFrame`），**唯有 `completed` 结轮才原子前滚 `base`**（`cancelled / failed / incomplete / coalesce` 仅写 `turns.jsonl` 旁支审计叶子并幂等入账 `usage_ledger`，绝不污染主干或摧毁旧帧缓存；UI 是否附加展示末尾失败/取消叶子由只读投影层正交独立决定）；
      - 每条主干 `TurnCommittedRecord` 自包含当轮帧坐标（`startTurnId`、`instructions`、`foldedThroughTurnId`、`seenBoardRev`），使任意历史节点 `Rewind(T)` 可 1:1 精确还原当时的 `SealedFrame`。
-  2. **常驻轻量 `AgentCell` ⊕ 与 `Thread` 解耦（不搞 Orleans 式闲置驱逐，不锁步阻塞）**：
-     - 每个 `Thread` 对应常驻内存的轻量 `AgentCell`（持有单一完整真源 `SubscriptionRef<Thread>` 与单线程串行转换门），在 `Idle / Suspended / Archived` 时天然占 `0` Fiber / `0` Socket / `0` Timer；
-     - `Thread` 状态跃迁纯函数瞬时完成并推进纪元号（`stepEpoch / watchEpoch`），`AgentCell` 异步执行关闭旧 `Scope`、远端 `cancelStep` 与派发新任务，迟到旧纪元回流确定性 `NoOp` 丢弃（仅补记已发生账单）。
-  3. **异步结果回流彻底到底（`turn / step / burst / attempt` 四层套娃只留单发 `Step`）+ 持久提交收敛进 `@mas-chat/storage`**：
-     - 彻底退役长协程 `TurnChannel`、`Burst`（`runScopedCellBurst` / `YieldGateSignal`）、`Attempt` 换号循环、影子 8 态 `TurnStateMachine`、`TurnChannelController`、`TurnBurstFacet`、`JournalCommitSink` 与全局 `#statePublishMutex`；运行期唯一异步执行粒度为同构单发 **`Step`**（`ModelStep | ToolStep | WatchStep | AuxStep`）；
-     - 不在 `daemon-core` 另造 `ThreadLedger` 二道贩子，直接在 `@mas-chat/storage` 内部统一无状态里程碑 `inflight.json`、`turns.jsonl` 追加与单事务全状态快照 `saveThreadSnapshot`（移除 `#active / #lastSealed` 与 5 个碎片列更新方法，并支持启动校准幂等前滚）。
-- **两小刀拆分（控制单次人工审阅体积，每刀独立盲审停步）**：
-  - **`Slice 5.8.2a`（`@mas-chat/protocol` + `@mas-chat/storage` 纯状态代数、单步算子与统一快照存储）**：
-    1. `@mas-chat/protocol`：落地 4 态 `TrajectoryState` / `CommittedBase` / `Thread` 纯函数状态跃迁代数（含 Gear 1–4、`Deferred -> Suspended -> ResolveCall`、`Rewind` 精确帧还原）及无状态单步执行算子（`runModelStep` + `runToolBatchStep`）；
-    2. `@mas-chat/storage`：合并收敛无状态 `.jsonl / inflight.json` 与 `state.sqlite` 全状态快照 `saveThreadSnapshot` + 启动前滚校准（移除 `RunJournalStore.#active / #lastSealed` 及 `ThreadsRepo` 碎片更新方法）。
+  2. **常驻轻量 `AgentCell` ⊕ 三类一致性边界（不搞 Orleans 闲置驱逐，不为本机 SQLite 造伪异步同步协议）**：
+     - 每个 `Thread` 对应常驻内存的轻量 `AgentCell`（持有单一完整真源 `SubscriptionRef<Thread>`、**全生命周期严格单调递增不回拨的 `stepEpoch / watchEpoch`** 及单线程 1-permit 串行转换门），在 `Idle / Suspended / Archived` 时天然占 `0` Fiber / `0` Socket / `0` Timer；
+     - **域 1（`Thread` 内存态）**门内严格单线程串行确定性转换；**域 2（跨重启持久事实：`turns.jsonl + inflight.json + state.sqlite`）**直接在门内当场同步提交完结后再发布 `SubscriptionRef` 与 `WorkspaceEvent`（流式 `TurnStreamDelta` 与流内高频 `wchan` 非持久事实，零写 SQLite，消灭全局 `#statePublishMutex`）；**域 3（外部网络流、工具子进程与小模型）**异步最终一致收敛，回流凭 `(turnId, stepEpoch)` 双重校验（每纪元至多触发一次状态迁移；迟到回流 `0` 状态变更丢弃，`usage_ledger` 按 `(thread_id, turn_id, step_epoch)` 幂等防重计费）。
+  3. **单发 `Step` 回流彻底到底 + 异步失效 ≠ 撤销下的「工具自包含四铁律」**：
+     - 彻底退役长协程 `TurnChannel`、`Burst`（`runScopedCellBurst` / `YieldGateSignal`）、`Attempt` 换号循环、影子 8 态 `TurnStateMachine`、`TurnChannelController`、`TurnBurstFacet`、`JournalCommitSink` 与 `mintAuthorizedRef` 旁路回调；运行期唯一异步执行粒度为同构单发 **`Step`**（`ModelStep | ToolStep | WatchStep | AuxStep`）；
+     - **远端取消内聚于 `runModelStep`**：由 `runModelStep` 自身的 `Scope` 终结器（`Effect.onInterrupt`）对已获 `responseId` 执行有界 `adapter.cancelStep(responseId)` 并产出唯一终态结算，杜绝刚诞生的远端后台任务漏杀成孤儿及双头取消竞态；
+     - **清剿破坏工具自包含的吸引子**：① 凡返回 `ToolOutcome.Deferred` 的工具在返回前必须 `100%` 零持久写（`thread_watches` 及未来 `approval_tickets` 一律在 `Thread` 进入/离开 `Suspended` 时随 `saveThreadSnapshot` 同事务原子物化与核销）；② `runToolBatchStep` 仅收只读快照并按值回流 `mintedRefs / retiredDelta`；③ `board_patch` 靠未推进的 `CommittedBase.seenBoardRev` 下轮自动补 `<board_delta>`，父线程 `Archive` 级联归档未完结子线程；④ 对外可见文件/产物一律 `write temp + atomic rename`（或 `wx` 独占新建）；
+     - 不在 `daemon-core` 另造 `ThreadLedger` 二道贩子，直接在 `@mas-chat/storage` 内部统一无状态 5 里程碑 `inflight.json`、`turns.jsonl` 追加与单事务全状态快照 `saveThreadSnapshot`（含启动前滚校准）。
+- **两小刀拆分（零临时兼容层，每刀独立盲审停步）**：
+  - **`Slice 5.8.2a`（`@mas-chat/protocol` + `@mas-chat/storage` 终态契约一步到位，绝不为迁就未改写的上层留过渡兼容层）**：
+    1. `@mas-chat/protocol`：落地 `ThreadIdentity ⊕ ThreadTitleState ⊕ authorizedRefs ⊕ 4-State TrajectoryState` 纯函数状态跃迁代数（直接砍除 `CellState.Queued`；覆盖 Gear 1–4、`Deferred -> Suspended -> ResolveCall/Submit` 授权合入、`SuspendReason` 身份守卫、`Rewind` 精确帧还原）及无状态单步算子（内聚 `onInterrupt -> cancelStep` 的 `runModelStep` + 纯值回流 `mintedRefs` 的 `runToolBatchStep`）；
+    2. `@mas-chat/storage`：合并收敛无状态 `.jsonl / inflight.json` 与 `state.sqlite` 全状态快照 `saveThreadSnapshot`（同事务同步 `thread_watches` + `(thread_id, turn_id, step_epoch)` 幂等账单 + 启动前滚校准；直接移除 `RunJournalStore.#active / #lastSealed` 及 `ThreadsRepo` 碎片更新接口），独立跑绿 `protocol` 与 `storage` 的 `typecheck`、单测与 `effect/Arbitrary` 属性测试。
   - **`Slice 5.8.2b`（`@mas-chat/daemon-core` + `apps/*` 常驻 `AgentCell` 净切与旧套娃清场）**：
-    1. `@mas-chat/daemon-core`：落地常驻 `AgentCell` + `SubscriptionRef<Thread>` + 全量 `Step` 纪元回流；物理删除 `TurnChannel` 长协程、`TurnStateMachine`、`TurnChannelController`、`runScopedCellBurst`、`YieldGateSignal`、`TurnBurstFacet`、`JournalCommitSink` 与 `#statePublishMutex`；
-    2. 同步迁移 `protocol` / `runtime-*` / `apps/*` 适配 4 态 `CellState` 与单步算子，更新架构图。
+    1. `@mas-chat/daemon-core`：落地常驻 `AgentCell`（门内同步持久提交 + 单调 `(turnId, stepEpoch)` 异步回流 + 父线程 `Archive` 级联收口）；物理删除 `TurnChannel` 长协程、`TurnStateMachine`、`TurnChannelController`、`runScopedCellBurst`、`YieldGateSignal`、`TurnBurstFacet`、`JournalCommitSink` 与 `#statePublishMutex`；
+    2. 同步迁移 `protocol` / `runtime-*` / `apps/*` 测试与视图适配 4 态 `CellState` 与单步算子，恢复全仓 `pnpm run typecheck && pnpm test` 全绿。
 - **本步验收判据（停步人工审阅点 #2a & #2b）**：
-  - 换帧轮中途 `abort_turn` / 报错、`coalesce` 替换、`Suspended` 期间 `Rewind / Cancel / Archive` 全路径下，旧帧 `frozenInstructions / foldedThroughTurnId / seenBoardRev` 零污染、迟到 `Step / Watch` 100% 命中纪元失效安全丢弃；
-  - 任意历史节点 `Rewind(toTurnId)` 后，`SealedFrame` 折叠水位与白板水位精确还原至目标轮时刻；
-  - 通过 `effect/Arbitrary` 随机并发交织属性测试验证内存 `Thread`、`state.sqlite` 与 `turns.jsonl` 三方零分叉，且双路 Gemini 4 Neon 盲审全绿。
+  - 换帧轮中途 `abort_turn` / 报错、`coalesce` 替换、`Suspended` 期间 `Rewind / Cancel / Archive` 及父线程带 `refs` 回答 `ask_parent` 全路径下，旧帧缓存水位零污染、`authorizedRefs` 跨挂起/重启零丢失、`thread_watches` 零残留；
+  - 同纪元多条迟到消息（含流中断瞬间刚到达的 `responseId` 与重复 `usage`）验证：远端后台任务必被 `runModelStep` 终结器取消、跨轮纪元绝不回拨碰撞、账单严格至多入库一次；
+  - 任意历史节点 `Rewind(toTurnId)` 后，`SealedFrame` 折叠水位与白板水位精确还原至目标轮时刻；`effect/Arbitrary` 属性测试验证内存 `Thread`、`state.sqlite` 与 `turns.jsonl` 三方强一致零分叉，双路 Gemini 4 Neon 盲审全绿。
 
 ---
 
@@ -107,7 +109,7 @@
   2. **`@mas-chat/daemon-core`（新建独立 `thread-context.ts` 收敛 `live-state.ts` 与帧/轮拼装逻辑）**：
      - 定义由有序 `ContextSection` 构成的 `PromptRecipe` 管线（区分帧首只算一次锁入 `frozenInstructions` 的 `frame_prefix` 与每轮/每次恢复动态生成的 `turn_tail`）：
        - `base_prompt`（`frame_prefix`）：严格按 `promptProfile` 取提示词模板，彻底删除 `parentThreadId === null` 二元猜测；
-       - `thread_mandate`（`frame_prefix` + `turn_tail`）：帧首将 `objective`、`rubricRefs` 与初始 `allowedRefs` 格式化锁入前缀（修复 Subagent 看不见标尺与授权引用的盲区）；轮中 `Submit.refs` 补发新引用时，**经 `Thread` 状态跃迁单调并入 `mountPolicy.allowedRefs` 并随 `saveThreadSnapshot` 持久化落库**（根治 `ask_parent` 挂起 `Resume` 恢复后 `403` 丢权限 Bug），再在 `turn_tail` 输出增量授权提示；
+       - `thread_mandate`（`frame_prefix` + `turn_tail`）：帧首将 `objective`、`rubricRefs` 与当前已持久化的 `authorizedRefs` 格式化锁入前缀（修复 Subagent 看不见标尺与授权引用的盲区）；轮中随 `Submit.refs` 或 `Resume` 单调并入 `Thread.authorizedRefs`（已在 `Slice 5.8.2` 随 `saveThreadSnapshot` 持久化）的新增引用，在 `turn_tail` 输出增量授权提示；
        - `personal_memory`（`frame_prefix`）：当 `mountPersonalMemory === true` 时挂载 `<memory_index>`；
        - `working_board`（`frame_prefix` + `turn_tail`）：当 `mountWorkingBoardRead === true` 时，帧首挂载 `<working_board rev="R0">` 并记录初始水位，轮尾（统一覆盖 `Start` 与 `Resume`）按水位差注入 `<board_delta>`；
        - `live_subagents`（`turn_tail`）：存在在途子线程时注入 `<live_state>`，否则严格 `0` 字节；

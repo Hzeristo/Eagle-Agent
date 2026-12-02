@@ -7,10 +7,10 @@
 
 ---
 
-### 1. `Thread` 整体耦合状态代数、同构单发 `Step` 回流与常驻解耦 `AgentCell`（Slice 5.8，2026-12-02）
+### 1. `Thread` 整体耦合状态代数、三域一致性、单调纪元 `Step` 回流与自包含副作用契约（Slice 5.8，2026-12-02）
 - **外围对象能力门禁（ocap Facets）与 13-Gate 死门禁棘轮**：拒绝用 `actorRole / isAdmin` 标签在运行期做伪鉴权；`@mas-chat/storage` 锁死由 `@mas-chat/daemon-core` 唯一持有（`#private`），对外按入口配发窄能力句柄（`UserWorkbenchFacet`、`ParentSubagentFacet`、`OwnedChildFacet`）与剥离特权字段的 `UserThreadCommandSchema`。
-- **嵌套代数锁死「历史位置 × 上下文帧 × 执行状态」**：废除可独立修改的平铺游标/帧字段与冗余顶层 `Queued` 态，将已提交基座收口为 `CommittedBase = Genesis | Branched { headTurnId, turnCount, frame: SealedFrame | RolloverArmed }`，并由 4 态运行态（`Idle | Running | Suspended | Archived`）包裹只读 `base`；未完结的换帧与水位演进仅存于 `draft.framePlan`，唯有 `completed` 结轮才原子前滚 `base`，且每条主干 `TurnCommittedRecord` 自包含帧坐标使 `Rewind` 精确可逆。
-- **砍除 `TurnRunner / Burst / Attempt` 套娃与 Orleans 钝化戏剧**：桌面个人 Agent 保持常驻轻量 `AgentCell`（`Idle / Suspended` 天然 `0` Fiber / `0` Socket），`Thread` 纯值跃迁与 `AgentCell` 异步副作用最终一致解耦（凭 `stepEpoch / watchEpoch` 丢弃迟到回流）；退役长协程 `TurnChannel`、`runScopedCellBurst`、`YieldGateSignal` 与影子 8 态 `TurnStateMachine`，运行期唯一执行单元压平为同构单发 `Step`，双介质持久化（`.jsonl / inflight.json + state.sqlite`）无状态收敛进 `@mas-chat/storage`。
+- **正交拆分 `ThreadIdentity ⊕ authorizedRefs` 并嵌套锁死「历史位置 × 上下文帧 × 4 态轨迹」**：将终生只读的 `ThreadIdentity`（含静态能力开关与 `rubricRefs`）同单调持久增长的 `authorizedRefs` 拆离（根治 `Suspend -> Resume` 丢引用 `403` 缺陷，并在跃迁守卫中强制 `SuspendReason` 与 `ThreadIdentity` 对齐）；砍除冗余顶层 `Queued` 态，将已提交基座收口为 `CommittedBase = Genesis | Branched { headTurnId, turnCount, frame: SealedFrame | RolloverArmed }` 并由 `Idle | Running | Suspended | Archived` 包裹只读 `base`，唯有 `completed` 结轮才原子前滚 `base`，主干 `TurnCommittedRecord` 自包含帧坐标使 `Rewind` 精确可逆。
+- **三类一致性切分、全生命周期单调纪元与自包含工具四铁律**：保持常驻轻量 `AgentCell`（不做 Orleans 闲置驱逐，`Idle / Suspended` 天然 `0` Fiber / `0` Socket）；`Thread` 内存态与本机持久事实（`turns.jsonl / inflight.json / state.sqlite saveThreadSnapshot`）在单线程门内直接同步串行落盘（零伪异步刷库协议、零全局 `#statePublishMutex`），仅网络/子进程资源走最终一致异步收敛；`stepEpoch / watchEpoch` 在 `AgentCell` 全生命周期严格单调递增绝不跨轮清零，远端 `cancelStep` 内聚于 `runModelStep` 中断终结器，`usage_ledger` 按 `(thread_id, turn_id, step_epoch)` 幂等防重计费；确立「`Deferred` 前零持久写（`thread_watches / approval_tickets` 随进入/离开 `Suspended` 同事务物化核销）、拔除 `mintAuthorizedRef` 旁路回调改纯值回流、父线程 `Archive` 级联收口、文件原子 `rename`」四条自包含边界，确保纪元失效丢弃返回值时不遗留悬空外部状态。
 
 ### 2. 统一 `Thread` 执行串、闭合事件代数与零迁就清洁重铸（Slice 5.7，2026-11-30）
 - **废除 `Bot / Worker / Dream` 多物种**：有了受控计算沙盒（PTC）与单步 `llm_map` 后，“让廉价小模型独立跑 24 步循环的 `Worker`”属于复杂度光谱上的伪生态位。全仓收敛为单一持久化执行串 `Thread`（`threads/<threadId>/turns.jsonl`，控制块 `AgentCell`），根执行串常驻挂载个人记忆，子执行串（`subagent` + `ask_parent` + `await_threads`）默认无个人记忆并支持跨供应商强模型洁净室盲审，`Dream` 降维为标准系统 `Thread`。

@@ -28,7 +28,7 @@
 | 无状态单发 `Step` 算子（`ModelStep` + `ToolStep`） | `protocol/src/` | 薄 `ProviderFrame` 适配器 + 本地工具中台 | 常驻 `AgentCell` 纪元回流与无状态 5 里程碑 `inflight.json`（退役 `TurnChannel / Burst / Attempt / TurnStateMachine`） | 🟡 **Slice 5.8.2 升级合龙** |
 | `Schedule` + `Clock` / `TestClock` | `protocol` / `storage` / `loopback` / `runtime-*` / `daemon-core` | `effect/Schedule` & `Clock` | 退避重试、探活、空闲回收、锁心跳、`fs.watch` 防抖与虚拟时钟单测 | 🟢 **Live（Slice 5.7，Gate 8 守卫）** |
 | 常驻轻量 `AgentCell` + `SubscriptionRef<Thread>` + `thread_watches` | `daemon-core/src/` & `storage/src/` | 单线程串行门纯函数状态跃迁与 `Step` 纪元回流 | 0 空闲执行资源（无 Orleans 钝化戏剧）与 `WatchStep` 汇合唤醒 | 🟡 **Slice 5.8.2 升级合龙（跨重启冷恢复完备验证于 Slice 7）** |
-| `@mas-chat/storage` 统一全状态快照提交 (`saveThreadSnapshot`) + `Tracer` + `Metric` | `storage/src/` & `daemon-core/src/` | `turns.jsonl`（自包含帧坐标）Write-Ahead 追加 + SQLite 单事务 | 原子更新 `threads / usage_ledger / turns_fts / entity_edges` 与崩溃前滚（退役 `JournalCommitSink` 与 `#lastSealed`） | 🟡 **Slice 5.8.2 升级合龙（Gate 9 & 10 守卫）** |
+| `@mas-chat/storage` 统一全状态快照提交 (`saveThreadSnapshot`) + `Tracer` + `Metric` | `storage/src/` & `daemon-core/src/` | `turns.jsonl`（自包含帧坐标）Write-Ahead 追加 + `AgentCell` 门内同步 SQLite 单事务 | 原子同步 `threads / thread_watches / usage_ledger(按 step_epoch 幂等) / turns_fts / entity_edges` 与崩溃前滚（退役 `JournalCommitSink` 与 `#lastSealed`） | 🟡 **Slice 5.8.2 升级合龙（Gate 9 & 10 守卫）** |
 | `EntityRef`（`mem:` / `board#` / `archive:` / `thread:` / `turn:` / `doc:` / `artifact:`）与 `2_400` 内联预算 | `protocol/src/entities.ts` | `MemoryStore` / `BoardStore` / `AgentCell` / `web-tools` | `recall` 工具包、封轮引用边提取与 Web 抽屉 | 🟢 **Live（Slice 5.7）** |
 | `ToolCapabilityScope`: `"sandbox_artifact"`、`PtcRunFailure`、`WaitChannel.SandboxCpu` & 无状态 `llm_map` | `protocol/src/{tool-host,agent-events}.ts` & `packages/sandbox-compute` | `@mas-chat/sandbox-compute`（Node Permission + 隔离 Python + `PtcHostBridge`） | Slice 6 近存计算、`workspaces/<id>/`、`artifacts/<id>/` 与真实 CPU 采样 | 🟡 **Reserved → Slice 6 合龙** |
 | `thread_watches` 冷启动恢复、`Dream` 系统 `Thread` & `WakeClock` (`schedules`) | `storage` / `daemon-core` / `apps/*` | 启动扫描器、`Dream` 脱水简报器与 `Schedule.cron` 日程投影 | `ResolveCall` 恢复流、`POST /api/dream` 重接与合盖错峰补跑 | 🟡 **Reserved → Slice 7 合龙** |
@@ -51,7 +51,7 @@
 - **准出门禁**：`All / Quorum / FirstSuspended` 跨重启零轮询唤醒 PBT、`Dream` 级联失效巩固单测、合盖错峰补跑 `TestClock` 单测与连续自治熔断单测全绿。
 
 ### Slice 8 — 三级可治理 Action 体系（`Action Outbox` + `ApprovalGate` + 首批个人只读连接器）
-- [ ] 落地 `outbox_items`（免批可逆行动草稿箱与 `preview / diff`）与第四档 `mutability: "approval_required"`（顶层调用返回 `ToolOutcome.Deferred(AwaitingApproval)` 冷挂起并落盘 `approval_tickets`，经 Web/CLI/原生生物鉴权拍板后以固定无 Shell `argv` 执行并投递 `ResolveCall` 恢复原线程；驳回自动记入 `friction_events`）。
+- [ ] 落地 `outbox_items`（免批可逆行动草稿箱与 `preview / diff`）与第四档 `mutability: "approval_required"`（顶层工具保持零预落库副作用返回纯意图 `ToolOutcome.Deferred(AwaitingApproval)`，在 `Thread` 提交进入 `Suspended` 时随 `saveThreadSnapshot` 同事务原子物化 `approval_tickets`、离开 `Suspended` 时同事务核销，经 Web/CLI/原生生物鉴权拍板后以固定无 Shell `argv` 执行并投递 `ResolveCall` 恢复原线程；驳回自动记入 `friction_events`）。
 - [ ] 挂载 `local_vault_ro`（`vault:` Spotlight `mdfind` / `textutil` / Vision OCR / 只读 SQLite）等受权白名单（`vaults.json`）只读连接器。
 - **准出门禁**：`approval_required` 物理禁入 PTC、挂起零驻留、批准幂等执行唤醒、敏感路径黑名单拦截与驳回摩擦记录闭环测试全绿。
 

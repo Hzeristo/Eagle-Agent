@@ -56,7 +56,7 @@
 | 维度 | **Root Resident Thread（常驻主席位）** | **Isolated Subagent / System Thread（隔离子执行串）** |
 | --- | --- | --- |
 | **`parentThreadId`** | `null`（顶层常驻，按 `contextStartTurnId` 游标换帧） | 父 `threadId`（经 `subagent` 工具委派，或作为无父系统 `Dream` 执行串） |
-| **个性化边界** | `mountPersonalMemory: true`（挂载 `memory/` 与 `BOARD.md` 读写） | 默认 `mountPersonalMemory: false`（`CapPersonalMemory` 物理缺席；`recall` 严格锁在 `allowedRefs ∪ rubricRefs ∪ runMintedRefs` 闭包内） |
+| **个性化边界** | `mountPersonalMemory: true`（挂载 `memory/` 与 `BOARD.md` 读写，`authorizedRefs = null`） | 默认 `mountPersonalMemory: false`（`CapPersonalMemory` 物理缺席；`recall` 严格锁在持久单调 `authorizedRefs = allowedRefs ∪ rubricRefs ∪ mintedRefs` 闭包内） |
 | **单轮步预算** | 默认 `maxToolRounds = 6`（轻量统筹与自然对话） | 默认 `maxToolRounds = 24`（多跳查证、交叉核验，受并发信号量与每日预算护栏约束） |
 | **模型复杂度分工** | 前沿强推理基模并列常驻（如 `gpt-6-astra`、`gemini-4-argon`、`gemini-4-carbon`） | **默认继承父席位同级强模型，支持显式指定跨供应商强模型**执行去身份洁净室盲审（父子仅传纯文本与 `EntityRef`）；机械枚举交由 Ring 1 PTC 脚本，批量单点初筛交由无状态单步 `llm_map`（如 `gemini-4-hydrogen`） |
 
@@ -66,35 +66,41 @@
 
 **事件准入判准**：仅当另一异步执行单元或外部客户端视图必须据此改变控制流/投影时，才建模为事件；统计与审计一律走 `turns.jsonl` 或可观测性切面。系统**不设任何全局内存或 SQLite 事件队列表**。
 
-### 2.1 `Thread` 整体合法状态代数（`Identity × TitleState × TrajectoryState`）
+### 2.1 `Thread` 整体合法状态代数（`Identity × TitleState × AuthorizedRefs × TrajectoryState`）
 
-`Thread` 是 100% 纯值的完整内存实体，严禁将历史位置、上下文帧与运行状态拆成可独立修改的平铺字段（物理消灭空历史挂帧、半途换帧毁缓存、回退游标越界等非法组合）：
+`Thread` 是 100% 纯值的完整内存实体，严禁将历史位置、上下文帧、动态引用授权与运行状态拆成可独立涂改的平铺字段（物理消灭空历史挂帧、半途换帧毁缓存、回退游标越界及挂起恢复丢权限等非法组合）：
 
-1. **不可变身份基座（`ThreadIdentity`）**：创建时一次性绑定 `threadId`、`parentThreadId`、`sourceTurnRef`、`binding (provider + api + model)`、`objective`、`maxToolRounds`、`mountPolicy` 与 `createdAt`。
+1. **不可变身份基座（`ThreadIdentity`）**：创建时一次性绑定并终生只读——`threadId`、`parentThreadId`、`sourceTurnRef`、`binding (provider + api + model)`、`objective`、`maxToolRounds`、`createdAt` 以及**静态能力拓扑**（功能挂载布尔开关与初始只读 `rubricRefs`，**不含**运行期可变引用白名单）。
 2. **正交命名三态（`ThreadTitleState`）**：`Untitled` | `AutoTitled(title)` | `UserTitled(title)`（人工重命名可随时覆盖，异步自动命名仅在非 `UserTitled` 时生效；全程零触碰 `frozenInstructions` 前缀缓存）。
-3. **耦合轨迹状态（`TrajectoryState` —— 4 态包裹只读 `CommittedBase`）**：
+3. **单调引用授权集（`authorizedRefs: ReadonlySet<EntityRef> | null`）**：`mountPersonalMemory === true` 时为 `null`（本地受管记忆与白板无引用白名单锁）；受限隔离子线程由初始 `allowedRefs ∪ rubricRefs` 播种，仅在纯函数状态跃迁内随受理的 `Submit.refs`、`Suspended -> Running` 恢复补发 `refs` 及纪元命中的 `ToolStepFinished.mintedRefs`（`doc:* / artifact:* / thread:*`）**单调并入**，并随 `saveThreadSnapshot` 持久化跨过挂起与重启。
+4. **耦合轨迹状态（`TrajectoryState` —— 4 态包裹只读 `CommittedBase`）**：
    - **`CommittedBase`（融合已提交历史位置与上下文帧）**：
      - `Genesis`：`0` 轮已完成主干，物理不存在 `headTurnId` 或 `ContextFrame`；
      - `Branched { headTurnId, turnCount, frame }`：`headTurnId` 必指向 `completed` 轮，绑定 `SealedFrame { startTurnId, frozenInstructions, foldedThroughTurnId, seenBoardRev }`（`startTurnId` 恒为非空 `TurnId` 且落在活跃主干路径上）或显式换帧标记 `RolloverArmed`；每条主干 `TurnCommittedRecord` 自包含当轮生效的帧坐标，使任意节点 `Rewind(toTurnId)` 可 1:1 精确还原当时的 `SealedFrame`。
    - **顶层 4 运行态（物理砍除冗余的 `Queued` 顶层态）**：
      - **`Idle { base }`**：零瞬态负载（`0` Fiber、`0` Socket、`0` Timer）；
-     - **`Running { base, draft }`**：整轮运行期 `base` 只读冻结不变；`draft` 独占持有由 `base` 派生的 `parentTurnId`、候选帧计划 `framePlan`（`OpenFreshFrame | AdvanceSealedFrame`）、当前唯一 `stepEpoch`、在途流/工具累加草稿、步边界 `pendingSteers` 与排队 `pendingFollowUps`；
-     - **`Suspended { base, paused, gate }`**：`base` 只读冻结，`paused` 完整保存挂起草稿与 `framePlan`，`gate` 持有 `pendingCallId`、`reason`、`deadlineAt`、可选 `watchEpoch` 与 `parkedFollowUps`；
-     - **`Archived { base, archivedAt, exitKind, diagnostic }`**：保留只读 `base` 供检索与检视，终结一切状态迁移。
+     - **`Running { base, draft }`**：整轮运行期 `base` 只读冻结不变；`draft` 独占持有唯一 `turnId`、由 `base` 派生的 `parentTurnId`、候选帧计划 `framePlan`（`OpenFreshFrame | AdvanceSealedFrame`）、当前活跃单调 `stepEpoch`、在途流/工具累加草稿、步边界 `pendingSteers` 与排队 `pendingFollowUps`；
+     - **`Suspended { base, paused, gate }`**：`base` 只读冻结，`paused` 完整保存挂起草稿与 `framePlan`，`gate` 持有 `pendingCallId`、`reason`、`deadlineAt`、可选单调 `watchEpoch` 与 `parkedFollowUps`。**挂起合法性由纯跃迁守卫与 `ThreadIdentity` 强绑定**：`AskingParent` 仅允许 `parentThreadId !== null`；`AskingUser` 仅允许 `parentThreadId === null`；`AwaitingThreads` 仅允许 `mountSubagentControl === true`；`AwaitingApproval` 仅允许 `mountApprovalGate === true`；
+     - **`Archived { base, archivedAt, exitKind, diagnostic }`**：保留只读 `base` 供检索与检视，终结一切状态迁移（若该线程拥有未完结子线程，级联派发 `Archive(cancelled)` 结清后台配额）。
    - **OS 级正交进度面**：`wchan`（`WaitingPermit | ProviderTtft | ProviderStream(cursor) | ToolIo(toolName, count) | SandboxCpu(pid, utimeMs) | Gate(watchId)`）与单调实绩 `retired`（`{ completedSteps, uniqueDocsRead, artifactsWritten, stateCommits }`）。
    - **外部信箱命令（`ThreadCommand` 5 变体，面向外部 HTTP/CLI 暴露物理剥离特权字段的 `UserThreadCommand`）**：`Submit`、`Interrupt (coalesce | preempt_step | abort_turn)`、`ResolveCall`、`Rewind`（仅限人工）、`Archive`。
 
-### 2.2 同构单发 `Step` 异步回流与两阶段持久提交（废除 `TurnRunner / Burst / Attempt`）
+### 2.2 同构单发 `Step` 异步回流、单调纪元与自包含副作用铁律（废除 `TurnRunner / Burst / Attempt`）
 
 - **Layer 2/3 零存储解耦与纯 `Step` 粒度**：`@mas-chat/runtime-openai` 与 `@mas-chat/runtime-gemini` 不持有任何存储状态，仅暴露单步原生 `ProviderFrame` 流接口（`prepareInitialStep / prepareContinuationStep / openStep / resumeStep / cancelStep`），无损保留 `encrypted_content`/`phase` 与 Gemini `ThoughtStep.signature`。
-- **运行期唯一执行单元 `Step`**：彻底废除多层嵌套的长协程 `TurnChannel`、`Burst`（`runScopedCellBurst` / `YieldGateSignal`）、`Attempt` 换号循环与影子 `TurnStateMachine`。所有真实异步 I/O 均作为同构单发 `Step` 由 `AgentCell` 派发，完成后携纪元凭证（`stepEpoch / watchEpoch`）按值回流至 `AgentCell` 驱动 `Thread` 纯函数跃迁：
-  1. **`ModelStep(stepEpoch)`**：执行单次模型推理流，流中仅旁路广播瞬态 `TurnStreamDelta`，结束回流文本终态、工具调用请求、不支持后台降级信号或断流/错误；
-  2. **`ToolStep(stepEpoch)`**：执行单批本地工具（`read_only` 并行、`append_only / state_mutating` 串行），结束按值回流执行结果或 `ToolOutcome.Deferred`（直接触发 `Running -> Suspended` 纯状态跃迁，恢复时投递 `ResolveCall` 派发下一 `ModelStep`，与普通工具完成 `100%` 同路径）；
+- **运行期唯一执行单元 `Step` 与全生命周期单调纪元**：彻底废除多层嵌套的长协程 `TurnChannel`、`Burst`（`runScopedCellBurst` / `YieldGateSignal`）、`Attempt` 换号循环与影子 `TurnStateMachine`。`AgentCell` 维护**跨轮次绝不清零回拨的单调递增纪元（`stepEpoch / watchEpoch = 1, 2, 3, ...`）**，所有异步 I/O 均作为同构单发 `Step` 派发，完成后携 `(turnId, stepEpoch)`（或 `watchEpoch`）按值回流驱动 `Thread` 纯跃迁（每个纪元至多触发一次状态迁移，后续同纪元重复/迟到信号 `0` 状态变更丢弃）：
+  1. **`ModelStep(turnId, stepEpoch)`**：执行单次模型推理流，流中仅旁路广播瞬态 `TurnStreamDelta`；**远端后台取消内聚于 `runModelStep` 自身的 `Scope` 中断终结器（`Effect.onInterrupt`）**——若 `stepScope` 被关闭时已拿到远端 `responseId`，由 `runModelStep` 自行发起有界 `adapter.cancelStep(responseId)` 并产出唯一一次终态结算，防止刚诞生的远端后台任务漏杀成孤儿，也杜绝宿主与算子双头取消竞态；
+  2. **`ToolStep(turnId, stepEpoch)`**：接收只读快照（`authorizedRefs`、`retired`、`loopState`），执行单批本地工具（`read_only` 并行、`append_only / state_mutating` 串行），将新铸造 `mintedRefs`、`retiredDelta` 与工具输出（或纯意图 `ToolOutcome.Deferred`）**纯值回流**（拔除 `mintAuthorizedRef` 等旁路可变回调）；
   3. **`WatchStep(watchEpoch)` & `AuxStep`**：子线程汇合等待与后台小模型自动命名同样作为单发异步任务按值回流。
-- **两阶段持久提交与主干纯净律（收敛于 `@mas-chat/storage`）**：
+- **异步纪元失效 ≠ 外部副作用回滚（工具自包含四铁律）**：`stepEpoch` 失配仅丢弃进入 `Thread` 草稿的认知返回值，**绝不撤销已发生的外部变更**，所有工具实现必须自包含：
+  1. **`Deferred` 挂起前零持久写**：凡返回 `ToolOutcome.Deferred` 的工具在返回前必须 `100%` 零持久副作用（仅做纯参数校验与挂起意图描述）；`thread_watches` 与 Slice 8 `approval_tickets` 严禁在工具 `execute()` 内提前落库，而是在 `Thread` 真正提交进入 `Suspended` 时随 `saveThreadSnapshot` 同事务原子物化、离开 `Suspended` 时同事务核销，根绝迟到 `Deferred` 留下的悬空票据/监听行；
+  2. **零旁路状态回调**：禁止工具通过上下文回调原地偷改宿主集合或计数器，一律随 `Step` 结果按值交割；
+  3. **外部状态可自愈收敛**：`board_patch` 在本轮中途取消时因 `CommittedBase.seenBoardRev` 未推进，下轮自动由 `<board_delta>` 补齐认知；`subagent(spawn)` 落库即具名绑定 `parent_thread_id`，由 `<live_state>` 投影自洽可见，并在父线程 `Archived` 时级联收口；
+  4. **文件/产物原子发布**：`artifacts/<threadId>/*`、`BOARD.md`、`inbox/*.md`、`SnapshotStore` 一律采用 `write temp + atomic rename`（或 `wx` 独占新建），确保 `stepScope` 随时中断均不残留半截损坏文件。
+- **串行持久提交与主干纯净律（收敛于 `@mas-chat/storage`）**：
   - 轮内仅在 5 个恢复里程碑无状态刷写 `inflight.json`（零 `#active / #lastSealed` 内存副本）；
-  - **唯有 `completed` 完结轮才原子前滚 `CommittedBase`**（此时方将 `OpenFreshFrame` 的新 `startTurnId` 与 `frozenInstructions` 正式封入基座）；`cancelled / failed / incomplete` 或 `coalesce` 废弃尝试仅向 `turns.jsonl` 追加挂在原 `head(base)` 下的旁支审计叶子并入账 `usage_ledger`，`Thread` 直接退回原封不动的 `Idle { base }`（UI 详情页是否附加展示末尾失败/取消叶子由只读投影层正交独立决定，绝不污染模型重放主干）；
-  - 落盘遵循 **`turns.jsonl`（Write-Ahead 事实源）→ `state.sqlite` 全状态快照 `saveThreadSnapshot` 单事务派生（`threads + fts + usage + edges + watches`）**，启动校准幂等前滚补齐跨介质崩溃窗口。
+  - **唯有 `completed` 完结轮才原子前滚 `CommittedBase`**（此时方将 `OpenFreshFrame` 的新 `startTurnId` 与 `frozenInstructions` 正式封入基座）；`cancelled / failed / incomplete` 或 `coalesce` 废弃尝试仅向 `turns.jsonl` 追加挂在原 `head(base)` 下的旁支审计叶子并幂等入账 `usage_ledger`（按 `(thread_id, turn_id, step_epoch)` 防重计费），`Thread` 直接退回原封不动的 `Idle { base }`（UI 详情页是否附加展示末尾失败/取消叶子由只读投影层正交独立决定，绝不污染模型重放主干）；
+  - 落盘遵循 **`turns.jsonl`（Write-Ahead 事实源）→ `state.sqlite` 全状态快照 `saveThreadSnapshot` 单事务同步派生（`threads + thread_watches + fts + usage + edges`）**，启动校准幂等前滚补齐跨介质崩溃窗口。
 
 ### 2.3 对外唯一同步流（`WorkspaceEvent` —— 仅 4 变体）
 
@@ -110,10 +116,13 @@
 
 ## 3. 常驻 `AgentCell` 调度壳、解耦一致性与可观测性
 
-### 3.1 常驻轻量 `AgentCell` ⊕ 最终一致副作用托管
-- **常驻 `AgentCell` ≠ 常驻执行资源**：不做分布式 Orleans 式的闲置驱逐与反复水合重建。每个 `Thread` 对应一个常驻内存的轻量 `AgentCell`（持有单一完整真源 `SubscriptionRef<Thread>` 与单线程串行转换门），在 `Idle / Suspended / Archived` 态天然保持 **`0` Fiber、`0` Queue、`0` Socket、`0` Timer**。
-- **`AgentCell` 与 `Thread` 解耦（不强一致锁步）**：`Thread` 状态跃迁在单线程门内纯函数瞬时完成并推进 `stepEpoch / watchEpoch`；`AgentCell` 随后异步执行副作用（如后台关闭旧 `Step` 的 `Scope`、发起远端 `cancelStep`、拉起新 `Step`），无需阻塞 `Thread` 等待旧网络流收尾。在途旧纤程稍后携过期纪元号回流时，被 `Thread` 纯函数判定为过期纪元直接 `NoOp` 丢弃（仅补记已消耗账单）。
-- **`SubscriptionRef<Thread>` 零轮询汇合**：父线程调用 `await_threads`（`All | Quorum | FirstSuspended`）进入 `Suspended` 后，由 `WatchStep(watchEpoch)` 组合监听目标归属子线程的 `SubscriptionRef.changes`（跨重启边持久化于 `thread_watches`），达标或超时后携凭证回流父 `AgentCell` 校验纪元并恢复运行。
+### 3.1 常驻轻量 `AgentCell` ⊕ 三域一致性边界
+- **常驻 `AgentCell` ≠ 常驻执行资源**：不做分布式 Orleans 式的闲置驱逐与反复水合重建。每个 `Thread` 对应一个常驻内存的轻量 `AgentCell`（持有单一完整真源 `SubscriptionRef<Thread>`、全生命周期单调纪元计数器与单线程 1-permit 串行转换门），在 `Idle / Suspended / Archived` 态天然保持 **`0` Fiber、`0` Queue、`0` Socket、`0` Timer**。
+- **严格划分三类一致性域（不为本机 SQLite 造伪异步同步协议）**：
+  1. **`Thread` 内部内存态（门内严格串行 · 确定性）**：单线程串行门保证所有命令与异步回流逐一按纯函数转换，零并发交错；
+  2. **跨重启保留的持久事实（门内同步串行落盘）**：`node:sqlite`（`DatabaseSync` WAL）与本地 `turns.jsonl / inflight.json` 均在串行门内**当场同步落盘完结**后再更新 `SubscriptionRef<Thread>` 与广播 `WorkspaceEvent`（纯流式 `TurnStreamDelta` 与流中高频 `wchan` 跳变非跨重启事实，零写 SQLite；消灭全局 `#statePublishMutex` 与后台异步刷库脑裂）；
+  3. **`Thread` 与外部网络/子进程资源（最终一致性）**：关闭旧 `stepScope`（由 `runModelStep` 终结器内聚执行远端 `cancelStep`）、本地工具子进程收尾及 `AuxModelPool` 推理均异步执行，绝不让慢网络反锁 `AgentCell` 串行门；在途旧纤程稍后携过期 `(turnId, stepEpoch)` 回流时，状态机确定性 `NoOp` 丢弃，仅按 `(thread_id, turn_id, step_epoch)` 幂等补记最多一次已消耗账单。
+- **`SubscriptionRef<Thread>` 零轮询汇合**：父线程调用 `await_threads`（`All | Quorum | FirstSuspended`）进入 `Suspended` 时，在 `saveThreadSnapshot` 同事务物化 `thread_watches` 行并派生 `WatchStep(watchEpoch)` 监听归属子线程的 `SubscriptionRef.changes`，达标或超时后携 `watchEpoch` 回流父 `AgentCell` 校验纪元、同事务核销监听行并恢复运行。
 
 ### 3.2 `BOARD.md` 快慢解耦、`Inline & Spill` 与受管文件双通道
 1. **单帧前缀冻结与尾部增量**：上下文帧首轮将基础提示词 + `MEMORY.md` + `BOARD.md` 锁入候选帧 `frozenInstructions`，完结提交后在帧内逐字节冻结（保住 95% Token-0 前缀缓存）；帧内 `BOARD.md`（≤ 120 行 / ≤ 8 KB，保留 32 版快照执行 `##` 小节级确定性三路合并）变更时，步首以微秒级比对 `seenBoardRev < headRev` 追加 `<board_delta>` 至输入尾部；当前线程无在途后台 Subagent 时 `<live_state>` 保持 **0 字节零注入**。
@@ -150,7 +159,7 @@
    - `PtcHostBridge` 五重护栏：只读 `executeSdkOperation` + 受配额无状态单步 `llm_map`、跨桥/抓取/超时/`stdout` 字节硬顶、6 类正交 `PtcRunFailure`（`parse_failure | thrown_exception | invalid_completion | output_overflow | budget_expiry | aborted`）、`subcall` 进度广播与重复调用熔断、`stepScope` 终结器秒杀进程树。认识论上专司结构测绘与定量对勘，严禁拿 `grep` 替代文学潜台词顺读。
 2. **跨重启汇合、`Dream` 闭环与 `WakeClock`（Slice 7）**：冷启动扫描 `thread_watches` 重挂监听；`Dream` 作为标准系统 `Thread` 运行；`schedules` 基于 `Schedule.cron` 联动 `SleepWakeMonitor`（`catch_up_once | skip_if_stale | fire_immediately`）投递 `Submit` 或超时 `ResolveCall`。
 3. **三级可治理 Action 与 OS 原生借力（Slice 8）**：
-   - `outbox_items` 草稿箱承接可逆行动草案与 `preview / diff`；`approval_required` 工具落盘 `approval_tickets` 并经 Web/CLI/原生生物鉴权（macOS Touch ID / Windows Hello / Polkit）拍板后投递 `ResolveCall`；
+   - `outbox_items` 草稿箱承接可逆行动草案与 `preview / diff`；`approval_required` 工具在返回前保持零持久副作用（仅返回纯意图 `ToolOutcome.Deferred(AwaitingApproval)`），随 `Thread` 提交进入 `Suspended` 时在 `saveThreadSnapshot` 单事务内原子物化 `approval_tickets`（若在途被取消/回退则离开 `Suspended` 时同事务核销），经 Web/CLI/原生生物鉴权（macOS Touch ID / Windows Hello / Polkit）拍板后执行固定 `argv` 并投递 `ResolveCall`；
    - `local_vault_ro`（`vault:`）封装跨平台只读原语（macOS `mdfind`/`textutil`/Vision OCR、Windows Search/OCR、Linux `plocate`/`rg`/`pdftotext` 及只读 `node:sqlite`）。
 4. **可演化 `workflows/*.md` 与三级 Proactive Service（Slice 9）**：基于 `effect/HKT` Selective 双解释器实现发车前 `0-Token` 静态权限/预算上界预检 ⊕ 动态 `Thread` 编排（工作流修订走 `Action Outbox` Diff 提案）；外部传感器遵循「Tier 0 零 Token 水位比对 → Tier 1 后台静默草稿入 `Outbox` → Tier 2 免打扰/冷却窗/驳回率自适应收敛」三级降噪漏斗。
 
