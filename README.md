@@ -201,9 +201,10 @@ pnpm test
 - [x] 抗 SSRF 本地网页与 Baka-Tsuki 快照阅读器（`@mas-chat/web-tools`）及 `EntityRef` 引用记录
 - [x] 纯文本四层个人记忆、`friction_events` 纠偏记录与 `BOARD.md` 小节级三路合并
 - [x] `127.0.0.1` 单写者守护进程（`state.sqlite` WAL）、薄 CLI 与 TypeScript 三栏桌面控制台
-- [x] TypeScript 7 原生并行编译链、`Effect.Schema` 单一真源契约与 AST 架构边界门禁（Gates 1–6）
-- [x] **Slice 5.7**：闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、统一 `Thread` 执行串、纯函数 `TurnChannel`、`Schedule/TestClock`、零回调可观测性 `Layer`、AST Gates 7–9 与属性测试（PBT）
-- [ ] **Slice 6**：`@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）、只读宿主 SDK 桥与无状态单步 `llm_map`
-- [ ] **Slice 7**：`thread_watches` 跨重启汇合冷恢复、基于标准系统 `Thread` 的 `Dream` 记忆巩固闭环与休眠感知日程（`WakeClock`）
-- [ ] **Slice 8**：行动草稿箱（`Action Outbox`）、第四档敏感操作带外审批（`ApprovalGate`）与本地只读资料库连接器（`vault:`）
-- [ ] **Slice 9**：工作流引擎（`workflows/*.md` Selective 静态权限预算预检 ⊕ 动态执行）与三级降噪主动服务
+- [x] TypeScript 7 原生并行编译链、`Effect.Schema` 单一真源契约与纯结构化 AST 架构门禁（Gates 1–8）
+- [x] **Slices 5.7–5.8**：闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、统一 `Thread` 执行串、`Schedule/TestClock`、零回调可观测性 `Layer`、外围对象能力句柄（`ocap Facets`）与属性测试（PBT）
+- [ ] **Slice 6**：运行时微内核原位替换重铸（耦合 `Thread` 纯数据状态与 `ToolCallBatch` 代数、真 4 通道 `Effect` 生命周期、统一快照落盘、常驻 `AgentCell`、`AuxModelPool` 与声明式 `PromptRecipe`）
+- [ ] **Slice 7**：`@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）、只读宿主 SDK 桥与无状态单步 `llm_map`
+- [ ] **Slice 8**：`thread_watches` 跨重启汇合冷恢复、基于标准系统 `Thread` 的 `Dream` 记忆巩固闭环与休眠感知日程（`WakeClock`）
+- [ ] **Slice 9**：行动草稿箱（`Action Outbox`）、第四档敏感操作带外审批（`ApprovalGate`）与本地只读资料库连接器（`vault:`）
+- [ ] **Slice 10**：工作流引擎（`workflows/*.md` Selective 静态权限预算预检 ⊕ 动态执行）与三级降噪主动服务

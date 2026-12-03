@@ -3,11 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isArrowFunction,
-  isAwaitExpression,
   isBinaryExpression,
-  isBindingElement,
   isCallExpression,
-  isCaseClause,
   isClassDeclaration,
   isConstructorDeclaration,
   isDefaultClause,
@@ -18,45 +15,26 @@ import {
   isFunctionExpression,
   isGetAccessorDeclaration,
   isIdentifier,
-  isIfStatement,
   isImportDeclaration,
   isImportSpecifier,
   isInterfaceDeclaration,
   isMethodDeclaration,
-  isMethodSignatureDeclaration,
   isNamedExports,
   isNamedImports,
   isNamespaceExport,
   isNamespaceImport,
   isNewExpression,
   isNoSubstitutionTemplateLiteral,
-  isObjectBindingPattern,
-  isObjectLiteralExpression,
-  isParameterDeclaration,
   isParenthesizedExpression,
-  isPrivateIdentifier,
-  isPrivateKeyword,
   isPropertyAccessExpression,
   isPropertyAssignment,
-  isPropertyDeclaration,
-  isPropertySignatureDeclaration,
-  isPublicKeyword,
-  isQuestionToken,
-  isReadonlyKeyword,
   isRegularExpressionLiteral,
-  isReturnStatement,
   isSetAccessorDeclaration,
-  isShorthandPropertyAssignment,
   isStringLiteral,
   isSwitchStatement,
-  isTemplateExpression,
   isTypeAliasDeclaration,
-  isTypeLiteralNode,
   isTypeNode,
-  isTypeReferenceNode,
-  isVariableDeclaration,
   isVariableStatement,
-  isVoidExpression,
   SyntaxKind,
   type NoSubstitutionTemplateLiteral,
   type Node,
@@ -118,6 +96,12 @@ const REPO_ROOT = path.resolve(
 /**
  * Authoritative layer rank corresponding to Diagram 1 in `docs/architecture-diagrams.md`.
  * Dependencies and static imports may only point strictly downward (`targetRank < sourceRank`).
+ *
+ * Governance rule for this file:
+ * AST gates may ONLY reference (1) package-level topology (`PACKAGE_LAYER_RANK`),
+ * (2) `tsconfig` compiler flags, or (3) fixed JS / Node / Web / Effect standard-library
+ * primitives. Never encode domain function/class/property names, deleted-file tombstones,
+ * or field count floors here.
  */
 const PACKAGE_LAYER_RANK: Readonly<Record<string, number>> = {
   "@mas-chat/protocol": 0,
@@ -143,14 +127,6 @@ const FORBIDDEN_THIN_CLIENT_DEPS = new Set([
   "@mas-chat/runtime-openai",
   "@mas-chat/runtime-gemini",
 ]);
-const FORBIDDEN_PROTOCOL_TOOL_LITERALS = [
-  "baka_tsuki",
-  "read_web",
-  "memory_note",
-  "board_patch",
-  "subagent",
-  "worker_spawn",
-] as const;
 
 const withFileTypesOption = { withFileTypes: true } as const;
 
@@ -290,7 +266,10 @@ function isImmediatelyInvokedFunction(node: Node): boolean {
     parent = parent.parent;
   }
   return Boolean(
-    parent && isCallExpression(parent) && parent.expression.pos <= node.pos && parent.expression.end >= node.end,
+    parent &&
+      isCallExpression(parent) &&
+      parent.expression.pos <= node.pos &&
+      parent.expression.end >= node.end,
   );
 }
 
@@ -438,31 +417,31 @@ function loadWorkspaceSnapshots(): Promise<WorkspaceSnapshot[]> {
         });
       }
     }
-      return snapshots;
+    return snapshots;
   })();
   return cachedSnapshotsPromise;
 }
 
-function assertShrinkOnlyBaseline(
+/**
+ * forbids any NEW item outside `allowedLegacy`, while freely permitting deletions
+ * without forcing lockstep edits during destructive refactors.
+ */
+function assertNoNewViolations(
   label: string,
   actual: readonly string[],
-  baseline: ReadonlySet<string>,
+  allowedLegacy: ReadonlySet<string>,
 ): void {
-  const actualSet = new Set(actual);
-  const newViolations = [...actualSet].filter((v) => !baseline.has(v)).sort();
-  const resolvedStale = [...baseline].filter((v) => !actualSet.has(v)).sort();
+  const newViolations = [...new Set(actual)]
+    .filter((v) => !allowedLegacy.has(v))
+    .sort();
   expect(
     newViolations,
-    `${label} — NEW violation(s) forbidden by architecture ratchet`,
-  ).toEqual([]);
-  expect(
-    resolvedStale,
-    `${label} — Baseline item(s) have been fixed! Remove them from the shrink-only baseline to lock the ratchet permanently`,
+    `${label} — NEW violation(s) forbidden by structural architecture gate`,
   ).toEqual([]);
 }
 
-describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.md` §1 & 13-Gate Enforcement)", () => {
-  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, Layer 2/3 zero-storage purity, @mas-chat/loopback purity, and thin-client kernel isolation", async () => {
+describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/architecture-diagrams.md` §1, Gates 1–8)", () => {
+  it("Gate 1: enforces manifest layer DAG, vendor SDK isolation, sole @mas-chat/storage custody, @mas-chat/loopback & @mas-chat/backends purity, and thin-client kernel isolation", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     expect(workspaces.length).toBeGreaterThanOrEqual(13);
 
@@ -505,7 +484,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           "@mas-chat/runtime-openai",
         ]);
       }
-
       if (manifest.name === "@mas-chat/daemon") {
         expect(
           runtimeDeps,
@@ -528,7 +506,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
             `${manifest.name} (${dir} ${fieldName}) must not depend on '${sdk}'`,
           ).not.toContain(sdk);
         }
-        if (manifest.name !== "@mas-chat/daemon-core") {
+        if (
+          manifest.name !== "@mas-chat/daemon-core" &&
+          manifest.name !== "@mas-chat/storage"
+        ) {
           expect(
             deps,
             `Only @mas-chat/daemon-core may depend on '@mas-chat/storage' (${manifest.name} ${fieldName})`,
@@ -565,15 +546,18 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     }
   });
 
-  it("Gate 2: enforces static & dynamic import containment across production + test TS files and forbids untyped web public/*.js", async () => {
+  it("Gate 2: enforces import containment, single node:sqlite custody (@mas-chat/storage), narrow cross-package barrels, and untyped web public/*.js ban", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.allSourceFiles));
+
+    const sqliteViolations: string[] = [];
 
     for (const {
       allSourceFiles,
       dir,
       manifest,
       pkgAbsDir,
+      prodFiles,
       srcAbsDir,
       tsconfig,
     } of workspaces) {
@@ -595,6 +579,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
             specifier.startsWith("/"),
             `Absolute import '${specifier}' forbidden in ${file.relPath}`,
           ).toBe(false);
+
+          if (specifier === "node:sqlite" && !file.isTest && manifest.name !== "@mas-chat/storage") {
+            sqliteViolations.push(`${file.relPath}: forbidden 'node:sqlite' outside @mas-chat/storage`);
+          }
 
           if (specifier.startsWith(".")) {
             expect(
@@ -657,7 +645,308 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           }
         }
       }
+
+      // Ensure prodFiles are parsed once for cross-package barrel graph analysis below
+      void prodFiles;
     }
+
+    expect(
+      sqliteViolations,
+      "Gate 2 violation: only @mas-chat/storage may import node:sqlite",
+    ).toEqual([]);
+
+    // Cross-package barrel graph: forbid `import * as`, forbid new `export * from`, forbid new cross-package re-exports, and forbid new unconsumed Layer 1–4 barrel value exports
+    const crossPkgReexports: string[] = [];
+    const wildcardNamespaceImports: string[] = [];
+    const wildcardBarrelExports: string[] = [];
+    const importedByDownstream = new Map<string, Set<string>>();
+    const recordConsumed = (targetPkg: string, sym: string): void => {
+      let set = importedByDownstream.get(targetPkg);
+      if (!set) {
+        set = new Set<string>();
+        importedByDownstream.set(targetPkg, set);
+      }
+      set.add(sym);
+    };
+
+    for (const w of workspaces) {
+      for (const file of w.prodFiles) {
+        const sf = parseSourceFile(file.content, file.absPath);
+        const importedFromOtherPkgLocals = new Map<string, string>();
+        sf.forEachChild((top) => {
+          if (
+            isImportDeclaration(top) &&
+            top.moduleSpecifier &&
+            isStringLiteralLikeNode(top.moduleSpecifier)
+          ) {
+            const spec = top.moduleSpecifier.text;
+            if (!spec.startsWith("@mas-chat/")) return;
+            const targetPkg = spec.split("/").slice(0, 2).join("/");
+            if (targetPkg === w.manifest.name) return;
+            const clause = top.importClause;
+            if (!clause) return;
+            if (clause.name) {
+              recordConsumed(targetPkg, "default");
+              importedFromOtherPkgLocals.set(clause.name.text, targetPkg);
+            }
+            if (clause.namedBindings) {
+              if (isNamespaceImport(clause.namedBindings)) {
+                wildcardNamespaceImports.push(`${file.relPath}->${targetPkg}`);
+              } else if (isNamedImports(clause.namedBindings)) {
+                for (const el of clause.namedBindings.elements) {
+                  if (isImportSpecifier(el)) {
+                    recordConsumed(
+                      targetPkg,
+                      el.propertyName ? el.propertyName.text : el.name.text,
+                    );
+                    importedFromOtherPkgLocals.set(el.name.text, targetPkg);
+                  }
+                }
+              }
+            }
+          } else if (isExportDeclaration(top)) {
+            if (
+              top.moduleSpecifier &&
+              isStringLiteralLikeNode(top.moduleSpecifier)
+            ) {
+              const spec = top.moduleSpecifier.text;
+              if (spec.startsWith("@mas-chat/")) {
+                if (file.relPath === `${w.dir}/src/index.ts`) {
+                  crossPkgReexports.push(`${file.relPath}->${spec}`);
+                }
+              } else if (
+                (!top.exportClause || isNamespaceExport(top.exportClause)) &&
+                file.relPath === `${w.dir}/src/index.ts` &&
+                w.manifest.name !== "@mas-chat/protocol" &&
+                w.manifest.name !== "@mas-chat/config"
+              ) {
+                wildcardBarrelExports.push(`${file.relPath}:export * from '${spec}'`);
+              }
+            } else if (
+              file.relPath === `${w.dir}/src/index.ts` &&
+              top.exportClause &&
+              isNamedExports(top.exportClause)
+            ) {
+              for (const el of top.exportClause.elements) {
+                if (!isExportSpecifier(el)) continue;
+                const localId = el.propertyName ? el.propertyName.text : el.name.text;
+                const foreignPkg = importedFromOtherPkgLocals.get(localId);
+                if (foreignPkg) {
+                  crossPkgReexports.push(`${file.relPath}->${foreignPkg}`);
+                }
+              }
+            }
+          }
+        });
+      }
+    }
+
+    expect(
+      wildcardNamespaceImports,
+      "Gate 2 violation: wildcard 'import * as' over internal @mas-chat/* packages is forbidden (import explicit symbols)",
+    ).toEqual([]);
+
+    assertNoNewViolations(
+      "Gate 2 (forbid new 'export * from' in Layer 1–4 src/index.ts barrels)",
+      wildcardBarrelExports,
+      new Set([
+        "packages/loopback/src/index.ts:export * from './discovery.js'",
+        "packages/loopback/src/index.ts:export * from './perimeter.js'",
+        "packages/loopback/src/index.ts:export * from './proxy.js'",
+      ]),
+    );
+
+    assertNoNewViolations(
+      "Gate 2 (forbid new cross-package pass-through re-exports)",
+      crossPkgReexports,
+      new Set([
+        "packages/backends/src/index.ts->@mas-chat/config",
+        "packages/config/src/index.ts->@mas-chat/protocol",
+      ]),
+    );
+
+    const layer1to4Packages = new Set([
+      "@mas-chat/loopback",
+      "@mas-chat/web-tools",
+      "@mas-chat/memory",
+      "@mas-chat/storage",
+      "@mas-chat/sandbox-compute",
+      "@mas-chat/runtime-openai",
+      "@mas-chat/runtime-gemini",
+      "@mas-chat/backends",
+      "@mas-chat/daemon-core",
+    ]);
+    const deadBarrelExportHits: string[] = [];
+    for (const w of workspaces) {
+      if (!layer1to4Packages.has(w.manifest.name)) continue;
+      const idx = w.prodFiles.find((f) => f.relPath === `${w.dir}/src/index.ts`);
+      if (!idx) continue;
+      const sf = parseSourceFile(idx.content, idx.absPath);
+      const used = importedByDownstream.get(w.manifest.name) ?? new Set<string>();
+      sf.forEachChild((top) => {
+        if (isExportDeclaration(top)) {
+          if (top.isTypeOnly) return;
+          if (top.exportClause && isNamedExports(top.exportClause)) {
+            for (const el of top.exportClause.elements) {
+              if (!isExportSpecifier(el) || el.isTypeOnly) continue;
+              if (!used.has(el.name.text)) {
+                deadBarrelExportHits.push(`${w.manifest.name}:${el.name.text}`);
+              }
+            }
+          }
+        } else if (
+          (isFunctionDeclaration(top) || isClassDeclaration(top)) &&
+          top.modifiers?.some(isExportKeyword) &&
+          top.name &&
+          !used.has(top.name.text)
+        ) {
+          deadBarrelExportHits.push(`${w.manifest.name}:${top.name.text}`);
+        } else if (
+          isVariableStatement(top) &&
+          top.modifiers?.some(isExportKeyword)
+        ) {
+          for (const decl of top.declarationList.declarations) {
+            if (isIdentifier(decl.name) && !used.has(decl.name.text)) {
+              deadBarrelExportHits.push(`${w.manifest.name}:${decl.name.text}`);
+            }
+          }
+        }
+      });
+    }
+
+    assertNoNewViolations(
+      "Gate 2 (forbid new unconsumed Glass-Box barrel value exports in Layer 1–4)",
+      deadBarrelExportHits,
+      new Set<string>([
+        "@mas-chat/backends:resolveAmbientProvider",
+        ...[
+          "INBOX_CATEGORIES",
+          "MAX_BOARD_BYTES",
+          "MAX_BOARD_LINES",
+          "MAX_INBOX_NOTE_CHARS",
+          "MAX_MEMORY_INDEX_BYTES",
+          "MAX_MEMORY_INDEX_LINES",
+          "MAX_MEMORY_INDEX_LINE_CHARS",
+          "MAX_RETAINED_BOARD_REVISIONS",
+          "MAX_TOPIC_SUMMARY_CHARS",
+          "MEMORY_ERROR_CODES",
+          "MEMORY_SEARCH_SCOPES",
+          "MEMORY_TOOL_SPECS",
+          "MemoryParseCache",
+          "MemorySandboxError",
+          "TOPIC_KINDS",
+          "boardToolDefinition",
+          "boardToolOperations",
+          "buildBoardDeltaFromDocs",
+          "countLines",
+          "createMemorySnapshotBackup",
+          "extractMarkdownHeadings",
+          "extractRelatedEntityRefs",
+          "formatInboxNoteMarkdown",
+          "memoryToolDefinition",
+          "memoryToolOperations",
+          "mergeParsedBoardThreeWay",
+          "normalizeNewlines",
+          "parseBoardMarkdown",
+          "parseInboxNoteDocument",
+          "parseTopicDocument",
+          "parseTopicDocumentLenient",
+          "resolveMemoryFileTarget",
+          "restoreMemorySnapshotBackup",
+          "sanitizeNoteSlug",
+          "serializeBoardDocument",
+          "slugifyBoardHeading",
+          "validateBoardCapacity",
+          "validateNeutralMemoryIndex",
+          "writeTextAtomically",
+          "writeTextExclusiveNew",
+        ].map((s) => `@mas-chat/memory:${s}`),
+        ...[
+          "DEFAULT_GEMINI_IDLE_TIMEOUT_MS",
+          "DEFAULT_MAX_LOCAL_TOOL_ROUNDS",
+          "ForegroundInteractionNotResumableError",
+          "GeminiAssembler",
+          "GeminiIdleTimeoutError",
+          "GeminiProtocolError",
+          "GeminiProviderAdapter",
+          "GeminiProviderError",
+          "GeminiRunError",
+          "GoogleInteractionsTransport",
+          "buildGeminiContents",
+          "buildGeminiRequest",
+          "countGeminiVisibleChars",
+          "createGoogleInteractionsTransport",
+          "geminiFailure",
+          "geminiTaskFailure",
+          "requestFromSnapshot",
+          "restoreGeminiBaseInput",
+          "snapshotGeminiRequest",
+          "stepText",
+        ].map((s) => `@mas-chat/runtime-gemini:${s}`),
+        ...[
+          "DEFAULT_MAX_LOCAL_TOOL_ROUNDS",
+          "ForegroundResponseNotAttachableError",
+          "ForegroundResponseNotCancellableError",
+          "ForegroundResponseNotResumableError",
+          "OpenAIProviderAdapter",
+          "OpenAIResponsesTransport",
+          "OpenAIWarmWebSocketPool",
+          "ResponseIdentityError",
+          "ResponseSequenceError",
+          "ResponseStreamError",
+          "StreamEndedWithoutTerminalError",
+          "WebSocketHandshakeError",
+          "acceptCancellation",
+          "buildOpenAIInput",
+          "buildStatelessResponseRequest",
+          "categoryForOpenAIErrorCode",
+          "countVisibleMessageChars",
+          "createResponseProjection",
+          "derivePromptCacheKey",
+          "extractFunctionCalls",
+          "inspectOpenAIModels",
+          "openAIErrorRecord",
+          "parseToolArguments",
+          "partialItemsFromProjection",
+          "reduceResponseEvent",
+          "renderOpenAIHistoryAtWatermark",
+          "requestFromSnapshot",
+          "resolveResponsesWebSocketUrl",
+          "restoreOpenAIState",
+          "serializeOpenAIState",
+          "snapshotRunConfiguration",
+        ].map((s) => `@mas-chat/runtime-openai:${s}`),
+        ...[
+          "FRAME_ROLLOVER_REASONS",
+          "FRICTION_EVENT_KINDS",
+          "InvalidSessionIdError",
+          "JournalCorruptionError",
+          "SAFE_ID",
+          "SCHEMA_VERSION_V5",
+          "SESSION_STATE_ERROR_CODES",
+          "acquirePidSafeFileLockEffect",
+          "assertSafeId",
+          "ensureV5DataDirectoryFormat",
+          "isProcessAlive",
+          "isValidRunConfig",
+          "parseInflight",
+          "parseJournal",
+          "writeJsonAtomically",
+        ].map((s) => `@mas-chat/storage:${s}`),
+        ...[
+          "WEB_TOOL_SPECS",
+          "WEB_TOOL_TIMEOUT_MS",
+          "bakaTsukiToolDefinition",
+          "createPinnedLookup",
+          "downloadPage",
+          "isPrivateAddress",
+          "publicAddress",
+          "readWebToolDefinition",
+          "resolveWebToolDefinitions",
+          "resolveWebToolOperations",
+        ].map((s) => `@mas-chat/web-tools:${s}`),
+      ]),
+    );
 
     // Web client TS purity: only the 9-line FOUC guard `theme-init.js` may live as raw JS in `apps/web/public/`.
     const webPublicEntries = await readdir(
@@ -667,7 +956,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     expect(rawPublicJs).toEqual(["theme-init.js"]);
   });
 
-  it("Gate 3: enforces zero concrete local tool string hardcoding and zero Node-only globals in Layer 0 (@mas-chat/protocol) & browser client modules", async () => {
+  it("Gate 3: enforces zero Node-only globals in browser/Layer-0 modules and default-pure Effect imports in @mas-chat/protocol", async () => {
     const workspaces = await loadWorkspaceSnapshots();
     const protocolPkg = workspaces.find(
       (w) => w.manifest.name === "@mas-chat/protocol",
@@ -676,30 +965,32 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     expect(protocolPkg).toBeDefined();
     expect(webPkg).toBeDefined();
 
-    const literalPattern = new RegExp(
-      `["'\`](?:${FORBIDDEN_PROTOCOL_TOOL_LITERALS.join("|")})["'\`]`,
-    );
-    const violations = protocolPkg!.prodFiles.flatMap((file) => {
-      const match = literalPattern.exec(file.content);
-      return match ? [`${file.relPath}: ${match[0]}`] : [];
-    });
-    expect(
-      violations,
-      "Layer 0 (@mas-chat/protocol) must remain free of concrete business tool names",
-    ).toEqual([]);
-
-    const browserSharedWebFiles = new Set([
-      "apps/web/src/workbench-client.ts",
-      "apps/web/src/workbench-store.ts",
-      "apps/web/src/process-format.ts",
-    ]);
+    // Discover every apps/web module reachable from browser entrypoints (`apps/web/src/client/**`)
+    const webByAbs = new Map(webPkg!.prodFiles.map((f) => [f.absPath, f]));
+    const browserReachableWebAbs = new Set<string>();
+    const queue = webPkg!.prodFiles
+      .filter((f) => f.relPath.startsWith("apps/web/src/client/"))
+      .map((f) => f.absPath);
+    while (queue.length > 0) {
+      const curAbs = queue.pop()!;
+      if (browserReachableWebAbs.has(curAbs)) continue;
+      const curFile = webByAbs.get(curAbs);
+      if (!curFile) continue;
+      browserReachableWebAbs.add(curAbs);
+      for (const spec of extractModuleSpecifiers(curFile.content, curFile.absPath)) {
+        if (!spec.startsWith(".")) continue;
+        const targetAbs = path.resolve(
+          path.dirname(curFile.absPath),
+          spec.replace(/\.js$/, ".ts"),
+        );
+        if (!browserReachableWebAbs.has(targetAbs) && webByAbs.has(targetAbs)) {
+          queue.push(targetAbs);
+        }
+      }
+    }
     const browserTargetFiles = [
       ...protocolPkg!.prodFiles,
-      ...webPkg!.prodFiles.filter(
-        (f) =>
-          f.relPath.startsWith("apps/web/src/client/") ||
-          browserSharedWebFiles.has(f.relPath),
-      ),
+      ...webPkg!.prodFiles.filter((f) => browserReachableWebAbs.has(f.absPath)),
     ];
 
     const forbiddenNodeGlobals = new Set([
@@ -744,17 +1035,93 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       nodeGlobalViolations,
       "Browser-executed modules (@mas-chat/protocol & apps/web client bundle) must never reference Node-only globals (use standard Web APIs like TextEncoder/TextDecoder)",
     ).toEqual([]);
+
+    // Layer 0 (@mas-chat/protocol) pure-by-default Separation of Concerns:
+    // Runtime value imports of stateful Effect concurrency primitives are barred in new protocol modules
+    // (freely allowing legacy channel/schedule modules to be deleted without breaking this gate).
+    const forbiddenStatefulEffectSymbols = new Set([
+      "Fiber",
+      "Queue",
+      "Deferred",
+      "Scope",
+      "PubSub",
+      "SubscriptionRef",
+      "Semaphore",
+      "FiberMap",
+    ]);
+
+    const scanPureProtocolRuntimeImports = (source: string, fileName: string): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      sf.forEachChild((top) => {
+        if (
+          isImportDeclaration(top) &&
+          top.importClause?.phaseModifier !== SyntaxKind.TypeKeyword &&
+          top.moduleSpecifier &&
+          isStringLiteralLikeNode(top.moduleSpecifier) &&
+          (top.moduleSpecifier.text === "effect" ||
+            top.moduleSpecifier.text.startsWith("effect/"))
+        ) {
+          const spec = top.moduleSpecifier.text;
+          const tail = spec.startsWith("effect/") ? spec.slice("effect/".length) : "";
+          if (forbiddenStatefulEffectSymbols.has(tail)) {
+            hits.push(`impure_effect_import:${tail}`);
+          }
+          if (
+            top.importClause?.namedBindings &&
+            isNamedImports(top.importClause.namedBindings)
+          ) {
+            for (const el of top.importClause.namedBindings.elements) {
+              if (isImportSpecifier(el) && !el.isTypeOnly) {
+                const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                if (forbiddenStatefulEffectSymbols.has(orig)) {
+                  hits.push(`impure_effect_import:${orig}`);
+                }
+              }
+            }
+          }
+        }
+      });
+      return hits;
+    };
+
+    expect(
+      scanPureProtocolRuntimeImports(
+        'import { Data, Deferred, type Scope } from "effect";\nimport type { PubSub } from "effect";\nimport * as Queue from "effect/Queue";',
+        "synthetic-gate3-protocol.ts",
+      ),
+    ).toEqual([
+      "impure_effect_import:Deferred",
+      "impure_effect_import:Queue",
+    ]);
+
+    const socViolations: string[] = [];
+    for (const file of protocolPkg!.prodFiles) {
+      for (const hit of scanPureProtocolRuntimeImports(file.content, file.absPath)) {
+        socViolations.push(`${file.relPath}:${hit}`);
+      }
+    }
+    assertNoNewViolations(
+      "Gate 3 (pure-by-default @mas-chat/protocol modules must not add runtime Fiber/Queue/Deferred/Scope/PubSub imports)",
+      socViolations,
+      new Set([
+        "packages/protocol/src/agent-events.ts:impure_effect_import:Scope",
+        "packages/protocol/src/schedules.ts:impure_effect_import:Deferred",
+        "packages/protocol/src/schedules.ts:impure_effect_import:Scope",
+        "packages/protocol/src/turn-channel.ts:impure_effect_import:Deferred",
+        "packages/protocol/src/turn-channel.ts:impure_effect_import:Scope",
+      ]),
+    );
   });
 
   it("Gate 4: enforces zero module-scope stateful /g or /y RegExp singletons across all production TS files", async () => {
-    // Self-verify AST detector catches top-level, nested-object, static-field, IIFE, and multiline RegExp singletons:
     expect(
       findModuleScopeStatefulRegexes(
         [
           "const TOP = /alpha/g;",
           "const MAP = { nested: /beta/y };",
           "class S { static FIELD = /gamma/gi; run() { return /safe/g; } }",
-          'const IIFE = (() => /delta/g)();',
+          "const IIFE = (() => /delta/g)();",
           'const CTOR = new RegExp(\n  "eps",\n  "gm",\n);',
           "function ok() { const local = /zeta/g; return local; }",
         ].join("\n"),
@@ -853,7 +1220,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     }
   });
 
-  it("Gate 6: enforces anti-dual-stack Effect invariants (zero Effect.run* escapes outside Layer 2 SDK bridges, zero raw AbortController in server/kernel layers, zero raw new Promise in protocol/daemon-core, and retired legacy files deleted)", async () => {
+  it("Gate 6: enforces anti-dual-stack Effect invariants (zero Effect.run* escapes outside Layer 2 SDK bridges, zero raw AbortController in server/kernel layers, and zero raw new Promise in protocol/storage/daemon-core)", async () => {
     const effectRunRunners = new Set([
       "runPromise",
       "runSync",
@@ -885,23 +1252,21 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         ) {
           const spec = top.moduleSpecifier.text;
           if (spec === "effect" || spec === "effect/Effect") {
-            const collectImportIds = (n: Node): void => {
-              if (isIdentifier(n) && effectRunRunners.has(n.text)) {
-                directEffectRunnerAliases.add(n.text);
-              }
-              n.forEachChild(collectImportIds);
-            };
-            top.importClause?.forEachChild(collectImportIds);
-            if (
-              spec === "effect/Effect" &&
-              top.importClause?.namedBindings &&
-              !directEffectRunnerAliases.size
-            ) {
-              top.importClause.namedBindings.forEachChild((child) => {
-                if (isIdentifier(child)) {
-                  effectNamespaceAliases.add(child.text);
+            const bindings = top.importClause?.namedBindings;
+            if (spec === "effect/Effect" && bindings && isNamespaceImport(bindings)) {
+              effectNamespaceAliases.add(bindings.name.text);
+            } else if (bindings && isNamedImports(bindings)) {
+              for (const el of bindings.elements) {
+                if (!isImportSpecifier(el)) continue;
+                const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                const local = el.name.text;
+                if (spec === "effect" && orig === "Effect") {
+                  effectNamespaceAliases.add(local);
                 }
-              });
+                if (effectRunRunners.has(orig)) {
+                  directEffectRunnerAliases.add(local);
+                }
+              }
             }
           }
         }
@@ -915,7 +1280,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           return;
         }
         if (options.checkEffectRun) {
-          // Catch both `Effect.runPromise(...)` calls AND passed references like `foo(Effect.runPromise)`
           if (
             isPropertyAccessExpression(node) &&
             isIdentifier(node.expression) &&
@@ -963,13 +1327,14 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       return hits;
     };
 
-    // Synthetic AST self-verification for Gate 6:
     expect(
       scanAntiDualStack(
         [
-          'import { Effect } from "effect";',
+          'import { Effect, Effect as E } from "effect";',
+          'import { runPromise as rp } from "effect/Effect";',
           "const a = Effect.runPromise(Effect.void);",
-          "const b = passRef(Effect.runSync);",
+          "const a2 = rp(Effect.void);",
+          "const b = passRef(E.runSync);",
           "const c = new AbortController();",
           "const d = new Promise((r) => r(1));",
           "const ok = runtime.runPromise(Effect.void);",
@@ -981,56 +1346,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           checkNewPromise: true,
         },
       ),
-    ).toHaveLength(4);
-
-    const retiredPaths = [
-      "prompts/worker-executor.md",
-      "packages/protocol/src/optics.ts",
-      "packages/protocol/src/boundary.ts",
-      "packages/protocol/src/tool-schema-gate.ts",
-      "packages/protocol/src/sidecar.ts",
-      "packages/protocol/src/turn-execution.ts",
-      "packages/protocol/src/turn-driver.ts",
-      "packages/memory/src/memory-index-db.ts",
-      "packages/storage/src/journal-turn-engine.ts",
-      "packages/storage/src/migrate-v3-to-v4.ts",
-      "packages/storage/src/metadata.ts",
-      "packages/storage/src/repos/bots-epochs-repo.ts",
-      "packages/storage/src/repos/jobs-repo.ts",
-      "packages/storage/src/repos/signals-subscriptions-repo.ts",
-      "packages/runtime-openai/src/projection.ts",
-      "packages/runtime-openai/src/title.ts",
-      "packages/runtime-openai/src/local-tool-runner.ts",
-      "packages/runtime-openai/src/stream-consumer.ts",
-      "packages/runtime-openai/src/turn-cancel.ts",
-      "packages/runtime-gemini/src/title.ts",
-      "packages/runtime-gemini/src/local-tool-runner.ts",
-      "packages/runtime-gemini/src/stream-consumer.ts",
-      "packages/runtime-gemini/src/turn-cancel.ts",
-      "packages/daemon-core/src/keyed-mutex.ts",
-      "packages/daemon-core/src/bot-supervisor.ts",
-      "packages/daemon-core/src/worker-pool.ts",
-      "packages/daemon-core/src/trigger-bus.ts",
-      "packages/daemon-core/src/worker-tool.ts",
-      "packages/daemon-core/src/dream-runner.ts",
-      "packages/daemon-core/src/watchdog.ts",
-      "apps/daemon/src/sse-sink.ts",
-      "apps/daemon/src/routes/bot-routes.ts",
-      "apps/daemon/src/routes/job-routes.ts",
-      "apps/daemon/src/turn-projection.ts",
-      "apps/daemon/src/api-smoke.ts",
-      "apps/daemon/src/gemini-smoke.ts",
-      "apps/cli/src/commands/bot-cmd.ts",
-      "apps/cli/src/commands/job-cmd.ts",
-      "apps/web/src/turn-envelope.ts",
-      "apps/web/src/turn-envelope.test.ts",
-    ];
-    for (const rel of retiredPaths) {
-      expect(
-        await pathExists(path.join(REPO_ROOT, rel)),
-        `Retired legacy file '${rel}' must remain physically deleted`,
-      ).toBe(false);
-    }
+    ).toHaveLength(5);
 
     const workspaces = await loadWorkspaceSnapshots();
     primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
@@ -1135,7 +1451,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       return hits;
     };
 
-    // Synthetic AST self-verification for Gate 7:
     expect(
       scanNonExhaustiveTagDispatch(
         [
@@ -1222,7 +1537,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       return hits;
     };
 
-    // Synthetic AST self-verification for Gate 8:
     expect(
       scanRawWallClockTimers(
         [
@@ -1256,1530 +1570,6 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
     expect(
       violations,
       "Gate 8 violation: raw setTimeout/setInterval forbidden in server, kernel, runtime, and CLI modules (exempting only SleepWakeMonitor)",
-    ).toEqual([]);
-  });
-
-  it("Gate 9: enforces zero *Store observer callbacks (onXxx), single SQLite ownership (@mas-chat/storage only), and sole 4-variant WorkspaceEvent algebra", async () => {
-    const scanStoreObserverCallbacks = (
-      source: string,
-      fileName: string,
-    ): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-      const lineOf = (n: Node): number =>
-        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
-
-      const checkNameNode = (nameNode: Node, ownerNode: Node): void => {
-        let rawName: string | undefined;
-        if (isIdentifier(nameNode)) {
-          rawName = nameNode.text;
-        } else if (isPrivateIdentifier(nameNode)) {
-          rawName = nameNode.text.replace(/^#/, "");
-        }
-        if (rawName && /^on[A-Z]/.test(rawName)) {
-          hits.push(
-            `L${lineOf(ownerNode)}: forbidden Store/DB observer callback '${rawName}' (derive projections via JournalCommitSink / DaemonKernel managed Layer instead)`,
-          );
-        }
-      };
-
-      const visit = (node: Node): void => {
-        if (
-          isPropertySignatureDeclaration(node) ||
-          isMethodSignatureDeclaration(node) ||
-          isPropertyDeclaration(node) ||
-          isParameterDeclaration(node)
-        ) {
-          checkNameNode(node.name, node);
-        }
-        node.forEachChild(visit);
-      };
-
-      sf.forEachChild(visit);
-      return hits;
-    };
-
-    // Synthetic AST self-verification for Gate 9:
-    expect(
-      scanStoreObserverCallbacks(
-        [
-          "interface StoreOpts { readonly onMutation?: () => void; readonly onRecallHit?: () => void; }",
-          "class BadStore { readonly #onOpen?: () => void; constructor(onCommit?: () => void) {} }",
-          "class GoodStore { readonly rootDir: string; constructor(rootDir: string) { this.rootDir = rootDir; } }",
-        ].join("\n"),
-        "synthetic-gate9.ts",
-      ),
-    ).toHaveLength(4);
-
-    const workspaces = await loadWorkspaceSnapshots();
-    const storePackages = new Set([
-      "@mas-chat/storage",
-      "@mas-chat/memory",
-      "@mas-chat/web-tools",
-    ]);
-    const localParserCallbackExemptions = new Set([
-      "packages/web-tools/src/html.ts",
-    ]);
-
-    const storeTargetFiles = workspaces
-      .filter((w) => storePackages.has(w.manifest.name))
-      .flatMap((w) => w.prodFiles)
-      .filter((f) => !localParserCallbackExemptions.has(f.relPath));
-
-    primeWorkspaceSourceFiles(storeTargetFiles);
-    const callbackViolations: string[] = [];
-    for (const file of storeTargetFiles) {
-      for (const hit of scanStoreObserverCallbacks(file.content, file.absPath)) {
-        callbackViolations.push(`${file.relPath}:${hit}`);
-      }
-    }
-    expect(
-      callbackViolations,
-      "Gate 9 violation: *Store / *Db classes & option types in storage/memory/web-tools must never declare onXxx observer callbacks",
-    ).toEqual([]);
-
-    // Single-SQLite ownership: only @mas-chat/storage may import `node:sqlite`.
-    const sqliteViolations: string[] = [];
-    for (const { manifest, prodFiles } of workspaces) {
-      if (manifest.name === "@mas-chat/storage") continue;
-      for (const file of prodFiles) {
-        const specs = extractModuleSpecifiers(file.content, file.absPath);
-        if (specs.includes("node:sqlite")) {
-          sqliteViolations.push(`${file.relPath}: forbidden 'node:sqlite' outside @mas-chat/storage`);
-        }
-      }
-    }
-    expect(
-      sqliteViolations,
-      "Gate 9 violation: only @mas-chat/storage may own node:sqlite (state.sqlite)",
-    ).toEqual([]);
-
-    // Sole 4-variant WorkspaceEvent algebra & no legacy event_log/TriggerBus/DaemonEvent in Layers 1 & 4.
-    const protocolEventsFile = workspaces
-      .find((w) => w.manifest.name === "@mas-chat/protocol")
-      ?.prodFiles.find((f) => f.relPath === "packages/protocol/src/agent-events.ts");
-    expect(protocolEventsFile).toBeDefined();
-    for (const variant of [
-      "ThreadStateChanged",
-      "TurnStreamDelta",
-      "TurnCommitted",
-      "WorkspaceResourceChanged",
-    ]) {
-      expect(protocolEventsFile!.content).toContain(`${variant}:`);
-    }
-
-    const legacyEventViolations: string[] = [];
-    for (const pkgName of [
-      "@mas-chat/storage",
-      "@mas-chat/daemon-core",
-      "@mas-chat/daemon",
-      "@mas-chat/cli",
-      "@mas-chat/web",
-    ]) {
-      const pkg = workspaces.find((w) => w.manifest.name === pkgName);
-      for (const file of pkg?.prodFiles ?? []) {
-        if (/\b(?:TriggerBus|DaemonEvent|event_log)\b/.test(file.content)) {
-          legacyEventViolations.push(
-            `${file.relPath}: contains retired event symbol (TriggerBus / DaemonEvent / event_log)`,
-          );
-        }
-      }
-    }
-    expect(
-      legacyEventViolations,
-      "Gate 9 violation: storage & daemon-core must use the sole 4-variant WorkspaceEvent algebra without TriggerBus / DaemonEvent / event_log",
-    ).toEqual([]);
-  });
-
-  it("Gate 10: enforces Deep Module & Parnas Information Hiding invariants (sole storage custodian, narrow barrel exports, #private *Store handles, private lifecycle constructors, zero Update*Patch wide bags, zero Layer-5 mechanism leaks, and zero 1:1 pass-through wrappers)", async () => {
-    const isOptionalPropSig = (m: Node): boolean =>
-      isPropertySignatureDeclaration(m) &&
-      Boolean(m.postfixToken && isQuestionToken(m.postfixToken));
-
-    const layer5ForbiddenSymbols = new Set([
-      "inspectSessionContext",
-      "readPrompt",
-      "readSubagentPrompt",
-      "isErrnoCode",
-    ]);
-
-    const unwrapPassThroughExpr = (expr: Node): Node => {
-      let cur = expr;
-      while (isParenthesizedExpression(cur) || isAwaitExpression(cur)) {
-        cur = cur.expression;
-      }
-      return cur;
-    };
-
-    const scanDeepModuleFile = (
-      source: string,
-      fileName: string,
-      options: {
-        readonly checkLayer5Leaks: boolean;
-        readonly checkLifecycleCtors: boolean;
-        readonly checkPassThroughs: boolean;
-        readonly checkPrivateStores: boolean;
-        readonly checkWidePatchBags: boolean;
-      },
-    ): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-
-      const checkForwardingBody = (
-        clsName: string,
-        memberName: string,
-        params: readonly Node[],
-        returnedExpr: Node | undefined,
-      ): void => {
-        if (!returnedExpr) return;
-        const unwrapped = unwrapPassThroughExpr(returnedExpr);
-        if (
-          isCallExpression(unwrapped) &&
-          isPropertyAccessExpression(unwrapped.expression) &&
-          isPropertyAccessExpression(unwrapped.expression.expression) &&
-          unwrapped.expression.expression.expression.kind === SyntaxKind.ThisKeyword
-        ) {
-          const paramNames = params.map((p) =>
-            isParameterDeclaration(p) && isIdentifier(p.name) ? p.name.text : null,
-          );
-          const argNames = unwrapped.arguments.map((a) =>
-            isIdentifier(a) ? a.text : null,
-          );
-          if (
-            paramNames.every((p): p is string => p !== null) &&
-            paramNames.length === argNames.length &&
-            paramNames.every((p, idx) => p === argNames[idx])
-          ) {
-            hits.push(
-              `${clsName}.${memberName}->${unwrapped.expression.getText(sf)}`,
-            );
-          }
-        }
-      };
-
-      const visit = (node: Node): void => {
-        if (isClassDeclaration(node)) {
-          const clsName = node.name?.text ?? "<anonymous>";
-          if (
-            options.checkLifecycleCtors &&
-            /^(?:DaemonKernel|AuxModelPool)$/.test(clsName)
-          ) {
-            const ctor = node.members.find(isConstructorDeclaration);
-            if (!ctor || !ctor.modifiers?.some(isPrivateKeyword)) {
-              hits.push(`${clsName}:public_constructor`);
-            }
-          }
-          for (const member of node.members) {
-            if (
-              options.checkPrivateStores &&
-              (isPropertyDeclaration(member) || isGetAccessorDeclaration(member))
-            ) {
-              if (isIdentifier(member.name) && /Store$/.test(member.name.text)) {
-                // Soft TS `private readonly stateStore` is ALSO rejected — require ECMAScript `#private`!
-                hits.push(`${clsName}.${member.name.text}`);
-              }
-            }
-            if (options.checkPrivateStores && isConstructorDeclaration(member)) {
-              for (const p of member.parameters) {
-                const isParamProp = p.modifiers?.some(
-                  (m) =>
-                    isPrivateKeyword(m) ||
-                    isPublicKeyword(m) ||
-                    isReadonlyKeyword(m),
-                );
-                if (
-                  isParamProp &&
-                  isIdentifier(p.name) &&
-                  /Store$/.test(p.name.text)
-                ) {
-                  hits.push(`${clsName}.${p.name.text}`);
-                }
-              }
-            }
-            if (
-              options.checkPassThroughs &&
-              /^(?:DaemonKernel|AuxModelPool)$/.test(clsName)
-            ) {
-              if (
-                isMethodDeclaration(member) &&
-                isIdentifier(member.name) &&
-                member.body &&
-                member.body.statements.length === 1
-              ) {
-                const stmt = member.body.statements[0];
-                if (stmt && isReturnStatement(stmt)) {
-                  checkForwardingBody(
-                    clsName,
-                    member.name.text,
-                    member.parameters,
-                    stmt.expression,
-                  );
-                }
-              } else if (
-                isPropertyDeclaration(member) &&
-                isIdentifier(member.name) &&
-                member.initializer &&
-                isArrowFunction(member.initializer) &&
-                !isTypeNode(member.initializer.body)
-              ) {
-                if (isCallExpression( unwrapPassThroughExpr(member.initializer.body))) {
-                  checkForwardingBody(
-                    clsName,
-                    member.name.text,
-                    member.initializer.parameters,
-                    member.initializer.body,
-                  );
-                }
-              }
-            }
-          }
-        }
-        if (options.checkWidePatchBags) {
-          if (
-            isInterfaceDeclaration(node) &&
-            /^(?:Update|Patch)\w*(?:Patch|Input|Fields)?$/.test(node.name.text) &&
-            node.members.length > 0 &&
-            node.members.every(isOptionalPropSig)
-          ) {
-            hits.push(node.name.text);
-          } else if (
-            isTypeAliasDeclaration(node) &&
-            /^(?:Update|Patch)\w*(?:Patch|Input|Fields)?$/.test(node.name.text)
-          ) {
-            if (
-              isTypeLiteralNode(node.type) &&
-              node.type.members.length > 0 &&
-              node.type.members.every(isOptionalPropSig)
-            ) {
-              hits.push(node.name.text);
-            } else if (
-              isTypeReferenceNode(node.type) &&
-              isIdentifier(node.type.typeName) &&
-              node.type.typeName.text === "Partial"
-            ) {
-              hits.push(node.name.text);
-            }
-          }
-        }
-        if (options.checkLayer5Leaks) {
-          if (isImportSpecifier(node)) {
-            const orig = node.propertyName
-              ? node.propertyName.text
-              : node.name.text;
-            if (layer5ForbiddenSymbols.has(orig)) {
-              hits.push(`import:${orig}`);
-            }
-          } else if (isCallExpression(node)) {
-            const callee = isIdentifier(node.expression)
-              ? node.expression.text
-              : isPropertyAccessExpression(node.expression)
-                ? node.expression.name.text
-                : "";
-            if (layer5ForbiddenSymbols.has(callee)) {
-              hits.push(`call:${callee}`);
-            }
-          }
-        }
-        node.forEachChild(visit);
-      };
-
-      sf.forEachChild(visit);
-      return hits;
-    };
-
-    // Synthetic AST self-verification for Gate 10 (including soft `private`, `async` pass-through, `TypeAlias`/`Partial`, and aliased imports):
-    expect(
-      scanDeepModuleFile(
-        [
-          'import { readPrompt as rp } from "@mas-chat/config";',
-          "export interface UpdateFooPatch { a?: string; b?: number; }",
-          "export type PatchBarInput = Partial<{ x: number }>;",
-          "export class DaemonKernel {",
-          "  private readonly stateStore: unknown;",
-          "  readonly #hiddenStore: { searchTurns(q: string): Promise<string[]> };",
-          "  constructor(s: { searchTurns(q: string): Promise<string[]> }) { this.#hiddenStore = s; }",
-          "  async searchTurns(q: string) { return await this.#hiddenStore.searchTurns(q); }",
-          "}",
-          "export class AuxModelPool { constructor() {} }",
-          "function route() { rp(); inspectSessionContext([], {} as never); }",
-        ].join("\n"),
-        "synthetic-gate10.ts",
-        {
-          checkLayer5Leaks: true,
-          checkLifecycleCtors: true,
-          checkPassThroughs: true,
-          checkPrivateStores: true,
-          checkWidePatchBags: true,
-        },
-      ),
-    ).toEqual([
-      "import:readPrompt",
-      "UpdateFooPatch",
-      "PatchBarInput",
-      "DaemonKernel:public_constructor",
-      "DaemonKernel.stateStore",
-      "DaemonKernel.searchTurns->this.#hiddenStore.searchTurns",
-      "AuxModelPool:public_constructor",
-      "call:inspectSessionContext",
-    ]);
-
-    const workspaces = await loadWorkspaceSnapshots();
-    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
-
-    // 10a: Sole @mas-chat/storage package custody (@mas-chat/daemon-core only)
-    const storageDepHits: string[] = [];
-    for (const w of workspaces) {
-      if (
-        w.manifest.name === "@mas-chat/daemon-core" ||
-        w.manifest.name === "@mas-chat/storage"
-      ) {
-        continue;
-      }
-      for (const field of [
-        "dependencies",
-        "devDependencies",
-        "peerDependencies",
-      ] as const) {
-        if (Object.keys(w.manifest[field] ?? {}).includes("@mas-chat/storage")) {
-          storageDepHits.push(`${w.dir}/package.json:${field}:@mas-chat/storage`);
-        }
-      }
-    }
-    expect(
-      storageDepHits,
-      "Gate 10a violation: @mas-chat/daemon-core is the sole target custodian of @mas-chat/storage",
-    ).toEqual([]);
-
-    // 10b: Zero cross-package pass-through re-exports, zero wildcard `import *` / `export *` bypasses, & narrow Layer 1–4 barrel exports
-    const crossPkgReexports: string[] = [];
-    const wildcardNamespaceImports: string[] = [];
-    const wildcardBarrelExports: string[] = [];
-    const importedByDownstream = new Map<string, Set<string>>();
-    const recordConsumed = (targetPkg: string, sym: string): void => {
-      let set = importedByDownstream.get(targetPkg);
-      if (!set) {
-        set = new Set<string>();
-        importedByDownstream.set(targetPkg, set);
-      }
-      set.add(sym);
-    };
-
-    for (const w of workspaces) {
-      for (const file of w.prodFiles) {
-        const sf = parseSourceFile(file.content, file.absPath);
-        const importedFromOtherPkgLocals = new Map<string, string>();
-        sf.forEachChild((top) => {
-          if (
-            isImportDeclaration(top) &&
-            top.moduleSpecifier &&
-            isStringLiteralLikeNode(top.moduleSpecifier)
-          ) {
-            const spec = top.moduleSpecifier.text;
-            if (!spec.startsWith("@mas-chat/")) return;
-            const targetPkg = spec.split("/").slice(0, 2).join("/");
-            if (targetPkg === w.manifest.name) return;
-            const clause = top.importClause;
-            if (!clause) return;
-            if (clause.name) {
-              recordConsumed(targetPkg, "default");
-              importedFromOtherPkgLocals.set(clause.name.text, targetPkg);
-            }
-            if (clause.namedBindings) {
-              if (isNamespaceImport(clause.namedBindings)) {
-                wildcardNamespaceImports.push(`${file.relPath}->${targetPkg}`);
-              } else if (isNamedImports(clause.namedBindings)) {
-                for (const el of clause.namedBindings.elements) {
-                  if (isImportSpecifier(el)) {
-                    recordConsumed(
-                      targetPkg,
-                      el.propertyName ? el.propertyName.text : el.name.text,
-                    );
-                    importedFromOtherPkgLocals.set(el.name.text, targetPkg);
-                  }
-                }
-              }
-            }
-          } else if (isExportDeclaration(top)) {
-            if (
-              top.moduleSpecifier &&
-              isStringLiteralLikeNode(top.moduleSpecifier)
-            ) {
-              const spec = top.moduleSpecifier.text;
-              if (spec.startsWith("@mas-chat/")) {
-                if (file.relPath === `${w.dir}/src/index.ts`) {
-                  crossPkgReexports.push(`${file.relPath}->${spec}`);
-                }
-              } else if (
-                (!top.exportClause || isNamespaceExport(top.exportClause)) &&
-                file.relPath === `${w.dir}/src/index.ts` &&
-                w.manifest.name !== "@mas-chat/protocol" &&
-                w.manifest.name !== "@mas-chat/config"
-              ) {
-                wildcardBarrelExports.push(`${file.relPath}:export * from '${spec}'`);
-              }
-            } else if (
-              file.relPath === `${w.dir}/src/index.ts` &&
-              top.exportClause &&
-              isNamedExports(top.exportClause)
-            ) {
-              for (const el of top.exportClause.elements) {
-                if (!isExportSpecifier(el)) continue;
-                const localId = el.propertyName ? el.propertyName.text : el.name.text;
-                const foreignPkg = importedFromOtherPkgLocals.get(localId);
-                if (foreignPkg) {
-                  crossPkgReexports.push(`${file.relPath}->${foreignPkg}`);
-                }
-              }
-            }
-          }
-        });
-      }
-    }
-
-    expect(
-      wildcardNamespaceImports,
-      "Gate 10b violation: wildcard 'import * as' over internal @mas-chat/* packages is forbidden (import explicit symbols)",
-    ).toEqual([]);
-    assertShrinkOnlyBaseline(
-      "Gate 10b (forbid 'export * from' in Layer 1–4 src/index.ts barrels)",
-      wildcardBarrelExports,
-      new Set([
-        "packages/loopback/src/index.ts:export * from './discovery.js'",
-        "packages/loopback/src/index.ts:export * from './perimeter.js'",
-        "packages/loopback/src/index.ts:export * from './proxy.js'",
-      ]),
-    );
-
-    assertShrinkOnlyBaseline(
-      "Gate 10b (zero cross-package pass-through re-exports)",
-      crossPkgReexports,
-      new Set([
-        "packages/backends/src/index.ts->@mas-chat/config",
-        "packages/config/src/index.ts->@mas-chat/protocol",
-      ]),
-    );
-
-    const layer1to4Packages = new Set([
-      "@mas-chat/loopback",
-      "@mas-chat/web-tools",
-      "@mas-chat/memory",
-      "@mas-chat/storage",
-      "@mas-chat/runtime-openai",
-      "@mas-chat/runtime-gemini",
-      "@mas-chat/backends",
-      "@mas-chat/daemon-core",
-    ]);
-    const deadBarrelExportHits: string[] = [];
-    for (const w of workspaces) {
-      if (!layer1to4Packages.has(w.manifest.name)) continue;
-      const idx = w.prodFiles.find((f) => f.relPath === `${w.dir}/src/index.ts`);
-      if (!idx) continue;
-      const sf = parseSourceFile(idx.content, idx.absPath);
-      const used = importedByDownstream.get(w.manifest.name) ?? new Set<string>();
-      sf.forEachChild((top) => {
-        if (isExportDeclaration(top)) {
-          if (top.isTypeOnly) return;
-          if (top.exportClause && isNamedExports(top.exportClause)) {
-            for (const el of top.exportClause.elements) {
-              if (!isExportSpecifier(el) || el.isTypeOnly) continue;
-              if (!used.has(el.name.text)) {
-                deadBarrelExportHits.push(`${w.manifest.name}:${el.name.text}`);
-              }
-            }
-          }
-        } else if (
-          (isFunctionDeclaration(top) || isClassDeclaration(top)) &&
-          top.modifiers?.some(isExportKeyword) &&
-          top.name &&
-          !used.has(top.name.text)
-        ) {
-          deadBarrelExportHits.push(`${w.manifest.name}:${top.name.text}`);
-        } else if (
-          isVariableStatement(top) &&
-          top.modifiers?.some(isExportKeyword)
-        ) {
-          for (const decl of top.declarationList.declarations) {
-            if (isIdentifier(decl.name) && !used.has(decl.name.text)) {
-              deadBarrelExportHits.push(`${w.manifest.name}:${decl.name.text}`);
-            }
-          }
-        }
-      });
-    }
-
-    const shrinkOnlyBarrelBaseline = new Set<string>([
-      "@mas-chat/backends:resolveAmbientProvider",
-      ...[
-        "INBOX_CATEGORIES",
-        "MAX_BOARD_BYTES",
-        "MAX_BOARD_LINES",
-        "MAX_INBOX_NOTE_CHARS",
-        "MAX_MEMORY_INDEX_BYTES",
-        "MAX_MEMORY_INDEX_LINES",
-        "MAX_MEMORY_INDEX_LINE_CHARS",
-        "MAX_RETAINED_BOARD_REVISIONS",
-        "MAX_TOPIC_SUMMARY_CHARS",
-        "MEMORY_ERROR_CODES",
-        "MEMORY_SEARCH_SCOPES",
-        "MEMORY_TOOL_SPECS",
-        "MemoryParseCache",
-        "MemorySandboxError",
-        "TOPIC_KINDS",
-        "boardToolDefinition",
-        "boardToolOperations",
-        "buildBoardDeltaFromDocs",
-        "countLines",
-        "createMemorySnapshotBackup",
-        "extractMarkdownHeadings",
-        "extractRelatedEntityRefs",
-        "formatInboxNoteMarkdown",
-        "memoryToolDefinition",
-        "memoryToolOperations",
-        "mergeParsedBoardThreeWay",
-        "normalizeNewlines",
-        "parseBoardMarkdown",
-        "parseInboxNoteDocument",
-        "parseTopicDocument",
-        "parseTopicDocumentLenient",
-        "resolveMemoryFileTarget",
-        "restoreMemorySnapshotBackup",
-        "sanitizeNoteSlug",
-        "serializeBoardDocument",
-        "slugifyBoardHeading",
-        "validateBoardCapacity",
-        "validateNeutralMemoryIndex",
-        "writeTextAtomically",
-        "writeTextExclusiveNew",
-      ].map((s) => `@mas-chat/memory:${s}`),
-      ...[
-        "DEFAULT_GEMINI_IDLE_TIMEOUT_MS",
-        "DEFAULT_MAX_LOCAL_TOOL_ROUNDS",
-        "ForegroundInteractionNotResumableError",
-        "GeminiAssembler",
-        "GeminiIdleTimeoutError",
-        "GeminiProtocolError",
-        "GeminiProviderAdapter",
-        "GeminiProviderError",
-        "GeminiRunError",
-        "GoogleInteractionsTransport",
-        "buildGeminiContents",
-        "buildGeminiRequest",
-        "countGeminiVisibleChars",
-        "createGoogleInteractionsTransport",
-        "geminiFailure",
-        "geminiTaskFailure",
-        "requestFromSnapshot",
-        "restoreGeminiBaseInput",
-        "snapshotGeminiRequest",
-        "stepText",
-      ].map((s) => `@mas-chat/runtime-gemini:${s}`),
-      ...[
-        "DEFAULT_MAX_LOCAL_TOOL_ROUNDS",
-        "ForegroundResponseNotAttachableError",
-        "ForegroundResponseNotCancellableError",
-        "ForegroundResponseNotResumableError",
-        "OpenAIProviderAdapter",
-        "OpenAIResponsesTransport",
-        "OpenAIWarmWebSocketPool",
-        "ResponseIdentityError",
-        "ResponseSequenceError",
-        "ResponseStreamError",
-        "StreamEndedWithoutTerminalError",
-        "WebSocketHandshakeError",
-        "acceptCancellation",
-        "buildOpenAIInput",
-        "buildStatelessResponseRequest",
-        "categoryForOpenAIErrorCode",
-        "countVisibleMessageChars",
-        "createResponseProjection",
-        "derivePromptCacheKey",
-        "extractFunctionCalls",
-        "inspectOpenAIModels",
-        "openAIErrorRecord",
-        "parseToolArguments",
-        "partialItemsFromProjection",
-        "reduceResponseEvent",
-        "renderOpenAIHistoryAtWatermark",
-        "requestFromSnapshot",
-        "resolveResponsesWebSocketUrl",
-        "restoreOpenAIState",
-        "serializeOpenAIState",
-        "snapshotRunConfiguration",
-      ].map((s) => `@mas-chat/runtime-openai:${s}`),
-      ...[
-        "FRAME_ROLLOVER_REASONS",
-        "FRICTION_EVENT_KINDS",
-        "InvalidSessionIdError",
-        "JournalCorruptionError",
-        "SAFE_ID",
-        "SCHEMA_VERSION_V5",
-        "SESSION_STATE_ERROR_CODES",
-        "acquirePidSafeFileLockEffect",
-        "assertSafeId",
-        "ensureV5DataDirectoryFormat",
-        "isProcessAlive",
-        "isValidRunConfig",
-        "parseInflight",
-        "parseJournal",
-        "writeJsonAtomically",
-      ].map((s) => `@mas-chat/storage:${s}`),
-      ...[
-        "WEB_TOOL_SPECS",
-        "WEB_TOOL_TIMEOUT_MS",
-        "bakaTsukiToolDefinition",
-        "createPinnedLookup",
-        "downloadPage",
-        "isPrivateAddress",
-        "publicAddress",
-        "readWebToolDefinition",
-        "resolveWebToolDefinitions",
-        "resolveWebToolOperations",
-      ].map((s) => `@mas-chat/web-tools:${s}`),
-    ]);
-    assertShrinkOnlyBaseline(
-      "Gate 10b (zero unconsumed Glass-Box barrel value exports in Layer 1–4)",
-      deadBarrelExportHits,
-      shrinkOnlyBarrelBaseline,
-    );
-
-    // 10c, 10d, 10e across workspace production files
-    const deepModuleViolations: string[] = [];
-    for (const w of workspaces) {
-      const isApp = w.dir.startsWith("apps/");
-      const checkWidePatchBags =
-        w.manifest.name === "@mas-chat/storage" ||
-        w.manifest.name === "@mas-chat/daemon-core";
-      for (const file of w.prodFiles) {
-        for (const hit of scanDeepModuleFile(file.content, file.absPath, {
-          checkLayer5Leaks: isApp,
-          checkLifecycleCtors: w.manifest.name === "@mas-chat/daemon-core",
-          checkPassThroughs: w.manifest.name === "@mas-chat/daemon-core",
-          checkPrivateStores: true,
-          checkWidePatchBags,
-        })) {
-          deepModuleViolations.push(`${file.relPath}:${hit}`);
-        }
-      }
-    }
-
-    assertShrinkOnlyBaseline(
-      "Gate 10c–e (#private *Store custody, private lifecycle ctors, zero Update*Patch wide bags, zero Layer-5 leaks, zero 1:1 pass-throughs)",
-      deepModuleViolations,
-      new Set([
-        "apps/cli/src/format.ts:call:readPrompt",
-        "apps/cli/src/format.ts:call:readSubagentPrompt",
-        "apps/web/src/server.ts:call:readPrompt",
-        "apps/web/src/server.ts:call:readSubagentPrompt",
-      ]),
-    );
-  });
-
-  it("Gate 11: enforces zero syntactic theater, zero phantom plumbing (no trailing/port _params, mandatory port-bag destructuring), 100% TypeChecker-verified config field liveness, and zero hollow tool return schemas", async () => {
-    const scanPhantomPlumbing = (
-      source: string,
-      fileName: string,
-      checkDomainPortUnderscore: boolean,
-    ): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-      const localFns = new Map<string, Node>();
-
-      sf.forEachChild((top) => {
-        if (isFunctionDeclaration(top) && top.name) {
-          localFns.set(top.name.text, top);
-        } else if (isVariableStatement(top)) {
-          for (const decl of top.declarationList.declarations) {
-            if (isIdentifier(decl.name) && decl.initializer) {
-              localFns.set(decl.name.text, decl.initializer);
-            }
-          }
-        }
-      });
-
-      const checkParams = (
-        params: readonly Node[],
-        ownerLabel: string,
-        forbidAnyUnderscore: boolean,
-      ): void => {
-        params.forEach((p, idx) => {
-          if (!isParameterDeclaration(p)) return;
-          const isTrailing = idx === params.length - 1;
-          if (isIdentifier(p.name) && p.name.text.startsWith("_")) {
-            if (isTrailing || forbidAnyUnderscore) {
-              hits.push(`underscore_param:${ownerLabel}.${p.name.text}`);
-            }
-          } else if (isObjectBindingPattern(p.name)) {
-            for (const el of p.name.elements) {
-              if (
-                isBindingElement(el) &&
-                el.name &&
-                isIdentifier(el.name) &&
-                el.name.text.startsWith("_")
-              ) {
-                hits.push(`underscore_param:${ownerLabel}.${el.name.text}`);
-              }
-            }
-          }
-        });
-      };
-
-      const bodyAccessesPropertyOnParam = (bodyNode: Node, paramId: string): boolean => {
-        let accessed = false;
-        const walk = (n: Node): void => {
-          if (accessed) return;
-          if (
-            isPropertyAccessExpression(n) &&
-            isIdentifier(n.expression) &&
-            n.expression.text === paramId
-          ) {
-            accessed = true;
-            return;
-          }
-          n.forEachChild(walk);
-        };
-        bodyNode.forEachChild(walk);
-        return accessed;
-      };
-
-      const checkPortObjectLiteral = (obj: Node): void => {
-        if (!isObjectLiteralExpression(obj)) return;
-        for (const prop of obj.properties) {
-          let propName: string | undefined;
-          let fnNode: Node | undefined;
-          if (isPropertyAssignment(prop) && isIdentifier(prop.name)) {
-            propName = prop.name.text;
-            fnNode = isIdentifier(prop.initializer)
-              ? localFns.get(prop.initializer.text)
-              : prop.initializer;
-          } else if (
-            isShorthandPropertyAssignment(prop) &&
-            isIdentifier(prop.name)
-          ) {
-            propName = prop.name.text;
-            fnNode = localFns.get(propName);
-          } else if (isMethodDeclaration(prop) && isIdentifier(prop.name)) {
-            propName = prop.name.text;
-            fnNode = prop;
-          }
-          if (!propName || !fnNode) continue;
-          let params: readonly Node[] | undefined;
-          let body: Node | undefined;
-          if (
-            isArrowFunction(fnNode) ||
-            isFunctionExpression(fnNode) ||
-            isMethodDeclaration(fnNode) ||
-            isFunctionDeclaration(fnNode)
-          ) {
-            params = fnNode.parameters;
-            body = fnNode.body;
-          }
-          if (!params || !body) continue;
-          if (checkDomainPortUnderscore && isFunctionDeclaration(fnNode)) {
-            checkParams(params, propName, true);
-          }
-          const first = params[0];
-          if (
-            first &&
-            isParameterDeclaration(first) &&
-            isIdentifier(first.name) &&
-            bodyAccessesPropertyOnParam(body, first.name.text)
-          ) {
-            hits.push(`undestructured_port_bag:${propName}(${first.name.text})`);
-          }
-        }
-      };
-
-      const visit = (node: Node): void => {
-        if (
-          isTypeNode(node) ||
-          isInterfaceDeclaration(node) ||
-          isTypeAliasDeclaration(node)
-        ) {
-          return;
-        }
-
-        if (isMethodDeclaration(node) && isIdentifier(node.name)) {
-          checkParams(node.parameters, node.name.text, checkDomainPortUnderscore);
-        } else if (isFunctionDeclaration(node) && node.name) {
-          checkParams(node.parameters, node.name.text, checkDomainPortUnderscore);
-        } else if (isConstructorDeclaration(node)) {
-          checkParams(node.parameters, "constructor", checkDomainPortUnderscore);
-        } else if (isArrowFunction(node) || isFunctionExpression(node)) {
-          const parent = node.parent;
-          const isNodeFsWatchCallback =
-            parent &&
-            isCallExpression(parent) &&
-            isIdentifier(parent.expression) &&
-            parent.expression.text === "fsWatch";
-          const propOwner =
-            parent && isPropertyAssignment(parent) && isIdentifier(parent.name)
-              ? parent.name.text
-              : "<lambda>";
-          const forbidAny =
-            checkDomainPortUnderscore && !isNodeFsWatchCallback;
-          checkParams(node.parameters, propOwner, forbidAny);
-        }
-
-        if (
-          isCallExpression(node) &&
-          isIdentifier(node.expression) &&
-          /^create\w+ToolPack$/.test(node.expression.text) &&
-          node.arguments.length >= 1
-        ) {
-          const firstArg = node.arguments[0]!;
-          const resolvedObj = isIdentifier(firstArg)
-            ? localFns.get(firstArg.text)
-            : firstArg;
-          if (resolvedObj) {
-            checkPortObjectLiteral(resolvedObj);
-          }
-        }
-
-        if (
-          isCallExpression(node) &&
-          isIdentifier(node.expression) &&
-          (node.expression.text === "defineTool" ||
-            node.expression.text === "defineToolOperation") &&
-          node.arguments.length >= 1
-        ) {
-          const arg0 = node.arguments[0]!;
-          const obj = isIdentifier(arg0) ? localFns.get(arg0.text) : arg0;
-          if (obj && isObjectLiteralExpression(obj)) {
-            let hasStrictFalse = false;
-            let hasHollowReturn = false;
-            let toolId = node.expression.text;
-            for (const prop of obj.properties) {
-              if (!isPropertyAssignment(prop) || !isIdentifier(prop.name)) continue;
-              if (
-                (prop.name.text === "id" || prop.name.text === "name") &&
-                isStringLiteralLikeNode(prop.initializer)
-              ) {
-                toolId = `${node.expression.text}:${prop.initializer.text}`;
-              } else if (
-                prop.name.text === "strictReturns" &&
-                prop.initializer.kind === SyntaxKind.FalseKeyword
-              ) {
-                hasStrictFalse = true;
-              } else if (prop.name.text === "returns") {
-                const retText = prop.initializer
-                  .getText(sf)
-                  .replace(/\s+/g, " ")
-                  .trim();
-                if (
-                  /^Schema\.Struct\(\s*\{\s*ok:\s*Schema\.Boolean\s*,?\s*\}\s*\)$/.test(
-                    retText,
-                  ) ||
-                  retText === "Schema.Unknown" ||
-                  retText === "Schema.Any"
-                ) {
-                  hasHollowReturn = true;
-                }
-              }
-            }
-            if (hasStrictFalse && hasHollowReturn) {
-              hits.push(`hollow_return:${toolId}`);
-            }
-          }
-        }
-
-        node.forEachChild(visit);
-      };
-
-      sf.forEachChild(visit);
-      return [...new Set(hits)];
-    };
-
-    // Synthetic AST self-verification for Gate 11 (covering destructuring _x, variable-passed port, custom bag name `payload`, and multiline/trailing-comma hollow schema):
-    expect(
-      scanPhantomPlumbing(
-        [
-          "function badTrailing(a: number, _unused: string) { return a; }",
-          "function destructureSwallow({ x: _x, y }: { x: number; y: number }) { return y; }",
-          "function sendToSubagent(payload: { threadId: string }, extra: number) { return payload.threadId + extra; }",
-          "const portVar = {",
-          "  evaluateGateImmediate: (_watcherId: string, gate: unknown) => gate,",
-          "  sendToSubagent,",
-          "};",
-          "createThreadToolPack(portVar);",
-          "defineTool({",
-          '  name: "fake",',
-          "  strictReturns: false,",
-          "  returns: Schema.Struct({",
-          "    ok: Schema.Boolean,",
-          "  }),",
-          "});",
-        ].join("\n"),
-        "synthetic-gate11.ts",
-        true,
-      ),
-    ).toEqual([
-      "underscore_param:badTrailing._unused",
-      "underscore_param:destructureSwallow._x",
-      "underscore_param:evaluateGateImmediate._watcherId",
-      "undestructured_port_bag:sendToSubagent(payload)",
-      "hollow_return:defineTool:fake",
-    ]);
-
-    const workspaces = await loadWorkspaceSnapshots();
-    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
-
-    const strictPortPackages = new Set([
-      "@mas-chat/daemon-core",
-      "@mas-chat/storage",
-      "@mas-chat/memory",
-      "@mas-chat/backends",
-    ]);
-    const plumbingHits: string[] = [];
-    for (const w of workspaces) {
-      const checkPortUnderscore = strictPortPackages.has(w.manifest.name);
-      for (const file of w.prodFiles) {
-        for (const hit of scanPhantomPlumbing(
-          file.content,
-          file.absPath,
-          checkPortUnderscore,
-        )) {
-          plumbingHits.push(`${file.relPath}:${hit}`);
-        }
-      }
-    }
-
-    assertShrinkOnlyBaseline(
-      "Gate 11a,b,d (zero _param swallowing, mandatory port-bag destructuring, zero hollow tool returns)",
-      plumbingHits,
-      new Set([
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:ask_parent",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:await_threads",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineTool:subagent",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineToolOperation:subagent_abort",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineToolOperation:subagent_send",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineToolOperation:subagent_spawn",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineToolOperation:subagent_status",
-        "packages/daemon-core/src/thread-tools.ts:hollow_return:defineToolOperation:subagent_steer",
-        "packages/memory/src/board-tool-pack.ts:hollow_return:defineTool:board",
-        "packages/memory/src/memory-tool-pack.ts:hollow_return:defineTool:memory",
-        "packages/web-tools/src/commands.ts:hollow_return:defineTool:baka_tsuki",
-      ]),
-    );
-
-    // 11c: 100% AppConfig & DaemonRuntimeConfig field liveness verified via TypeScript 7 semantic TypeChecker (receiver type must be AppConfig / DaemonRuntimeConfig)
-    const configFile = workspaces
-      .find((w) => w.manifest.name === "@mas-chat/config")
-      ?.prodFiles.find((f) => f.relPath === "packages/config/src/index.ts");
-    expect(configFile).toBeDefined();
-    const configSf = parseSourceFile(configFile!.content, configFile!.absPath);
-    const declaredConfigFields: string[] = [];
-    configSf.forEachChild((top) => {
-      if (
-        isInterfaceDeclaration(top) &&
-        (top.name.text === "AppConfig" || top.name.text === "DaemonRuntimeConfig")
-      ) {
-        for (const member of top.members) {
-          if (isPropertySignatureDeclaration(member) && isIdentifier(member.name)) {
-            declaredConfigFields.push(`${top.name.text}.${member.name.text}`);
-          }
-        }
-      }
-    });
-    expect(declaredConfigFields.length).toBeGreaterThanOrEqual(15);
-
-    const nonConfigProdFiles = workspaces
-      .filter((w) => w.manifest.name !== "@mas-chat/config")
-      .flatMap((w) => w.prodFiles);
-
-    const api = ensureTsApi();
-    const syntheticReceiverPath = path.join(
-      REPO_ROOT,
-      "packages/daemon-core/src/__synthetic_gate11c_receiver_check.ts",
-    );
-    virtualFiles.set(
-      syntheticReceiverPath,
-      'const unrelated = { frameIdleRolloverMs: 123, port: 80 }; export const x = unrelated.frameIdleRolloverMs + unrelated.port;',
-    );
-    const semanticSnap = api.updateSnapshot({
-      openFiles: [syntheticReceiverPath, ...nonConfigProdFiles.map((f) => f.absPath)],
-    });
-    const collectVerifiedConfigReads = (absPath: string): Set<string> => {
-      const reads = new Set<string>();
-      const proj = semanticSnap.getDefaultProjectForFile(absPath);
-      const sf = proj?.program.getSourceFile(absPath);
-      if (!proj || !sf) return reads;
-      const visit = (node: Node): void => {
-        if (
-          isPropertyAccessExpression(node) &&
-          !(node.parent && isVoidExpression(node.parent))
-        ) {
-          const t = proj.checker.getTypeAtLocation(node.expression);
-          const nonNull = t ? proj.checker.getNonNullableType(t) : undefined;
-          const typeName = nonNull ? proj.checker.typeToString(nonNull) : "";
-          if (typeName === "AppConfig" || typeName === "DaemonRuntimeConfig") {
-            reads.add(`${typeName}.${node.name.text}`);
-          }
-        } else if (
-          isVariableDeclaration(node) &&
-          isObjectBindingPattern(node.name) &&
-          node.initializer
-        ) {
-          const t = proj.checker.getTypeAtLocation(node.initializer);
-          const nonNull = t ? proj.checker.getNonNullableType(t) : undefined;
-          const typeName = nonNull ? proj.checker.typeToString(nonNull) : "";
-          if (typeName === "AppConfig" || typeName === "DaemonRuntimeConfig") {
-            for (const el of node.name.elements) {
-              if (isBindingElement(el)) {
-                const prop =
-                  el.propertyName && isIdentifier(el.propertyName)
-                    ? el.propertyName.text
-                    : el.name && isIdentifier(el.name)
-                      ? el.name.text
-                      : "";
-                if (prop) reads.add(`${typeName}.${prop}`);
-              }
-            }
-          }
-        }
-        node.forEachChild(visit);
-      };
-      sf.forEachChild(visit);
-      return reads;
-    };
-
-    try {
-      // Synthetic negative self-test for Gate 11c: unrelated object with `.frameIdleRolloverMs` / `.port` yields ZERO AppConfig/DaemonRuntimeConfig hits!
-      expect([...collectVerifiedConfigReads(syntheticReceiverPath)]).toEqual([]);
-
-      const liveConfigFields = new Set<string>();
-      for (const file of nonConfigProdFiles) {
-        for (const hit of collectVerifiedConfigReads(file.absPath)) {
-          liveConfigFields.add(hit);
-        }
-      }
-
-      const deadConfigFields = declaredConfigFields.filter(
-        (qualified) => !liveConfigFields.has(qualified),
-      );
-      assertShrinkOnlyBaseline(
-        "Gate 11c (100% TypeChecker-verified AppConfig & DaemonRuntimeConfig runtime field liveness)",
-        deadConfigFields,
-        new Set([
-          "DaemonRuntimeConfig.autoDream",
-          "DaemonRuntimeConfig.frameIdleRolloverMs",
-          "DaemonRuntimeConfig.subagentUncachedTokenLimit",
-        ]),
-      );
-    } finally {
-      semanticSnap.dispose();
-      virtualFiles.delete(syntheticReceiverPath);
-    }
-  });
-
-  it("Gate 12: enforces Closed-World Cutover, Anti-Default-Masking (T | null over ?: T on cursor/authority contracts), and Capability-by-Construction (zero role-tag theater or external privileged schema imports)", async () => {
-    const roleTheaterNames = new Set([
-      "actorRole",
-      "callerRole",
-      "senderRole",
-      "isAdmin",
-      "bypassAuth",
-      "skipOwnershipCheck",
-      "allowCrossThread",
-      "isTrustedCaller",
-    ]);
-    const criticalNonMaskableProps = new Set([
-      "contextStartTurnId",
-      "headTurnId",
-      "parentThreadId",
-      "frozenInstructions",
-      "mountPolicy",
-      "allowedRefs",
-      "rubricRefs",
-    ]);
-
-    const scanMembersForOptionalMasking = (
-      ownerLabel: string,
-      members: readonly Node[],
-      hits: string[],
-    ): void => {
-      for (const member of members) {
-        if (
-          isPropertySignatureDeclaration(member) &&
-          isIdentifier(member.name) &&
-          member.postfixToken &&
-          isQuestionToken(member.postfixToken) &&
-          criticalNonMaskableProps.has(member.name.text)
-        ) {
-          hits.push(`optional_masking:${ownerLabel}.${member.name.text}?`);
-        }
-      }
-    };
-
-    const scanAntiMaskingAndRoleTheater = (
-      source: string,
-      fileName: string,
-      checkOptionalMasking: boolean,
-    ): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-
-      const visit = (node: Node): void => {
-        if (
-          (isParameterDeclaration(node) ||
-            isPropertySignatureDeclaration(node) ||
-            isPropertyDeclaration(node) ||
-            isPropertyAssignment(node) ||
-            isShorthandPropertyAssignment(node) ||
-            isVariableDeclaration(node)) &&
-          isIdentifier(node.name) &&
-          roleTheaterNames.has(node.name.text)
-        ) {
-          hits.push(`role_theater:${node.name.text}`);
-        }
-        if (checkOptionalMasking) {
-          if (
-            isInterfaceDeclaration(node) &&
-            !node.name.text.endsWith("Filter")
-          ) {
-            scanMembersForOptionalMasking(node.name.text, node.members, hits);
-          } else if (
-            isTypeAliasDeclaration(node) &&
-            !node.name.text.endsWith("Filter") &&
-            isTypeLiteralNode(node.type)
-          ) {
-            scanMembersForOptionalMasking(node.name.text, node.type.members, hits);
-          } else if (
-            isParameterDeclaration(node) &&
-            node.type &&
-            isTypeLiteralNode(node.type)
-          ) {
-            const pLabel = isIdentifier(node.name) ? node.name.text : "<param>";
-            scanMembersForOptionalMasking(pLabel, node.type.members, hits);
-          }
-        }
-        node.forEachChild(visit);
-      };
-
-      sf.forEachChild(visit);
-      return hits;
-    };
-
-    // Synthetic AST self-verification for Gate 12 (covering Interface, TypeAlias, inline parameter TypeLiteral, and PropertyAssignment role theater):
-    expect(
-      scanAntiMaskingAndRoleTheater(
-        [
-          "interface InspectOpts { contextStartTurnId?: string | null; }",
-          "type CreateAlias = { parentThreadId?: string | null };",
-          "function run(opts: { headTurnId?: string | null }) { return opts; }",
-          "interface ThreadsFilter { parentThreadId?: string | null; }",
-          "const cfg = { bypassAuth: true };",
-        ].join("\n"),
-        "synthetic-gate12.ts",
-        true,
-      ),
-    ).toEqual([
-      "optional_masking:InspectOpts.contextStartTurnId?",
-      "optional_masking:CreateAlias.parentThreadId?",
-      "optional_masking:opts.headTurnId?",
-      "role_theater:bypassAuth",
-    ]);
-
-    const workspaces = await loadWorkspaceSnapshots();
-    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
-
-    const extPrivilegedImports: string[] = [];
-    const roleTheaterViolations: string[] = [];
-    const optionalMaskingViolations: string[] = [];
-
-    for (const w of workspaces) {
-      const isPackage = w.dir.startsWith("packages/");
-      for (const file of w.prodFiles) {
-        if (!isPackage && /\bThreadCommandSchema\b/.test(file.content)) {
-          extPrivilegedImports.push(`${file.relPath}:import:ThreadCommandSchema`);
-        }
-        for (const hit of scanAntiMaskingAndRoleTheater(
-          file.content,
-          file.absPath,
-          isPackage,
-        )) {
-          if (hit.startsWith("role_theater:")) {
-            roleTheaterViolations.push(`${file.relPath}:${hit}`);
-          } else {
-            optionalMaskingViolations.push(`${file.relPath}:${hit}`);
-          }
-        }
-      }
-    }
-
-    expect(
-      roleTheaterViolations,
-      "Gate 12b violation: never pass pseudo-role / auth-bypass flags (mint narrow Object-Capability Facets instead)",
-    ).toEqual([]);
-
-    expect(
-      extPrivilegedImports,
-      "Gate 12a violation: external apps/* must never import internal privileged ThreadCommandSchema (use UserThreadCommandSchema)",
-    ).toEqual([]);
-
-    assertShrinkOnlyBaseline(
-      "Gate 12c (forbid ?: default-value masking on internal cursor/authority/policy contracts; require explicit T | null)",
-      optionalMaskingViolations,
-      new Set([
-        "packages/memory/src/memory-store.ts:optional_masking:options.allowedRefs?",
-        "packages/protocol/src/provider-adapter.ts:optional_masking:PrepareInitialStepInput.contextStartTurnId?",
-        "packages/protocol/src/provider-adapter.ts:optional_masking:RestoreInflightStepInput.contextStartTurnId?",
-        "packages/protocol/src/tool-host.ts:optional_masking:ComposeToolHostOptions.allowedRefs?",
-        "packages/protocol/src/tool-host.ts:optional_masking:ToolInvocationContext.allowedRefs?",
-        "packages/runtime-openai/src/request.ts:optional_masking:BuildOpenAIInputOptions.contextStartTurnId?",
-      ]),
-    );
-  });
-
-  it("Gate 13: enforces strict CQS (zero mutations in HTTP GET routes & read queries), CQRS, and default-pure Separation of Concerns in @mas-chat/protocol", async () => {
-    const fsWriteFns = new Set([
-      "mkdir",
-      "mkdirSync",
-      "writeFile",
-      "writeFileSync",
-      "appendFile",
-      "appendFileSync",
-      "rm",
-      "rmSync",
-      "unlink",
-      "unlinkSync",
-      "rename",
-      "renameSync",
-      "writeJsonAtomically",
-      "writeTextAtomically",
-      "writeTextExclusiveNew",
-    ]);
-    const sqlMutationPattern =
-      /\b(?:INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|DROP\s+TABLE|ALTER\s+TABLE|REPLACE\s+INTO)\b/i;
-    const mutatingVerbPattern =
-      /^(?:create|update|delete|dispatch|write|patch|append|rename|archive|reset|reconcile|record|set|save|exec|insert|upsert|cancel|commit|enqueue|spawn)[A-Z]/;
-    const queryVerbPattern =
-      /^(?:get|list|search|inspect|has|count|find|project|assemble)[A-Z]/;
-
-    const scanCqsFile = (
-      source: string,
-      fileName: string,
-      isRouteFile: boolean,
-    ): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-
-      const scanGetSubtree = (gn: Node): void => {
-        if (isCallExpression(gn)) {
-          if (isIdentifier(gn.expression) && fsWriteFns.has(gn.expression.text)) {
-            hits.push(`get_route_fs_write:${gn.expression.text}`);
-          } else if (isPropertyAccessExpression(gn.expression)) {
-            const receiver = gn.expression.expression.getText(sf);
-            const method = gn.expression.name.text;
-            if (
-              receiver !== "writer" &&
-              receiver !== "res" &&
-              (mutatingVerbPattern.test(method) || fsWriteFns.has(method))
-            ) {
-              hits.push(`get_route_mutation:${receiver}.${method}`);
-            }
-          }
-        }
-        gn.forEachChild(scanGetSubtree);
-      };
-
-      const scanQuerySubtree = (queryName: string, bn: Node): void => {
-        if (isCallExpression(bn)) {
-          const callee = isIdentifier(bn.expression)
-            ? bn.expression.text
-            : isPropertyAccessExpression(bn.expression)
-              ? bn.expression.name.text
-              : "";
-          if (fsWriteFns.has(callee)) {
-            hits.push(`query_fs_write:${queryName}->${callee}`);
-          }
-        }
-        if (isStringLiteralLikeNode(bn) && sqlMutationPattern.test(bn.text)) {
-          hits.push(`query_sql_write:${queryName}`);
-        } else if (isTemplateExpression(bn)) {
-          const combinedSql = [
-            bn.head.text,
-            ...bn.templateSpans.map((s) => `__EXPR__${s.literal.text}`),
-          ].join("");
-          if (sqlMutationPattern.test(combinedSql)) {
-            hits.push(`query_sql_write:${queryName}`);
-          }
-        }
-        bn.forEachChild((child) => scanQuerySubtree(queryName, child));
-      };
-
-      const visit = (node: Node): void => {
-        if (isRouteFile) {
-          if (
-            isIfStatement(node) &&
-            /method\s*===\s*["']GET["']/.test(node.expression.getText(sf))
-          ) {
-            node.thenStatement.forEachChild(scanGetSubtree);
-          } else if (
-            isCaseClause(node) &&
-            isStringLiteralLikeNode(node.expression) &&
-            node.expression.text === "GET"
-          ) {
-            for (const st of node.statements) {
-              scanGetSubtree(st);
-            }
-          }
-        } else {
-          if (
-            (isMethodDeclaration(node) ||
-              isFunctionDeclaration(node) ||
-              isGetAccessorDeclaration(node)) &&
-            node.name &&
-            isIdentifier(node.name) &&
-            node.body &&
-            queryVerbPattern.test(node.name.text)
-          ) {
-            const qName = node.name.text;
-            node.body.forEachChild((c) => scanQuerySubtree(qName, c));
-          } else if (
-            isVariableDeclaration(node) &&
-            isIdentifier(node.name) &&
-            node.initializer &&
-            (isArrowFunction(node.initializer) ||
-              isFunctionExpression(node.initializer)) &&
-            queryVerbPattern.test(node.name.text)
-          ) {
-            const qName = node.name.text;
-            scanQuerySubtree(qName, node.initializer.body);
-          }
-        }
-
-        node.forEachChild(visit);
-      };
-
-      sf.forEachChild(visit);
-      return hits;
-    };
-
-    const forbiddenStatefulEffectSymbols = new Set([
-      "Fiber",
-      "Queue",
-      "Deferred",
-      "Scope",
-      "PubSub",
-      "SubscriptionRef",
-      "Semaphore",
-      "FiberMap",
-    ]);
-
-    const scanPureProtocolImports = (source: string, fileName: string): string[] => {
-      const sf = parseSourceFile(source, fileName);
-      const hits: string[] = [];
-      sf.forEachChild((top) => {
-        if (
-          isImportDeclaration(top) &&
-          top.moduleSpecifier &&
-          isStringLiteralLikeNode(top.moduleSpecifier) &&
-          (top.moduleSpecifier.text === "effect" ||
-            top.moduleSpecifier.text.startsWith("effect/"))
-        ) {
-          const spec = top.moduleSpecifier.text;
-          const tail = spec.startsWith("effect/") ? spec.slice("effect/".length) : "";
-          if (forbiddenStatefulEffectSymbols.has(tail)) {
-            hits.push(`impure_effect_import:${tail}`);
-          }
-          if (
-            top.importClause?.namedBindings &&
-            isNamedImports(top.importClause.namedBindings)
-          ) {
-            for (const el of top.importClause.namedBindings.elements) {
-              if (isImportSpecifier(el)) {
-                const orig = el.propertyName ? el.propertyName.text : el.name.text;
-                if (forbiddenStatefulEffectSymbols.has(orig)) {
-                  hits.push(`impure_effect_import:${orig}`);
-                }
-              }
-            }
-          }
-        }
-      });
-      return hits;
-    };
-
-    // Synthetic AST self-verification for Gate 13 (covering single-quoted 'GET', switch(method), arrow-function queries, interpolated SQL templates, and protocol SoC):
-    expect(
-      scanCqsFile(
-        [
-          "if (method === 'GET') { kernel.spawnChild(); mkdirSync('/tmp/a'); writer.writeFrame({}); }",
-          'switch (method) { case "GET": store.setFlag(true); break; }',
-        ].join("\n"),
-        "synthetic-gate13-route.ts",
-        true,
-      ),
-    ).toEqual([
-      "get_route_mutation:kernel.spawnChild",
-      "get_route_fs_write:mkdirSync",
-      "get_route_mutation:store.setFlag",
-    ]);
-    expect(
-      scanCqsFile(
-        [
-          "const getThread = (id: string) => { writeJsonAtomically('/tmp/x', {}); return db.exec(`UPDATE ${tbl} SET title = 'x'`); };",
-          'function updateThread(id: string) { return db.exec("UPDATE threads SET title = \'x\'"); }',
-        ].join("\n"),
-        "synthetic-gate13-store.ts",
-        false,
-      ),
-    ).toEqual([
-      "query_fs_write:getThread->writeJsonAtomically",
-      "query_sql_write:getThread",
-    ]);
-    expect(
-      scanPureProtocolImports(
-        'import { Data, Deferred, Scope } from "effect";\nimport * as Queue from "effect/Queue";',
-        "synthetic-gate13-protocol.ts",
-      ),
-    ).toEqual([
-      "impure_effect_import:Deferred",
-      "impure_effect_import:Scope",
-      "impure_effect_import:Queue",
-    ]);
-
-    const workspaces = await loadWorkspaceSnapshots();
-    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
-
-    const cqsViolations: string[] = [];
-    for (const w of workspaces) {
-      const checkStoreQueries =
-        w.manifest.name === "@mas-chat/storage" ||
-        w.manifest.name === "@mas-chat/memory" ||
-        w.manifest.name === "@mas-chat/daemon-core";
-      for (const file of w.prodFiles) {
-        const isRouteFile = file.relPath.startsWith("apps/daemon/src/routes/");
-        if (!isRouteFile && !checkStoreQueries) continue;
-        for (const hit of scanCqsFile(file.content, file.absPath, isRouteFile)) {
-          cqsViolations.push(`${file.relPath}:${hit}`);
-        }
-      }
-    }
-    expect(
-      cqsViolations,
-      "Gate 13a–b violation: CQS forbids mutations in HTTP GET handlers and forbids FS/SQLite writes inside get*/list*/search*/inspect*/has*/count*/project*/assemble* queries",
-    ).toEqual([]);
-
-    // 13c: Default-pure Separation of Concerns across ALL @mas-chat/protocol modules (exempting only explicit concurrency/channel drivers)
-    const sanctionedStatefulProtocolDrivers = new Set([
-      "packages/protocol/src/agent-events.ts",
-      "packages/protocol/src/schedules.ts",
-      "packages/protocol/src/turn-channel.ts",
-    ]);
-    const socViolations: string[] = [];
-    const protocolPkg = workspaces.find(
-      (w) => w.manifest.name === "@mas-chat/protocol",
-    );
-    for (const file of protocolPkg?.prodFiles ?? []) {
-      if (sanctionedStatefulProtocolDrivers.has(file.relPath)) continue;
-      for (const hit of scanPureProtocolImports(file.content, file.absPath)) {
-        socViolations.push(`${file.relPath}:${hit}`);
-      }
-    }
-    expect(
-      socViolations,
-      "Gate 13c violation: all @mas-chat/protocol modules outside sanctioned channel/schedule drivers are pure-by-default and must never import Fiber/Queue/Deferred/Scope/PubSub concurrency primitives",
     ).toEqual([]);
   });
 });

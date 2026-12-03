@@ -248,7 +248,7 @@ export interface UserWorkbenchFacet {
 }
 
 /**
- * Narrow write-only facet reserved for non-blocking small-model auto-titling (`Slice 5.8.2`).
+ * Narrow write-only facet reserved for non-blocking small-model auto-titling (`Slice 6`).
  * Enforces SQL `WHERE title IS NULL OR title_source != 'user'` so human renames can never be clobbered.
  */
 export interface AutoTitleSink {

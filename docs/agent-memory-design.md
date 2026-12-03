@@ -69,7 +69,7 @@
 
 ---
 
-## 4. 系统 `Thread` 形态 `Dream` 巩固流程（Slice 7 闭环规范）
+## 4. 系统 `Thread` 形态 `Dream` 巩固流程（Slice 8 闭环规范）
 
 触发 `dream` 时不设独立执行物种或额外锁文件，由内核组装自上次巩固水位以来的两路增量简报，派生一条标准**系统巩固 `Thread`** 在 `AgentCell` 上执行：
 1. **输入简报**：① 经 `analyzeTurn` 提取新增轮次的 **用户原话 + `SteerTurnPart` + 终态回答 + 机械工具路标**（按需 `recall` 精读）及 `inbox/*.md`、`board/archive/`；② `state.sqlite` 中未消费的人类纠偏 `friction_events`（`coalesce / preempt_step / rewind / board_user_override / disposition_rejected`）。

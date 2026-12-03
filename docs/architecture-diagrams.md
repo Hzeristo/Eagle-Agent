@@ -3,13 +3,13 @@
 > **定位与反腐化准则**：本文件只维护代码自身难以一目了然的 **6 张拓扑、状态机与并发时序图**。  
 > - **零手抄签名**：具体接口/Schema 以 `packages/protocol/src/*.ts` 编译器真源为准；核心文字规范见 [daemon-architecture-design.md](./daemon-architecture-design.md)；跨切片预留槽位见 [implementation-plan.md](./implementation-plan.md) §2；  
 > - **术语边界**：图中 `Thread` 均指持久化 Agent 执行串（`threads/<threadId>/turns.jsonl`），而非 OS 线程；  
-> - **机器锁死**：图 1 的分层依赖与全仓 13 道反胶水约束由 [`packages/protocol/src/architecture-dag.test.ts`](../packages/protocol/src/architecture-dag.test.ts) 在每次 `pnpm test` 时自动校验。
+> - **机器锁死**：图 1 的分层依赖与全仓 8 道纯结构与语言级原语约束由 [`packages/protocol/src/architecture-dag.test.ts`](../packages/protocol/src/architecture-dag.test.ts)（Gates 1–8）在每次 `pnpm test` 时自动校验。
 
 ---
 
 ## 1. 包职责边界与单向依赖 DAG（Layer 0 → Layer 5）
 
-实线节点为已封板包（Slices 1–5.8），虚线节点为计划新增包（Slice 6 `@mas-chat/sandbox-compute`）。依赖方向严格自上而下（仅允许向更低 Layer 引用）：
+实线节点为已封板包（Slices 1–5.8），虚线节点为计划新增包（Slice 7 `@mas-chat/sandbox-compute`）。依赖方向严格自上而下（仅允许向更低 Layer 引用）：
 
 ```mermaid
 flowchart TB
@@ -24,7 +24,7 @@ flowchart TB
     WEBTOOLS["@mas-chat/web-tools (SSRF-Checked read_web, baka_tsuki & SnapshotStore)"]
     MEM["@mas-chat/memory (Pure Markdown 4-Layer Memory & 3-Way BOARD.md ToolPack)"]
     STORE["@mas-chat/storage (Unified Thread Persistence: turns.jsonl + inflight.json + Schema v5 state.sqlite)"]
-    SANDBOX["@mas-chat/sandbox-compute [Slice 6] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
+    SANDBOX["@mas-chat/sandbox-compute [Slice 7] (Tier-2 Controlled Workbench & Read-Only PTC Bridge)"]
   end
 
   subgraph L2["Layer 2 — 原生双引擎薄协议流适配器（彼此隔离 / 无损保真原生结构 / 零存储依赖）"]
@@ -86,17 +86,13 @@ flowchart TB
   style SANDBOX stroke-dasharray: 5 5
 ```
 
-**AST 架构棘轮速查表（`architecture-dag.test.ts` Gates 1–13）**：
+**结构化 AST 架构门禁速查表（`architecture-dag.test.ts` Gates 1–8，零业务标识符点名）**：
 
 | Gate | 机器强制约束摘要 |
 | --- | --- |
-| **Gate 1–2** | 严格单向 `PACKAGE_LAYER_RANK`；`@mas-chat/protocol` 唯一运行时外部依赖为 `["effect"]`；`openai` / `@google/genai` 仅限各自 Layer 2 包；`@mas-chat/storage` 唯一工作区消费方锁死为 `@mas-chat/daemon-core`；DOM 类型库仅限 `@mas-chat/web` |
-| **Gate 3–5** | `@mas-chat/protocol` 禁 Node I/O 与硬编码业务工具名；生产源码禁模块级有状态 `/g`、`/y` 正则单例；薄客户端禁引内核/后端/运行时；全仓强制 8 项严格编译标志 |
-| **Gate 6** | 服务端仅 `apps/daemon` 持有唯一 `ManagedRuntime`（禁内部 `Effect.run*` 逃逸）；禁裸 `new AbortController()` 与内核层裸 `new Promise` Waiter |
-| **Gate 7** | 核心协议与状态机模块严禁手写 `_tag` 级联 `if/else` 或含模糊 `default:` 的 `switch`，强制 `Match.tagsExhaustive` |
-| **Gate 8** | `Layer 0–4` 与 `apps/{daemon,cli}` 禁裸 `setTimeout` / `setInterval`（仅 `SleepWakeMonitor` 挂钟跳变探针单点豁免），统一走 `Schedule` + `Clock` |
-| **Gate 9** | 禁 `storage/memory/web-tools` 的 `*Store` 声明 `onXxx` 构造回调；禁私设 4 类 `WorkspaceEvent` 之外的跨包 SSE 事件；永久封禁已退役模块路径复活 |
-| **Gate 10–13** | 协调器 `*Store` 强制 `#private`、生命周期宿主 `private constructor`、禁全可选 `Update*Patch` 宽表补丁、禁 `_param` 吞参与 `AppConfig` 100% 活性、外围窄能力 Facet（禁 `apps/*` 引 `ThreadCommandSchema` 与伪角色字段）、严格 CQS/CQRS 与 `protocol` 默认纯代数隔离 |
+| **Gate 1–2** | 严格单向 `PACKAGE_LAYER_RANK`；`@mas-chat/protocol` 唯一运行时依赖为 `["effect"]`；`openai` / `@google/genai` 仅限各自 Layer 2 包；`@mas-chat/storage`（及 `node:sqlite`）仅归 `@mas-chat/daemon-core` 消费；薄客户端禁引内核/运行时；窄跨包 barrel 导出（禁 `import *`、禁新增 `export *` 与未消费导出） |
+| **Gate 3–5** | `@mas-chat/protocol` 与 Web 浏览器可达闭包禁 `node:*` 与 Node 全局变量，`protocol` 默认禁引入有状态并发原语（`Fiber/Queue/Deferred/Scope/PubSub`）；禁模块级 `/g`、`/y` 有状态正则单例；全仓强制 8 项严格编译标志与非 Web `DOM` 隔离 |
+| **Gate 6–8** | 服务端仅 `apps/daemon` 持有唯一 `ManagedRuntime`（禁内部 `Effect.run*` 逃逸、裸 `AbortController` 与内核层裸 `new Promise`）；ADT 派发强制 `Match.tagsExhaustive`（禁手写 `_tag ===` / `switch(_tag)`）；全服务端定时统一走 `Schedule` + `Clock`（禁裸 `setTimeout` / `setInterval`） |
 
 ---
 
@@ -197,11 +193,11 @@ flowchart LR
     OBS["Observability & Journal Commit Layer (Tracer Spans / Metrics / Zero Store Callbacks)"]
   end
 
-  subgraph Ring1["Ring 1 — @mas-chat/sandbox-compute 受控算力舱 [Slice 6]"]
+  subgraph Ring1["Ring 1 — @mas-chat/sandbox-compute 受控算力舱 [Slice 7]"]
     PTC["Tier-2 Workbench (node --permission | python3 + sandbox-exec + taskpolicy -b) + Read-Only PtcHostBridge + Stateless llm_map"]
   end
 
-  subgraph Ring2["Ring 2 — OS-as-a-Service 原生桥与带外审批环 [Slices 7-8]"]
+  subgraph Ring2["Ring 2 — OS-as-a-Service 原生桥与带外审批环 [Slices 8-9]"]
     OS_RO["Read-Only OS Adapters (Spotlight mdfind / textutil / Vision OCR / RO-SQLite / vm_stat)"]
     APPROVAL["ApprovalGate Ticket + Out-of-Band OS Auth (Touch ID / SecurityAgent / Polkit / UAC)"]
   end
@@ -212,7 +208,7 @@ flowchart LR
     TOPICS["memory/topics/*.md (kind: topic | rubric) & user.md & inbox/ (Pure Markdown + mtimeMs/size Cache)"]
     SQLITE["state.sqlite (threads / thread_watches / entity_edges / friction_events / turns_fts / usage_ledger)"]
     JOURNALS["threads/<threadId>/turns.jsonl (session.created + turn.committed + headTurnId Rewind + 180k Folding)"]
-    ARTIFACTS["web-documents/* & artifacts/* + workspaces/* [Slice 6]"]
+    ARTIFACTS["web-documents/* & artifacts/* + workspaces/* [Slice 7]"]
   end
 
   USER -->|"POST /commands (202) & Single GET /api/events"| BUS

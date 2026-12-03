@@ -1,6 +1,6 @@
 # 桌面常驻 Personal Agent 总体架构规范：同心三环、闭合事件微内核与原生系统借力
 
-状态：Architecture Locked（Schema v5.0 Baseline · Slice 5.8.2 State Algebra & Step-Ingress Cutover）  
+状态：Architecture Locked（Schema v5.0 Baseline · Slice 6 Runtime Microkernel & Resident AgentCell Design）  
 关联文档：[architecture-diagrams.md](./architecture-diagrams.md)（分层 DAG 与状态/时序图）、[agent-memory-design.md](./agent-memory-design.md)（四层记忆与 `BOARD.md`）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）、[implementation-plan.md](./implementation-plan.md)（端口活性矩阵与待建切片）、[technical-route.md](./technical-route.md)（ADR 决策台账）
 
 > **阅读与维护约定**：本文是内核边界、事件代数、进程模型与安全门禁的**唯一现行总纲**（合并原总体架构、全 Agent 事件架构与 Schema v5.0 规范）。具体类型与 JSON Schema 一律以 `packages/protocol/src/*.ts` 编译器真源为准，不在文档手抄函数签名。
@@ -18,20 +18,20 @@
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────────┐
 │ Ring 2 — 受控宿主机系统服务桥与带外审批环 (OS-as-a-Service & Approval Gate)     │
-│  [Slices 7–8 插件化扩展]                                                        │
+│  [Slices 8–9 插件化扩展]                                                        │
 │  • 守护底座：系统钥匙串读密钥 (Keychain/DPAPI/libsecret) | caffeinate 防闲置休眠│
 │  • 只读感知 (mutability="read_only", 可并发批处理 & 进只读 PTC)：               │
 │      Spotlight/mdfind 索引 | textutil & Vision OCR | 应用只读 SQLite | 宿主机遥测│
 │  • 特权动作闸门 (mutability="approval_required", 仅限 top_level, 严禁进 PTC)：   │
 │      固定 argv 无 Shell 意图 -> 挂起 ApprovalTicket -> Touch ID/Web/CLI 拍板    │
 │  ┌───────────────────────────────────────────────────────────────────────────┐  │
-│  │ Ring 1 — 近存受控算力舱 (@mas-chat/sandbox-compute — Slice 6)             │  │
+│  │ Ring 1 — 近存受控算力舱 (@mas-chat/sandbox-compute — Slice 7)             │  │
 │  │  • Node.js 24 原生 `node --permission` C++ 沙盒（禁网/禁子进程/锁工作目录）│  │
 │  │  • 隔离 Python：`python3 -I -B` + PEP 578 + macOS `sandbox-exec` 禁网     │  │
 │  │    + `taskpolicy -b` 能效核钳制 (Linux `bwrap` / Windows Job Object)       │  │
 │  │  • CQS `PtcHostBridge`：仅暴露受权 `read_only` 工具 + 有界单步 `llm_map`   │  │
 │  │  ┌─────────────────────────────────────────────────────────────────────┐  │  │
-│  │  │ Ring 0 — 函数式认知与事件微内核 (effect@4 单一底座 — 已封板)        │  │  │
+│  │  │ Ring 0 — 函数式认知与事件微内核 (effect@4 单一底座 — Slice 6 原位重铸) │  │  │
 │  │  │  • 双原生薄 ProviderFrame 流适配器 (WS 热池 / H2 Keep-Alive)        │  │  │
 │  │  │  • 纯值 Thread 整体状态代数 + 单发 Step 异步回流 + Effect.Schema    │  │  │
 │  │  │  • 统一存储提交 (@mas-chat/storage) + 常驻轻量 AgentCell 调度壳     │  │  │
@@ -93,7 +93,7 @@
   2. **`ToolStep(turnId, stepEpoch)`**：接收只读快照（`authorizedRefs`、`retired`、`loopState`），执行单批本地工具（`read_only` 并行、`append_only / state_mutating` 串行），将新铸造 `mintedRefs`、`retiredDelta` 与工具输出（或纯意图 `ToolOutcome.Deferred`）**纯值回流**（拔除 `mintAuthorizedRef` 等旁路可变回调）；
   3. **`WatchStep(watchEpoch)` & `AuxStep`**：子线程汇合等待与后台小模型自动命名同样作为单发异步任务按值回流。
 - **异步纪元失效 ≠ 外部副作用回滚（工具自包含四铁律）**：`stepEpoch` 失配仅丢弃进入 `Thread` 草稿的认知返回值，**绝不撤销已发生的外部变更**，所有工具实现必须自包含：
-  1. **`Deferred` 挂起前零持久写**：凡返回 `ToolOutcome.Deferred` 的工具在返回前必须 `100%` 零持久副作用（仅做纯参数校验与挂起意图描述）；`thread_watches` 与 Slice 8 `approval_tickets` 严禁在工具 `execute()` 内提前落库，而是在 `Thread` 真正提交进入 `Suspended` 时随 `saveThreadSnapshot` 同事务原子物化、离开 `Suspended` 时同事务核销，根绝迟到 `Deferred` 留下的悬空票据/监听行；
+  1. **`Deferred` 挂起前零持久写**：凡返回 `ToolOutcome.Deferred` 的工具在返回前必须 `100%` 零持久副作用（仅做纯参数校验与挂起意图描述）；`thread_watches` 与 Slice 9 `approval_tickets` 严禁在工具 `execute()` 内提前落库，而是在 `Thread` 真正提交进入 `Suspended` 时随 `saveThreadSnapshot` 同事务原子物化、离开 `Suspended` 时同事务核销，根绝迟到 `Deferred` 留下的悬空票据/监听行；
   2. **零旁路状态回调**：禁止工具通过上下文回调原地偷改宿主集合或计数器，一律随 `Step` 结果按值交割；
   3. **外部状态可自愈收敛**：`board_patch` 在本轮中途取消时因 `CommittedBase.seenBoardRev` 未推进，下轮自动由 `<board_delta>` 补齐认知；`subagent(spawn)` 落库即具名绑定 `parent_thread_id`，由 `<live_state>` 投影自洽可见，并在父线程 `Archived` 时级联收口；
   4. **文件/产物原子发布**：`artifacts/<threadId>/*`、`BOARD.md`、`inbox/*.md`、`SnapshotStore` 一律采用 `write temp + atomic rename`（或 `wx` 独占新建），确保 `stepScope` 随时中断均不残留半截损坏文件。
@@ -127,7 +127,7 @@
 ### 3.2 `BOARD.md` 快慢解耦、`Inline & Spill` 与受管文件双通道
 1. **单帧前缀冻结与尾部增量**：上下文帧首轮将基础提示词 + `MEMORY.md` + `BOARD.md` 锁入候选帧 `frozenInstructions`，完结提交后在帧内逐字节冻结（保住 95% Token-0 前缀缓存）；帧内 `BOARD.md`（≤ 120 行 / ≤ 8 KB，保留 32 版快照执行 `##` 小节级确定性三路合并）变更时，步首以微秒级比对 `seenBoardRev < headRev` 追加 `<board_delta>` 至输入尾部；当前线程无在途后台 Subagent 时 `<live_state>` 保持 **0 字节零注入**。
 2. **`Inline & Spill` 链式召回（`recall`）**：统一遵守 `DEFAULT_INLINE_CHAR_BUDGET = 2,400` 字符内联上限与 `offset` 游标续读；支持 `thread:`、`turn:`、`board#`、`archive:`、`mem:`、`doc:`、`artifact:` 及预留只读槽 `vault:`、`ext:`、`kg:`、`skill:`。
-3. **受管写与外部改盘防抖**：因 AST Gate 9 禁止 `*Store` 携带 `onXxx` 回调，工具与 HTTP 路由写白板/记忆一律经 `DaemonKernel` 受管 `Effect` 方法（原子写盘 → 登记 `(mtimeMs, size)` 自写指纹 → 发 `WorkspaceResourceChanged`）；外部编辑器直改磁盘由 `fs.watch` + `Stream.debounce` 捕获（过滤自写回声，外部覆写 `BOARD.md` 自动记入 `friction_events`）。
+3. **受管写与外部改盘防抖**：`*Store` 不携带任何 `onXxx` 回调，工具与 HTTP 路由写白板/记忆一律经 `DaemonKernel` 受管 `Effect` 方法（原子写盘 → 登记 `(mtimeMs, size)` 自写指纹 → 发 `WorkspaceResourceChanged`）；外部编辑器直改磁盘由 `fs.watch` + `Stream.debounce` 捕获（过滤自写回声，外部覆写 `BOARD.md` 自动记入 `friction_events`）。
 
 ### 3.3 正交可观测性 `Layer`、虚拟时钟与休眠自愈
 - **封轮单事务派生**：`turns.jsonl` 追加成功后，由 `@mas-chat/storage` 单事务落盘全量 `Thread` 快照并派生更新 `usage_ledger`、`turns_fts` 与 `entity_edges`，配合 `Effect.withSpan` 与 `Metric.*` 采集遥测；`friction_events` 仅记录真实人类纠偏（`coalesce / preempt_step / rewind / board_user_override / disposition_rejected`）。
@@ -135,7 +135,7 @@
 
 ---
 
-## 4. 全双工 Runtime、四级工具门禁与 Slices 6–9 扩展契约
+## 4. 全双工 Runtime、四级工具门禁与 Slices 7–10 扩展契约
 
 ### 4.1 双原生流铁律与四档抢占（Gear 1–4）
 - **OpenAI Responses**：强制 `store: false` + 确定性 `prompt_cache_key` + 无 `previous_response_id` 本地全量重放（优先 WS/SSE `background: true`，仅在全局策略允许且显式返回 HTTP 400 不支持 `background` 时降级前台）。
@@ -153,15 +153,15 @@
 | **`state_mutating`** | 仅 `"top_level"` | 单步串行 / `Deferred` | ❌ **拦截** | `board_{patch,archive}`、`subagent(spawn\|send\|steer\|abort)`、`ask_parent`、`await_threads`、`workbench_exec` |
 | **`approval_required`** | 强制仅 `"top_level"` | 返回 `Deferred(AwaitingApproval)` | ❌ **绝对禁止** | 受控宿主机固定 `argv` 动作与外部写操作 |
 
-### 4.3 Slices 6–9 外环模块契约
-1. **Ring 1 受控算力舱（Slice 6 `@mas-chat/sandbox-compute`）**：挂载于 `"sandbox_artifact"`，提供绑定 `Thread` 生命周期的 `<MAS_CHAT_DATA_DIR>/workspaces/<threadId>/`（支持 `reset`，产物导出至 `artifacts/<threadId>/`）：
+### 4.3 Slices 7–10 外环模块契约
+1. **Ring 1 受控算力舱（Slice 7 `@mas-chat/sandbox-compute`）**：挂载于 `"sandbox_artifact"`，提供绑定 `Thread` 生命周期的 `<MAS_CHAT_DATA_DIR>/workspaces/<threadId>/`（支持 `reset`，产物导出至 `artifacts/<threadId>/`）：
    - 双原生执行器（`ComputeRunner` 窄接口）：Node.js 24 `node --permission --allow-fs-read/write=<workspace> --max-old-space-size=256`（三端一致禁网/禁子进程/禁插件）与净空环境的 `python3 -I -B` + PEP 578（macOS `sandbox-exec` 禁网 + `taskpolicy -b` 绑 E-cores；Linux `bwrap --unshare-net`；Windows Job Object `KILL_ON_JOB_CLOSE`）；
    - `PtcHostBridge` 五重护栏：只读 `executeSdkOperation` + 受配额无状态单步 `llm_map`、跨桥/抓取/超时/`stdout` 字节硬顶、6 类正交 `PtcRunFailure`（`parse_failure | thrown_exception | invalid_completion | output_overflow | budget_expiry | aborted`）、`subcall` 进度广播与重复调用熔断、`stepScope` 终结器秒杀进程树。认识论上专司结构测绘与定量对勘，严禁拿 `grep` 替代文学潜台词顺读。
-2. **跨重启汇合、`Dream` 闭环与 `WakeClock`（Slice 7）**：冷启动扫描 `thread_watches` 重挂监听；`Dream` 作为标准系统 `Thread` 运行；`schedules` 基于 `Schedule.cron` 联动 `SleepWakeMonitor`（`catch_up_once | skip_if_stale | fire_immediately`）投递 `Submit` 或超时 `ResolveCall`。
-3. **三级可治理 Action 与 OS 原生借力（Slice 8）**：
+2. **跨重启汇合、`Dream` 闭环与 `WakeClock`（Slice 8）**：冷启动扫描 `thread_watches` 重挂监听；`Dream` 作为标准系统 `Thread` 运行；`schedules` 基于 `Schedule.cron` 联动 `SleepWakeMonitor`（`catch_up_once | skip_if_stale | fire_immediately`）投递 `Submit` 或超时 `ResolveCall`。
+3. **三级可治理 Action 与 OS 原生借力（Slice 9）**：
    - `outbox_items` 草稿箱承接可逆行动草案与 `preview / diff`；`approval_required` 工具在返回前保持零持久副作用（仅返回纯意图 `ToolOutcome.Deferred(AwaitingApproval)`），随 `Thread` 提交进入 `Suspended` 时在 `saveThreadSnapshot` 单事务内原子物化 `approval_tickets`（若在途被取消/回退则离开 `Suspended` 时同事务核销），经 Web/CLI/原生生物鉴权（macOS Touch ID / Windows Hello / Polkit）拍板后执行固定 `argv` 并投递 `ResolveCall`；
    - `local_vault_ro`（`vault:`）封装跨平台只读原语（macOS `mdfind`/`textutil`/Vision OCR、Windows Search/OCR、Linux `plocate`/`rg`/`pdftotext` 及只读 `node:sqlite`）。
-4. **可演化 `workflows/*.md` 与三级 Proactive Service（Slice 9）**：基于 `effect/HKT` Selective 双解释器实现发车前 `0-Token` 静态权限/预算上界预检 ⊕ 动态 `Thread` 编排（工作流修订走 `Action Outbox` Diff 提案）；外部传感器遵循「Tier 0 零 Token 水位比对 → Tier 1 后台静默草稿入 `Outbox` → Tier 2 免打扰/冷却窗/驳回率自适应收敛」三级降噪漏斗。
+4. **可演化 `workflows/*.md` 与三级 Proactive Service（Slice 10）**：基于 `effect/HKT` Selective 双解释器实现发车前 `0-Token` 静态权限/预算上界预检 ⊕ 动态 `Thread` 编排（工作流修订走 `Action Outbox` Diff 提案）；外部传感器遵循「Tier 0 零 Token 水位比对 → Tier 1 后台静默草稿入 `Outbox` → Tier 2 免打扰/冷却窗/驳回率自适应收敛」三级降噪漏斗。
 
 ---
 
@@ -177,11 +177,11 @@
 ├── daemon.lock / daemon.json    # PID 活性单写者锁与 0600 鉴权端点元数据
 ├── state.sqlite                 # WAL 单写者内核库：threads, thread_watches, board_state, board_revisions,
 │                                #   entity_edges, friction_events, turns_fts(_meta), usage_ledger
-│                                #   [Slices 7–8 预留]: schedules, outbox_items, approval_tickets
+│                                #   [Slices 8–9 预留]: schedules, outbox_items, approval_tickets
 ├── web-documents/               # 不可变网页快照缓存 (SnapshotStore, doc:<id>)
 ├── artifacts/<thread-id>/       # 持久化结构化产物 (artifact:<thread>/<file>)
-├── workspaces/<thread-id>/      # [Slice 6] 受控算力舱线程工作目录
-├── workflows/*.md / vaults.json # [Slices 8–9] 受管常规例程与本地只读文献库白名单
+├── workspaces/<thread-id>/      # [Slice 7] 受控算力舱线程工作目录
+├── workflows/*.md / vaults.json # [Slices 9–10] 受管常规例程与本地只读文献库白名单
 ├── board/                       # BOARD.md (<=120L / <=8KB) + archive/YYYY-MM.md
 ├── memory/                      # 纯 Markdown 四层记忆 (MEMORY.md / user.md / topics/ / inbox/)
 └── threads/<thread-id>/         # turns.jsonl (session.created + turn.committed) + inflight.json
