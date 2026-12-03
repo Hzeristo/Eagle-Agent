@@ -42,7 +42,7 @@ export function analyzeOpenAITurnItems(
     .join("\n")
     .trim();
 
-  const turnActive = turn.status === "queued" || turn.status === "in_progress";
+  const turnActive = turn.status === "in_progress";
   const fallbackCompleted =
     turn.status === "completed" && turn.response?.localStop !== true;
 

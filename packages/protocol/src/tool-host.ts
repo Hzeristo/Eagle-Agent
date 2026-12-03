@@ -5,7 +5,6 @@ import type { ToolActivityDescriptor } from "./anatomy.js";
 import type { EntityRef } from "./entities.js";
 import {
   assertValidToolReturn,
-  canonicalJsonStringify,
   gateTopLevelToolCall,
   validateToolValueWithSchema,
   type SyncSchema,
@@ -83,17 +82,6 @@ export interface ToolSubActivityEvent {
   readonly toolName: string;
 }
 
-export interface ToolInvocationAttempt {
-  readonly callId: string;
-  readonly canonicalArgs: string;
-  readonly context: ToolInvocationContext;
-  readonly parentCallId?: string;
-  readonly toolName: string;
-}
-
-export type ToolInvocationHookResult = { readonly blocked: true; readonly code?: string; readonly message: string } | void;
-export type ToolInvocationHook = (attempt: ToolInvocationAttempt) => ToolInvocationHookResult;
-
 /** Strictly read-only per-invocation tool context (`mintedRefs` returned purely by value via `ToolOutcome.Immediate`). */
 export interface ToolInvocationContext {
   readonly allowedCapabilities?: ReadonlySet<ToolCapabilityScope>;
@@ -101,7 +89,6 @@ export interface ToolInvocationContext {
   readonly emitProgress?: (event: ToolSubActivityEvent) => void;
   readonly interactionIndex?: number;
   readonly invocationId: string;
-  readonly onToolInvocationAttempt?: ToolInvocationHook;
   readonly parentCallId?: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -124,8 +111,7 @@ export interface LocalToolHost {
   readonly definitions: readonly LocalToolDefinition[];
   definitionFor(name: string): LocalToolDefinition | undefined;
   describeCatalog?(): ToolHubCatalogSnapshot;
-  execute(name: string, arguments_: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<JsonObject>;
-  executeOutcome?(name: string, arguments_: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<ToolOutcome>;
+  execute(name: string, arguments_: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<ToolOutcome>;
   executeSdkOperation?(operationId: string, sdkArguments: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<JsonObject>;
   operationFor?(operationId: string): ToolOperationSpec | undefined;
   resolveCallMutability?(name: string, arguments_?: JsonObject): ToolMutability;
@@ -135,7 +121,6 @@ export interface LocalToolHost {
 
 export interface ToolHubHost extends LocalToolHost {
   describeCatalog(): ToolHubCatalogSnapshot;
-  executeOutcome(name: string, arguments_: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<ToolOutcome>;
   executeSdkOperation(operationId: string, sdkArguments: JsonObject, invocationId: string, signal?: AbortSignal, context?: Partial<ToolInvocationContext>): Promise<JsonObject>;
   operationFor(operationId: string): ToolOperationSpec | undefined;
   resolveCallMutability(name: string, arguments_?: JsonObject): ToolMutability;
@@ -146,7 +131,6 @@ export interface ComposeToolHostOptions {
   readonly allowedCapabilities?: Iterable<ToolCapabilityScope>;
   readonly allowedRefs: Iterable<EntityRef> | null;
   readonly exposureOverrides?: Readonly<Record<string, ToolExposureMode>>;
-  readonly onToolInvocationAttempt?: ToolInvocationHook;
   readonly threadId?: string;
   readonly validateReturns?: boolean;
 }
@@ -178,7 +162,7 @@ const errResult = (code: string, message: string): JsonObject => ({ ok: false, e
 /** Composes capability-scoped `ToolPack`s with strictly read-only `allowedRefs` snapshots and by-value `ToolOutcome`. */
 export function composeLocalToolHost(
   packs: readonly ToolPack[],
-  options: ComposeToolHostOptions = { allowedRefs: null },
+  options: ComposeToolHostOptions,
 ): ToolHubHost {
   const allowedCapabilities = options.allowedCapabilities === undefined ? undefined : new Set(options.allowedCapabilities);
   const baseAllowedRefs: ReadonlySet<EntityRef> | null = options.allowedRefs === null ? null : new Set(options.allowedRefs);
@@ -238,7 +222,6 @@ export function composeLocalToolHost(
 
   const buildInvocationContext = (invocationId: string, callContext?: Partial<ToolInvocationContext>) => {
     const effectiveAllowedCaps = callContext?.allowedCapabilities ?? allowedCapabilities;
-    const invocationHook = callContext?.onToolInvocationAttempt ?? options.onToolInvocationAttempt;
     const context: ToolInvocationContext = {
       ...omitUndefined({
         invocationId,
@@ -247,56 +230,11 @@ export function composeLocalToolHost(
         interactionIndex: callContext?.interactionIndex,
         parentCallId: callContext?.parentCallId || undefined,
         emitProgress: callContext?.emitProgress,
-        onToolInvocationAttempt: invocationHook,
         allowedCapabilities: effectiveAllowedCaps,
       }),
       allowedRefs: resolveEffectiveAllowedRefs(callContext?.allowedRefs),
     };
-    return { context, effectiveAllowedCaps, invocationHook };
-  };
-
-  const runHook = (hook: ToolInvocationHook | undefined, toolName: string, rawArgs: unknown, callId: string, context: ToolInvocationContext): JsonObject | undefined => {
-    if (!hook) return undefined;
-    const dec = hook(omitUndefined({ toolName, canonicalArgs: canonicalJsonStringify(rawArgs), callId, parentCallId: context.parentCallId || undefined, context }));
-    return dec?.blocked ? errResult(dec.code ?? "tool_loop_blocked", dec.message) : undefined;
-  };
-
-  const executeOutcomeInternal = async (
-    name: string,
-    arguments_: JsonObject,
-    invocationId: string,
-    signal?: AbortSignal,
-    callContext?: Partial<ToolInvocationContext>,
-  ): Promise<ToolOutcome> => {
-    const { context, effectiveAllowedCaps, invocationHook } = buildInvocationContext(invocationId, callContext);
-    const blocked = runHook(invocationHook, name, arguments_, invocationId, context);
-    if (blocked) return ToolOutcome.Immediate({ output: blocked });
-
-    const entry = packByTool.get(name);
-    if (!entry) return ToolOutcome.Immediate({ output: errResult("unknown_tool", `Unknown local tool '${name}'`) });
-
-    const gate = gateTopLevelToolCall({
-      toolName: name,
-      toolCapability: entry.definition.capability,
-      effectiveExposure: entry.effectiveExposure,
-      operations: entry.operations,
-      allowedCapabilities: effectiveAllowedCaps,
-      arguments_,
-    });
-    if (!gate.ok) return ToolOutcome.Immediate({ output: gate.error });
-
-    const outcome = normalizeToolOutcome(await entry.pack.execute(name, arguments_, context, signal));
-    Match.value(outcome).pipe(
-      Match.tagsExhaustive({
-        Immediate: ({ output }) => {
-          if (options.validateReturns === true && output.ok !== false) {
-            assertValidToolReturn(gate.matchedOp.id, output, gate.matchedOp);
-          }
-        },
-        Deferred: () => undefined,
-      }),
-    );
-    return outcome;
+    return { context, effectiveAllowedCaps };
   };
 
   return {
@@ -320,24 +258,37 @@ export function composeLocalToolHost(
       }
       return entry.definition.mutability;
     },
-    executeOutcome: executeOutcomeInternal,
     async execute(name, arguments_, invocationId, signal, callContext) {
-      const outcome = await executeOutcomeInternal(name, arguments_, invocationId, signal, callContext);
-      return Match.value(outcome).pipe(
+      const { context, effectiveAllowedCaps } = buildInvocationContext(invocationId, callContext);
+      const entry = packByTool.get(name);
+      if (!entry) return ToolOutcome.Immediate({ output: errResult("unknown_tool", `Unknown local tool '${name}'`) });
+
+      const gate = gateTopLevelToolCall({
+        toolName: name,
+        toolCapability: entry.definition.capability,
+        effectiveExposure: entry.effectiveExposure,
+        operations: entry.operations,
+        allowedCapabilities: effectiveAllowedCaps,
+        arguments_,
+      });
+      if (!gate.ok) return ToolOutcome.Immediate({ output: gate.error });
+
+      const outcome = normalizeToolOutcome(await entry.pack.execute(name, arguments_, context, signal));
+      Match.value(outcome).pipe(
         Match.tagsExhaustive({
-          Immediate: ({ output }) => output,
-          Deferred: ({ reason }) =>
-            errResult("deferred_tool_requires_step_host", `Tool '${name}' yielded deferred suspension (${reason._tag}) outside single-step execution`),
+          Immediate: ({ output }) => {
+            if (options.validateReturns === true && output.ok !== false) {
+              assertValidToolReturn(gate.matchedOp.id, output, gate.matchedOp);
+            }
+          },
+          Deferred: () => undefined,
         }),
       );
+      return outcome;
     },
     async executeSdkOperation(operationId, sdkArguments, invocationId, signal, callContext) {
-      const { context, effectiveAllowedCaps, invocationHook } = buildInvocationContext(invocationId, callContext);
+      const { context, effectiveAllowedCaps } = buildInvocationContext(invocationId, callContext);
       const anyOp = operationById.get(operationId);
-      const mappedCandidate: unknown =
-        anyOp?.operation.action !== undefined && isJsonObject(sdkArguments) ? { ...sdkArguments, action: anyOp.operation.action } : sdkArguments;
-      const blocked = runHook(invocationHook, anyOp?.operation.toolName ?? operationId, mappedCandidate, invocationId, context);
-      if (blocked) return blocked;
 
       if (!anyOp) {
         const known = packs.some((p) => (p.operations ?? []).some((op) => op.id === operationId));

@@ -102,14 +102,6 @@ export const MEMORY_SEARCH_SCOPES = exhaustiveTuple<MemorySearchScope>()([
   "all",
 ]);
 
-export type FrameRolloverReason = "idle" | "ceiling" | "manual";
-
-export const FRAME_ROLLOVER_REASONS = exhaustiveTuple<FrameRolloverReason>()([
-  "idle",
-  "ceiling",
-  "manual",
-]);
-
 /** Reading stopped, but the remote task still owns this turn and may be resumed. */
 export class RunInterruptedError
   extends Data.TaggedError("RunInterruptedError")<{
@@ -126,23 +118,6 @@ export class RunInterruptedError
       domainCategory: "conflict",
       diagnostic,
       message: String(diagnostic.message),
-    });
-  }
-}
-
-export class ConsumerDetachedError
-  extends Data.TaggedError("ConsumerDetachedError")<{
-    readonly code: "consumer_detached";
-    readonly domainCategory: DomainErrorCategory;
-    readonly message: string;
-  }>
-  implements CodedDomainError
-{
-  constructor() {
-    super({
-      code: "consumer_detached",
-      domainCategory: "conflict",
-      message: "Turn event consumer detached",
     });
   }
 }

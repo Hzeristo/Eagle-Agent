@@ -1,3 +1,4 @@
+import * as Match from "effect/Match";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -11,7 +12,6 @@ import {
   ThreadCommand,
   ThreadCommandSchema,
   TokenUsageSchema,
-  TurnUsageSchema,
   WaitChannelSchema,
   type BackendProvider,
   type InflightTurnSnapshot,
@@ -25,13 +25,12 @@ const SafeNonNegInt = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOr
 const SafePosInt = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1));
 const SafeSignedCursor = Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(-1));
 const TerminalStatusSchema = Schema.Literals(TERMINAL_STATUSES);
-const InflightStatusSchema = Schema.Literal("in_progress");
 
 const LineageSchema = Schema.Struct({
   parentTurnId: Schema.NullOr(NonEmptyStr),
   fork: Schema.optional(
     Schema.Struct({
-      kind: Schema.Literals(["edit", "retry", "coalesce"] as const),
+      kind: Schema.Literal("coalesce"),
       sourceTurnId: NonEmptyStr,
     }),
   ),
@@ -73,7 +72,6 @@ const TurnCommittedPayloadSchema = Schema.Struct({
   status: TerminalStatusSchema,
   responseId: Schema.optional(Schema.String),
   response: Schema.optional(JsonObjectSchema),
-  usage: Schema.optional(TurnUsageSchema),
   stepUsages: Schema.optional(Schema.Array(StepUsageRecordSchema)),
   error: Schema.optional(JsonObjectSchema),
   aborted: Schema.optional(Schema.Literal(true)),
@@ -104,6 +102,7 @@ const PersistedDraftPhaseSchema = Schema.Union([
     kind: Schema.Literal("awaiting_model"),
     responseId: Schema.NullOr(NonEmptyStr),
     visibleTextEmitted: Schema.Boolean,
+    reducedItems: Schema.optional(Schema.Array(JsonObjectSchema)),
   }),
   Schema.Struct({
     kind: Schema.Literal("awaiting_tools"),
@@ -124,7 +123,7 @@ const PendingDeferredCallSchema = Schema.Struct({
   callId: NonEmptyStr,
   reason: SuspendReasonSchema,
   deadlineAt: Schema.optional(Schema.String),
-  watchEpoch: Schema.optional(SafeNonNegInt),
+  watchEpoch: Schema.optional(SafePosInt),
   parkedFollowUps: Schema.Array(SubmitCommandSchema),
 });
 
@@ -132,7 +131,6 @@ const InflightPayloadSchema = Schema.Struct({
   startedAt: Schema.String,
   updatedAt: Schema.String,
   authorizedRefs: Schema.NullOr(Schema.Array(EntityRefSchema)),
-  status: InflightStatusSchema,
   stepEpoch: SafePosInt,
   framePlan: PersistedFramePlanSchema,
   draftPhase: PersistedDraftPhaseSchema,
@@ -140,9 +138,6 @@ const InflightPayloadSchema = Schema.Struct({
   lastSequenceNumber: SafeSignedCursor,
   inputItems: Schema.Array(JsonObjectSchema),
   prefix: Schema.Array(JsonObjectSchema),
-  reducedItems: Schema.Array(JsonObjectSchema),
-  toolResults: Schema.Array(InflightToolResultSchema),
-  responseId: Schema.optional(Schema.String),
   providerEventId: Schema.optional(Schema.String),
   providerState: Schema.optional(JsonObjectSchema),
   diagnostic: Schema.optional(JsonObjectSchema),
@@ -301,8 +296,24 @@ export function parseInflight(
   }
   const decoded = Schema.decodeUnknownOption(InflightPayloadSchema)(value);
   if (Option.isNone(decoded)) failCorrupt("Invalid persisted inflight turn state");
-  if (decoded.value.pendingDeferredCall !== undefined && decoded.value.draftPhase.kind !== "awaiting_tools") {
-    failCorrupt(`Suspended inflight turn ${value.turnId} must have awaiting_tools phase`);
+  if (decoded.value.pendingDeferredCall !== undefined) {
+    if (decoded.value.draftPhase.kind !== "awaiting_tools") {
+      failCorrupt(`Suspended inflight turn ${value.turnId} must have awaiting_tools phase`);
+    }
+    const def = decoded.value.pendingDeferredCall;
+    const isWatch = Match.value(def.reason).pipe(
+      Match.tagsExhaustive({
+        AwaitingThreads: () => true,
+        AskingParent: () => false,
+        AskingUser: () => false,
+        AwaitingApproval: () => false,
+      }),
+    );
+    if (isWatch !== (def.watchEpoch !== undefined)) {
+      failCorrupt(
+        `Suspended inflight turn ${value.turnId} has mismatched watchEpoch for ${def.reason._tag}`,
+      );
+    }
   }
   const plan = decoded.value.framePlan;
   if (plan.startTurnId !== value.turnId && !committedTurnIds.has(plan.startTurnId)) {

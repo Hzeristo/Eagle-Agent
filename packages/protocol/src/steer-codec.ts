@@ -9,7 +9,7 @@ export const DEFAULT_PREEMPT_FALLBACK_NOTE =
 const PRE_WRAPPED_ENVELOPE_RE =
   /^<(?:steer_update|board_delta|trigger_batch)\b[\s\S]*<\/(?:steer_update|board_delta|trigger_batch)>$/;
 
-export function wrapSteerText(text: string): string {
+function wrapSteerText(text: string): string {
   const trimmed = text.trim();
   if (!trimmed) return "";
   if (PRE_WRAPPED_ENVELOPE_RE.test(trimmed)) {
@@ -18,7 +18,7 @@ export function wrapSteerText(text: string): string {
   return `${STEER_UPDATE_OPEN_TAG}\n${trimmed}\n${STEER_UPDATE_CLOSE_TAG}`;
 }
 
-export function unwrapSteerText(raw: string): string {
+function unwrapSteerText(raw: string): string {
   const trimmed = raw.trim();
   if (
     trimmed.startsWith(STEER_UPDATE_OPEN_TAG) &&

@@ -6,6 +6,7 @@ import {
   type DomainErrorCategory,
 } from "./domain-errors.js";
 import type { RewindTarget } from "./thread-algebra.js";
+import { parseComposedUserEnvelope } from "./turn-envelope.js";
 import type {
   BackendProvider,
   InflightTurnSnapshot,
@@ -52,15 +53,10 @@ export function frameCoordinatesFromPersistedPlan(
       };
 }
 
-export type TurnHistoryErrorCode =
-  | "active_turn_conflict"
-  | "missing_turn_lineage"
-  | "turn_lineage_cycle";
+export type TurnHistoryErrorCode = "missing_turn_lineage" | "turn_lineage_cycle";
 
 function categoryForTurnHistoryCode(code: TurnHistoryErrorCode): DomainErrorCategory {
   switch (code) {
-    case "active_turn_conflict":
-      return "conflict";
     case "missing_turn_lineage":
     case "turn_lineage_cycle":
       return "bad_request";
@@ -77,21 +73,21 @@ export class TurnHistoryError
   }>
   implements CodedDomainError
 {
-  constructor(message: string, code: TurnHistoryErrorCode = "active_turn_conflict") {
+  constructor(message: string, code: TurnHistoryErrorCode) {
     super({ code, domainCategory: categoryForTurnHistoryCode(code), message });
   }
 }
 
 export type ActiveTurnDisposition = "attachable" | "suspended" | "unrecoverable";
 
-/** Provider-agnostic plain text extractor backed by canonical `analyzeTurn`. */
+/** Provider-agnostic plain text extractor backed by canonical `analyzeTurn` + envelope stripping. */
 export function extractPlainTurnText(
   turn: Pick<ResolvedTurn, "inputItems" | "outputItems">,
   provider: BackendProvider,
 ): { assistantText: string; userText: string } {
   const anatomy = analyzeTurn(turn, provider);
   return {
-    userText: anatomy.userInput.text,
+    userText: parseComposedUserEnvelope(anatomy.userInput.text).cleanUserText,
     assistantText: anatomy.finalAnswers
       .map((answer) => answer.text)
       .filter((text) => text !== "")
@@ -121,6 +117,10 @@ export function resolveTurns(
   for (const record of records) {
     if (record.kind !== "turn.committed") continue;
     seenIds.add(record.turnId);
+    const derivedUsage =
+      record.stepUsages && record.stepUsages.length > 0
+        ? summarizeTurnUsage(record.stepUsages.map((s) => s.usage))
+        : undefined;
     turns.push({
       turnId: record.turnId,
       startedAt: record.startedAt,
@@ -132,7 +132,7 @@ export function resolveTurns(
       inputItems: record.inputItems,
       status: record.status,
       outputItems: record.outputItems,
-      ...(record.usage === undefined ? {} : { usage: record.usage }),
+      ...(derivedUsage === undefined ? {} : { usage: derivedUsage }),
       ...(record.responseId === undefined ? {} : { responseId: record.responseId }),
       ...(record.response === undefined ? {} : { response: record.response }),
       ...(record.error === undefined ? {} : { error: record.error }),
@@ -142,9 +142,17 @@ export function resolveTurns(
 
   if (inflight !== undefined && !seenIds.has(inflight.turnId)) {
     const inflightUsage =
-      inflight.stepUsages && inflight.stepUsages.length > 0
+      inflight.stepUsages.length > 0
         ? summarizeTurnUsage(inflight.stepUsages.map((s) => s.usage))
         : undefined;
+    const phaseItems =
+      inflight.draftPhase.kind === "awaiting_model"
+        ? [...(inflight.draftPhase.reducedItems ?? [])]
+        : [
+            ...inflight.draftPhase.stepItems,
+            ...inflight.draftPhase.toolResults.map((entry) => entry.item),
+          ];
+    const inflightResponseId = inflight.draftPhase.responseId ?? undefined;
     turns.push({
       turnId: inflight.turnId,
       startedAt: inflight.startedAt,
@@ -154,25 +162,15 @@ export function resolveTurns(
       frame: frameCoordinatesFromPersistedPlan(inflight.framePlan),
       configuration: inflight.configuration,
       inputItems: inflight.inputItems,
-      status: inflight.status,
-      outputItems: [
-        ...inflight.prefix,
-        ...inflight.reducedItems,
-        ...inflight.toolResults.map((entry) => entry.item),
-      ],
+      status: "in_progress",
+      outputItems: [...inflight.prefix, ...phaseItems],
       ...(inflightUsage === undefined ? {} : { usage: inflightUsage }),
-      ...(inflight.responseId === undefined ? {} : { responseId: inflight.responseId }),
+      ...(inflightResponseId === undefined ? {} : { responseId: inflightResponseId }),
       ...(inflight.diagnostic === undefined ? {} : { error: inflight.diagnostic }),
     });
   }
 
   return turns;
-}
-
-export function latestCompletedTurnIdFromTurns(
-  turns: readonly ResolvedTurn[],
-): string | null {
-  return turns.findLast((turn) => turn.status === "completed")?.turnId ?? null;
 }
 
 export function turnPathFromTurns(
@@ -206,21 +204,21 @@ export function turnPathFromTurns(
 
 export function sliceTurnPathFromContextStart(
   pathTurns: readonly ResolvedTurn[],
-  contextStartTurnId?: string | null,
+  contextStartTurnId: string | null,
 ): ResolvedTurn[] {
   if (!contextStartTurnId) return [...pathTurns];
   const startIdx = pathTurns.findIndex((turn) => turn.turnId === contextStartTurnId);
   return startIdx >= 0 ? pathTurns.slice(startIdx) : [];
 }
 
-/** Classifies a persisted uncommitted `inflight.json` checkpoint without cross-turn `responseId` bleed. */
+/** Classifies a persisted uncommitted `inflight.json` checkpoint strictly from single-source `draftPhase`. */
 export function classifyInflightTurn(
   inflight?: InflightTurnSnapshot,
 ): ActiveTurnDisposition | undefined {
   if (inflight === undefined) return undefined;
   if (inflight.pendingDeferredCall !== undefined) return "suspended";
   if (!inflight.configuration.background) return "unrecoverable";
-  return inflight.responseId !== undefined ? "attachable" : "unrecoverable";
+  return inflight.draftPhase.responseId !== null ? "attachable" : "unrecoverable";
 }
 
 /**

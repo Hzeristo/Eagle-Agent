@@ -3,10 +3,12 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  classifyInflightTurn,
   emptyIdenticalCallLoopState,
   emptyRetiredWork,
   JOURNAL_SCHEMA_VERSION,
   SuspendReason,
+  ThreadGateSpec,
   WaitChannel,
   type InflightTurnSnapshot,
   type RunConfigurationSnapshot,
@@ -68,11 +70,8 @@ function makeInflight(overrides: Partial<InflightTurnSnapshot> = {}): InflightTu
     configuration: OPENAI_CONFIG,
     inputItems: [{ role: "user", content: "hello" }],
     interactionIndex: 0,
-    status: "in_progress",
     lastSequenceNumber: -1,
     prefix: [],
-    reducedItems: [],
-    toolResults: [],
     stepUsages: [],
     retired: emptyRetiredWork(),
     seenDocRefs: [],
@@ -111,21 +110,18 @@ function makeCommitted(overrides: Partial<TurnCommittedRecord> = {}): TurnCommit
 }
 
 describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict parsers", () => {
-  it("persists flat turns.jsonl and atomic inflight.json with zero RAM state across instances", async () => {
+  it("persists flat turns.jsonl and single-source inflight.json with zero RAM state across instances", async () => {
     const root = await makeTempDir();
     const writer = new ThreadJournalFiles(root);
     const reader = new ThreadJournalFiles(root);
 
     await writer.ensureCreated("thread-1", OPENAI_BINDING, "2026-12-01T00:00:00.000Z");
-    // Pure CQS read before any turn
     const initial = await reader.readSession("thread-1");
     expect(initial.records).toHaveLength(1);
     expect(initial.inflight).toBeUndefined();
 
-    // Atomic inflight write with pendingDeferredCall + stepUsages + watchEpoch
     const deferredSnap = makeInflight({
       stepEpoch: 3,
-      responseId: "resp-1",
       draftPhase: {
         kind: "awaiting_tools",
         responseId: "resp-1",
@@ -157,7 +153,6 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       pendingDeferredCall: {
         callId: "call-ask",
         reason: SuspendReason.AskingParent({ question: "Need scope?" }),
-        watchEpoch: 0,
         parkedFollowUps: [],
       },
     });
@@ -168,7 +163,6 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
     expect(mid.inflight?.pendingDeferredCall?.callId).toBe("call-ask");
     expect(mid.inflight?.stepUsages).toHaveLength(1);
 
-    // Committing turn-1 causes stale inflight.json for turn-1 to be ignored on read even before unlink
     await writer.appendCommittedTurn("thread-1", makeCommitted());
     const preUnlink = await reader.readSession("thread-1");
     expect(preUnlink.records).toHaveLength(2);
@@ -176,14 +170,13 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
 
     await writer.removeInflight("thread-1");
 
-    // Truncated trailing JSONL garbage line is ignored safely on reload
     await appendFile(writer.journalPath("thread-1"), '{"partial": true', "utf8");
     const recovered = await reader.readSession("thread-1");
     expect(recovered.records).toHaveLength(2);
     expect(recovered.inflight).toBeUndefined();
   });
 
-  it("rejects legacy session.titled, retired transport_fallback, missing/dangling frame coordinates, and sessionId mismatch", async () => {
+  it("rejects legacy session.titled, retired edit/retry/transport_fallback, dangling frame coordinates, watchEpoch mismatches, and sessionId mismatch", async () => {
     const createdLine = JSON.stringify({
       schemaVersion: JOURNAL_SCHEMA_VERSION,
       kind: "session.created",
@@ -192,7 +185,6 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       binding: OPENAI_BINDING,
     });
 
-    // Legacy session.titled
     expect(() =>
       parseJournal(
         [
@@ -210,33 +202,33 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       ),
     ).toThrow(/Unknown journal record kind/);
 
-    // Retired transport_fallback fork kind
-    expect(() =>
-      parseJournal(
-        [
-          createdLine,
-          JSON.stringify(
-            makeCommitted({
-              sessionId: "t-1",
-              turnId: "turn-1",
-              lineage: {
-                parentTurnId: null,
-                fork: { kind: "transport_fallback" as "coalesce", sourceTurnId: "turn-0" },
-              },
-              frame: {
-                startTurnId: "turn-1",
-                frozenInstructions: "sys",
-                foldedThroughTurnId: null,
-                seenBoardRev: 0,
-              },
-            }),
-          ),
-        ].join("\n"),
-        "t-1",
-      ),
-    ).toThrow(/references an unknown parent|Invalid persisted/);
+    for (const retiredFork of ["transport_fallback", "edit", "retry"]) {
+      expect(() =>
+        parseJournal(
+          [
+            createdLine,
+            JSON.stringify(
+              makeCommitted({
+                sessionId: "t-1",
+                turnId: "turn-1",
+                lineage: {
+                  parentTurnId: null,
+                  fork: { kind: retiredFork as "coalesce", sourceTurnId: "turn-0" },
+                },
+                frame: {
+                  startTurnId: "turn-1",
+                  frozenInstructions: "sys",
+                  foldedThroughTurnId: null,
+                  seenBoardRev: 0,
+                },
+              }),
+            ),
+          ].join("\n"),
+          "t-1",
+        ),
+      ).toThrow(/references an unknown parent|Invalid persisted/);
+    }
 
-    // Dangling frame.startTurnId referencing unknown turn
     expect(() =>
       parseJournal(
         [
@@ -258,7 +250,6 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       ),
     ).toThrow(/invalid self-contained frame coordinates/);
 
-    // Dangling frame.foldedThroughTurnId referencing unknown turn
     expect(() =>
       parseJournal(
         [
@@ -280,7 +271,6 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       ),
     ).toThrow(/invalid self-contained frame coordinates/);
 
-    // parseInflight rejects dangling framePlan.startTurnId AND dangling framePlan.foldedThroughTurnId
     expect(() =>
       parseInflight(
         JSON.stringify(
@@ -301,6 +291,7 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
         new Set(),
       ),
     ).toThrow(/unknown frame startTurnId/);
+
     expect(() =>
       parseInflight(
         JSON.stringify(
@@ -323,23 +314,124 @@ describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict 
       ),
     ).toThrow(/unknown foldedThroughTurnId/);
 
-    // parseInflight rejects legacy non-in_progress status values
+    // Strict watchEpoch <-> AwaitingThreads bijection in parseInflight:
+    // 1) AwaitingThreads without watchEpoch MUST fail!
+    const awaitingToolsPhase = {
+      kind: "awaiting_tools" as const,
+      responseId: "resp-1",
+      pendingCalls: [],
+      stepItems: [],
+      toolResults: [],
+    };
     expect(() =>
       parseInflight(
-        JSON.stringify({ ...makeInflight({ sessionId: "t-1" }), status: "queued" }),
+        JSON.stringify(
+          makeInflight({
+            sessionId: "t-1",
+            draftPhase: awaitingToolsPhase,
+            pendingDeferredCall: {
+              callId: "c-aw",
+              reason: SuspendReason.AwaitingThreads({
+                gate: ThreadGateSpec.All({ threadIds: ["sub-1"] }),
+              }),
+              parkedFollowUps: [],
+            },
+          }),
+        ),
         "t-1",
         "openai",
         new Set(),
       ),
-    ).toThrow(/Invalid persisted inflight turn state/);
+    ).toThrow(/watchEpoch/);
+
+    // 2) watchEpoch: 0 on AwaitingThreads MUST fail (SafePosInt >= 1)!
     expect(() =>
       parseInflight(
-        JSON.stringify({ ...makeInflight({ sessionId: "t-1" }), status: "completed" }),
+        JSON.stringify(
+          makeInflight({
+            sessionId: "t-1",
+            draftPhase: awaitingToolsPhase,
+            pendingDeferredCall: {
+              callId: "c-aw",
+              reason: SuspendReason.AwaitingThreads({
+                gate: ThreadGateSpec.All({ threadIds: ["sub-1"] }),
+              }),
+              watchEpoch: 0,
+              parkedFollowUps: [],
+            },
+          }),
+        ),
         "t-1",
         "openai",
         new Set(),
       ),
-    ).toThrow(/Invalid persisted inflight turn state/);
+    ).toThrow(/Invalid persisted inflight/);
+
+    // 3) Non-AwaitingThreads (AskingParent) WITH watchEpoch MUST fail!
+    expect(() =>
+      parseInflight(
+        JSON.stringify(
+          makeInflight({
+            sessionId: "t-1",
+            draftPhase: awaitingToolsPhase,
+            pendingDeferredCall: {
+              callId: "c-ask",
+              reason: SuspendReason.AskingParent({ question: "Q?" }),
+              watchEpoch: 1,
+              parkedFollowUps: [],
+            },
+          }),
+        ),
+        "t-1",
+        "openai",
+        new Set(),
+      ),
+    ).toThrow(/watchEpoch/);
+
+    // Direct classifyInflightTurn disposition matrix across all draftPhase & pendingDeferredCall combinations:
+    expect(classifyInflightTurn(undefined)).toBeUndefined();
+    expect(
+      classifyInflightTurn(
+        makeInflight({
+          draftPhase: awaitingToolsPhase,
+          pendingDeferredCall: {
+            callId: "c-ask",
+            reason: SuspendReason.AskingParent({ question: "Q?" }),
+            parkedFollowUps: [],
+          },
+        }),
+      ),
+    ).toBe("suspended");
+    // Milestone 3 checkpoint (awaiting_tools WITHOUT pendingDeferredCall on background config) is attachable so AgentCell resumes remaining local tools!
+    expect(
+      classifyInflightTurn(
+        makeInflight({
+          draftPhase: awaitingToolsPhase,
+        }),
+      ),
+    ).toBe("attachable");
+    expect(
+      classifyInflightTurn(
+        makeInflight({
+          draftPhase: { kind: "awaiting_model", responseId: null, visibleTextEmitted: false },
+        }),
+      ),
+    ).toBe("unrecoverable");
+    expect(
+      classifyInflightTurn(
+        makeInflight({
+          configuration: { ...OPENAI_CONFIG, background: false },
+          draftPhase: { kind: "awaiting_model", responseId: "resp-fg", visibleTextEmitted: false },
+        }),
+      ),
+    ).toBe("unrecoverable");
+    expect(
+      classifyInflightTurn(
+        makeInflight({
+          draftPhase: { kind: "awaiting_model", responseId: "resp-bg", visibleTextEmitted: false },
+        }),
+      ),
+    ).toBe("attachable");
 
     // SessionId mismatch guard on writes
     const root = await makeTempDir();

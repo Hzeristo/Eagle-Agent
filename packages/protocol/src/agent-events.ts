@@ -114,17 +114,45 @@ export const CellStateSchema: Schema.Codec<CellState> = Schema.Union([
 ]) as unknown as Schema.Codec<CellState>;
 
 export function isCellStateSettled(state: CellState | undefined): boolean {
-  return state !== undefined && (CellState.$is("Idle")(state) || CellState.$is("Archived")(state));
+  if (state === undefined) return false;
+  return Match.value(state).pipe(
+    Match.tagsExhaustive({
+      Idle: () => true,
+      Archived: () => true,
+      Running: () => false,
+      Suspended: () => false,
+    }),
+  );
 }
 
 export function isSuspendReasonInteractiveQuestion(reason: SuspendReason): boolean {
-  return SuspendReason.$is("AskingParent")(reason) || SuspendReason.$is("AskingUser")(reason);
+  return Match.value(reason).pipe(
+    Match.tagsExhaustive({
+      AskingParent: () => true,
+      AskingUser: () => true,
+      AwaitingThreads: () => false,
+      AwaitingApproval: () => false,
+    }),
+  );
 }
 
 export function isCellStateAskingParentOrSettled(state: CellState | undefined): boolean {
-  return (
-    isCellStateSettled(state) ||
-    (state !== undefined && CellState.$is("Suspended")(state) && SuspendReason.$is("AskingParent")(state.reason))
+  if (state === undefined) return false;
+  return Match.value(state).pipe(
+    Match.tagsExhaustive({
+      Idle: () => true,
+      Archived: () => true,
+      Running: () => false,
+      Suspended: ({ reason }) =>
+        Match.value(reason).pipe(
+          Match.tagsExhaustive({
+            AskingParent: () => true,
+            AskingUser: () => false,
+            AwaitingThreads: () => false,
+            AwaitingApproval: () => false,
+          }),
+        ),
+    }),
   );
 }
 

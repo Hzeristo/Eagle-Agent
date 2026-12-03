@@ -8,8 +8,6 @@ import {
   Scope,
 } from "effect";
 
-export type EffectRunner = <A, E>(effect: Effect.Effect<A, E>) => Promise<A>;
-
 export interface ManagedAbortSignal {
   readonly abort: () => Effect.Effect<void>;
   readonly release: () => Effect.Effect<void>;
@@ -115,18 +113,6 @@ export function makeTransientRetrySchedule<E = unknown>(
   }
   const predicate = options.shouldRetry;
   return bounded.pipe(Schedule.while((meta) => predicate(meta.input, meta.attempt)));
-}
-
-/**
- * Builds a `TestClock`-deterministic fixed-spacing poll schedule bounded by elapsed duration.
- */
-export function makeBoundedPollSchedule(options: {
-  readonly intervalMs: number;
-  readonly timeoutMs: number;
-}): Schedule.Schedule<number> {
-  return Schedule.spaced(Duration.millis(Math.max(1, options.intervalMs))).pipe(
-    Schedule.upTo({ duration: Duration.millis(Math.max(1, options.timeoutMs)) }),
-  );
 }
 
 /**

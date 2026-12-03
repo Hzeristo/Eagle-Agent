@@ -42,7 +42,6 @@ export interface InspectedTurnContext extends TurnAnatomy {
 export interface InspectSessionContextOptions {
   readonly contextStartTurnId: string | null;
   readonly customSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
-  readonly developerPrompt?: string | null;
   readonly foldTriggerChars?: number | null;
   readonly headTurnId: string | null;
   readonly inflight?: InflightTurnSnapshot | null;
@@ -110,7 +109,7 @@ export function inspectSessionContext(
     contextStartTurnId,
   );
 
-  const systemInstructionChars = options.developerPrompt?.trim().length ?? 0;
+  const systemInstructionChars = (pathTurns.at(-1)?.frame.frozenInstructions ?? "").trim().length;
 
   const foldTriggerChars =
     options.foldTriggerChars === undefined

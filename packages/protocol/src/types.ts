@@ -28,8 +28,6 @@ export type SessionBinding =
 export const DEFAULT_DATA_DIRECTORY = ".chat-runtime-v2";
 
 export type RunStatus =
-  | "idle"
-  | "queued"
   | "in_progress"
   | "completed"
   | "failed"
@@ -82,7 +80,7 @@ export interface SessionCreatedRecord extends JournalRecordBase {
   kind: "session.created";
 }
 
-export type TurnForkKind = "edit" | "retry" | "coalesce";
+export type TurnForkKind = "coalesce";
 
 export interface TurnForkMetadata extends JsonObject {
   kind: TurnForkKind;
@@ -102,7 +100,6 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   frame: TurnFrameCoordinates;
   inputItems: NativeItem[];
   kind: "turn.committed";
-  lastSequenceNumber?: number;
   lineage: TurnLineage;
   outputItems: NativeItem[];
   response?: JsonObject;
@@ -111,7 +108,6 @@ export interface TurnCommittedRecord extends JournalRecordBase {
   status: TerminalStatus;
   stepUsages?: readonly StepUsageRecord[];
   turnId: string;
-  usage?: TurnUsage;
 }
 
 export type JournalRecord = SessionCreatedRecord | TurnCommittedRecord;
@@ -132,6 +128,7 @@ export interface InflightToolResult {
 export type PersistedDraftPhase =
   | {
       readonly kind: "awaiting_model";
+      readonly reducedItems?: readonly NativeItem[];
       readonly responseId: string | null;
       readonly visibleTextEmitted: boolean;
     }
@@ -178,17 +175,13 @@ export interface InflightTurnSnapshot {
   prefix: NativeItem[];
   providerEventId?: string;
   providerState?: JsonObject;
-  reducedItems: NativeItem[];
-  responseId?: string;
   retired: RetiredWork;
   schemaVersion: typeof JOURNAL_SCHEMA_VERSION;
   seenDocRefs: string[];
   sessionId: string;
   startedAt: string;
-  status: "in_progress";
   stepEpoch: number;
   stepUsages: readonly StepUsageRecord[];
-  toolResults: InflightToolResult[];
   turnId: string;
   updatedAt: string;
   wchan: WaitChannel;

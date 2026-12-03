@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyModelStepError,
   applyModelStepResult,
+  applyThreadCommand,
   applyToolStepOutcome,
   applyUserTitle,
   buildFoldedHistoryFromTurns,
@@ -28,6 +29,7 @@ import {
   projectSanitizedTurns,
   projectThreadCellState,
   recordModelResponseId,
+  ResolvedThreadCommand,
   resolveRewindTargetFromJournal,
   resolveTurns,
   RunningPhase,
@@ -105,7 +107,7 @@ function startDraft(
   at: string,
   rollover = false,
 ): { readonly stepEpoch: number; readonly thread: Thread } {
-  const plan = decideThreadCommand(
+  const decision = decideThreadCommand(
     thread,
     ThreadCommand.Submit({
       commandId: `cmd-${draftStart.turnId}`,
@@ -115,10 +117,19 @@ function startDraft(
       ...(rollover ? { rollover: true } : {}),
       ...(refs ? { refs } : {}),
     }),
+  );
+  if (decision._tag !== "StartTurn") throw new Error(`Expected StartTurn, got ${decision._tag}`);
+  const outcome = applyThreadCommand(
+    thread,
+    ResolvedThreadCommand.StartTurn({
+      commandId: decision.commandId,
+      command: decision.command,
+      draftStart,
+    }),
     at,
   );
-  if (plan._tag !== "StartTurn") throw new Error(`Expected StartTurn, got ${plan._tag}`);
-  return plan.apply(draftStart);
+  if (outcome._tag !== "TurnStarted") throw new Error(`Expected TurnStarted, got ${outcome._tag}`);
+  return { stepEpoch: outcome.stepEpoch, thread: outcome.thread };
 }
 
 const makeUsage = (inputTokens: number, visibleOutputTokens: number): TokenUsage => ({
@@ -215,6 +226,9 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
 
       expect("setUserTitle" in store).toBe(false);
       expect("trySetAutoTitle" in store).toBe(false);
+      expect("indexCommittedTurn" in store).toBe(false);
+      expect("readBoardRevisionState" in store).toBe(false);
+      expect("writeBoardRevisionState" in store).toBe(false);
       expect("setUserTitle" in ThreadsRepo.prototype).toBe(false);
       expect("trySetAutoTitle" in ThreadsRepo.prototype).toBe(false);
 
@@ -277,13 +291,21 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       );
       if (sFc._tag !== "DispatchTools") throw new Error("expected DispatchTools");
 
-      const parkedCmd = decideThreadCommand(
+      const parkedDec = decideThreadCommand(
         sFc.thread,
         ThreadCommand.Submit({
           commandId: "cmd-parked-fu",
           prompt: "Follow up after answer",
           source: "parent",
           busyPolicy: "queue",
+        }),
+      );
+      if (parkedDec._tag !== "EnqueueFollowUp") throw new Error("expected EnqueueFollowUp");
+      const parkedCmd = applyThreadCommand(
+        sFc.thread,
+        ResolvedThreadCommand.EnqueueFollowUp({
+          commandId: parkedDec.commandId,
+          command: parkedDec.command,
         }),
         "2026-12-01T00:00:11.500Z",
       );
@@ -303,7 +325,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtGeminiOut,
         "2026-12-01T00:00:12.000Z",
       );
       if (sSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -365,7 +386,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T00:00:17.000Z",
       );
       if (rSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -380,12 +400,20 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         watchEpoch: 1,
       });
 
-      const abortedRoot = decideThreadCommand(
+      const abortRootDec = decideThreadCommand(
         root,
         ThreadCommand.Interrupt({ actorId: "user", commandId: "cmd-abort-root", mode: "abort_turn" }),
+      );
+      if (abortRootDec._tag !== "AbortTurn") throw new Error("expected AbortTurn");
+      const abortedRoot = applyThreadCommand(
+        root,
+        ResolvedThreadCommand.AbortTurn({
+          commandId: abortRootDec.commandId,
+          auditReason: abortRootDec.auditReason,
+        }),
         "2026-12-01T00:00:20.000Z",
       );
-      if (abortedRoot._tag !== "Aborted") throw new Error("expected Aborted");
+      if (abortedRoot._tag !== "TurnAborted") throw new Error("expected TurnAborted");
       await store.commitTurnAndSaveSnapshot({
         thread: abortedRoot.thread,
         record: abortedRoot.cancelledRecord,
@@ -414,7 +442,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         ]);
       }
 
-      const ansPlan = decideThreadCommand(
+      const ansDec = decideThreadCommand(
         subEntry.hydratedThread,
         ThreadCommand.Submit({
           commandId: "cmd-parent-ans",
@@ -423,10 +451,21 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           busyPolicy: "coalesce_or_steer",
           refs: ["doc:parent_resume_grant"],
         }),
+      );
+      if (ansDec._tag !== "Resume") throw new Error("expected Resume");
+      const ansApplied = applyThreadCommand(
+        subEntry.hydratedThread,
+        ResolvedThreadCommand.Resume({
+          commandId: ansDec.commandId,
+          callId: ansDec.call.callId,
+          source: ansDec.source,
+          refs: ansDec.refs,
+          resolvedItem: fmtGeminiOut(ansDec.call, ansDec.output),
+        }),
         "2026-12-01T00:00:25.000Z",
       );
-      if (ansPlan._tag !== "Resume") throw new Error("expected Resume");
-      const resumedSub = ansPlan.apply(fmtGeminiOut(ansPlan.call, ansPlan.output)).thread;
+      if (ansApplied._tag !== "Resumed") throw new Error("expected Resumed");
+      const resumedSub = ansApplied.thread;
       await reopened.writeInflightCheckpoint("sub-1", buildInflightSnapshotFromThread(resumedSub)!);
       reopened.saveThreadSnapshot(resumedSub);
     } finally {
@@ -496,13 +535,37 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           createdAt: "2026-12-01T01:00:04.000Z",
         }),
       ).toBe(true);
+      // Duplicate call for same (threadId, turnId, stepEpoch) with CONFLICTING usage/cost MUST be ignored
+      // without overwriting the first booked row, and half-key calls MUST throw SessionStateError!
+      expect(
+        store.recordUsageIdempotent({
+          threadId: "root-crash",
+          turnId: "t-1",
+          stepEpoch: 2,
+          provider: "openai",
+          model: OPENAI_BINDING.model,
+          usage: makeUsage(9999, 9999),
+          estimatedCostUsd: 99.0,
+          createdAt: "2026-12-01T01:00:04.500Z",
+        }),
+      ).toBe(false);
+      expect(() =>
+        store.recordUsageIdempotent({
+          threadId: "root-crash",
+          turnId: "t-1",
+          provider: "openai",
+          model: OPENAI_BINDING.model,
+          usage: makeUsage(10, 10),
+          estimatedCostUsd: 0.01,
+        }),
+      ).toThrow(SessionStateError);
 
       await store.commitTurnAndSaveSnapshot({
         thread: root,
         record: done1.committedRecord,
         usageEntries: [
           { stepEpoch: 1, usage: makeUsage(1000, 300), estimatedCostUsd: 0.05 },
-          { stepEpoch: 2, usage: makeUsage(200, 50), estimatedCostUsd: 0.01 },
+          { stepEpoch: 2, usage: makeUsage(8888, 8888), estimatedCostUsd: 50.0 },
         ],
         edges: [{ fromRef: "turn:root-crash/t-1", relation: "cites", toRef: "doc:3907" }],
       });
@@ -697,7 +760,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:01:32.000Z",
       );
       if (swSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -708,13 +770,22 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       const t2Rec = session.records.find(
         (r): r is TurnCommittedRecord => r.kind === "turn.committed" && r.turnId === "t-2",
       )!;
-      const rewToT2Plan = decideThreadCommand(
+      const rewToT2Dec = decideThreadCommand(
         swSusp.thread,
         ThreadCommand.Rewind({ commandId: "rew-t2", toTurnId: "t-2", resetContextStart: false }),
+      );
+      if (rewToT2Dec._tag !== "Rewind") throw new Error("expected Rewind");
+      const rewToT2 = applyThreadCommand(
+        swSusp.thread,
+        ResolvedThreadCommand.Rewind({
+          commandId: rewToT2Dec.commandId,
+          toTurnId: rewToT2Dec.toTurnId,
+          resetContextStart: false,
+          target: { turnId: "t-2", turnCount: 2, frame: t2Rec.frame },
+        }),
         "2026-12-01T01:01:45.000Z",
       );
-      if (rewToT2Plan._tag !== "Rewind") throw new Error("expected Rewind");
-      const rewToT2 = rewToT2Plan.apply({ turnId: "t-2", turnCount: 2, frame: t2Rec.frame });
+      if (rewToT2._tag !== "Rewound") throw new Error("expected Rewound");
       expect(rewToT2.cancelledRecord?.status).toBe("cancelled");
       await afterCrash.commitTurnAndSaveSnapshot({
         thread: rewToT2.thread,
@@ -737,7 +808,10 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       expect(inspectT2.turns.map((t) => t.turnId)).toEqual(["t-1", "t-2"]);
       expect(inspectT2.watermark.persistedFoldedThroughTurnId).toBe("t-1");
       const t2Path = turnPathFromTurns(resolveTurns(postRewT2Records), "t-2");
-      expect(buildFoldedHistoryFromTurns(t2Path, "openai", "t-2", 10).foldedThroughTurnId).toBe("t-1");
+      expect(
+        buildFoldedHistoryFromTurns(t2Path, "openai", "t-2", t2Coords.sealed?.startTurnId ?? null, 10)
+          .foldedThroughTurnId,
+      ).toBe("t-1");
       expect(
         projectSanitizedTurns("root-crash", "openai", postRewT2Records, null, t2Coords.headTurnId).map(
           (t) => t.turnId,
@@ -803,13 +877,22 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         undefined,
         "2026-12-01T01:01:54.000Z",
       );
-      const crossRewPlan = decideThreadCommand(
+      const crossRewDec = decideThreadCommand(
         sActiveBeforeCrossRew.thread,
         ThreadCommand.Rewind({ commandId: "rew-cross-f1", toTurnId: "t-2", resetContextStart: false }),
+      );
+      if (crossRewDec._tag !== "Rewind") throw new Error("expected Rewind");
+      const crossRewound = applyThreadCommand(
+        sActiveBeforeCrossRew.thread,
+        ResolvedThreadCommand.Rewind({
+          commandId: crossRewDec.commandId,
+          toTurnId: crossRewDec.toTurnId,
+          resetContextStart: false,
+          target: { turnId: "t-2", turnCount: 2, frame: t2Rec.frame },
+        }),
         "2026-12-01T01:01:55.000Z",
       );
-      if (crossRewPlan._tag !== "Rewind") throw new Error("expected Rewind");
-      const crossRewound = crossRewPlan.apply({ turnId: "t-2", turnCount: 2, frame: t2Rec.frame });
+      if (crossRewound._tag !== "Rewound") throw new Error("expected Rewound");
       expect(crossRewound.cancelledRecord?.turnId).toBe("t-active-rew");
       expect(crossRewound.cancelledRecord?.status).toBe("cancelled");
       await afterCrash.commitTurnAndSaveSnapshot({
@@ -835,17 +918,26 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         (r): r is TurnCommittedRecord => r.kind === "turn.committed" && r.turnId === "t-1",
       )!;
       const target: RewindTarget = { turnId: "t-1", turnCount: 1, frame: t1Rec.frame };
-      const rewPlan = decideThreadCommand(
+      const rewDec = decideThreadCommand(
         crossRewound.thread,
         ThreadCommand.Rewind({
           commandId: "rew-t1",
           toTurnId: "t-1",
           resetContextStart: false,
         }),
+      );
+      if (rewDec._tag !== "Rewind") throw new Error("expected Rewind");
+      const rewound = applyThreadCommand(
+        crossRewound.thread,
+        ResolvedThreadCommand.Rewind({
+          commandId: rewDec.commandId,
+          toTurnId: rewDec.toTurnId,
+          resetContextStart: false,
+          target,
+        }),
         "2026-12-01T01:02:00.000Z",
       );
-      if (rewPlan._tag !== "Rewind") throw new Error("expected Rewind");
-      const rewound = rewPlan.apply(target);
+      if (rewound._tag !== "Rewound") throw new Error("expected Rewound");
       afterCrash.saveThreadSnapshot(rewound.thread);
 
       // Verify Rewind + inspectSessionContext + buildFoldedHistoryFromTurns parity (Live === Inspect)!
@@ -861,6 +953,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         resolveTurns(postRewSession.records).filter((t) => t.turnId === "t-1"),
         "openai",
         "t-1",
+        rewCoords.sealed?.startTurnId ?? null,
       );
       expect(folded.foldedThroughTurnId).toBeNull();
 
@@ -930,7 +1023,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:04.000Z",
       );
       if (wlSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -1014,7 +1106,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:06.500Z",
       );
       if (as2Susp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -1023,7 +1114,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       expect(afterCrash.listActiveWatches("root-watch-life")).toHaveLength(1);
 
       // Retiring root-watch-life via saveThreadSnapshot(Resume) AND commitTurnAndSaveSnapshot(Archive) MUST leave root-arch-susp's watch intact!
-      const wlResume = decideThreadCommand(
+      const wlResumeDec = decideThreadCommand(
         wlSusp.thread,
         ThreadCommand.ResolveCall({
           commandId: "res-wl",
@@ -1031,16 +1122,36 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           output: { ok: true },
           source: "watch",
         }),
+      );
+      if (wlResumeDec._tag !== "Resume") throw new Error("expected Resume");
+      const wlResumeApplied = applyThreadCommand(
+        wlSusp.thread,
+        ResolvedThreadCommand.Resume({
+          commandId: wlResumeDec.commandId,
+          callId: wlResumeDec.call.callId,
+          source: wlResumeDec.source,
+          refs: wlResumeDec.refs,
+          resolvedItem: fmtOpenAiOut(wlResumeDec.call, wlResumeDec.output),
+        }),
         "2026-12-01T01:03:05.000Z",
       );
-      if (wlResume._tag !== "Resume") throw new Error("expected Resume");
-      const wlRunning = wlResume.apply(fmtOpenAiOut(wlResume.call, wlResume.output)).thread;
+      if (wlResumeApplied._tag !== "Resumed") throw new Error("expected Resumed");
+      const wlRunning = wlResumeApplied.thread;
       afterCrash.saveThreadSnapshot(wlRunning);
       expect(afterCrash.listActiveWatches("root-watch-life")).toEqual([]);
       expect(afterCrash.listActiveWatches("root-arch-susp")).toHaveLength(1);
-      const wlArchFromRun = decideThreadCommand(
+      const wlArchDec = decideThreadCommand(
         wlRunning,
         ThreadCommand.Archive({ commandId: "arch-wl-run", exitKind: "cancelled" }),
+      );
+      if (wlArchDec._tag !== "Archive") throw new Error("expected Archive");
+      const wlArchFromRun = applyThreadCommand(
+        wlRunning,
+        ResolvedThreadCommand.Archive({
+          commandId: wlArchDec.commandId,
+          exitKind: wlArchDec.exitKind,
+          diagnostic: null,
+        }),
         "2026-12-01T01:03:06.000Z",
       );
       if (wlArchFromRun._tag !== "Archived") throw new Error("expected Archived");
@@ -1051,9 +1162,18 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       });
       expect(afterCrash.listActiveWatches("root-arch-susp")).toHaveLength(1);
 
-      const archFromSusp = decideThreadCommand(
+      const archFromSuspDec = decideThreadCommand(
         as2Susp.thread,
         ThreadCommand.Archive({ commandId: "arch-from-susp", exitKind: "cancelled" }),
+      );
+      if (archFromSuspDec._tag !== "Archive") throw new Error("expected Archive");
+      const archFromSusp = applyThreadCommand(
+        as2Susp.thread,
+        ResolvedThreadCommand.Archive({
+          commandId: archFromSuspDec.commandId,
+          exitKind: archFromSuspDec.exitKind,
+          diagnostic: null,
+        }),
         "2026-12-01T01:03:06.600Z",
       );
       if (archFromSusp._tag !== "Archived") throw new Error("expected Archived");
@@ -1071,11 +1191,12 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       ).toBe(true);
 
       // Crash-window roll-forward for OpenFreshFrame (rollover: true) on Branched threads:
-      // (a) completed rollover advances SealedFrame; (b) failed/cancelled rollover preserves prior SealedFrame!
+      // (a) completed rollover advances SealedFrame; (b) failed/incomplete/cancelled rollover preserves prior SealedFrame!
       for (const [tid, terminalMode] of [
         ["root-roll-complete", "completed"],
         ["root-roll-failed", "failed"],
         ["root-roll-incomplete", "incomplete"],
+        ["root-roll-cancelled", "cancelled"],
       ] as const) {
         const rRoot = makeRoot(tid);
         await afterCrash.createThread(rRoot);
@@ -1142,6 +1263,17 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           );
           if (r2Done._tag !== "FinishedTurn") throw new Error("expected FinishedTurn");
           await new ThreadJournalFiles(dir).appendCommittedTurn(tid, r2Done.committedRecord);
+        } else if (terminalMode === "cancelled") {
+          const r2Abort = applyThreadCommand(
+            r2.thread,
+            ResolvedThreadCommand.AbortTurn({
+              commandId: `ab-${tid}`,
+              auditReason: { localStop: true },
+            }),
+            "2026-12-01T01:03:06.850Z",
+          );
+          if (r2Abort._tag !== "TurnAborted") throw new Error("expected TurnAborted");
+          await new ThreadJournalFiles(dir).appendCommittedTurn(tid, r2Abort.cancelledRecord);
         } else {
           const r2Fail = applyModelStepError(
             r2.thread,
@@ -1304,7 +1436,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:09.000Z",
       );
       if (scrSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -1353,7 +1484,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:09.600Z",
       );
       if (msSusp._tag !== "Suspended") throw new Error("expected Suspended");
@@ -1427,13 +1557,23 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         (await afterCrash.readThreadJournal("root-rew-idle-restart")).records,
         "tri-1",
       )!;
-      const riRewPlan = decideThreadCommand(
+      const riRewDec = decideThreadCommand(
         ri2Done.thread,
         ThreadCommand.Rewind({ commandId: "rew-ri-1", toTurnId: "tri-1", resetContextStart: false }),
+      );
+      if (riRewDec._tag !== "Rewind") throw new Error("expected Rewind");
+      const riRewOut = applyThreadCommand(
+        ri2Done.thread,
+        ResolvedThreadCommand.Rewind({
+          commandId: riRewDec.commandId,
+          toTurnId: riRewDec.toTurnId,
+          resetContextStart: false,
+          target: riTarget,
+        }),
         "2026-12-01T01:03:09.740Z",
       );
-      if (riRewPlan._tag !== "Rewind") throw new Error("expected Rewind");
-      afterCrash.saveThreadSnapshot(riRewPlan.apply(riTarget).thread);
+      if (riRewOut._tag !== "Rewound") throw new Error("expected Rewound");
+      afterCrash.saveThreadSnapshot(riRewOut.thread);
 
       // 2) SQLite row still in Suspended(AwaitingThreads) (with active watch) while inflight.json was overwritten by unrecoverable AwaitingModel(responseId: null) after Resume!
       const suspUnrecRoot = makeRoot("root-susp-unrec-watch");
@@ -1477,21 +1617,174 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:09.820Z",
       );
       if (suSusp._tag !== "Suspended") throw new Error("expected Suspended");
       afterCrash.saveThreadSnapshot(suSusp.thread);
       expect(afterCrash.listActiveWatches("root-susp-unrec-watch")).toHaveLength(1);
-      const suResume = decideThreadCommand(
+      const suResumeDec = decideThreadCommand(
         suSusp.thread,
         ThreadCommand.ResolveCall({ commandId: "res-su", callId: "c-su", output: { ok: true }, source: "watch" }),
+      );
+      if (suResumeDec._tag !== "Resume") throw new Error("expected Resume");
+      const suResumeOut = applyThreadCommand(
+        suSusp.thread,
+        ResolvedThreadCommand.Resume({
+          commandId: suResumeDec.commandId,
+          callId: suResumeDec.call.callId,
+          source: suResumeDec.source,
+          refs: suResumeDec.refs,
+          resolvedItem: fmtOpenAiOut(suResumeDec.call, suResumeDec.output),
+        }),
         "2026-12-01T01:03:09.830Z",
       );
-      if (suResume._tag !== "Resume") throw new Error("expected Resume");
-      const suResumedRunning = suResume.apply(fmtOpenAiOut(suResume.call, suResume.output)).thread;
+      if (suResumeOut._tag !== "Resumed") throw new Error("expected Resumed");
+      const suResumedRunning = suResumeOut.thread;
       // Crash after writing unrecoverable AwaitingModel(responseId: null) inflight.json BEFORE saveThreadSnapshot clears SQLite watch!
       await afterCrash.writeInflightCheckpoint("root-susp-unrec-watch", buildInflightSnapshotFromThread(suResumedRunning)!);
+
+      // 4) SQLite row stuck in Suspended(AwaitingThreads) (with an active thread_watches row) while inflight.json is an ATTACHABLE
+      // post-Resume Running checkpoint (responseId !== null) -> reconcileOnStartup MUST promote SQLite to Running AND retire the watch!
+      const suspAttachWatchRoot = makeRoot("root-susp-attach-watch");
+      await afterCrash.createThread(suspAttachWatchRoot);
+      const saw1 = startDraft(
+        suspAttachWatchRoot,
+        {
+          turnId: "tsaw-1",
+          inputItems: [{ role: "user", content: "Suspend then attachable resume" }],
+          configuration: OPENAI_CFG,
+          framePlan: FramePlan.OpenFreshFrame({ startTurnId: "tsaw-1", frozenInstructions: "sys", seenBoardRev: 0 }),
+        },
+        undefined,
+        "2026-12-01T01:03:09.850Z",
+      );
+      const sawFc = applyModelStepResult(
+        saw1.thread,
+        ModelStepResult.FunctionCalls({
+          turnId: "tsaw-1",
+          stepEpoch: saw1.stepEpoch,
+          responseId: "resp-saw-0",
+          calls: [{ callId: "c-saw", itemId: "fc-saw", name: "await_threads", rawArguments: {}, nativeCallItem: { id: "fc-saw" } }],
+          stepItems: [{ id: "fc-saw", type: "function_call" }],
+          response: null,
+          usage: null,
+        }),
+        "2026-12-01T01:03:09.860Z",
+      );
+      if (sawFc._tag !== "DispatchTools") throw new Error("expected DispatchTools");
+      const sawSusp = applyToolStepOutcome(
+        sawFc.thread,
+        ToolStepOutcome.Deferred({
+          turnId: "tsaw-1",
+          stepEpoch: sawFc.stepEpoch,
+          callId: "c-saw",
+          reason: SuspendReason.AwaitingThreads({ gate: ThreadGateSpec.All({ threadIds: ["sub-z"] }) }),
+          deadlineAt: null,
+          completedToolResults: [],
+          mintedRefs: [],
+          newlySeenDocRefs: [],
+          retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
+          nextLoopState: emptyIdenticalCallLoopState(),
+        }),
+        "2026-12-01T01:03:09.870Z",
+      );
+      if (sawSusp._tag !== "Suspended") throw new Error("expected Suspended");
+      afterCrash.saveThreadSnapshot(sawSusp.thread);
+      expect(afterCrash.listActiveWatches("root-susp-attach-watch")).toHaveLength(1);
+      const sawResOut = applyThreadCommand(
+        sawSusp.thread,
+        ResolvedThreadCommand.Resume({
+          commandId: "res-saw",
+          callId: "c-saw",
+          source: "watch",
+          refs: undefined,
+          resolvedItem: fmtOpenAiOut(
+            { callId: "c-saw", itemId: "fc-saw", name: "await_threads", rawArguments: {}, nativeCallItem: { id: "fc-saw" } },
+            { ok: true },
+          ),
+        }),
+        "2026-12-01T01:03:09.880Z",
+      );
+      if (sawResOut._tag !== "Resumed") throw new Error("expected Resumed");
+      await afterCrash.writeInflightCheckpoint("root-susp-attach-watch", {
+        ...buildInflightSnapshotFromThread(sawResOut.thread)!,
+        draftPhase: { kind: "awaiting_model", responseId: "resp-saw-attach", visibleTextEmitted: false },
+      });
+
+      // 5) Subagent Coalesce granting new refs persisted via commitTurnAndSaveSnapshot -> rotates inflight.json & persists merged authorizedRefs!
+      const subCoalPersist = createThread({
+        threadId: "sub-coal-persist",
+        parentThreadId: "root-crash",
+        sourceTurnRef: "turn:root-crash/t-1",
+        binding: OPENAI_BINDING,
+        title: null,
+        objective: "Subagent coalesce persistence",
+        mountPersonalMemory: false,
+        mountWorkingBoardWrite: false,
+        mountSubagentControl: false,
+        allowedRefs: ["doc:seed_coal"],
+        rubricRefs: ["mem:topics/reading-craft.md"],
+        maxToolRounds: 24,
+        createdAt: "2026-12-01T01:03:09.900Z",
+      });
+      await afterCrash.createThread(subCoalPersist);
+      const scpStart = applyThreadCommand(
+        subCoalPersist,
+        ResolvedThreadCommand.StartTurn({
+          commandId: "cmd-scp-1",
+          command: ThreadCommand.Submit({
+            commandId: "cmd-scp-1",
+            prompt: "Initial sub prompt",
+            source: "parent",
+            busyPolicy: "coalesce_or_steer",
+            refs: ["doc:start_coal"],
+          }),
+          draftStart: {
+            turnId: "tscp-1",
+            inputItems: [{ role: "user", content: "Initial sub prompt" }],
+            configuration: OPENAI_CFG,
+            framePlan: FramePlan.OpenFreshFrame({ startTurnId: "tscp-1", frozenInstructions: "sub", seenBoardRev: 0 }),
+          },
+        }),
+        "2026-12-01T01:03:09.910Z",
+      );
+      if (scpStart._tag !== "TurnStarted") throw new Error("expected TurnStarted");
+      const scpCoal = applyThreadCommand(
+        scpStart.thread,
+        ResolvedThreadCommand.Coalesce({
+          commandId: "cmd-scp-2",
+          source: "parent",
+          refs: ["doc:coalesced_new_ref"],
+          draftStart: {
+            turnId: "tscp-2",
+            inputItems: [{ role: "user", content: "Initial sub prompt\n\nExpanded prompt" }],
+            configuration: OPENAI_CFG,
+            framePlan: FramePlan.OpenFreshFrame({ startTurnId: "tscp-2", frozenInstructions: "sub", seenBoardRev: 0 }),
+          },
+        }),
+        "2026-12-01T01:03:09.920Z",
+      );
+      if (scpCoal._tag !== "Coalesced") throw new Error("expected Coalesced");
+      const scpSnap = await afterCrash.commitTurnAndSaveSnapshot({
+        thread: scpCoal.thread,
+        record: scpCoal.cancelledRecord,
+      });
+      expect(scpSnap.state._tag).toBe("Running");
+      expect([...(scpSnap.authorizedRefs ?? [])].sort()).toEqual([
+        "doc:coalesced_new_ref",
+        "doc:seed_coal",
+        "doc:start_coal",
+        "mem:topics/reading-craft.md",
+      ]);
+      const scpJournal = await afterCrash.readThreadJournal("sub-coal-persist");
+      expect(scpJournal.records.some((r) => r.kind === "turn.committed" && r.turnId === "tscp-1" && r.status === "cancelled")).toBe(true);
+      expect(scpJournal.inflight?.turnId).toBe("tscp-2");
+      expect(scpJournal.inflight?.authorizedRefs).toEqual([
+        "doc:coalesced_new_ref",
+        "doc:seed_coal",
+        "doc:start_coal",
+        "mem:topics/reading-craft.md",
+      ]);
 
       const attachRoot = makeRoot("root-attach");
       await afterCrash.createThread(attachRoot); // SQLite row stays Idle!
@@ -1508,8 +1801,29 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       );
       await afterCrash.writeInflightCheckpoint("root-attach", {
         ...buildInflightSnapshotFromThread(sa.thread)!,
-        responseId: "resp-attach-ok",
         draftPhase: { kind: "awaiting_model", responseId: "resp-attach-ok", visibleTextEmitted: false },
+      });
+
+      // Foreground (background: false) inflight.json WITH a non-null responseId MUST still be classified
+      // "unrecoverable" on startup, reset SQLite to Idle, bump nextStepEpoch, and unlink inflight.json!
+      const fgUnrecRoot = makeRoot("root-fg-with-resp");
+      await afterCrash.createThread(fgUnrecRoot);
+      const sFg = startDraft(
+        fgUnrecRoot,
+        {
+          turnId: "tfg-1",
+          inputItems: [{ role: "user", content: "Foreground stream crashed" }],
+          configuration: { ...OPENAI_CFG, background: false },
+          framePlan: FramePlan.OpenFreshFrame({ startTurnId: "tfg-1", frozenInstructions: "sys", seenBoardRev: 0 }),
+        },
+        undefined,
+        "2026-12-01T01:03:12.000Z",
+      );
+      afterCrash.saveThreadSnapshot(sFg.thread);
+      await afterCrash.writeInflightCheckpoint("root-fg-with-resp", {
+        ...buildInflightSnapshotFromThread(sFg.thread)!,
+        stepEpoch: 19,
+        draftPhase: { kind: "awaiting_model", responseId: "resp-fg-cannot-attach", visibleTextEmitted: true },
       });
 
       // Create a third thread root-cancel-watch in Suspended(AwaitingThreads) whose turn.committed(cancelled) landed before crash!
@@ -1554,17 +1868,24 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           retiredDelta: { artifactsWritten: 0, stateCommits: 0 },
           nextLoopState: emptyIdenticalCallLoopState(),
         }),
-        fmtOpenAiOut,
         "2026-12-01T01:03:22.000Z",
       );
       if (cwSusp._tag !== "Suspended") throw new Error("expected Suspended");
       afterCrash.saveThreadSnapshot(cwSusp.thread);
-      const cwAbort = decideThreadCommand(
+      const cwAbortDec = decideThreadCommand(
         cwSusp.thread,
         ThreadCommand.Interrupt({ actorId: "user", commandId: "ab-cw", mode: "abort_turn" }),
+      );
+      if (cwAbortDec._tag !== "AbortTurn") throw new Error("expected AbortTurn");
+      const cwAbort = applyThreadCommand(
+        cwSusp.thread,
+        ResolvedThreadCommand.AbortTurn({
+          commandId: cwAbortDec.commandId,
+          auditReason: cwAbortDec.auditReason,
+        }),
         "2026-12-01T01:03:25.000Z",
       );
-      if (cwAbort._tag !== "Aborted") throw new Error("expected Aborted");
+      if (cwAbort._tag !== "TurnAborted") throw new Error("expected TurnAborted");
       await new ThreadJournalFiles(dir).appendCommittedTurn("root-cancel-watch", cwAbort.cancelledRecord);
     } finally {
       afterCrash.close();
@@ -1620,7 +1941,26 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       expect(afterRewindRestart.listActiveWatches("root-susp-unrec-watch")).toEqual([]);
       expect(existsSync(afterRewindRestart.inflightPath("root-susp-unrec-watch"))).toBe(false);
 
-      // Verify resolveRewindTargetFromJournal also rejects failed and incomplete committed turns!
+      // Suspended(AwaitingThreads) SQLite row + ATTACHABLE post-Resume Running inflight.json MUST promote SQLite to Running, keep inflight.json, AND retire watches!
+      const suspAttachEntry = entries.find((e) => e.record.threadId === "root-susp-attach-watch")!;
+      expect(suspAttachEntry.inflightDisposition).toBe("attachable");
+      expect(suspAttachEntry.record.state._tag).toBe("Running");
+      expect(suspAttachEntry.hydratedThread.trajectory._tag).toBe("Running");
+      expect(afterRewindRestart.listActiveWatches("root-susp-attach-watch")).toEqual([]);
+      expect(existsSync(afterRewindRestart.inflightPath("root-susp-attach-watch"))).toBe(true);
+
+      // Subagent Coalesce whose rotated inflight.json had responseId: null resets to Idle on restart while preserving coalesced authorizedRefs!
+      const scpEntry = entries.find((e) => e.record.threadId === "sub-coal-persist")!;
+      expect(scpEntry.inflightDisposition).toBe("unrecoverable");
+      expect(scpEntry.record.state._tag).toBe("Idle");
+      expect([...(scpEntry.record.authorizedRefs ?? [])].sort()).toEqual([
+        "doc:coalesced_new_ref",
+        "doc:seed_coal",
+        "doc:start_coal",
+        "mem:topics/reading-craft.md",
+      ]);
+
+      // Verify resolveRewindTargetFromJournal also rejects failed, incomplete, and cancelled committed turns!
       expect(
         resolveRewindTargetFromJournal(
           (await afterRewindRestart.readThreadJournal("root-roll-failed")).records,
@@ -1633,12 +1973,57 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
           "root-roll-incomplete-t2",
         ),
       ).toBeNull();
+      expect(
+        resolveRewindTargetFromJournal(
+          (await afterRewindRestart.readThreadJournal("root-roll-cancelled")).records,
+          "root-roll-cancelled-t2",
+        ),
+      ).toBeNull();
 
       // Stale-Idle SQLite row with attachable inflight.json MUST be promoted to Running!
       const attachEntry = entries.find((e) => e.record.threadId === "root-attach")!;
       expect(attachEntry.inflightDisposition).toBe("attachable");
       expect(attachEntry.record.state._tag).toBe("Running");
       expect(attachEntry.hydratedThread.trajectory._tag).toBe("Running");
+
+      // Foreground inflight.json with responseId MUST be classified unrecoverable, reset to Idle, bump nextStepEpoch, and unlink inflight.json!
+      const fgUnrecEntry = entries.find((e) => e.record.threadId === "root-fg-with-resp")!;
+      expect(fgUnrecEntry.inflightDisposition).toBe("unrecoverable");
+      expect(fgUnrecEntry.record.state._tag).toBe("Idle");
+      expect(fgUnrecEntry.hydratedThread.trajectory._tag).toBe("Idle");
+      expect(fgUnrecEntry.record.nextStepEpoch).toBeGreaterThanOrEqual(20);
+      expect(existsSync(afterRewindRestart.inflightPath("root-fg-with-resp"))).toBe(false);
+
+      // Cross-branch DAG Rewind via resolveRewindTargetFromJournal + applyThreadCommand:
+      // root-crash was rewound to t-1 (turnCount=1), while turns.jsonl still retains completed t-roll-f2 (turnCount=3 > 1).
+      // Rewinding from t-1 forward to historical branch node t-roll-f2 MUST succeed and restore FRAME-2!
+      const crossDagRecords = (await afterRewindRestart.readThreadJournal("root-crash")).records;
+      const rollF2Target = resolveRewindTargetFromJournal(crossDagRecords, "t-roll-f2")!;
+      expect(rollF2Target.turnCount).toBe(3);
+      const crossDagDec = decideThreadCommand(
+        entry.hydratedThread,
+        ThreadCommand.Rewind({ commandId: "rew-cross-dag-f2", toTurnId: "t-roll-f2", resetContextStart: false }),
+      );
+      if (crossDagDec._tag !== "Rewind") throw new Error("expected Rewind");
+      const crossDagOut = applyThreadCommand(
+        entry.hydratedThread,
+        ResolvedThreadCommand.Rewind({
+          commandId: crossDagDec.commandId,
+          toTurnId: crossDagDec.toTurnId,
+          resetContextStart: false,
+          target: rollF2Target,
+        }),
+        "2026-12-01T01:04:30.000Z",
+      );
+      expect(crossDagOut._tag).toBe("Rewound");
+      if (crossDagOut._tag === "Rewound") {
+        expect(committedBaseCoords(threadCommittedBase(crossDagOut.thread)).sealed).toEqual({
+          startTurnId: "t-roll-f2",
+          frozenInstructions: "FRAME-2",
+          foldedThroughTurnId: null,
+          seenBoardRev: 12,
+        });
+      }
 
       // Rolled-forward cancelled turn from Suspended(AwaitingThreads) MUST keep Genesis base AND retire watches!
       const cwEntry = entries.find((e) => e.record.threadId === "root-cancel-watch")!;
@@ -1694,6 +2079,20 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         },
       });
 
+      const rollCancelEntry = entries.find((e) => e.record.threadId === "root-roll-cancelled")!;
+      expect(rollCancelEntry.rolledForwardTurnId).toBe("root-roll-cancelled-t2");
+      expect(committedBaseCoords(rollCancelEntry.record.base)).toEqual({
+        headTurnId: "root-roll-cancelled-t1",
+        turnCount: 1,
+        rolloverArmed: false,
+        sealed: {
+          startTurnId: "root-roll-cancelled-t1",
+          frozenInstructions: "F1",
+          foldedThroughTurnId: null,
+          seenBoardRev: 3,
+        },
+      });
+
       // Rolled-forward subagent MUST recover authorizedRefs from raw inflight.json AND unlink inflight.json!
       const srrEntry = entries.find((e) => e.record.threadId === "sub-roll-refs")!;
       expect(srrEntry.rolledForwardTurnId).toBe("tsrr-1");
@@ -1711,9 +2110,18 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
 
       // Archiving root-crash via saveThreadSnapshot MUST update turns_fts_meta.archived = 1 so includeArchived=false excludes it!
       expect(afterRewindRestart.searchTurns("3907", { includeArchived: false }).length).toBeGreaterThan(0);
-      const archPlan = decideThreadCommand(
+      const archCrashDec = decideThreadCommand(
         entry.hydratedThread,
         ThreadCommand.Archive({ commandId: "arch-crash", exitKind: "completed" }),
+      );
+      if (archCrashDec._tag !== "Archive") throw new Error("expected Archive");
+      const archPlan = applyThreadCommand(
+        entry.hydratedThread,
+        ResolvedThreadCommand.Archive({
+          commandId: archCrashDec.commandId,
+          exitKind: archCrashDec.exitKind,
+          diagnostic: null,
+        }),
         "2026-12-01T01:05:00.000Z",
       );
       if (archPlan._tag !== "Archived") throw new Error("expected Archived");
@@ -1742,7 +2150,8 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
       expect(store.getKvMeta("outer")).toBe("committed");
       expect(store.getKvMeta("inner")).toBeUndefined();
 
-      store.writeBoardRevisionState(
+      const boardBackend = store.createBoardRevisionBackend();
+      boardBackend.writeState(
         {
           currentRevision: 1,
           history: [{ revision: 1, content: "# Board\n\n## Focus\n- v1\n", updatedAt: NOW, author: "root-1" }],
@@ -1750,12 +2159,67 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
         0,
       );
       expect(store.getCurrentBoardRevision()).toBe(1);
+      expect(boardBackend.readState()?.currentRevision).toBe(1);
       expect(() =>
-        store.writeBoardRevisionState(
+        boardBackend.writeState(
           { currentRevision: 2, history: [{ revision: 2, content: "# Board\n", updatedAt: NOW }] },
           0,
         ),
       ).toThrow(SessionStateError);
+
+      // Deterministic Coalesce test: commitTurnAndSaveSnapshot on a Running coalesced thread MUST
+      // write the new turn's inflight.json automatically (zero temporal-coupling gap)!
+      const coalRoot = makeRoot("root-coal-sync");
+      await store.createThread(coalRoot);
+      const coalS1 = startDraft(
+        coalRoot,
+        {
+          turnId: "t-coal-0",
+          inputItems: [{ role: "user", content: "First draft" }],
+          configuration: OPENAI_CFG,
+          framePlan: FramePlan.OpenFreshFrame({ startTurnId: "t-coal-0", frozenInstructions: "sys", seenBoardRev: 1 }),
+        },
+        undefined,
+        "2026-12-01T01:04:00.000Z",
+      );
+      await store.writeInflightCheckpoint("root-coal-sync", buildInflightSnapshotFromThread(coalS1.thread)!);
+      store.saveThreadSnapshot(coalS1.thread);
+      const coalDec = decideThreadCommand(
+        coalS1.thread,
+        ThreadCommand.Submit({
+          commandId: "cmd-coal-sync",
+          prompt: "Merged draft",
+          source: "user",
+          busyPolicy: "coalesce_or_steer",
+        }),
+      );
+      if (coalDec._tag !== "Coalesce") throw new Error("expected Coalesce");
+      const coalApplied = applyThreadCommand(
+        coalS1.thread,
+        ResolvedThreadCommand.Coalesce({
+          commandId: coalDec.commandId,
+          source: coalDec.source,
+          refs: coalDec.refs,
+          draftStart: {
+            turnId: "t-coal-1",
+            inputItems: [{ role: "user", content: "Merged draft" }],
+            configuration: OPENAI_CFG,
+            framePlan: FramePlan.OpenFreshFrame({ startTurnId: "t-coal-1", frozenInstructions: "sys", seenBoardRev: 1 }),
+          },
+        }),
+        "2026-12-01T01:04:01.000Z",
+      );
+      if (coalApplied._tag !== "Coalesced") throw new Error("expected Coalesced");
+      await store.commitTurnAndSaveSnapshot({
+        thread: coalApplied.thread,
+        record: coalApplied.cancelledRecord,
+      });
+      const coalSession = await store.readThreadJournal("root-coal-sync");
+      expect(coalSession.inflight?.turnId).toBe("t-coal-1");
+      expect(coalSession.inflight?.lineage).toEqual({
+        parentTurnId: null,
+        fork: { kind: "coalesce", sourceTurnId: "t-coal-0" },
+      });
 
       await store.createThread(makeRoot("root-1"));
       await store.createThread(makeSub("sub-1", "root-1"));
@@ -1913,6 +2377,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
               await store.createThread(thread);
               const completedFrames = new Map<string, { frame: TurnCommittedRecord["frame"]; turnCount: number }>();
               const expectedCancelledTurnIds = new Set<string>();
+              const expectedFailedTurnIds = new Set<string>();
               let turnSeq = 0;
               let ts = 1;
               const nextIso = () => new Date(Date.UTC(2026, 11, 1, 0, 0, ++ts)).toISOString();
@@ -1935,6 +2400,19 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                   TrajectoryState.$is("Suspended")(thread.trajectory) &&
                   SuspendReason.$is("AwaitingThreads")(thread.trajectory.gate.reason);
                 if (watches.length !== (expectsWatch ? 1 : 0)) return false;
+                if (expectsWatch && TrajectoryState.$is("Suspended")(thread.trajectory)) {
+                  const gate = thread.trajectory.gate;
+                  const expectedGate = SuspendReason.$is("AwaitingThreads")(gate.reason)
+                    ? gate.reason.gate
+                    : null;
+                  if (
+                    watches[0]?.watchEpoch !== gate.watchEpoch ||
+                    watches[0]?.callId !== gate.pendingCallId ||
+                    canonicalJsonStringify(watches[0]?.gate) !== canonicalJsonStringify(expectedGate)
+                  ) {
+                    return false;
+                  }
+                }
 
                 const session = await store.readThreadJournal(targetId);
                 const expectedInflight = buildInflightSnapshotFromThread(thread);
@@ -1953,6 +2431,12 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                   );
                   if (!foundCancelled) return false;
                 }
+                for (const fId of expectedFailedTurnIds) {
+                  const foundFailed = session.records.some(
+                    (r) => r.kind === "turn.committed" && r.turnId === fId && r.status === "failed",
+                  );
+                  if (!foundFailed) return false;
+                }
                 if (coords.headTurnId !== null) {
                   const turns = resolveTurns(session.records);
                   const headTurn = turns.find((t) => t.turnId === coords.headTurnId);
@@ -1969,7 +2453,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                 const nowIso = nextIso();
                 switch (op.kind) {
                   case "start": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Submit({
                         commandId: `s_${ts}`,
@@ -1979,9 +2463,8 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                         refs: [`doc:g_${op.idx}` as EntityRef],
                         ...(op.rollover ? { rollover: true } : {}),
                       }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "StartTurn") {
+                    if (cmdDec._tag === "StartTurn") {
                       turnSeq += 1;
                       const turnId = `t_${turnSeq}`;
                       const lastCompletedId = [...completedFrames.keys()].at(-1) ?? null;
@@ -1990,30 +2473,50 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                         freshInstructions: `sys_${turnSeq}`,
                         currentBoardRev: op.boardRev,
                         nextFoldedThroughTurnId: lastCompletedId,
-                        rollover: cmdPlan.rollover,
+                        rollover: cmdDec.rollover,
                       });
-                      thread = cmdPlan.apply({
-                        turnId,
-                        inputItems: [{ role: "user", content: `Q${turnSeq}` }],
-                        configuration: OPENAI_CFG,
-                        framePlan,
-                      }).thread;
-                      await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
-                      store.saveThreadSnapshot(thread);
-                    } else if (cmdPlan._tag === "FollowUpEnqueued") {
-                      thread = cmdPlan.thread;
-                      await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
-                      store.saveThreadSnapshot(thread);
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.StartTurn({
+                          commandId: cmdDec.commandId,
+                          command: cmdDec.command,
+                          draftStart: {
+                            turnId,
+                            inputItems: [{ role: "user", content: `Q${turnSeq}` }],
+                            configuration: OPENAI_CFG,
+                            framePlan,
+                          },
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "TurnStarted") {
+                        thread = out.thread;
+                        await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                        store.saveThreadSnapshot(thread);
+                      }
+                    } else if (cmdDec._tag === "EnqueueFollowUp") {
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.EnqueueFollowUp({
+                          commandId: cmdDec.commandId,
+                          command: cmdDec.command,
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "FollowUpEnqueued") {
+                        thread = out.thread;
+                        await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                        store.saveThreadSnapshot(thread);
+                      }
                     }
                     break;
                   }
                   case "coalesce": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Interrupt({ actorId: "user", commandId: `c_${ts}`, mode: "coalesce", text: `M_${ts}` }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "Coalesce") {
+                    if (cmdDec._tag === "Coalesce") {
                       turnSeq += 1;
                       const turnId = `t_${turnSeq}`;
                       const lastCompletedId = [...completedFrames.keys()].at(-1) ?? null;
@@ -2024,16 +2527,28 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                         nextFoldedThroughTurnId: lastCompletedId,
                         rollover: op.rollover,
                       });
-                      const res = cmdPlan.apply({
-                        turnId,
-                        inputItems: [{ role: "user", content: `M${turnSeq}` }],
-                        configuration: OPENAI_CFG,
-                        framePlan,
-                      });
-                      thread = res.thread;
-                      expectedCancelledTurnIds.add(res.cancelledRecord.turnId);
-                      await store.commitTurnAndSaveSnapshot({ thread, record: res.cancelledRecord });
-                      await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                      const res = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.Coalesce({
+                          commandId: cmdDec.commandId,
+                          source: cmdDec.source,
+                          refs: cmdDec.refs,
+                          draftStart: {
+                            turnId,
+                            inputItems: [{ role: "user", content: `M${turnSeq}` }],
+                            configuration: OPENAI_CFG,
+                            framePlan,
+                          },
+                        }),
+                        nowIso,
+                      );
+                      if (res._tag === "Coalesced") {
+                        thread = res.thread;
+                        expectedCancelledTurnIds.add(res.cancelledRecord.turnId);
+                        // commitTurnAndSaveSnapshot MUST atomically persist the new Running turn's inflight.json
+                        // without requiring a separate writeInflightCheckpoint call!
+                        await store.commitTurnAndSaveSnapshot({ thread, record: res.cancelledRecord });
+                      }
                     }
                     break;
                   }
@@ -2050,7 +2565,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                     break;
                   }
                   case "steer": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Submit({
                         commandId: `st_${ts}`,
@@ -2059,30 +2574,51 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                         busyPolicy: "steer",
                         refs: [`doc:st_${op.idx}` as EntityRef],
                       }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "Steer") {
-                      thread = cmdPlan.apply([{ role: "user", content: `<steer_update>${cmdPlan.prompt}</steer_update>` }]).thread;
-                      await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
-                      store.saveThreadSnapshot(thread);
+                    if (cmdDec._tag === "Steer") {
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.Steer({
+                          commandId: cmdDec.commandId,
+                          source: cmdDec.source,
+                          refs: cmdDec.refs,
+                          steerItems: [{ role: "user", content: `<steer_update>${cmdDec.prompt}</steer_update>` }],
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "Steered") {
+                        thread = out.thread;
+                        await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                        store.saveThreadSnapshot(thread);
+                      }
                     }
                     break;
                   }
                   case "preempt": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Interrupt({ actorId: "user", commandId: `pr_${ts}`, mode: "preempt_step", text: `P_${ts}` }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "Preempt") {
-                      thread = cmdPlan.apply(
-                        [{ role: "user", content: `<steer_update>P_${ts}</steer_update>` }],
-                        cmdPlan.pendingCalls
-                          .filter((c) => !cmdPlan.toolResults.some((r) => r.callId === c.callId))
-                          .map((c) => ({ callId: c.callId, item: fmtOpenAiOut(c, { ok: false, preempted: true }) })),
-                      ).thread;
-                      await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
-                      store.saveThreadSnapshot(thread);
+                    if (cmdDec._tag === "Preempt") {
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.Preempt({
+                          commandId: cmdDec.commandId,
+                          source: cmdDec.source,
+                          refs: cmdDec.refs,
+                          steerItems: [{ role: "user", content: `<steer_update>P_${ts}</steer_update>` }],
+                          synthesizedToolResults: cmdDec.missingCalls.map((c) => ({
+                            callId: c.callId,
+                            item: fmtOpenAiOut(c, { ok: false, preempted: true }),
+                          })),
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "Preempted") {
+                        thread = out.thread;
+                        await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                        store.saveThreadSnapshot(thread);
+                      }
                     }
                     break;
                   }
@@ -2106,7 +2642,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                             loopSteerItems: [],
                             terminateIncomplete: null,
                           }),
-                          fmtOpenAiOut,
                           nowIso,
                         );
                         if (res._tag === "Continue") {
@@ -2176,6 +2711,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                       );
                       if (res._tag === "FinishedTurn") {
                         thread = res.thread;
+                        expectedFailedTurnIds.add(res.committedRecord.turnId);
                         await store.commitTurnAndSaveSnapshot({ thread, record: res.committedRecord });
                       }
                     }
@@ -2241,7 +2777,6 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                             retiredDelta: { artifactsWritten: 1, stateCommits: 1 },
                             nextLoopState: emptyIdenticalCallLoopState(),
                           }),
-                          fmtOpenAiOut,
                           nowIso,
                         );
                         if (res._tag === "Suspended") {
@@ -2265,7 +2800,7 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                             : g.reason._tag === "AwaitingThreads"
                               ? ("watch" as const)
                               : ("approval" as const);
-                      const cmdPlan = decideThreadCommand(
+                      const cmdDec = decideThreadCommand(
                         thread,
                         ThreadCommand.ResolveCall({
                           commandId: `res_${ts}`,
@@ -2274,26 +2809,47 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                           refs: [`doc:r_${op.idx}` as EntityRef],
                           source: matchingSource,
                         }),
-                        nowIso,
                       );
-                      if (cmdPlan._tag === "Resume") {
-                        thread = cmdPlan.apply(fmtOpenAiOut(cmdPlan.call, cmdPlan.output)).thread;
-                        await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
-                        store.saveThreadSnapshot(thread);
+                      if (cmdDec._tag === "Resume") {
+                        const out = applyThreadCommand(
+                          thread,
+                          ResolvedThreadCommand.Resume({
+                            commandId: cmdDec.commandId,
+                            callId: cmdDec.call.callId,
+                            source: cmdDec.source,
+                            refs: cmdDec.refs,
+                            resolvedItem: fmtOpenAiOut(cmdDec.call, cmdDec.output),
+                          }),
+                          nowIso,
+                        );
+                        if (out._tag === "Resumed") {
+                          thread = out.thread;
+                          await store.writeInflightCheckpoint(targetId, buildInflightSnapshotFromThread(thread)!);
+                          store.saveThreadSnapshot(thread);
+                        }
                       }
                     }
                     break;
                   }
                   case "abort": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Interrupt({ actorId: "user", commandId: `ab_${ts}`, mode: "abort_turn" }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "Aborted") {
-                      thread = cmdPlan.thread;
-                      expectedCancelledTurnIds.add(cmdPlan.cancelledRecord.turnId);
-                      await store.commitTurnAndSaveSnapshot({ thread, record: cmdPlan.cancelledRecord });
+                    if (cmdDec._tag === "AbortTurn") {
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.AbortTurn({
+                          commandId: cmdDec.commandId,
+                          auditReason: cmdDec.auditReason,
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "TurnAborted") {
+                        thread = out.thread;
+                        expectedCancelledTurnIds.add(out.cancelledRecord.turnId);
+                        await store.commitTurnAndSaveSnapshot({ thread, record: out.cancelledRecord });
+                      }
                     }
                     break;
                   }
@@ -2302,23 +2858,33 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                     if (ids.length > 0) {
                       const tId = ids[op.idx % ids.length]!;
                       const meta = completedFrames.get(tId)!;
-                      const cmdPlan = decideThreadCommand(
+                      const cmdDec = decideThreadCommand(
                         thread,
                         ThreadCommand.Rewind({
                           commandId: `rw_${ts}`,
                           toTurnId: tId,
                           resetContextStart: op.resetContextStart,
                         }),
-                        nowIso,
                       );
-                      if (cmdPlan._tag === "Rewind") {
-                        const res = cmdPlan.apply({ turnId: tId, turnCount: meta.turnCount, frame: meta.frame });
-                        thread = res.thread;
-                        if (res.cancelledRecord) {
-                          expectedCancelledTurnIds.add(res.cancelledRecord.turnId);
-                          await store.commitTurnAndSaveSnapshot({ thread, record: res.cancelledRecord });
-                        } else {
-                          store.saveThreadSnapshot(thread);
+                      if (cmdDec._tag === "Rewind") {
+                        const res = applyThreadCommand(
+                          thread,
+                          ResolvedThreadCommand.Rewind({
+                            commandId: cmdDec.commandId,
+                            toTurnId: cmdDec.toTurnId,
+                            resetContextStart: cmdDec.resetContextStart,
+                            target: { turnId: tId, turnCount: meta.turnCount, frame: meta.frame },
+                          }),
+                          nowIso,
+                        );
+                        if (res._tag === "Rewound") {
+                          thread = res.thread;
+                          if (res.cancelledRecord) {
+                            expectedCancelledTurnIds.add(res.cancelledRecord.turnId);
+                            await store.commitTurnAndSaveSnapshot({ thread, record: res.cancelledRecord });
+                          } else {
+                            store.saveThreadSnapshot(thread);
+                          }
                         }
                       }
                     }
@@ -2333,18 +2899,28 @@ describe("@mas-chat/storage — Unified Schema v5 StateStore (threads, watches, 
                     break;
                   }
                   case "archive": {
-                    const cmdPlan = decideThreadCommand(
+                    const cmdDec = decideThreadCommand(
                       thread,
                       ThreadCommand.Archive({ commandId: `ar_${ts}`, exitKind: "completed" }),
-                      nowIso,
                     );
-                    if (cmdPlan._tag === "Archived") {
-                      thread = cmdPlan.thread;
-                      if (cmdPlan.cancelledRecord) {
-                        expectedCancelledTurnIds.add(cmdPlan.cancelledRecord.turnId);
-                        await store.commitTurnAndSaveSnapshot({ thread, record: cmdPlan.cancelledRecord });
-                      } else {
-                        store.saveThreadSnapshot(thread);
+                    if (cmdDec._tag === "Archive") {
+                      const out = applyThreadCommand(
+                        thread,
+                        ResolvedThreadCommand.Archive({
+                          commandId: cmdDec.commandId,
+                          exitKind: cmdDec.exitKind,
+                          diagnostic: null,
+                        }),
+                        nowIso,
+                      );
+                      if (out._tag === "Archived") {
+                        thread = out.thread;
+                        if (out.cancelledRecord) {
+                          expectedCancelledTurnIds.add(out.cancelledRecord.turnId);
+                          await store.commitTurnAndSaveSnapshot({ thread, record: out.cancelledRecord });
+                        } else {
+                          store.saveThreadSnapshot(thread);
+                        }
                       }
                     }
                     break;

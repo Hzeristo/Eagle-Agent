@@ -7,15 +7,19 @@ import {
   isBinaryExpression,
   isBindingElement,
   isCallExpression,
+  isCallSignatureDeclaration,
   isCaseClause,
   isClassDeclaration,
+  isConstructSignatureDeclaration,
   isConstructorDeclaration,
+  isConstructorTypeNode,
   isDefaultClause,
   isExportDeclaration,
   isExportKeyword,
   isExportSpecifier,
   isFunctionDeclaration,
   isFunctionExpression,
+  isFunctionTypeNode,
   isGetAccessorDeclaration,
   isIdentifier,
   isIfStatement,
@@ -895,26 +899,24 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
         ) {
           const spec = top.moduleSpecifier.text;
           if (spec === "effect" || spec === "effect/Effect") {
-            const collectImportIds = (n: Node): void => {
-              if (isIdentifier(n) && effectRunRunners.has(n.text)) {
-                directEffectRunnerAliases.add(n.text);
-              }
-              if (spec === "effect/Effect" && isIdentifier(n) && blanketErrorErasers.has(n.text)) {
-                directBlanketEraserAliases.add(n.text);
-              }
-              n.forEachChild(collectImportIds);
-            };
-            top.importClause?.forEachChild(collectImportIds);
-            if (
-              spec === "effect/Effect" &&
-              top.importClause?.namedBindings &&
-              !directEffectRunnerAliases.size
-            ) {
-              top.importClause.namedBindings.forEachChild((child) => {
-                if (isIdentifier(child)) {
-                  effectNamespaceAliases.add(child.text);
+            const bindings = top.importClause?.namedBindings;
+            if (spec === "effect/Effect" && bindings && isNamespaceImport(bindings)) {
+              effectNamespaceAliases.add(bindings.name.text);
+            } else if (bindings && isNamedImports(bindings)) {
+              for (const el of bindings.elements) {
+                if (!isImportSpecifier(el)) continue;
+                const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                const local = el.name.text;
+                if (spec === "effect" && orig === "Effect") {
+                  effectNamespaceAliases.add(local);
                 }
-              });
+                if (effectRunRunners.has(orig)) {
+                  directEffectRunnerAliases.add(local);
+                }
+                if (spec === "effect/Effect" && blanketErrorErasers.has(orig)) {
+                  directBlanketEraserAliases.add(local);
+                }
+              }
             }
           }
         }
@@ -996,17 +998,20 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       return hits;
     };
 
-    // Synthetic AST self-verification for Gate 6:
+    // Synthetic AST self-verification for Gate 6 (including Effect as E and aliased catchAll/runPromise):
     expect(
       scanAntiDualStack(
         [
-          'import { Effect } from "effect";',
+          'import { Effect, Effect as E } from "effect";',
+          'import { catchAll as swallowAll, runPromise as rp } from "effect/Effect";',
           "const a = Effect.runPromise(Effect.void);",
-          "const b = passRef(Effect.runSync);",
+          "const a2 = rp(Effect.void);",
+          "const b = passRef(E.runSync);",
           "const c = new AbortController();",
           "const d = new Promise((r) => r(1));",
-          "const e = Effect.void.pipe(Effect.match({ onFailure: () => 0, onSuccess: () => 1 }));",
+          "const e = Effect.void.pipe(E.match({ onFailure: () => 0, onSuccess: () => 1 }));",
           "const f = Effect.void.pipe(Effect.catch(() => Effect.void));",
+          "const g = swallowAll(Effect.void, () => Effect.void);",
           "const ok1 = runtime.runPromise(Effect.void);",
           "const ok2 = Effect.void.pipe(Effect.catchIf(() => true, () => Effect.void));",
         ].join("\n"),
@@ -1018,7 +1023,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           checkBlanketErrorErasure: true,
         },
       ),
-    ).toHaveLength(6);
+    ).toHaveLength(8);
 
     const retiredPaths = [
       "prompts/worker-executor.md",
@@ -1228,6 +1233,7 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
 
     const strictZeroDollarIsAlgebraFiles = new Set([
       "packages/protocol/src/thread-algebra.ts",
+      "packages/protocol/src/thread-projections.ts",
     ]);
     const workspaces = await loadWorkspaceSnapshots();
     const targetFiles = workspaces
@@ -1246,11 +1252,122 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       }
     }
 
+    const subtreeHasCallableSyntax = (n: Node): boolean => {
+      if (
+        isFunctionTypeNode(n) ||
+        isMethodSignatureDeclaration(n) ||
+        isCallSignatureDeclaration(n) ||
+        isConstructSignatureDeclaration(n) ||
+        isConstructorTypeNode(n)
+      ) {
+        return true;
+      }
+      let found = false;
+      n.forEachChild((child) => {
+        if (!found && subtreeHasCallableSyntax(child)) found = true;
+      });
+      return found;
+    };
+
+    const callableTypeNames = new Set<string>(["Function"]);
+    for (const file of targetFiles) {
+      if (!file.relPath.startsWith("packages/protocol/src/")) continue;
+      const sf = parseSourceFile(file.content, file.absPath);
+      const collectDecls = (node: Node): void => {
+        if (
+          (isTypeAliasDeclaration(node) || isInterfaceDeclaration(node)) &&
+          subtreeHasCallableSyntax(node)
+        ) {
+          callableTypeNames.add(node.name.text);
+        }
+        node.forEachChild(collectDecls);
+      };
+      sf.forEachChild(collectDecls);
+    }
+
+    const scanPureDataAlgebraAst = (
+      source: string,
+      fileName: string,
+      forbiddenRefs: ReadonlySet<string> = callableTypeNames,
+    ): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const visit = (node: Node): void => {
+        if (isMethodSignatureDeclaration(node)) {
+          const mName = isIdentifier(node.name) ? node.name.text : "<method>";
+          hits.push(
+            `L${lineOf(node)}: forbidden method signature '${mName}()' inside pure-data state algebra`,
+          );
+          return;
+        }
+        if (
+          isFunctionTypeNode(node) ||
+          isCallSignatureDeclaration(node) ||
+          isConstructSignatureDeclaration(node) ||
+          isConstructorTypeNode(node)
+        ) {
+          hits.push(
+            `L${lineOf(node)}: forbidden function/closure/callable type inside pure-data state algebra`,
+          );
+          return;
+        }
+        if (isTypeReferenceNode(node)) {
+          const refName = isIdentifier(node.typeName)
+            ? node.typeName.text
+            : node.typeName.right.text;
+          if (forbiddenRefs.has(refName)) {
+            hits.push(
+              `L${lineOf(node)}: forbidden reference to callable type '${refName}' inside pure-data state algebra`,
+            );
+          }
+        }
+        node.forEachChild(visit);
+      };
+
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    expect(
+      scanPureDataAlgebraAst(
+        [
+          "export type BadPlan = { readonly apply: (x: number) => number };",
+          "type HiddenFnAlias = () => void;",
+          "export interface BadMethodIface { run(): void; }",
+          "export type BadCallSig = { (x: number): void };",
+          "export type BadCtor = new () => object;",
+          "export type BadImportedRef = { readonly cb: ImportedHook };",
+          "export function badReduce(state: object, fmt: (x: number) => string) { return fmt(1); }",
+          "export const badArrow = (cb: () => void) => cb();",
+          "export const BadTagged = Data.taggedEnum<{ V: { readonly fn: () => void } }>();",
+          "export function pureReduce(state: object, item: { readonly id: string }) { return item; }",
+        ].join("\n"),
+        "synthetic-gate7-pure-data.ts",
+        new Set(["Function", "ImportedHook"]),
+      ),
+    ).toHaveLength(9);
+
+    const pureAlgebraPaths = [
+      "packages/protocol/src/thread-algebra.ts",
+      "packages/protocol/src/agent-events.ts",
+      "packages/protocol/src/thread-projections.ts",
+    ] as const;
+    for (const relPath of pureAlgebraPaths) {
+      const target = targetFiles.find((f) => f.relPath === relPath);
+      expect(target, `${relPath} must exist in @mas-chat/protocol`).toBeDefined();
+      expect(
+        scanPureDataAlgebraAst(target!.content, target!.absPath),
+        `${relPath} must remain 100% pure-data (zero embedded closures in ADTs, type arguments, interfaces, or reducer parameters)`,
+      ).toEqual([]);
+    }
     const algebraFile = targetFiles.find(
       (f) => f.relPath === "packages/protocol/src/thread-algebra.ts",
-    );
-    expect(algebraFile, "thread-algebra.ts must exist in @mas-chat/protocol").toBeDefined();
-    expect(algebraFile!.content).toMatch(/export function decideThreadCommand\b/);
+    )!;
+    expect(algebraFile.content).toMatch(/export function decideThreadCommand\b/);
+    expect(algebraFile.content).toMatch(/export function applyThreadCommand\b/);
 
     expect(
       violations,
@@ -2520,6 +2637,23 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
           ) {
             const pLabel = isIdentifier(node.name) ? node.name.text : "<param>";
             scanMembersForOptionalMasking(pLabel, node.type.members, hits);
+          } else if (
+            (isFunctionDeclaration(node) ||
+              isMethodDeclaration(node) ||
+              isMethodSignatureDeclaration(node)) &&
+            node.name &&
+            isIdentifier(node.name)
+          ) {
+            const fnName = node.name.text;
+            for (const param of node.parameters) {
+              if (!isIdentifier(param.name)) continue;
+              if (!criticalNonMaskableProps.has(param.name.text)) continue;
+              const isOptionalOrDefaulted =
+                Boolean(param.questionToken) || Boolean(param.initializer);
+              if (isOptionalOrDefaulted) {
+                hits.push(`optional_masking:${fnName}(${param.name.text}?)`);
+              }
+            }
           }
         }
         node.forEachChild(visit);
@@ -2529,13 +2663,14 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       return hits;
     };
 
-    // Synthetic AST self-verification for Gate 12 (covering Interface, TypeAlias, inline parameter TypeLiteral, and PropertyAssignment role theater):
+    // Synthetic AST self-verification for Gate 12 (covering Interface, TypeAlias, inline parameter TypeLiteral, direct optional/default function params, and PropertyAssignment role theater):
     expect(
       scanAntiMaskingAndRoleTheater(
         [
           "interface InspectOpts { contextStartTurnId?: string | null; }",
           "type CreateAlias = { parentThreadId?: string | null };",
           "function run(opts: { headTurnId?: string | null }) { return opts; }",
+          "export function replay(turns: unknown[], headTurnId?: string | null, contextStartTurnId: string | null = null) { return [turns, headTurnId, contextStartTurnId]; }",
           "interface ThreadsFilter { parentThreadId?: string | null; }",
           "const cfg = { bypassAuth: true };",
         ].join("\n"),
@@ -2546,6 +2681,8 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       "optional_masking:InspectOpts.contextStartTurnId?",
       "optional_masking:CreateAlias.parentThreadId?",
       "optional_masking:opts.headTurnId?",
+      "optional_masking:replay(headTurnId?)",
+      "optional_masking:replay(contextStartTurnId?)",
       "role_theater:bypassAuth",
     ]);
 
@@ -2591,7 +2728,10 @@ describe("Repository Architecture Fitness Ratchets (`docs/architecture-diagrams.
       optionalMaskingViolations,
       new Set([
         "packages/memory/src/memory-store.ts:optional_masking:options.allowedRefs?",
+        "packages/runtime-gemini/src/request.ts:optional_masking:buildGeminiContents(contextStartTurnId?)",
+        "packages/runtime-gemini/src/request.ts:optional_masking:restoreGeminiBaseInput(contextStartTurnId?)",
         "packages/runtime-openai/src/request.ts:optional_masking:BuildOpenAIInputOptions.contextStartTurnId?",
+        "packages/runtime-openai/src/request.ts:optional_masking:renderOpenAIHistoryAtWatermark(contextStartTurnId?)",
       ]),
     );
   });

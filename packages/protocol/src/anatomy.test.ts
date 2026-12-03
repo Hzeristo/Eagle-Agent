@@ -1,22 +1,23 @@
 import { describe, expect, it } from "vitest";
+import { analyzeTurn } from "./anatomy.js";
+import { inspectSessionContext } from "./session-inspector.js";
+import { extractToolActivityDescriptor, resolveCanonicalToolName } from "./tool-descriptor.js";
 import {
-  analyzeTurn,
   describeToolErrorOutcome,
-  extractToolActivityDescriptor,
   formatToolMechanicalStub,
-  inspectSessionContext,
-  JOURNAL_SCHEMA_VERSION,
   parseToolResultObject,
   PROTOCOL_TOOL_SPECS,
-  resolveCanonicalToolName,
   stringListFromJson,
   summarizeReadSpanOutcome,
   summarizeSearchResultStub,
-  type JournalRecord,
   type ProtocolToolSpec,
+} from "./tool-specs.js";
+import {
+  JOURNAL_SCHEMA_VERSION,
+  type JournalRecord,
   type ResolvedTurn,
   type RunConfigurationSnapshot,
-} from "./index.js";
+} from "./types.js";
 
 const openaiConfig: RunConfigurationSnapshot = {
   model: "gpt-6-astra",
@@ -26,9 +27,12 @@ const openaiConfig: RunConfigurationSnapshot = {
   tools: [],
 };
 
-const defaultFrame = (startTurnId: string) => ({
+const defaultFrame = (
+  startTurnId: string,
+  frozenInstructions = "Single-body system prompt",
+) => ({
   startTurnId,
-  frozenInstructions: "Single-body system prompt",
+  frozenInstructions,
   foldedThroughTurnId: null,
   seenBoardRev: 0,
 });
@@ -119,7 +123,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     expect(oa.finalAnswers[0]?.text).toBe("终章收束在雪夜机场。");
   });
 
-  it("inspects full thread context breakdown with cold/hot zones, contextStartTurnId slicing, and zero sidecar billing bucket", () => {
+  it("inspects full thread context breakdown from self-contained frame.frozenInstructions and stepUsages", () => {
     const binding = {
       provider: "gemini",
       api: "interactions",
@@ -209,7 +213,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:06.000Z",
         at: "2026-11-26T00:00:07.000Z",
         lineage: { parentTurnId: "t2" },
-        frame: defaultFrame("t1"),
+        frame: defaultFrame("t3", "Rolled frame v2 instructions"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q3" }] }],
@@ -223,7 +227,7 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         startedAt: "2026-11-26T00:00:08.000Z",
         at: "2026-11-26T00:00:09.000Z",
         lineage: { parentTurnId: "t3" },
-        frame: defaultFrame("t1"),
+        frame: defaultFrame("t3", "Rolled frame v2 instructions"),
         configuration: gemCfg,
         status: "completed",
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Q4" }] }],
@@ -234,12 +238,11 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     const report = inspectSessionContext(records, binding, {
       contextStartTurnId: null,
       headTurnId: "t4",
-      developerPrompt: "Single-body system prompt",
       foldTriggerChars: 4_000,
     });
 
     expect(report.headTurnId).toBe("t4");
-    expect(report.systemInstructionChars).toBe("Single-body system prompt".length);
+    expect(report.systemInstructionChars).toBe("Rolled frame v2 instructions".length);
     expect("sidecars" in report.billing).toBe(false);
     expect(report.watermark.nextFoldedThroughTurnId).toBe("t1");
     expect(report.totals.coldTurnCount).toBe(1);
@@ -262,7 +265,8 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
     expect(rolledReport.contextStartTurnId).toBe("t3");
     expect(rolledReport.turns.map((t) => t.turnId)).toEqual(["t3", "t4"]);
 
-    // Genesis (headTurnId: null) MUST NOT fall through to abandoned cancelled/failed audit leaves
+    // Genesis (headTurnId: null) MUST NOT fall through to abandoned cancelled/failed audit leaves,
+    // while abandoned stepUsages are still accounted in billing.abandoned!
     const genesisWithCancelledLeaf: JournalRecord[] = [
       records[0]!,
       {
@@ -279,17 +283,19 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
         aborted: true,
         inputItems: [{ type: "user_input", content: [{ type: "text", text: "Aborted Q" }] }],
         outputItems: [],
-        usage: {
-          interactions: [],
-          totals: {
-            inputTokens: 120,
-            cachedInputTokens: 0,
-            reasoningTokens: 0,
-            toolUseTokens: 0,
-            visibleOutputTokens: 0,
-            totalTokens: 120,
+        stepUsages: [
+          {
+            stepEpoch: 1,
+            usage: {
+              inputTokens: 120,
+              cachedInputTokens: 0,
+              reasoningTokens: 0,
+              toolUseTokens: 0,
+              visibleOutputTokens: 0,
+              totalTokens: 120,
+            },
           },
-        },
+        ],
       },
     ];
     const genesisReport = inspectSessionContext(genesisWithCancelledLeaf, binding, {
@@ -298,9 +304,11 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       foldTriggerChars: 4_000,
     });
     expect(genesisReport.headTurnId).toBeNull();
+    expect(genesisReport.systemInstructionChars).toBe(0);
     expect(genesisReport.turns).toEqual([]);
     expect(genesisReport.billing.branch.totalTokens).toBe(0);
     expect(genesisReport.billing.abandoned.totalTokens).toBe(120);
+    expect(genesisReport.billing.abandoned.callCount).toBe(1);
   });
 
   it("keeps PROTOCOL_TOOL_SPECS pure (hosted tools only) and formats IoC customSpecs + generic fallback stubs", () => {
@@ -388,7 +396,6 @@ describe("Canonical TurnAnatomy and SessionContextInspection", () => {
       'memory.read(path="topics/reading-craft.md") -> lines 1-42 of 42, complete',
     );
 
-    // Unregistered local tools use generic standard-field fallback cleanly with `thread:` refs:
     const recallFallbackStub = formatToolMechanicalStub({
       origin: "local",
       toolName: "recall",

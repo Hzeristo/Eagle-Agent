@@ -24,7 +24,6 @@ import {
 import {
   JOURNAL_SCHEMA_VERSION,
   type InflightDeferredCall,
-  type InflightToolResult,
   type InflightTurnSnapshot,
   type JsonObject,
   type NativeItem,
@@ -36,7 +35,7 @@ import {
   type TurnCommittedRecord,
   type TurnFrameCoordinates,
 } from "./types.js";
-import { summarizeTurnUsage, type TokenUsage } from "./usage.js";
+import type { TokenUsage } from "./usage.js";
 import { omitUndefined } from "./utils.js";
 
 /** Pure persistence-layer row shape of `state.sqlite` `threads` table (`docs/daemon-architecture-design.md` §2.1). */
@@ -279,28 +278,23 @@ function draftToInflight(
   updatedAt: string,
   cursors?: InflightStreamCursors,
 ): InflightTurnSnapshot {
-  const phaseInfo = Match.value(draft.phase).pipe(
+  const draftPhase: PersistedDraftPhase = Match.value(draft.phase).pipe(
     Match.tagsExhaustive({
-      AwaitingModel: ({ responseId, visibleTextEmitted }) => ({
-        draftPhase: {
+      AwaitingModel: ({ responseId, visibleTextEmitted }) =>
+        omitUndefined({
           kind: "awaiting_model" as const,
           responseId,
           visibleTextEmitted,
-        } satisfies PersistedDraftPhase,
-        responseId: responseId ?? undefined,
-        reducedItems: cursors?.reducedItems ? [...cursors.reducedItems] : [],
-        toolResults: [] as InflightToolResult[],
-      }),
+          reducedItems:
+            cursors?.reducedItems && cursors.reducedItems.length > 0
+              ? [...cursors.reducedItems]
+              : undefined,
+        }),
       AwaitingTools: ({ pendingCalls, responseId, stepItems, toolResults }) => ({
-        draftPhase: {
-          kind: "awaiting_tools" as const,
-          responseId,
-          pendingCalls: [...pendingCalls],
-          stepItems: [...stepItems],
-          toolResults: [...toolResults],
-        } satisfies PersistedDraftPhase,
+        kind: "awaiting_tools" as const,
         responseId,
-        reducedItems: [...stepItems],
+        pendingCalls: [...pendingCalls],
+        stepItems: [...stepItems],
         toolResults: [...toolResults],
       }),
     }),
@@ -325,16 +319,12 @@ function draftToInflight(
     authorizedRefs: authorizedRefs === null ? null : [...authorizedRefs].sort(),
     lineage: draft.lineage,
     framePlan: framePlanToPersisted(draft.framePlan),
-    draftPhase: phaseInfo.draftPhase,
+    draftPhase,
     configuration: draft.configuration,
     inputItems: [...draft.inputItems],
     interactionIndex: draft.interactionIndex,
-    status: "in_progress" as const,
     lastSequenceNumber: cursors?.lastSequenceNumber ?? -1,
     prefix: [...draft.prefix],
-    reducedItems: phaseInfo.reducedItems,
-    toolResults: phaseInfo.toolResults,
-    responseId: phaseInfo.responseId,
     providerEventId: cursors?.providerEventId,
     providerState: cursors?.providerState,
     stepUsages: [...draft.stepUsages],
@@ -543,9 +533,5 @@ export function buildCommittedRecordFromDraft(
     error: opts.error ?? undefined,
     aborted: opts.aborted,
     stepUsages: stepUsages.length > 0 ? stepUsages : undefined,
-    usage:
-      stepUsages.length > 0
-        ? summarizeTurnUsage(stepUsages.map((u) => u.usage))
-        : undefined,
   });
 }

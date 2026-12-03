@@ -4,6 +4,7 @@ import {
   type TurnPart,
 } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
+import { parseComposedUserEnvelope } from "./turn-envelope.js";
 import {
   hiddenCoalescedAttempts,
   resolveTurns,
@@ -57,8 +58,6 @@ export type SanitizedTurnPart =
       readonly text: string;
     };
 
-export type SanitizedTurnPartDto = SanitizedTurnPart;
-
 export interface ProjectedTurn {
   readonly at: string;
   readonly error?: JsonObject;
@@ -72,8 +71,6 @@ export interface ProjectedTurn {
   readonly usage?: TurnUsage;
   readonly userText: string;
 }
-
-export type ProjectedTurnDto = ProjectedTurn;
 
 export function sanitizeTurnPartsForClient(
   parts: readonly TurnPart[],
@@ -150,7 +147,7 @@ export function projectSingleTurn(
     status: turn.status,
     ...(turn.error ? { error: turn.error } : {}),
     ...(localTermination ? { localTermination } : {}),
-    userText: anatomy.userInput.text,
+    userText: parseComposedUserEnvelope(anatomy.userInput.text).cleanUserText,
     parts: sanitizeTurnPartsForClient(anatomy.parts),
     ...(turn.usage ? { usage: turn.usage } : {}),
   };

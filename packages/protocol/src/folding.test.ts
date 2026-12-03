@@ -5,9 +5,8 @@ import {
   HEAVY_WORKING_SET_CHARS,
   measureTurnScaffolding,
   renderHistoryAtWatermark,
-  type ResolvedTurn,
-  type RunConfigurationSnapshot,
-} from "./index.js";
+} from "./folding.js";
+import type { ResolvedTurn, RunConfigurationSnapshot } from "./types.js";
 
 const openaiConfig: RunConfigurationSnapshot = {
   model: "gpt-6-astra",
@@ -103,9 +102,7 @@ function makeOpenAITurn(
     startedAt: "2026-11-26T00:00:00.000Z",
     at: "2026-11-26T00:00:05.000Z",
     status: "completed",
-    configuration: {
-      ...openaiConfig,
-    },
+    configuration: { ...openaiConfig },
     inputItems: [{ role: "user", content: options.userText ?? `Ask ${turnId}` }],
     outputItems,
   };
@@ -186,9 +183,7 @@ function makeGeminiTurn(
     startedAt: "2026-11-26T00:00:00.000Z",
     at: "2026-11-26T00:00:05.000Z",
     status: "completed",
-    configuration: {
-      ...geminiConfig,
-    },
+    configuration: { ...geminiConfig },
     inputItems: [
       {
         type: "user_input",
@@ -398,7 +393,7 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
     });
 
     const turns = [t1, t2, t3, t4, t5];
-    const plan = buildFoldedHistoryFromTurns(turns, "openai", "t5", 25_000);
+    const plan = buildFoldedHistoryFromTurns(turns, "openai", "t5", null, 25_000);
     expect(plan.foldedThroughTurnId).toBe("t1");
     const serialized = JSON.stringify(plan.history);
     expect(serialized).not.toContain("あ".repeat(100));
@@ -460,6 +455,7 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
       [t1, t2, t3, t4],
       "openai",
       "t4",
+      null,
       40_000,
     );
     expect(frame1.foldedThroughTurnId).toBe("t2");
@@ -510,6 +506,7 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
       [t1, t2, t3, t4, t5, t6, t7],
       "openai",
       "t7",
+      null,
       40_000,
     );
     expect(frame2.foldedThroughTurnId).toBe("t5");
@@ -520,6 +517,7 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
         [t1, t2, t3, t4, t5, t6, t7],
         "openai",
         "t7",
+        null,
         frame2.foldedThroughTurnId,
       ),
     ).toEqual(frame2.history);
@@ -529,9 +527,8 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
       [t1, t2, t3, t4, t5, t6, t7],
       "openai",
       "t7",
-      40_000,
-      undefined,
       "t6",
+      40_000,
     );
     expect(rolledFrame.foldedThroughTurnId).toBeNull();
     expect(JSON.stringify(rolledFrame.history)).not.toContain("Ask t1");
@@ -644,6 +641,7 @@ describe("Context Folding core (0-token mechanical stubs, zero sidecar digests)"
       [gmToolTurn],
       "gemini",
       "gm-1",
+      null,
       null,
     );
     expect(bypassed.foldedThroughTurnId).toBeNull();

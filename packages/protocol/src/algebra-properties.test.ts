@@ -30,6 +30,7 @@ import { parseSseStream } from "./sse.js";
 import {
   applyModelStepError,
   applyModelStepResult,
+  applyThreadCommand,
   applyToolStepOutcome,
   applyUserTitle,
   applyWatchStepResolved,
@@ -38,8 +39,10 @@ import {
   deriveFramePlan,
   ModelStepError,
   ModelStepResult,
+  peekSuspendedWatchCall,
   recordFirstVisibleText,
   recordModelResponseId,
+  ResolvedThreadCommand,
   RunningPhase,
   threadCommittedBase,
   ThreadTitleState,
@@ -349,63 +352,139 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
         let cmdSeq = 0;
 
         const materializePlan = (cmd: ThreadCommand, boardRev: number, rollover: boolean): Thread => {
-          const plan = decideThreadCommand(thread, cmd, now);
-          return Match.value(plan).pipe(
+          const decision = decideThreadCommand(thread, cmd);
+          return Match.value(decision).pipe(
             Match.tagsExhaustive({
-              Ignored: (p) => p.thread,
-              FollowUpEnqueued: (p) => p.thread,
-              Aborted: (p) => p.thread,
-              Archived: (p) => p.thread,
-              StartTurn: (p) => {
+              Rejected: () => thread,
+              EnqueueFollowUp: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.EnqueueFollowUp({
+                    commandId: d.commandId,
+                    command: d.command,
+                  }),
+                  now,
+                ).thread,
+              AbortTurn: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.AbortTurn({
+                    commandId: d.commandId,
+                    auditReason: d.auditReason,
+                  }),
+                  now,
+                ).thread,
+              Archive: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Archive({
+                    commandId: d.commandId,
+                    exitKind: d.exitKind,
+                    diagnostic: null,
+                  }),
+                  now,
+                ).thread,
+              StartTurn: (d) => {
                 turnSeq += 1;
                 const turnId = `t_${turnSeq}`;
-                return p.apply({
-                  turnId,
-                  inputItems: [{ role: "user", content: `Q${turnSeq}` }],
-                  configuration: testCfg,
-                  framePlan: deriveFramePlan(threadCommittedBase(thread), {
-                    turnId,
-                    freshInstructions: `sys_${turnSeq}`,
-                    currentBoardRev: boardRev,
-                    nextFoldedThroughTurnId: completedTargets.at(-1)?.turnId ?? null,
-                    rollover: p.rollover,
+                return applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.StartTurn({
+                    commandId: d.commandId,
+                    command: d.command,
+                    draftStart: {
+                      turnId,
+                      inputItems: [{ role: "user", content: `Q${turnSeq}` }],
+                      configuration: testCfg,
+                      framePlan: deriveFramePlan(threadCommittedBase(thread), {
+                        turnId,
+                        freshInstructions: `sys_${turnSeq}`,
+                        currentBoardRev: boardRev,
+                        nextFoldedThroughTurnId: completedTargets.at(-1)?.turnId ?? null,
+                        rollover: d.rollover,
+                      }),
+                    },
                   }),
-                }).thread;
+                  now,
+                ).thread;
               },
-              Coalesce: (p) => {
+              Coalesce: (d) => {
                 turnSeq += 1;
                 const turnId = `t_${turnSeq}`;
-                return p.apply({
-                  turnId,
-                  inputItems: [{ role: "user", content: p.prompt ?? `M${turnSeq}` }],
-                  configuration: testCfg,
-                  framePlan: deriveFramePlan(threadCommittedBase(thread), {
-                    turnId,
-                    freshInstructions: `sys_${turnSeq}`,
-                    currentBoardRev: boardRev,
-                    nextFoldedThroughTurnId: completedTargets.at(-1)?.turnId ?? null,
-                    rollover,
+                return applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Coalesce({
+                    commandId: d.commandId,
+                    source: d.source,
+                    refs: d.refs,
+                    draftStart: {
+                      turnId,
+                      inputItems: [{ role: "user", content: d.prompt ?? `M${turnSeq}` }],
+                      configuration: testCfg,
+                      framePlan: deriveFramePlan(threadCommittedBase(thread), {
+                        turnId,
+                        freshInstructions: `sys_${turnSeq}`,
+                        currentBoardRev: boardRev,
+                        nextFoldedThroughTurnId: completedTargets.at(-1)?.turnId ?? null,
+                        rollover,
+                      }),
+                    },
                   }),
-                }).thread;
+                  now,
+                ).thread;
               },
-              Steer: (p) =>
-                p.apply([{ role: "user", content: `<steer_update>${p.prompt}</steer_update>` }]).thread,
-              Preempt: (p) => {
-                const res = p.apply(
-                  p.prompt ? [{ role: "user", content: `<steer_update>${p.prompt}</steer_update>` }] : [],
-                  p.pendingCalls
-                    .filter((c) => !p.toolResults.some((r) => r.callId === c.callId))
-                    .map((c) => ({
+              Steer: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Steer({
+                    commandId: d.commandId,
+                    source: d.source,
+                    refs: d.refs,
+                    steerItems: [{ role: "user", content: `<steer_update>${d.prompt}</steer_update>` }],
+                  }),
+                  now,
+                ).thread,
+              Preempt: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Preempt({
+                    commandId: d.commandId,
+                    source: d.source,
+                    refs: d.refs,
+                    steerItems: d.prompt
+                      ? [{ role: "user", content: `<steer_update>${d.prompt}</steer_update>` }]
+                      : [],
+                    synthesizedToolResults: d.missingCalls.map((c) => ({
                       callId: c.callId,
                       item: fmtToolOut(c, { ok: false, preempted: true }),
                     })),
-                );
-                return res.thread;
-              },
-              Resume: (p) => p.apply(fmtToolOut(p.call, p.output)).thread,
-              Rewind: (p) => {
-                const target = completedTargets.find((t) => t.turnId === p.toTurnId)!;
-                return p.apply(target).thread;
+                  }),
+                  now,
+                ).thread,
+              Resume: (d) =>
+                applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Resume({
+                    commandId: d.commandId,
+                    callId: d.call.callId,
+                    source: d.source,
+                    refs: d.refs,
+                    resolvedItem: fmtToolOut(d.call, d.output),
+                  }),
+                  now,
+                ).thread,
+              Rewind: (d) => {
+                const target = completedTargets.find((t) => t.turnId === d.toTurnId)!;
+                return applyThreadCommand(
+                  thread,
+                  ResolvedThreadCommand.Rewind({
+                    commandId: d.commandId,
+                    toTurnId: d.toTurnId,
+                    resetContextStart: d.resetContextStart,
+                    target,
+                  }),
+                  now,
+                ).thread;
               },
             }),
           );
@@ -426,18 +505,25 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
             case "submit": {
               const source = op.submitSource as ThreadCommandSource;
               const expectedAllowedSource = isSubagent ? source === "parent" : source !== "parent";
-              thread = materializePlan(
-                ThreadCommand.Submit({
-                  commandId: `cmd_${cmdSeq}`,
-                  prompt: `P_${cmdSeq}`,
-                  source,
-                  busyPolicy: op.busyPolicy as BusySubmitPolicy,
-                  ...(op.rollover ? { rollover: true } : {}),
-                  refs: [ref],
-                }),
-                op.boardRev,
-                op.rollover,
-              );
+              const submitCmd = ThreadCommand.Submit({
+                commandId: `cmd_${cmdSeq}`,
+                prompt: `P_${cmdSeq}`,
+                source,
+                busyPolicy: op.busyPolicy as BusySubmitPolicy,
+                ...(op.rollover ? { rollover: true } : {}),
+                refs: [ref],
+              });
+              const preDecision = decideThreadCommand(prev, submitCmd);
+              thread = materializePlan(submitCmd, op.boardRev, op.rollover);
+              if (
+                isSubagent &&
+                (preDecision._tag === "StartTurn" ||
+                  preDecision._tag === "Coalesce" ||
+                  preDecision._tag === "Steer" ||
+                  preDecision._tag === "Preempt")
+              ) {
+                if (!thread.authorizedRefs?.has(ref)) return false;
+              }
               if (expectedAllowedSource && op.rollover && TrajectoryState.$is("Running")(prev.trajectory)) {
                 const checkRoll = decideThreadCommand(
                   prev,
@@ -449,9 +535,8 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                     rollover: true,
                     refs: [ref],
                   }),
-                  now,
                 );
-                if (checkRoll._tag !== "FollowUpEnqueued") return false;
+                if (checkRoll._tag !== "EnqueueFollowUp") return false;
               }
               if (!expectedAllowedSource && thread !== prev) return false;
               mustKeepBaseUnchanged = true;
@@ -491,7 +576,31 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                 RunningPhase.$is("AwaitingModel")(thread.trajectory.draft.phase)
               ) {
                 const d = thread.trajectory.draft;
-                thread = recordFirstVisibleText(thread, d.turnId, d.stepEpoch).thread;
+                const wasEmitted = thread.trajectory.draft.phase.visibleTextEmitted;
+                const ttft = recordFirstVisibleText(thread, d.turnId, d.stepEpoch);
+                if (wasEmitted) {
+                  if (ttft.applied || ttft.thread !== prev) return false;
+                } else {
+                  if (!ttft.applied) return false;
+                  if (
+                    !TrajectoryState.$is("Running")(ttft.thread.trajectory) ||
+                    !RunningPhase.$is("AwaitingModel")(ttft.thread.trajectory.draft.phase) ||
+                    !ttft.thread.trajectory.draft.phase.visibleTextEmitted
+                  ) {
+                    return false;
+                  }
+                  const postTtftDec = decideThreadCommand(
+                    ttft.thread,
+                    ThreadCommand.Interrupt({
+                      actorId: "user",
+                      commandId: `intr_ttft_${cmdSeq}`,
+                      mode: "coalesce",
+                      text: "after-ttft",
+                    }),
+                  );
+                  if (postTtftDec._tag !== "Steer") return false;
+                }
+                thread = ttft.thread;
               } else {
                 const rejected = recordFirstVisibleText(thread, "stale_turn", 1);
                 if (rejected.applied || rejected.thread !== prev) return false;
@@ -603,7 +712,6 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                         loopSteerItems: [],
                         terminateIncomplete: null,
                       }),
-                      fmtToolOut,
                       now,
                     ).thread;
                   }
@@ -632,7 +740,6 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                       loopSteerItems: [],
                       terminateIncomplete: null,
                     }),
-                    fmtToolOut,
                     now,
                   ).thread;
                 }
@@ -661,7 +768,6 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                       loopSteerItems: [],
                       terminateIncomplete: "identical_tool_call_loop",
                     }),
-                    fmtToolOut,
                     now,
                   );
                   if (res._tag === "FinishedIncomplete" && res.drainFollowUps.length !== prevFollowUps) {
@@ -683,28 +789,31 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
                     (op.reason._tag === "AskingUser" && !isSubagent) ||
                     (op.reason._tag === "AwaitingThreads" && mountSubagentControl) ||
                     (op.reason._tag === "AwaitingApproval" && mountApprovalGate);
-                  thread = applyToolStepOutcome(
-                    thread,
-                    ToolStepOutcome.Deferred({
-                      turnId: d.turnId,
-                      stepEpoch: d.stepEpoch,
-                      callId: targetCall.callId,
-                      reason: op.reason,
-                      deadlineAt: "2026-12-01T00:05:00.000Z",
-                      completedToolResults: [],
-                      mintedRefs: [ref],
-                      newlySeenDocRefs: [],
-                      retiredDelta: { artifactsWritten: 1, stateCommits: 2 },
-                      nextLoopState: emptyIdenticalCallLoopState(),
-                    }),
-                    fmtToolOut,
-                    now,
-                  ).thread;
-                  if (!reasonAllowedBySpec && TrajectoryState.$is("Suspended")(thread.trajectory)) {
-                    return false;
-                  }
-                  if (reasonAllowedBySpec && !TrajectoryState.$is("Suspended")(thread.trajectory)) {
-                    return false;
+                  const deferredOutcome = ToolStepOutcome.Deferred({
+                    turnId: d.turnId,
+                    stepEpoch: d.stepEpoch,
+                    callId: targetCall.callId,
+                    reason: op.reason,
+                    deadlineAt: "2026-12-01T00:05:00.000Z",
+                    completedToolResults: [],
+                    mintedRefs: [ref],
+                    newlySeenDocRefs: [],
+                    retiredDelta: { artifactsWritten: 1, stateCommits: 2 },
+                    nextLoopState: emptyIdenticalCallLoopState(),
+                  });
+                  if (!reasonAllowedBySpec) {
+                    let threwRange = false;
+                    try {
+                      applyToolStepOutcome(thread, deferredOutcome, now);
+                    } catch (e) {
+                      threwRange = e instanceof RangeError;
+                    }
+                    if (!threwRange) return false;
+                  } else {
+                    thread = applyToolStepOutcome(thread, deferredOutcome, now).thread;
+                    if (!TrajectoryState.$is("Suspended")(thread.trajectory)) {
+                      return false;
+                    }
                   }
                 }
               }
@@ -751,12 +860,15 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
               if (TrajectoryState.$is("Suspended")(thread.trajectory)) {
                 const g = thread.trajectory.gate;
                 if (g.watchEpoch !== null) {
+                  const call = peekSuspendedWatchCall(thread, g.watchEpoch, g.pendingCallId);
+                  if (!call) return false;
                   const watchRes = applyWatchStepResolved(
                     thread,
-                    g.watchEpoch,
-                    g.pendingCallId,
-                    fmtToolOut,
-                    { ok: true },
+                    {
+                      watchEpoch: g.watchEpoch,
+                      callId: g.pendingCallId,
+                      resolvedItem: fmtToolOut(call, { ok: true }),
+                    },
                     now,
                   );
                   if (!watchRes.applied || !TrajectoryState.$is("Running")(watchRes.thread.trajectory)) {
@@ -858,7 +970,6 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
             const coalCheck = decideThreadCommand(
               prev,
               ThreadCommand.Interrupt({ actorId: "user", commandId: "chk_coal", mode: "coalesce", text: "x" }),
-              now,
             );
             if (coalCheck._tag === "Coalesce") return false;
           }
@@ -1028,12 +1139,14 @@ describe("Core Pure Algebras — effect/Arbitrary Property-Based Verification", 
           turns,
           provider,
           turns.at(-1)!.turnId,
+          null,
           triggerChars,
         );
         const plan2 = buildFoldedHistoryFromTurns(
           turns,
           provider,
           turns.at(-1)!.turnId,
+          null,
           triggerChars,
         );
 

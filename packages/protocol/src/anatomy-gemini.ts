@@ -28,7 +28,7 @@ export function analyzeGeminiTurnSteps(
     .join("\n")
     .trim();
 
-  const turnActive = turn.status === "queued" || turn.status === "in_progress";
+  const turnActive = turn.status === "in_progress";
   const lastBoundaryIdx = turn.outputItems.findLastIndex(
     (step) =>
       step.type === "user_input" ||

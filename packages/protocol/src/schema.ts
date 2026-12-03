@@ -41,9 +41,6 @@ export const SafeIdSchema: Schema.Codec<string> = Schema.String.check(
   }),
 );
 
-export const isSafeId: (value: unknown) => value is string =
-  Schema.is(SafeIdSchema);
-
 export function assertSafeId(id: string): string {
   if (typeof id !== "string" || !SAFE_ID_PATTERN.test(id)) {
     throw new InvalidSafeIdError(String(id));

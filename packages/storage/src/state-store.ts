@@ -1,5 +1,6 @@
 import path from "node:path";
 import {
+  buildInflightSnapshotFromThread,
   CellState,
   classifyInflightTurn,
   CommittedBase,
@@ -26,7 +27,7 @@ import {
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import { BoardRepo } from "./repos/board-repo.js";
-import { FtsUsageRepo, type IndexCommittedTurnInput, type RecordUsageInput } from "./repos/fts-usage-repo.js";
+import { FtsUsageRepo, type RecordUsageInput } from "./repos/fts-usage-repo.js";
 import { GraphFrictionRepo } from "./repos/graph-friction-repo.js";
 import {
   ThreadsRepo,
@@ -36,7 +37,6 @@ import {
 import { ensureV5DataDirectoryFormat, inspectDataDirectoryVersion, SqliteKernelDb } from "./sqlite-kernel-db.js";
 import {
   SessionStateError,
-  type BoardSqlRevisionState,
   type EntityEdgeRelation,
   type FrictionEventKind,
   type FrictionEventRecord,
@@ -50,7 +50,6 @@ import { ThreadJournalFiles } from "./thread-journal.js";
 export { ensureV5DataDirectoryFormat, inspectDataDirectoryVersion };
 export {
   FRICTION_EVENT_KINDS,
-  FRAME_ROLLOVER_REASONS,
   InvalidSessionIdError,
   JournalCorruptionError,
   SCHEMA_VERSION_V5,
@@ -62,7 +61,6 @@ export {
   type DataDirectoryFormatState,
   type EntityEdgeRecord,
   type EntityEdgeRelation,
-  type FrameRolloverReason,
   type FrictionEventKind,
   type FrictionEventRecord,
   type OwnedChildThreadRecord,
@@ -72,7 +70,7 @@ export {
   type ThreadWatchRecord,
   type UsageLedgerEntry,
 } from "./state-types.js";
-export type { IndexCommittedTurnInput, ListThreadsFilter, RecordUsageInput };
+export type { ListThreadsFilter, RecordUsageInput };
 
 export interface SnapshotExtras {
   readonly friction?: {
@@ -239,7 +237,12 @@ export class StateStore {
       }
       return persisted;
     });
-    await this.#journal.removeInflight(threadId);
+    const nextInflight = buildInflightSnapshotFromThread(input.thread);
+    if (nextInflight !== null) {
+      await this.#journal.writeInflightAtomic(threadId, nextInflight);
+    } else {
+      await this.#journal.removeInflight(threadId);
+    }
     return saved;
   }
 
@@ -492,7 +495,7 @@ export class StateStore {
           continue;
         }
         const isWatch = SuspendReason.$is("AwaitingThreads")(def.reason);
-        const watchEpoch = isWatch ? (def.watchEpoch ?? row.nextWatchEpoch) : null;
+        const watchEpoch = isWatch ? (def.watchEpoch ?? null) : null;
         const watchSpec: WatchMaterializationSpec | null =
           SuspendReason.$is("AwaitingThreads")(def.reason) && watchEpoch !== null
             ? { callId: def.callId, gate: def.reason.gate, deadlineAt: def.deadlineAt ?? null, watchEpoch }
@@ -556,12 +559,6 @@ export class StateStore {
   }
 
   // --- Working Board Revision Ring (`board_state` + `board_revisions`) ---
-  readBoardRevisionState(): BoardSqlRevisionState | undefined {
-    return this.#board.readBoardRevisionState();
-  }
-  writeBoardRevisionState(state: BoardSqlRevisionState, expectedPriorRevision?: number): void {
-    this.#board.writeBoardRevisionState(state, expectedPriorRevision);
-  }
   createBoardRevisionBackend() {
     return this.#board.createBoardRevisionBackend();
   }
@@ -570,9 +567,6 @@ export class StateStore {
   }
 
   // --- Full-Text Turn Index & Idempotent Usage Ledger (`turns_fts` + `usage_ledger`) ---
-  indexCommittedTurn(input: IndexCommittedTurnInput): void {
-    this.#ftsUsage.indexCommittedTurn(input);
-  }
   searchTurns(query: string, filter?: TurnSearchFilter): ThreadSearchHit[] {
     return this.#ftsUsage.searchTurns(query, filter);
   }

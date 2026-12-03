@@ -10,7 +10,11 @@ import {
   type TurnSearchFilter,
 } from "@mas-chat/protocol";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
-import { toSessionBinding, type UsageLedgerEntry } from "../state-types.js";
+import {
+  SessionStateError,
+  toSessionBinding,
+  type UsageLedgerEntry,
+} from "../state-types.js";
 
 export interface IndexCommittedTurnInput {
   readonly archived?: boolean;
@@ -147,6 +151,17 @@ export class FtsUsageRepo {
    * `turnId` and `stepEpoch` are present; returns `true` iff a new ledger row was inserted.
    */
   recordUsageIdempotent(input: RecordUsageInput): { readonly entry: UsageLedgerEntry | null; readonly inserted: boolean } {
+    const hasTurn = input.turnId !== undefined && input.turnId.length > 0;
+    const hasEpoch = input.stepEpoch !== undefined && input.stepEpoch !== null;
+    if (
+      hasTurn !== hasEpoch ||
+      (hasEpoch && (!Number.isSafeInteger(input.stepEpoch) || input.stepEpoch! < 1))
+    ) {
+      throw new SessionStateError(
+        "recordUsageIdempotent requires turnId and positive integer stepEpoch together (or both omitted for stateless AuxStep)",
+        "invalid_input",
+      );
+    }
     const db = this.#kernelDb.writable();
     const createdAt = input.createdAt ?? this.#now().toISOString();
     const dayUtc = createdAt.slice(0, 10);

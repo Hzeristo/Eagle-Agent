@@ -10,7 +10,6 @@ import {
   Stream,
 } from "effect";
 import {
-  normalizeToolOutcome,
   ToolOutcome,
   TurnStreamDeltaPayload,
   WaitChannel,
@@ -36,6 +35,8 @@ import {
   ModelStepError,
   ModelStepResult,
   ToolStepOutcome,
+  validateSuspendReasonForIdentity,
+  type ThreadIdentity,
 } from "./thread-algebra.js";
 import {
   createBudgetExceededToolResult,
@@ -51,7 +52,6 @@ import {
 import type {
   LocalToolHost,
   ToolCapabilityScope,
-  ToolInvocationContext,
   ToolMutability,
   ToolSubActivityEvent,
 } from "./tool-host.js";
@@ -573,6 +573,7 @@ export interface RunToolBatchStepOptions {
   readonly calls: readonly ProviderFunctionCall[];
   readonly existingToolResults: readonly InflightToolResult[];
   readonly identicalCallStreakLimit?: number;
+  readonly identity: ThreadIdentity;
   readonly interactionIndex: number;
   readonly loopState: IdenticalCallLoopState;
   readonly maxToolRounds: number;
@@ -623,24 +624,11 @@ function collectStructuredMetrics(
   return artifactsAdded;
 }
 
-function invokeHostOutcome(
-  host: LocalToolHost,
-  name: string,
-  args: JsonObject,
-  invocationId: string,
-  signal: AbortSignal,
-  context: Omit<ToolInvocationContext, "invocationId">,
-): Promise<ToolOutcomeType> {
-  return host.executeOutcome
-    ? host.executeOutcome(name, args, invocationId, signal, context)
-    : host.execute(name, args, invocationId, signal, context).then(normalizeToolOutcome);
-}
-
 /**
  * Stateless single-`ToolStep` batch operator (`docs/daemon-architecture-design.md` §2.2).
  * Accepts strictly read-only snapshots, escalates `AbortSignal` to `Effect.interrupt` and
  * unmasked JS bugs to `Cause.Die`, and returns `mintedRefs`, `retiredDelta`, `nextLoopState`,
- * and `ToolOutcome.Deferred` purely by value.
+ * and identity-validated `ToolOutcome.Deferred` purely by value.
  */
 export function runToolBatchStep(
   options: RunToolBatchStepOptions,
@@ -837,8 +825,7 @@ export function runToolBatchStep(
             const invocationId = `${options.threadId}:${options.turnId}:${options.interactionIndex}:${entry.call.callId}`;
             const outcome = yield* Effect.raceFirst(
               tryPromiseEffect(() =>
-                invokeHostOutcome(
-                  host,
+                host.execute(
                   entry.call.name,
                   entry.parsedArgs!,
                   invocationId,
@@ -940,6 +927,29 @@ export function runToolBatchStep(
               }),
             Deferred: ({ deadlineMs, reason }) =>
               Effect.gen(function* () {
+                if (!validateSuspendReasonForIdentity(options.identity, reason)) {
+                  completedResults.push({
+                    callId: call.callId,
+                    item: options.adapter.formatToolResultItem(call, {
+                      ok: false,
+                      error: {
+                        code: "forbidden_suspend_reason",
+                        message: `Suspend reason '${reason._tag}' is not permitted for thread '${options.identity.threadId}'`,
+                      },
+                    }),
+                  });
+                  completedIds.add(call.callId);
+                  if (options.onDelta) {
+                    yield* options.onDelta(
+                      TurnStreamDeltaPayload.ToolActivity({
+                        callId: call.callId,
+                        toolName: call.name,
+                        phase: "completed",
+                      }),
+                    );
+                  }
+                  return null as ToolStepOutcome | null;
+                }
                 const nowMs = yield* Clock.currentTimeMillis;
                 const deadlineAt =
                   deadlineMs !== undefined

@@ -196,6 +196,7 @@ export interface InvalidatedStepRef {
 export type StaleCommandReason =
   | "already_archived"
   | "cannot_rewind_genesis"
+  | "not_idle"
   | "not_running"
   | "not_suspended"
   | "mismatched_call_id"
@@ -475,20 +476,86 @@ function makeTurnDraft(
   };
 }
 
-function abortActiveTo(thread: Thread, buildTrajectory: (base: CommittedBase) => TrajectoryState, auditReason: JsonObject, nowIso: string) {
+function assertValidDraftStartForBase(
+  base: CommittedBase,
+  draftStart: DraftStartInput,
+  requireFreshFrame: boolean,
+): void {
+  if (draftStart.turnId.trim().length === 0) {
+    throw new RangeError("DraftStartInput.turnId must be non-empty");
+  }
+  const coords = committedBaseCoords(base);
+  Match.value(draftStart.framePlan).pipe(
+    Match.tagsExhaustive({
+      OpenFreshFrame: ({ seenBoardRev, startTurnId }) => {
+        if (startTurnId !== draftStart.turnId || seenBoardRev < 0) {
+          throw new RangeError(
+            `OpenFreshFrame startTurnId ('${startTurnId}') must equal draftStart.turnId ('${draftStart.turnId}') with seenBoardRev >= 0`,
+          );
+        }
+      },
+      AdvanceSealedFrame: ({ frozenInstructions, seenBoardRev, startTurnId }) => {
+        if (requireFreshFrame) {
+          throw new RangeError("StartTurn with rollover=true requires FramePlan.OpenFreshFrame");
+        }
+        if (coords.sealed === null) {
+          throw new RangeError(
+            "AdvanceSealedFrame is illegal when CommittedBase has no active SealedFrame (Genesis or RolloverArmed)",
+          );
+        }
+        if (
+          startTurnId !== coords.sealed.startTurnId ||
+          frozenInstructions !== coords.sealed.frozenInstructions ||
+          seenBoardRev < 0
+        ) {
+          throw new RangeError(
+            "AdvanceSealedFrame must preserve the active SealedFrame's startTurnId and frozenInstructions",
+          );
+        }
+      },
+    }),
+  );
+}
+
+function abortActiveTo(
+  thread: Thread,
+  nextTrajectory: TrajectoryState,
+  auditReason: JsonObject,
+  nowIso: string,
+) {
   const active = Match.value(thread.trajectory).pipe(
     Match.tagsExhaustive({
-      Idle: ({ base }) => ({ base, draft: null as TurnDraft | null, invalidatedStep: null as InvalidatedStepRef | null, watchEpoch: null as number | null }),
-      Archived: ({ base }) => ({ base, draft: null as TurnDraft | null, invalidatedStep: null as InvalidatedStepRef | null, watchEpoch: null as number | null }),
-      Running: ({ base, draft }) => ({ base, draft, invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch }, watchEpoch: null as number | null }),
-      Suspended: ({ base, gate, paused }) => ({ base, draft: paused as TurnDraft, invalidatedStep: null as InvalidatedStepRef | null, watchEpoch: gate.watchEpoch }),
+      Idle: () => ({
+        draft: null as TurnDraft | null,
+        invalidatedStep: null as InvalidatedStepRef | null,
+        watchEpoch: null as number | null,
+      }),
+      Archived: () => ({
+        draft: null as TurnDraft | null,
+        invalidatedStep: null as InvalidatedStepRef | null,
+        watchEpoch: null as number | null,
+      }),
+      Running: ({ draft }) => ({
+        draft,
+        invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch },
+        watchEpoch: null as number | null,
+      }),
+      Suspended: ({ gate, paused }) => ({
+        draft: paused as TurnDraft,
+        invalidatedStep: null as InvalidatedStepRef | null,
+        watchEpoch: gate.watchEpoch,
+      }),
     }),
   );
   const partialItems = active.draft
     ? Match.value(active.draft.phase).pipe(
         Match.tagsExhaustive({
           AwaitingModel: () => [...active.draft!.prefix],
-          AwaitingTools: ({ stepItems, toolResults }) => [...active.draft!.prefix, ...stepItems, ...toolResults.map((r) => r.item)],
+          AwaitingTools: ({ stepItems, toolResults }) => [
+            ...active.draft!.prefix,
+            ...stepItems,
+            ...toolResults.map((r) => r.item),
+          ],
         }),
       )
     : [];
@@ -506,7 +573,7 @@ function abortActiveTo(thread: Thread, buildTrajectory: (base: CommittedBase) =>
       ...thread,
       nextStepEpoch: active.draft ? thread.nextStepEpoch + 1 : thread.nextStepEpoch,
       nextWatchEpoch: active.watchEpoch !== null ? thread.nextWatchEpoch + 1 : thread.nextWatchEpoch,
-      trajectory: buildTrajectory(active.base),
+      trajectory: nextTrajectory,
       updatedAt: nowIso,
     },
     cancelledRecord,
@@ -611,11 +678,169 @@ const findPendingCall = (paused: PausedTurnDraft, callId: string): ProviderFunct
     nativeCallItem: { id: callId },
   };
 
-export type ThreadCommandPlan = Data.TaggedEnum<{
-  Ignored: { readonly commandId: string; readonly reason: StaleCommandReason; readonly thread: Thread };
-  FollowUpEnqueued: { readonly commandId: string; readonly thread: Thread };
-  Aborted: {
+export type ThreadCommandDecision = Data.TaggedEnum<{
+  Rejected: {
+    readonly commandId: string;
+    readonly reason: StaleCommandReason;
+  };
+  EnqueueFollowUp: {
+    readonly command: SubmitCommand;
+    readonly commandId: string;
+  };
+  StartTurn: {
+    readonly command: SubmitCommand;
+    readonly commandId: string;
+    readonly parentTurnId: string | null;
+    readonly rollover: boolean;
+  };
+  Coalesce: {
+    readonly commandId: string;
+    readonly parentTurnId: string | null;
+    readonly prompt: string | null;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+    readonly sourceTurnId: string;
+  };
+  Steer: {
+    readonly commandId: string;
+    readonly prompt: string;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+  };
+  Preempt: {
+    readonly commandId: string;
+    readonly missingCalls: readonly ProviderFunctionCall[];
+    readonly prompt: string | null;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+  };
+  Resume: {
+    readonly call: ProviderFunctionCall;
+    readonly commandId: string;
+    readonly output: JsonObject;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ResolveCallSource;
+  };
+  AbortTurn: {
+    readonly auditReason: JsonObject;
+    readonly commandId: string;
+  };
+  Rewind: {
+    readonly abortActiveFirst: boolean;
+    readonly commandId: string;
+    readonly resetContextStart: boolean;
+    readonly toTurnId: string;
+  };
+  Archive: {
+    readonly commandId: string;
+    readonly exitKind: ThreadExitKind;
+  };
+}>;
+export const ThreadCommandDecision = Data.taggedEnum<ThreadCommandDecision>();
+
+export type ResolvedThreadCommand = Data.TaggedEnum<{
+  EnqueueFollowUp: {
+    readonly command: SubmitCommand;
+    readonly commandId: string;
+  };
+  StartTurn: {
+    readonly command: SubmitCommand;
+    readonly commandId: string;
+    readonly draftStart: DraftStartInput;
+  };
+  Coalesce: {
+    readonly commandId: string;
+    readonly draftStart: DraftStartInput;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+  };
+  Steer: {
+    readonly commandId: string;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+    readonly steerItems: readonly NativeItem[];
+  };
+  Preempt: {
+    readonly commandId: string;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly source: ThreadCommandSource | null;
+    readonly steerItems: readonly NativeItem[];
+    readonly synthesizedToolResults: readonly InflightToolResult[];
+  };
+  Resume: {
+    readonly callId: string;
+    readonly commandId: string;
+    readonly refs: readonly EntityRef[] | undefined;
+    readonly resolvedItem: NativeItem;
+    readonly source: ResolveCallSource;
+  };
+  AbortTurn: {
+    readonly auditReason: JsonObject;
+    readonly commandId: string;
+  };
+  Rewind: {
+    readonly commandId: string;
+    readonly resetContextStart: boolean;
+    readonly target: RewindTarget;
+    readonly toTurnId: string;
+  };
+  Archive: {
+    readonly commandId: string;
+    readonly diagnostic: ErrorRecord | null;
+    readonly exitKind: ThreadExitKind;
+  };
+}>;
+export const ResolvedThreadCommand = Data.taggedEnum<ResolvedThreadCommand>();
+
+export type ThreadCommandOutcome = Data.TaggedEnum<{
+  Rejected: {
+    readonly commandId: string;
+    readonly reason: StaleCommandReason;
+    readonly thread: Thread;
+  };
+  FollowUpEnqueued: {
+    readonly commandId: string;
+    readonly thread: Thread;
+  };
+  TurnStarted: {
+    readonly commandId: string;
+    readonly stepEpoch: number;
+    readonly thread: Thread;
+  };
+  Coalesced: {
     readonly cancelledRecord: TurnCommittedRecord;
+    readonly commandId: string;
+    readonly invalidatedStep: InvalidatedStepRef;
+    readonly nextStepEpoch: number;
+    readonly thread: Thread;
+  };
+  Steered: {
+    readonly commandId: string;
+    readonly refsGrew: boolean;
+    readonly thread: Thread;
+  };
+  Preempted: {
+    readonly commandId: string;
+    readonly invalidatedStep: InvalidatedStepRef;
+    readonly nextStepEpoch: number;
+    readonly thread: Thread;
+  };
+  Resumed: {
+    readonly cancelledWatchEpoch: number | null;
+    readonly commandId: string;
+    readonly nextStep: "model" | "tools";
+    readonly stepEpoch: number;
+    readonly thread: Thread;
+  };
+  TurnAborted: {
+    readonly cancelledRecord: TurnCommittedRecord;
+    readonly cancelledWatchEpoch: number | null;
+    readonly commandId: string;
+    readonly invalidatedStep: InvalidatedStepRef | null;
+    readonly thread: Thread;
+  };
+  Rewound: {
+    readonly cancelledRecord: TurnCommittedRecord | null;
     readonly cancelledWatchEpoch: number | null;
     readonly commandId: string;
     readonly invalidatedStep: InvalidatedStepRef | null;
@@ -628,291 +853,163 @@ export type ThreadCommandPlan = Data.TaggedEnum<{
     readonly invalidatedStep: InvalidatedStepRef | null;
     readonly thread: Thread;
   };
-  StartTurn: {
-    readonly apply: (draftStart: DraftStartInput) => { readonly stepEpoch: number; readonly thread: Thread };
-    readonly command: SubmitCommand;
-    readonly rollover: boolean;
-  };
-  Coalesce: {
-    readonly apply: (draftStart: DraftStartInput) => {
-      readonly cancelledRecord: TurnCommittedRecord;
-      readonly invalidatedStep: InvalidatedStepRef;
-      readonly nextStepEpoch: number;
-      readonly thread: Thread;
-    };
-    readonly commandId: string;
-    readonly prompt: string | null;
-    readonly refs: readonly EntityRef[] | undefined;
-  };
-  Steer: {
-    readonly apply: (steerItems: readonly NativeItem[]) => { readonly refsGrew: boolean; readonly thread: Thread };
-    readonly commandId: string;
-    readonly prompt: string;
-    readonly refs: readonly EntityRef[] | undefined;
-  };
-  Preempt: {
-    readonly apply: (
-      steerItems: readonly NativeItem[],
-      synthesizedToolResults: readonly InflightToolResult[],
-    ) => { readonly invalidatedStep: InvalidatedStepRef; readonly nextStepEpoch: number; readonly thread: Thread };
-    readonly commandId: string;
-    readonly pendingCalls: readonly ProviderFunctionCall[];
-    readonly prompt: string | null;
-    readonly refs: readonly EntityRef[] | undefined;
-    readonly toolResults: readonly InflightToolResult[];
-  };
-  Resume: {
-    readonly apply: (resolvedItem: NativeItem) => {
-      readonly cancelledWatchEpoch: number | null;
-      readonly nextStep: "model" | "tools";
-      readonly stepEpoch: number;
-      readonly thread: Thread;
-    };
-    readonly call: ProviderFunctionCall;
-    readonly commandId: string;
-    readonly output: JsonObject;
-    readonly refs: readonly EntityRef[] | undefined;
-    readonly source: ResolveCallSource;
-  };
-  Rewind: {
-    readonly abortActiveFirst: boolean;
-    readonly apply: (target: RewindTarget) => {
-      readonly cancelledRecord: TurnCommittedRecord | null;
-      readonly cancelledWatchEpoch: number | null;
-      readonly invalidatedStep: InvalidatedStepRef | null;
-      readonly thread: Thread;
-    };
-    readonly commandId: string;
-    readonly resetContextStart: boolean;
-    readonly toTurnId: string;
-  };
 }>;
-export const ThreadCommandPlan = Data.taggedEnum<ThreadCommandPlan>();
+export const ThreadCommandOutcome = Data.taggedEnum<ThreadCommandOutcome>();
 
 /**
- * Sole public `4 TrajectoryState × 5 ThreadCommand × 4 BusySubmitPolicy × 3 ThreadInterruptMode`
- * state machine (`docs/daemon-architecture-design.md` §2.1). Matches `thread.trajectory` once and
- * closes narrowed `{ base, draft | paused, gate }` directly inside typed continuations.
+ * Stage 1 (Pure CQS Query): `4 TrajectoryState × 5 ThreadCommand × 4 BusySubmitPolicy × 3 ThreadInterruptMode`
+ * decision classifier (`docs/daemon-architecture-design.md` §2.1). Zero clock reads, zero closures, zero mutation.
  */
 export function decideThreadCommand(
   thread: Thread,
   command: ThreadCommand,
-  nowIso: string,
-  archiveDiagnostic: ErrorRecord | null = null,
-): ThreadCommandPlan {
-  const ignore = (reason: StaleCommandReason) => ThreadCommandPlan.Ignored({ commandId: command.commandId, reason, thread });
+): ThreadCommandDecision {
+  const reject = (reason: StaleCommandReason): ThreadCommandDecision =>
+    ThreadCommandDecision.Rejected({ commandId: command.commandId, reason });
 
-  const planRewind = (
+  const decideRewind = (
     base: CommittedBase,
     rew: Extract<ThreadCommand, { readonly _tag: "Rewind" }>,
     abortActiveFirst: boolean,
-  ): ThreadCommandPlan => {
-    if (thread.identity.parentThreadId !== null) return ignore("unauthorized_source");
-    if (committedBaseCoords(base).headTurnId === null) return ignore("cannot_rewind_genesis");
-    return ThreadCommandPlan.Rewind({
+  ): ThreadCommandDecision => {
+    if (thread.identity.parentThreadId !== null) return reject("unauthorized_source");
+    if (committedBaseCoords(base).headTurnId === null) return reject("cannot_rewind_genesis");
+    return ThreadCommandDecision.Rewind({
       commandId: rew.commandId,
       toTurnId: rew.toTurnId,
       resetContextStart: rew.resetContextStart === true,
       abortActiveFirst,
-      apply: (target) => {
-        if (target.turnId !== rew.toTurnId || target.turnCount < 1) {
-          throw new RangeError(
-            `RewindTarget mismatch: expected '${rew.toTurnId}' with turnCount >= 1, got '${target.turnId}' (${target.turnCount})`,
-          );
-        }
-        const nextBase = CommittedBase.Branched({
-          headTurnId: target.turnId,
-          turnCount: target.turnCount,
-          frame: rew.resetContextStart === true ? CommittedFrame.RolloverArmed() : CommittedFrame.SealedFrame({ ...target.frame }),
-        });
-        return abortActiveTo(thread, () => TrajectoryState.Idle({ base: nextBase }), { localStop: true, rewound: true }, nowIso);
-      },
     });
   };
 
-  const planArchive = (arch: Extract<ThreadCommand, { readonly _tag: "Archive" }>, defaultExit: ThreadExitKind) =>
-    ThreadCommandPlan.Archived({
-      commandId: arch.commandId,
-      ...abortActiveTo(
-        thread,
-        (base) => TrajectoryState.Archived({ base, archivedAt: nowIso, exitKind: arch.exitKind ?? defaultExit, diagnostic: archiveDiagnostic }),
-        { localStop: true, archived: true },
-        nowIso,
-      ),
-    });
-
   return Match.value(thread.trajectory).pipe(
     Match.tagsExhaustive({
-      Archived: () => ignore("already_archived"),
+      Archived: () => reject("already_archived"),
 
       Idle: ({ base }) =>
         Match.value(command).pipe(
           Match.tagsExhaustive({
             Submit: (sub) =>
               !canSubmitSourceForIdentity(thread.identity, sub.source)
-                ? ignore("unauthorized_source")
-                : ThreadCommandPlan.StartTurn({
+                ? reject("unauthorized_source")
+                : ThreadCommandDecision.StartTurn({
+                    commandId: sub.commandId,
                     command: sub,
+                    parentTurnId: committedBaseCoords(base).headTurnId,
                     rollover: sub.rollover === true,
-                    apply: (draftStart) => {
-                      const parentTurnId = committedBaseCoords(base).headTurnId;
-                      return stepRunning(
-                        thread,
-                        base,
-                        makeTurnDraft(draftStart, parentTurnId, { parentTurnId }, nowIso),
-                        nowIso,
-                        mergeAuthorizedRefs(thread.authorizedRefs, sub.refs).refs,
-                      );
-                    },
                   }),
-            Interrupt: () => ignore("not_running"),
-            ResolveCall: () => ignore("not_suspended"),
-            Rewind: (rew) => planRewind(base, rew, false),
-            Archive: (arch) => planArchive(arch, "completed"),
+            Interrupt: () => reject("not_running"),
+            ResolveCall: () => reject("not_suspended"),
+            Rewind: (rew) => decideRewind(base, rew, false),
+            Archive: (arch) =>
+              ThreadCommandDecision.Archive({
+                commandId: arch.commandId,
+                exitKind: arch.exitKind ?? "completed",
+              }),
           }),
         ),
 
       Running: ({ base, draft }) => {
-        const planCoalesce = (commandId: string, prompt: string | null, refs: readonly EntityRef[] | undefined) =>
-          ThreadCommandPlan.Coalesce({
-            commandId,
-            prompt,
-            refs,
-            apply: (draftStart) => {
-              const cancelledRecord = buildCommittedRecordFromDraft(thread.identity.threadId, draft, {
-                status: "cancelled",
-                aborted: true,
-                outputItems: [],
-                response: { localStop: true, coalesced: true },
-                at: nowIso,
-              });
-              const stepped = stepRunning(
-                thread,
-                base,
-                makeTurnDraft(
-                  draftStart,
-                  draft.parentTurnId,
-                  { parentTurnId: draft.parentTurnId, fork: { kind: "coalesce", sourceTurnId: draft.turnId } },
-                  nowIso,
-                  draft.pendingFollowUps,
-                ),
-                nowIso,
-                mergeAuthorizedRefs(thread.authorizedRefs, refs).refs,
-              );
-              return {
-                cancelledRecord,
-                invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch },
-                nextStepEpoch: stepped.stepEpoch,
-                thread: stepped.thread,
-              };
-            },
-          });
-
-        const planSteer = (commandId: string, prompt: string, refs: readonly EntityRef[] | undefined) =>
-          ThreadCommandPlan.Steer({
-            commandId,
-            prompt,
-            refs,
-            apply: (steerItems) => {
-              if (steerItems.length === 0) return { refsGrew: false, thread };
-              const auth = mergeAuthorizedRefs(thread.authorizedRefs, refs);
-              return {
-                refsGrew: auth.grew,
-                thread: {
-                  ...thread,
-                  authorizedRefs: auth.refs,
-                  trajectory: TrajectoryState.Running({ base, draft: { ...draft, pendingSteers: [...draft.pendingSteers, ...steerItems] } }),
-                  updatedAt: nowIso,
-                },
-              };
-            },
-          });
-
-        const planPreempt = (commandId: string, prompt: string | null, refs: readonly EntityRef[] | undefined) => {
-          const ctx = Match.value(draft.phase).pipe(
+        const missingToolCalls = (): readonly ProviderFunctionCall[] =>
+          Match.value(draft.phase).pipe(
             Match.tagsExhaustive({
-              AwaitingModel: () => ({ pendingCalls: [] as readonly ProviderFunctionCall[], stepItems: [] as readonly NativeItem[], toolResults: [] as readonly InflightToolResult[] }),
-              AwaitingTools: ({ pendingCalls, stepItems, toolResults }) => ({ pendingCalls, stepItems, toolResults }),
+              AwaitingModel: () => [],
+              AwaitingTools: ({ pendingCalls, toolResults }) => {
+                const done = new Set(toolResults.map((r) => r.callId));
+                return pendingCalls.filter((c) => !done.has(c.callId));
+              },
             }),
           );
-          return ThreadCommandPlan.Preempt({
-            commandId,
-            prompt,
-            refs,
-            pendingCalls: ctx.pendingCalls,
-            toolResults: ctx.toolResults,
-            apply: (steerItems, synthesizedToolResults) => {
-              const byId = new Map([...synthesizedToolResults, ...ctx.toolResults].map((r) => [r.callId, r.item] as const));
-              const stepItemsOut =
-                ctx.pendingCalls.length === 0
-                  ? []
-                  : [...ctx.stepItems, ...ctx.pendingCalls.map((c) => byId.get(c.callId)).filter((x): x is NativeItem => x !== undefined)];
-              const stepped = stepRunning(
-                thread,
-                base,
-                {
-                  ...draft,
-                  prefix: [...draft.prefix, ...stepItemsOut, ...draft.pendingSteers, ...steerItems],
-                  interactionIndex: draft.interactionIndex + 1,
-                  phase: freshModelPhase(),
-                  wchan: WaitChannel.ProviderTtft(),
-                  pendingSteers: [],
-                },
-                nowIso,
-                mergeAuthorizedRefs(thread.authorizedRefs, refs).refs,
-              );
-              return {
-                invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch },
-                nextStepEpoch: stepped.stepEpoch,
-                thread: stepped.thread,
-              };
-            },
-          });
-        };
 
         return Match.value(command).pipe(
           Match.tagsExhaustive({
             Submit: (sub) => {
               if (!canSubmitSourceForIdentity(thread.identity, sub.source)) {
-                return ignore("unauthorized_source");
+                return reject("unauthorized_source");
               }
               if (sub.rollover === true || sub.busyPolicy === "queue") {
-                return ThreadCommandPlan.FollowUpEnqueued({
+                return ThreadCommandDecision.EnqueueFollowUp({
                   commandId: sub.commandId,
-                  thread: {
-                    ...thread,
-                    trajectory: TrajectoryState.Running({ base, draft: { ...draft, pendingFollowUps: [...draft.pendingFollowUps, sub] } }),
-                    updatedAt: nowIso,
-                  },
+                  command: sub,
                 });
               }
               switch (sub.busyPolicy) {
                 case "steer":
-                  return planSteer(sub.commandId, sub.prompt, sub.refs);
+                  return ThreadCommandDecision.Steer({
+                    commandId: sub.commandId,
+                    prompt: sub.prompt,
+                    refs: sub.refs,
+                    source: sub.source,
+                  });
                 case "preempt":
-                  return planPreempt(sub.commandId, sub.prompt, sub.refs);
+                  return ThreadCommandDecision.Preempt({
+                    commandId: sub.commandId,
+                    prompt: sub.prompt,
+                    refs: sub.refs,
+                    source: sub.source,
+                    missingCalls: missingToolCalls(),
+                  });
                 case "coalesce_or_steer":
                   return canCoalesceDraft(draft)
-                    ? planCoalesce(sub.commandId, sub.prompt, sub.refs)
-                    : planSteer(sub.commandId, sub.prompt, sub.refs);
+                    ? ThreadCommandDecision.Coalesce({
+                        commandId: sub.commandId,
+                        parentTurnId: draft.parentTurnId,
+                        sourceTurnId: draft.turnId,
+                        prompt: sub.prompt,
+                        refs: sub.refs,
+                        source: sub.source,
+                      })
+                    : ThreadCommandDecision.Steer({
+                        commandId: sub.commandId,
+                        prompt: sub.prompt,
+                        refs: sub.refs,
+                        source: sub.source,
+                      });
               }
             },
             Interrupt: (intr) => {
               switch (intr.mode) {
                 case "coalesce":
-                  if (canCoalesceDraft(draft)) return planCoalesce(intr.commandId, intr.text ?? null, undefined);
-                  return intr.text && intr.text.trim().length > 0 ? planSteer(intr.commandId, intr.text, undefined) : ignore("coalesce_window_closed");
+                  if (canCoalesceDraft(draft)) {
+                    return ThreadCommandDecision.Coalesce({
+                      commandId: intr.commandId,
+                      parentTurnId: draft.parentTurnId,
+                      sourceTurnId: draft.turnId,
+                      prompt: intr.text ?? null,
+                      refs: undefined,
+                      source: null,
+                    });
+                  }
+                  return intr.text && intr.text.trim().length > 0
+                    ? ThreadCommandDecision.Steer({
+                        commandId: intr.commandId,
+                        prompt: intr.text,
+                        refs: undefined,
+                        source: null,
+                      })
+                    : reject("coalesce_window_closed");
                 case "preempt_step":
-                  return planPreempt(intr.commandId, intr.text ?? null, undefined);
-                case "abort_turn": {
-                  const res = abortActiveTo(thread, (b) => TrajectoryState.Idle({ base: b }), omitUndefined({ localStop: true, reason: intr.text }), nowIso);
-                  return ThreadCommandPlan.Aborted({ ...res, cancelledRecord: res.cancelledRecord!, commandId: intr.commandId });
-                }
+                  return ThreadCommandDecision.Preempt({
+                    commandId: intr.commandId,
+                    prompt: intr.text ?? null,
+                    refs: undefined,
+                    source: null,
+                    missingCalls: missingToolCalls(),
+                  });
+                case "abort_turn":
+                  return ThreadCommandDecision.AbortTurn({
+                    commandId: intr.commandId,
+                    auditReason: omitUndefined({ localStop: true, reason: intr.text }),
+                  });
               }
             },
-            ResolveCall: () => ignore("not_suspended"),
-            Rewind: (rew) => planRewind(base, rew, true),
-            Archive: (arch) => planArchive(arch, "cancelled"),
+            ResolveCall: () => reject("not_suspended"),
+            Rewind: (rew) => decideRewind(base, rew, true),
+            Archive: (arch) =>
+              ThreadCommandDecision.Archive({
+                commandId: arch.commandId,
+                exitKind: arch.exitKind ?? "cancelled",
+              }),
           }),
         );
       },
@@ -922,7 +1019,7 @@ export function decideThreadCommand(
           Match.tagsExhaustive({
             Submit: (sub) => {
               if (!canSubmitSourceForIdentity(thread.identity, sub.source)) {
-                return ignore("unauthorized_source");
+                return reject("unauthorized_source");
               }
               const interactiveSource: ResolveCallSource | null =
                 sub.rollover === true
@@ -936,52 +1033,440 @@ export function decideThreadCommand(
                       }),
                     );
               if (interactiveSource !== null) {
-                return ThreadCommandPlan.Resume({
+                return ThreadCommandDecision.Resume({
                   commandId: sub.commandId,
                   call: findPendingCall(paused, gate.pendingCallId),
-                  output: omitUndefined({ ok: true, answer: sub.prompt, refs: sub.refs && sub.refs.length > 0 ? [...sub.refs] : undefined }),
+                  output: omitUndefined({
+                    ok: true,
+                    answer: sub.prompt,
+                    refs: sub.refs && sub.refs.length > 0 ? [...sub.refs] : undefined,
+                  }),
                   refs: sub.refs,
                   source: interactiveSource,
-                  apply: (resolvedItem) => completeSuspendedCall(thread, base, paused, gate, gate.pendingCallId, resolvedItem, sub.refs, nowIso),
                 });
               }
-              return ThreadCommandPlan.FollowUpEnqueued({
+              return ThreadCommandDecision.EnqueueFollowUp({
                 commandId: sub.commandId,
-                thread: {
-                  ...thread,
-                  trajectory: TrajectoryState.Suspended({ base, paused, gate: { ...gate, parkedFollowUps: [...gate.parkedFollowUps, sub] } }),
-                  updatedAt: nowIso,
-                },
+                command: sub,
               });
             },
             Interrupt: (intr) => {
               switch (intr.mode) {
-                case "abort_turn": {
-                  const res = abortActiveTo(thread, (b) => TrajectoryState.Idle({ base: b }), omitUndefined({ localStop: true, reason: intr.text }), nowIso);
-                  return ThreadCommandPlan.Aborted({ ...res, cancelledRecord: res.cancelledRecord!, commandId: intr.commandId });
-                }
+                case "abort_turn":
+                  return ThreadCommandDecision.AbortTurn({
+                    commandId: intr.commandId,
+                    auditReason: omitUndefined({ localStop: true, reason: intr.text }),
+                  });
                 case "coalesce":
                 case "preempt_step":
-                  return ignore("not_running");
+                  return reject("not_running");
               }
             },
             ResolveCall: (res) => {
-              if (res.callId !== gate.pendingCallId) return ignore("mismatched_call_id");
-              if (!canResolveSuspendReasonWithSource(gate.reason, res.source)) return ignore("unauthorized_source");
-              const grantedRefs = res.source === "parent" ? res.refs : undefined;
-              return ThreadCommandPlan.Resume({
+              if (res.callId !== gate.pendingCallId) return reject("mismatched_call_id");
+              if (!canResolveSuspendReasonWithSource(gate.reason, res.source)) {
+                return reject("unauthorized_source");
+              }
+              return ThreadCommandDecision.Resume({
                 commandId: res.commandId,
                 call: findPendingCall(paused, res.callId),
                 output: res.output,
-                refs: grantedRefs,
+                refs: res.source === "parent" ? res.refs : undefined,
                 source: res.source,
-                apply: (resolvedItem) => completeSuspendedCall(thread, base, paused, gate, res.callId, resolvedItem, grantedRefs, nowIso),
               });
             },
-            Rewind: (rew) => planRewind(base, rew, true),
-            Archive: (arch) => planArchive(arch, "cancelled"),
+            Rewind: (rew) => decideRewind(base, rew, true),
+            Archive: (arch) =>
+              ThreadCommandDecision.Archive({
+                commandId: arch.commandId,
+                exitKind: arch.exitKind ?? "cancelled",
+              }),
           }),
         ),
+    }),
+  );
+}
+
+/**
+ * Stage 2 (Pure State Transition): Independently re-validates all trajectory state, identity,
+ * authority, call-pairing, and rewind-bound invariants via `Match.tagsExhaustive`.
+ */
+export function applyThreadCommand(
+  thread: Thread,
+  command: ResolvedThreadCommand,
+  nowIso: string,
+): ThreadCommandOutcome {
+  const reject = (reason: StaleCommandReason): ThreadCommandOutcome =>
+    ThreadCommandOutcome.Rejected({ commandId: command.commandId, reason, thread });
+
+  if (
+    Match.value(thread.trajectory).pipe(
+      Match.tagsExhaustive({
+        Idle: () => false,
+        Running: () => false,
+        Suspended: () => false,
+        Archived: () => true,
+      }),
+    )
+  ) {
+    return reject("already_archived");
+  }
+
+  const checkMidTurnSourceAuthority = (
+    source: ThreadCommandSource | null,
+    refs: readonly EntityRef[] | undefined,
+  ): boolean =>
+    source !== null
+      ? canSubmitSourceForIdentity(thread.identity, source)
+      : refs === undefined || refs.length === 0;
+
+  return Match.value(command).pipe(
+    Match.tagsExhaustive({
+      EnqueueFollowUp: (cmd) => {
+        if (!canSubmitSourceForIdentity(thread.identity, cmd.command.source)) {
+          return reject("unauthorized_source");
+        }
+        return Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_running"),
+            Archived: () => reject("already_archived"),
+            Running: ({ base, draft }) =>
+              ThreadCommandOutcome.FollowUpEnqueued({
+                commandId: cmd.commandId,
+                thread: {
+                  ...thread,
+                  trajectory: TrajectoryState.Running({
+                    base,
+                    draft: { ...draft, pendingFollowUps: [...draft.pendingFollowUps, cmd.command] },
+                  }),
+                  updatedAt: nowIso,
+                },
+              }),
+            Suspended: ({ base, gate, paused }) =>
+              ThreadCommandOutcome.FollowUpEnqueued({
+                commandId: cmd.commandId,
+                thread: {
+                  ...thread,
+                  trajectory: TrajectoryState.Suspended({
+                    base,
+                    paused,
+                    gate: { ...gate, parkedFollowUps: [...gate.parkedFollowUps, cmd.command] },
+                  }),
+                  updatedAt: nowIso,
+                },
+              }),
+          }),
+        );
+      },
+
+      StartTurn: (cmd) => {
+        if (!canSubmitSourceForIdentity(thread.identity, cmd.command.source)) {
+          return reject("unauthorized_source");
+        }
+        return Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Running: () => reject("not_idle"),
+            Suspended: () => reject("not_idle"),
+            Archived: () => reject("already_archived"),
+            Idle: ({ base }) => {
+              assertValidDraftStartForBase(base, cmd.draftStart, cmd.command.rollover === true);
+              const parentTurnId = committedBaseCoords(base).headTurnId;
+              const stepped = stepRunning(
+                thread,
+                base,
+                makeTurnDraft(cmd.draftStart, parentTurnId, { parentTurnId }, nowIso),
+                nowIso,
+                mergeAuthorizedRefs(thread.authorizedRefs, cmd.command.refs).refs,
+              );
+              return ThreadCommandOutcome.TurnStarted({
+                commandId: cmd.commandId,
+                stepEpoch: stepped.stepEpoch,
+                thread: stepped.thread,
+              });
+            },
+          }),
+        );
+      },
+
+      Coalesce: (cmd) => {
+        if (!checkMidTurnSourceAuthority(cmd.source, cmd.refs)) {
+          return reject("unauthorized_source");
+        }
+        return Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_running"),
+            Suspended: () => reject("not_running"),
+            Archived: () => reject("already_archived"),
+            Running: ({ base, draft }) => {
+              if (!canCoalesceDraft(draft)) {
+                return reject("coalesce_window_closed");
+              }
+              if (cmd.draftStart.turnId === draft.turnId) {
+                throw new RangeError(
+                  `Coalesce draftStart.turnId ('${cmd.draftStart.turnId}') must differ from superseded turnId`,
+                );
+              }
+              assertValidDraftStartForBase(base, cmd.draftStart, false);
+              const cancelledRecord = buildCommittedRecordFromDraft(
+                thread.identity.threadId,
+                draft,
+                {
+                  status: "cancelled",
+                  aborted: true,
+                  outputItems: [],
+                  response: { localStop: true, coalesced: true },
+                  at: nowIso,
+                },
+              );
+              const stepped = stepRunning(
+                thread,
+                base,
+                makeTurnDraft(
+                  cmd.draftStart,
+                  draft.parentTurnId,
+                  {
+                    parentTurnId: draft.parentTurnId,
+                    fork: { kind: "coalesce", sourceTurnId: draft.turnId },
+                  },
+                  nowIso,
+                  draft.pendingFollowUps,
+                ),
+                nowIso,
+                mergeAuthorizedRefs(thread.authorizedRefs, cmd.refs).refs,
+              );
+              return ThreadCommandOutcome.Coalesced({
+                commandId: cmd.commandId,
+                cancelledRecord,
+                invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch },
+                nextStepEpoch: stepped.stepEpoch,
+                thread: stepped.thread,
+              });
+            },
+          }),
+        );
+      },
+
+      Steer: (cmd) => {
+        if (!checkMidTurnSourceAuthority(cmd.source, cmd.refs)) {
+          return reject("unauthorized_source");
+        }
+        return Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_running"),
+            Suspended: () => reject("not_running"),
+            Archived: () => reject("already_archived"),
+            Running: ({ base, draft }) => {
+              if (cmd.steerItems.length === 0) {
+                return ThreadCommandOutcome.Steered({
+                  commandId: cmd.commandId,
+                  refsGrew: false,
+                  thread,
+                });
+              }
+              const auth = mergeAuthorizedRefs(thread.authorizedRefs, cmd.refs);
+              return ThreadCommandOutcome.Steered({
+                commandId: cmd.commandId,
+                refsGrew: auth.grew,
+                thread: {
+                  ...thread,
+                  authorizedRefs: auth.refs,
+                  trajectory: TrajectoryState.Running({
+                    base,
+                    draft: {
+                      ...draft,
+                      pendingSteers: [...draft.pendingSteers, ...cmd.steerItems],
+                    },
+                  }),
+                  updatedAt: nowIso,
+                },
+              });
+            },
+          }),
+        );
+      },
+
+      Preempt: (cmd) => {
+        if (!checkMidTurnSourceAuthority(cmd.source, cmd.refs)) {
+          return reject("unauthorized_source");
+        }
+        return Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_running"),
+            Suspended: () => reject("not_running"),
+            Archived: () => reject("already_archived"),
+            Running: ({ base, draft }) => {
+              const stepItemsOut = Match.value(draft.phase).pipe(
+                Match.tagsExhaustive({
+                  AwaitingModel: () => [] as readonly NativeItem[],
+                  AwaitingTools: ({ pendingCalls, stepItems, toolResults }) => {
+                    if (pendingCalls.length === 0) return [] as readonly NativeItem[];
+                    const byId = new Map(
+                      [...cmd.synthesizedToolResults, ...toolResults].map(
+                        (r) => [r.callId, r.item] as const,
+                      ),
+                    );
+                    const orderedOutputs: NativeItem[] = [];
+                    for (const call of pendingCalls) {
+                      const item = byId.get(call.callId);
+                      if (item === undefined) {
+                        throw new RangeError(
+                          `Preempt missing synthesized tool result for pending call '${call.callId}'`,
+                        );
+                      }
+                      orderedOutputs.push(item);
+                    }
+                    return [...stepItems, ...orderedOutputs];
+                  },
+                }),
+              );
+              const stepped = stepRunning(
+                thread,
+                base,
+                {
+                  ...draft,
+                  prefix: [
+                    ...draft.prefix,
+                    ...stepItemsOut,
+                    ...draft.pendingSteers,
+                    ...cmd.steerItems,
+                  ],
+                  interactionIndex: draft.interactionIndex + 1,
+                  phase: freshModelPhase(),
+                  wchan: WaitChannel.ProviderTtft(),
+                  pendingSteers: [],
+                },
+                nowIso,
+                mergeAuthorizedRefs(thread.authorizedRefs, cmd.refs).refs,
+              );
+              return ThreadCommandOutcome.Preempted({
+                commandId: cmd.commandId,
+                invalidatedStep: { turnId: draft.turnId, stepEpoch: draft.stepEpoch },
+                nextStepEpoch: stepped.stepEpoch,
+                thread: stepped.thread,
+              });
+            },
+          }),
+        );
+      },
+
+      Resume: (cmd) =>
+        Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_suspended"),
+            Running: () => reject("not_suspended"),
+            Archived: () => reject("already_archived"),
+            Suspended: ({ base, gate, paused }) => {
+              if (cmd.callId !== gate.pendingCallId) {
+                return reject("mismatched_call_id");
+              }
+              if (!canResolveSuspendReasonWithSource(gate.reason, cmd.source)) {
+                return reject("unauthorized_source");
+              }
+              const grantedRefs =
+                cmd.source === "parent" || cmd.source === "user" ? cmd.refs : undefined;
+              return ThreadCommandOutcome.Resumed({
+                commandId: cmd.commandId,
+                ...completeSuspendedCall(
+                  thread,
+                  base,
+                  paused,
+                  gate,
+                  cmd.callId,
+                  cmd.resolvedItem,
+                  grantedRefs,
+                  nowIso,
+                ),
+              });
+            },
+          }),
+        ),
+
+      AbortTurn: (cmd) =>
+        Match.value(thread.trajectory).pipe(
+          Match.tagsExhaustive({
+            Idle: () => reject("not_running"),
+            Archived: () => reject("already_archived"),
+            Running: ({ base }) => {
+              const res = abortActiveTo(
+                thread,
+                TrajectoryState.Idle({ base }),
+                cmd.auditReason,
+                nowIso,
+              );
+              return ThreadCommandOutcome.TurnAborted({
+                ...res,
+                cancelledRecord: res.cancelledRecord!,
+                commandId: cmd.commandId,
+              });
+            },
+            Suspended: ({ base }) => {
+              const res = abortActiveTo(
+                thread,
+                TrajectoryState.Idle({ base }),
+                cmd.auditReason,
+                nowIso,
+              );
+              return ThreadCommandOutcome.TurnAborted({
+                ...res,
+                cancelledRecord: res.cancelledRecord!,
+                commandId: cmd.commandId,
+              });
+            },
+          }),
+        ),
+
+      Rewind: (cmd) => {
+        if (thread.identity.parentThreadId !== null) {
+          return reject("unauthorized_source");
+        }
+        const base = threadCommittedBase(thread);
+        const baseCoords = committedBaseCoords(base);
+        if (baseCoords.headTurnId === null) {
+          return reject("cannot_rewind_genesis");
+        }
+        if (
+          cmd.target.turnId !== cmd.toTurnId ||
+          cmd.target.turnCount < 1 ||
+          cmd.target.frame.startTurnId.trim().length === 0 ||
+          cmd.target.frame.seenBoardRev < 0
+        ) {
+          throw new RangeError(
+            `RewindTarget mismatch: expected valid '${cmd.toTurnId}' with turnCount >= 1, got '${cmd.target.turnId}' (${cmd.target.turnCount})`,
+          );
+        }
+        const nextBase = CommittedBase.Branched({
+          headTurnId: cmd.target.turnId,
+          turnCount: cmd.target.turnCount,
+          frame: cmd.resetContextStart
+            ? CommittedFrame.RolloverArmed()
+            : CommittedFrame.SealedFrame({ ...cmd.target.frame }),
+        });
+        return ThreadCommandOutcome.Rewound({
+          commandId: cmd.commandId,
+          ...abortActiveTo(
+            thread,
+            TrajectoryState.Idle({ base: nextBase }),
+            { localStop: true, rewound: true },
+            nowIso,
+          ),
+        });
+      },
+
+      Archive: (cmd) =>
+        ThreadCommandOutcome.Archived({
+          commandId: cmd.commandId,
+          ...abortActiveTo(
+            thread,
+            TrajectoryState.Archived({
+              base: threadCommittedBase(thread),
+              archivedAt: nowIso,
+              exitKind: cmd.exitKind,
+              diagnostic: cmd.diagnostic,
+            }),
+            { localStop: true, archived: true },
+            nowIso,
+          ),
+        }),
     }),
   );
 }
@@ -1343,7 +1828,6 @@ export const ToolStepApplied = Data.taggedEnum<ToolStepApplied>();
 export function applyToolStepOutcome(
   thread: Thread,
   outcome: ToolStepOutcome,
-  formatForbiddenResult: (call: ProviderFunctionCall, output: JsonObject) => NativeItem,
   nowIso: string,
 ): ToolStepApplied {
   const matched = matchRunningTools(thread, outcome.turnId, outcome.stepEpoch);
@@ -1399,43 +1883,14 @@ export function applyToolStepOutcome(
       },
 
       Deferred: (def) => {
+        if (!validateSuspendReasonForIdentity(thread.identity, def.reason)) {
+          throw new RangeError(
+            `Suspend reason '${def.reason._tag}' is forbidden for thread '${thread.identity.threadId}' (must be screened in runToolBatchStep)`,
+          );
+        }
         const merged = [...toolsPhase.toolResults];
         for (const r of def.completedToolResults) {
           if (!merged.some((e) => e.callId === r.callId)) merged.push(r);
-        }
-        if (!validateSuspendReasonForIdentity(thread.identity, def.reason)) {
-          const call = toolsPhase.pendingCalls.find((c) => c.callId === def.callId) ?? {
-            callId: def.callId,
-            itemId: def.callId,
-            name: "forbidden_suspend",
-            rawArguments: {},
-            nativeCallItem: { id: def.callId },
-          };
-          const errItem = formatForbiddenResult(call, {
-            ok: false,
-            error: {
-              code: "forbidden_suspend_reason",
-              message: `Suspend reason '${def.reason._tag}' is not permitted for thread '${thread.identity.threadId}'`,
-            },
-          });
-          const adv = advanceAfterToolResults(
-            thread,
-            base,
-            draft,
-            toolsPhase,
-            [...merged.filter((r) => r.callId !== def.callId), { callId: def.callId, item: errItem }],
-            {
-              authorizedRefs: auth.refs,
-              extraSteers: [],
-              loopState: def.nextLoopState,
-              nextWatchEpoch: thread.nextWatchEpoch,
-              pendingFollowUps: draft.pendingFollowUps,
-              retired,
-              seenDocRefs,
-            },
-            nowIso,
-          );
-          return ToolStepApplied.Continue({ ...adv, refsGrew: auth.grew });
         }
 
         const isWatch = Match.value(def.reason).pipe(
@@ -1479,23 +1934,70 @@ export function applyToolStepOutcome(
   );
 }
 
-export function applyWatchStepResolved(
+export function peekSuspendedWatchCall(
   thread: Thread,
   watchEpoch: number,
   callId: string,
-  formatToolResult: (call: ProviderFunctionCall, output: JsonObject) => NativeItem,
-  output: JsonObject,
+): ProviderFunctionCall | null {
+  return Match.value(thread.trajectory).pipe(
+    Match.tagsExhaustive({
+      Idle: () => null,
+      Running: () => null,
+      Archived: () => null,
+      Suspended: ({ gate, paused }) =>
+        gate.watchEpoch === watchEpoch && gate.pendingCallId === callId
+          ? findPendingCall(paused, callId)
+          : null,
+    }),
+  );
+}
+
+export interface WatchStepResolution {
+  readonly callId: string;
+  readonly resolvedItem: NativeItem;
+  readonly watchEpoch: number;
+}
+
+export function applyWatchStepResolved(
+  thread: Thread,
+  resolution: WatchStepResolution,
   nowIso: string,
-) {
-  const noOp = { applied: false as const, cancelledWatchEpoch: null, nextStep: null, stepEpoch: null, thread };
+): {
+  readonly applied: boolean;
+  readonly cancelledWatchEpoch: number | null;
+  readonly nextStep: "model" | "tools" | null;
+  readonly stepEpoch: number | null;
+  readonly thread: Thread;
+} {
+  const noOp = {
+    applied: false as const,
+    cancelledWatchEpoch: null,
+    nextStep: null,
+    stepEpoch: null,
+    thread,
+  };
   return Match.value(thread.trajectory).pipe(
     Match.tagsExhaustive({
       Idle: () => noOp,
       Running: () => noOp,
       Archived: () => noOp,
       Suspended: ({ base, gate, paused }) => {
-        if (gate.watchEpoch !== watchEpoch || gate.pendingCallId !== callId) return noOp;
-        return { applied: true as const, ...completeSuspendedCall(thread, base, paused, gate, callId, formatToolResult(findPendingCall(paused, callId), output), undefined, nowIso) };
+        if (gate.watchEpoch !== resolution.watchEpoch || gate.pendingCallId !== resolution.callId) {
+          return noOp;
+        }
+        return {
+          applied: true as const,
+          ...completeSuspendedCall(
+            thread,
+            base,
+            paused,
+            gate,
+            resolution.callId,
+            resolution.resolvedItem,
+            undefined,
+            nowIso,
+          ),
+        };
       },
     }),
   );

@@ -3,7 +3,6 @@ import {
   assertNever,
   committedBaseCoords,
   createSchemaDecoders,
-  FRAME_ROLLOVER_REASONS,
   InvalidSafeIdError,
   omitUndefined,
   projectStaticMountPolicy,
@@ -13,7 +12,6 @@ import {
   type CodedDomainError,
   type DomainErrorCategory,
   type EntityRef,
-  type FrameRolloverReason,
   type InflightTurnSnapshot,
   type JsonObject,
   type PersistedThreadSnapshot,
@@ -26,11 +24,7 @@ import {
   type TokenUsage,
 } from "@mas-chat/protocol";
 
-export {
-  FRAME_ROLLOVER_REASONS,
-  InvalidSafeIdError as InvalidSessionIdError,
-  type FrameRolloverReason,
-};
+export { InvalidSafeIdError as InvalidSessionIdError };
 
 export const SCHEMA_VERSION_V5 = 5 as const;
 

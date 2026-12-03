@@ -39,7 +39,7 @@ interface ProviderDeltaFrameBase extends ProviderFrameCursors {
 }
 
 export type ProviderFrame = Data.TaggedEnum<{
-  Created: ProviderDeltaFrameBase & { readonly status: Exclude<RunStatus, "idle"> };
+  Created: ProviderDeltaFrameBase & { readonly status: RunStatus };
   ReasoningDelta: ProviderDeltaFrameBase & { readonly delta: string; readonly expandable?: boolean; readonly itemId: string };
   TextDelta: ProviderDeltaFrameBase & { readonly delta: string; readonly itemId: string; readonly phase: AssistantMessagePhase };
   HostedToolActivity: ProviderDeltaFrameBase & {
@@ -158,7 +158,6 @@ export interface ProviderAdapter {
   isToolBudgetExceededItem(item: NativeItem): boolean;
   isTransientContinuationCreateError(error: unknown): boolean;
   isUnsupportedBackgroundError?(error: unknown): boolean;
-  readonly maxToolRounds?: number;
   openStep(input: OpenProviderStepInput): Stream.Stream<ProviderFrame, unknown>;
   parseToolCallArguments(call: ProviderFunctionCall): ParsedToolCallArguments;
   prepareContinuationStep(input: PrepareContinuationStepInput): PreparedProviderStep;
@@ -170,6 +169,6 @@ export interface ProviderAdapter {
   resumeStep(input: ResumeProviderStepInput): Stream.Stream<ProviderFrame, unknown>;
   wrapTurnError?(
     error: unknown,
-    context: { readonly hasResponseId: boolean; readonly stage: "persist" | "request" | "stream" | "tool" },
+    context: { readonly hasResponseId: boolean; readonly stage: "request" | "stream" | "tool" },
   ): unknown;
 }
