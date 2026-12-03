@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import type { BackendProvider } from "./types.js";
+import type { BackendProvider, JsonObject } from "./types.js";
 import { isJsonObject } from "./utils.js";
 
 const SafeNonNegInt = Schema.Number.check(
@@ -47,6 +47,12 @@ function nonNegativeInt(value: unknown): number {
     ? Math.trunc(value)
     : 0;
 }
+
+export const isValidTokenUsage: (value: unknown) => value is TokenUsage =
+  Schema.is(TokenUsageSchema);
+
+export const isValidTurnUsage: (value: unknown) => value is TurnUsage =
+  Schema.is(TurnUsageSchema);
 
 export function normalizeTokenUsage(
   raw: unknown,
@@ -159,4 +165,14 @@ export function summarizeTurnUsage(
   return interactions.length === 0
     ? undefined
     : { interactions, totals: sumTokenUsages(interactions) };
+}
+
+export function stripRedundantResponseItems(
+  response: JsonObject | undefined,
+): JsonObject | undefined {
+  if (!response || (!("output" in response) && !("steps" in response))) {
+    return response;
+  }
+  const { output: _output, steps: _steps, ...slim } = response;
+  return slim;
 }

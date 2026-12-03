@@ -2,27 +2,26 @@ import * as Optic from "effect/Optic";
 import { describe, expect, it } from "vitest";
 import {
   assertNever,
-  DOMAIN_ERROR_CATEGORIES,
-  exhaustiveTuple,
-  isCodedDomainError,
-  RunInterruptedError,
-  TOOL_CAPABILITY_SCOPES,
-} from "./domain-errors.js";
-import { EntityRefError } from "./entities.js";
-import {
   assertSafeId,
   canonicalJsonStringify,
-  createSchemaDecoders,
-  InvalidSafeIdError,
-  parseStrictLineAnchor,
-} from "./schema.js";
-import {
   coerceCancelledIfNonTerminal,
+  ConsumerDetachedError,
+  createSchemaDecoders,
+  DOMAIN_ERROR_CATEGORIES,
+  EntityRefError,
+  exhaustiveTuple,
+  FRAME_ROLLOVER_REASONS,
+  InvalidSafeIdError,
+  isCodedDomainError,
+  isSafeId,
   isTerminalStatus,
+  parseStrictLineAnchor,
+  RunInterruptedError,
   TERMINAL_STATUSES,
+  toErrorRecord,
+  TOOL_CAPABILITY_SCOPES,
   TurnHistoryError,
-} from "./turns.js";
-import { toErrorRecord } from "./utils.js";
+} from "./index.js";
 
 describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
   it("carries CodedDomainError metadata across protocol error classes and proves tuple exhaustiveness", () => {
@@ -31,6 +30,7 @@ describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
     expect(tuple).toEqual(["alpha", "beta"]);
     expect(DOMAIN_ERROR_CATEGORIES).toHaveLength(9);
     expect(TOOL_CAPABILITY_SCOPES).toHaveLength(13);
+    expect(FRAME_ROLLOVER_REASONS).toEqual(["idle", "ceiling", "manual"]);
     expect(TERMINAL_STATUSES).toEqual([
       "completed",
       "failed",
@@ -40,19 +40,18 @@ describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
 
     const entityErr = new EntityRefError("bad ref");
     const safeIdErr = new InvalidSafeIdError("../bad");
-    const missingLineageErr = new TurnHistoryError(
-      "missing parent",
-      "missing_turn_lineage",
-    );
-    const cycleErr = new TurnHistoryError("cycle", "turn_lineage_cycle");
+    const conflictErr = new TurnHistoryError("active");
+    const lineageErr = new TurnHistoryError("cycle", "turn_lineage_cycle");
     const interruptedErr = new RunInterruptedError({ message: "disconnected" });
+    const detachedErr = new ConsumerDetachedError();
 
     for (const [err, code, category] of [
       [entityErr, "invalid_entity_ref", "bad_request"],
       [safeIdErr, "invalid_id", "bad_request"],
-      [missingLineageErr, "missing_turn_lineage", "bad_request"],
-      [cycleErr, "turn_lineage_cycle", "bad_request"],
+      [conflictErr, "active_turn_conflict", "conflict"],
+      [lineageErr, "turn_lineage_cycle", "bad_request"],
       [interruptedErr, "run_interrupted", "conflict"],
+      [detachedErr, "consumer_detached", "conflict"],
     ] as const) {
       expect(isCodedDomainError(err)).toBe(true);
       expect(err.code).toBe(code);
@@ -63,6 +62,7 @@ describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
     expect(() => assertNever("boom" as never)).toThrow(/Unhandled/);
 
     expect(assertSafeId("thread_astra-1.v5")).toBe("thread_astra-1.v5");
+    expect(isSafeId("thread_astra-1.v5")).toBe(true);
     for (const badId of [
       "",
       "-leading-dash",
@@ -72,6 +72,7 @@ describe("Domain error taxonomy, SafeIdSchema, and boundary decoders", () => {
       "has space",
       "a".repeat(129),
     ]) {
+      expect(isSafeId(badId)).toBe(false);
       expect(() => assertSafeId(badId)).toThrow(InvalidSafeIdError);
     }
 

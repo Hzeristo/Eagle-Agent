@@ -41,6 +41,9 @@ export const SafeIdSchema: Schema.Codec<string> = Schema.String.check(
   }),
 );
 
+export const isSafeId: (value: unknown) => value is string =
+  Schema.is(SafeIdSchema);
+
 export function assertSafeId(id: string): string {
   if (typeof id !== "string" || !SAFE_ID_PATTERN.test(id)) {
     throw new InvalidSafeIdError(String(id));
@@ -391,7 +394,7 @@ function serializeCanonicalInner(value: unknown, seen: Set<object>): string {
   }
 }
 
-/** Deterministic sorted-key JSON serializer for identical tool-call loop fingerprinting. */
+/** Deterministic sorted-key JSON serializer for `TurnChannel` loop fingerprinting. */
 export function canonicalJsonStringify(value: unknown): string {
   return serializeCanonicalInner(value, new Set<object>());
 }

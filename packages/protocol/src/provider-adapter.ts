@@ -9,16 +9,26 @@ import type {
   InflightTurnSnapshot,
   JsonObject,
   NativeItem,
-  ProviderFunctionCall,
+  NormalizedEvent,
   ResolvedTurn,
   RunConfigurationSnapshot,
   RunStatus,
+  SessionMetadata,
   TerminalStatus,
   ToolStatus,
+  TurnCheckpoint,
+  TurnLineage,
+  TurnOutputCommit,
 } from "./types.js";
 import type { TokenUsage } from "./usage.js";
 
-export type { ProviderFunctionCall };
+export interface ProviderFunctionCall {
+  readonly callId: string;
+  readonly itemId: string;
+  readonly name: string;
+  readonly nativeCallItem: NativeItem;
+  readonly rawArguments: unknown;
+}
 
 export interface LazyProviderStepSnapshot {
   readonly providerState?: JsonObject;
@@ -34,14 +44,23 @@ interface ProviderFrameCursors {
 }
 
 interface ProviderDeltaFrameBase extends ProviderFrameCursors {
+  readonly events?: readonly NormalizedEvent[];
   readonly lazySnapshot?: () => LazyProviderStepSnapshot;
   readonly reducedItems?: readonly NativeItem[];
 }
 
 export type ProviderFrame = Data.TaggedEnum<{
-  Created: ProviderDeltaFrameBase & { readonly status: RunStatus };
-  ReasoningDelta: ProviderDeltaFrameBase & { readonly delta: string; readonly expandable?: boolean; readonly itemId: string };
-  TextDelta: ProviderDeltaFrameBase & { readonly delta: string; readonly itemId: string; readonly phase: AssistantMessagePhase };
+  Created: ProviderDeltaFrameBase & { readonly status: Exclude<RunStatus, "idle"> };
+  ReasoningDelta: ProviderDeltaFrameBase & {
+    readonly delta: string;
+    readonly expandable?: boolean;
+    readonly itemId: string;
+  };
+  TextDelta: ProviderDeltaFrameBase & {
+    readonly delta: string;
+    readonly itemId: string;
+    readonly phase: AssistantMessagePhase;
+  };
   HostedToolActivity: ProviderDeltaFrameBase & {
     readonly callId?: string;
     readonly descriptor?: ToolActivityDescriptor;
@@ -52,24 +71,33 @@ export type ProviderFrame = Data.TaggedEnum<{
   };
   FunctionCalls: ProviderFrameCursors & {
     readonly calls: readonly ProviderFunctionCall[];
+    readonly events?: readonly NormalizedEvent[];
     readonly response?: JsonObject;
     readonly responseId: string;
     readonly stepItems: readonly NativeItem[];
   };
   StepCompleted: ProviderFrameCursors & {
     readonly diagnostic?: JsonObject;
+    readonly events?: readonly NormalizedEvent[];
     readonly items: readonly NativeItem[];
     readonly response?: JsonObject;
     readonly status: TerminalStatus;
   };
-  Disconnected: ProviderFrameCursors & { readonly diagnostic?: JsonObject; readonly reducedItems: readonly NativeItem[] };
-  Failed: ProviderFrameCursors & { readonly diagnostic: JsonObject; readonly error: unknown; readonly reducedItems: readonly NativeItem[] };
+  Disconnected: ProviderFrameCursors & {
+    readonly diagnostic?: JsonObject;
+    readonly reducedItems: readonly NativeItem[];
+  };
+  Failed: ProviderFrameCursors & {
+    readonly diagnostic: JsonObject;
+    readonly error: unknown;
+    readonly reducedItems: readonly NativeItem[];
+  };
 }>;
 export const ProviderFrame = Data.taggedEnum<ProviderFrame>();
 
 export interface PrepareInitialStepInput {
   readonly background?: boolean;
-  readonly contextStartTurnId: string | null;
+  readonly contextStartTurnId?: string | null;
   readonly developerPrompt?: string | null;
   readonly foldTriggerChars?: number | null;
   readonly inputItems: readonly NativeItem[];
@@ -99,7 +127,7 @@ export interface PreparedProviderStep {
 }
 
 export interface RestoreInflightStepInput {
-  readonly contextStartTurnId: string | null;
+  readonly contextStartTurnId?: string | null;
   readonly inflight: InflightTurnSnapshot;
   readonly threadId: string;
   readonly toolSpecs?: Readonly<Record<string, ProtocolToolSpec>>;
@@ -158,6 +186,7 @@ export interface ProviderAdapter {
   isToolBudgetExceededItem(item: NativeItem): boolean;
   isTransientContinuationCreateError(error: unknown): boolean;
   isUnsupportedBackgroundError?(error: unknown): boolean;
+  readonly maxToolRounds?: number;
   openStep(input: OpenProviderStepInput): Stream.Stream<ProviderFrame, unknown>;
   parseToolCallArguments(call: ProviderFunctionCall): ParsedToolCallArguments;
   prepareContinuationStep(input: PrepareContinuationStepInput): PreparedProviderStep;
@@ -169,6 +198,41 @@ export interface ProviderAdapter {
   resumeStep(input: ResumeProviderStepInput): Stream.Stream<ProviderFrame, unknown>;
   wrapTurnError?(
     error: unknown,
-    context: { readonly hasResponseId: boolean; readonly stage: "request" | "stream" | "tool" },
+    context: {
+      readonly hasResponseId: boolean;
+      readonly stage: "persist" | "request" | "stream" | "tool";
+    },
   ): unknown;
+}
+
+/** Narrow journal persistence port injected into Layer 0 `TurnChannel` by Layer 4 `AgentCell`. */
+export interface TurnJournalPort {
+  abortTurnIfActive?(threadId: string, turnId: string, error: JsonObject): Promise<SessionMetadata | undefined>;
+  beginInteraction(
+    threadId: string,
+    turnId: string,
+    interactionIndex: number,
+    prefix: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+  ): Promise<SessionMetadata>;
+  beginTurn(
+    threadId: string,
+    turnId: string,
+    items: NativeItem[],
+    configuration: RunConfigurationSnapshot,
+    lineage?: TurnLineage,
+  ): Promise<SessionMetadata>;
+  checkpointTurn(threadId: string, turnId: string, checkpoint: TurnCheckpoint): Promise<SessionMetadata>;
+  failTurnIfActive(threadId: string, turnId: string, error: JsonObject): Promise<SessionMetadata | undefined>;
+  flushTurn(threadId: string, turnId: string): Promise<SessionMetadata | undefined>;
+  getMetadata(threadId: string): Promise<SessionMetadata>;
+  recordToolResult(
+    threadId: string,
+    turnId: string,
+    interactionIndex: number,
+    callId: string,
+    item: NativeItem,
+  ): Promise<SessionMetadata>;
+  recordTurnOutput(threadId: string, turnId: string, output: TurnOutputCommit): Promise<SessionMetadata>;
+  stopTurn(threadId: string, turnId: string): Promise<SessionMetadata>;
 }

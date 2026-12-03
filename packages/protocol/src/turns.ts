@@ -5,58 +5,26 @@ import {
   type CodedDomainError,
   type DomainErrorCategory,
 } from "./domain-errors.js";
-import type { RewindTarget } from "./thread-algebra.js";
-import { parseComposedUserEnvelope } from "./turn-envelope.js";
 import type {
   BackendProvider,
   InflightTurnSnapshot,
   JournalRecord,
-  PersistedFramePlan,
   ResolvedTurn,
-  TerminalStatus,
-  TurnFrameCoordinates,
+  SessionMetadata,
 } from "./types.js";
 import { summarizeTurnUsage } from "./usage.js";
 
-export const TERMINAL_STATUSES = [
-  "completed",
-  "failed",
-  "incomplete",
-  "cancelled",
-] as const satisfies readonly TerminalStatus[];
+export type TurnHistoryErrorCode =
+  | "active_turn_conflict"
+  | "missing_turn_lineage"
+  | "turn_lineage_cycle";
 
-const TERMINAL_STATUS_SET: ReadonlySet<string> = new Set(TERMINAL_STATUSES);
-
-export function isTerminalStatus(value: unknown): value is TerminalStatus {
-  return typeof value === "string" && TERMINAL_STATUS_SET.has(value);
-}
-
-export function coerceCancelledIfNonTerminal(status: unknown): TerminalStatus {
-  return isTerminalStatus(status) ? status : "cancelled";
-}
-
-export function frameCoordinatesFromPersistedPlan(
-  plan: PersistedFramePlan,
-): TurnFrameCoordinates {
-  return plan.kind === "open_fresh"
-    ? {
-        startTurnId: plan.startTurnId,
-        frozenInstructions: plan.frozenInstructions,
-        foldedThroughTurnId: null,
-        seenBoardRev: plan.seenBoardRev,
-      }
-    : {
-        startTurnId: plan.startTurnId,
-        frozenInstructions: plan.frozenInstructions,
-        foldedThroughTurnId: plan.foldedThroughTurnId,
-        seenBoardRev: plan.seenBoardRev,
-      };
-}
-
-export type TurnHistoryErrorCode = "missing_turn_lineage" | "turn_lineage_cycle";
-
-function categoryForTurnHistoryCode(code: TurnHistoryErrorCode): DomainErrorCategory {
+function categoryForTurnHistoryCode(
+  code: TurnHistoryErrorCode,
+): DomainErrorCategory {
   switch (code) {
+    case "active_turn_conflict":
+      return "conflict";
     case "missing_turn_lineage":
     case "turn_lineage_cycle":
       return "bad_request";
@@ -73,21 +41,28 @@ export class TurnHistoryError
   }>
   implements CodedDomainError
 {
-  constructor(message: string, code: TurnHistoryErrorCode) {
-    super({ code, domainCategory: categoryForTurnHistoryCode(code), message });
+  constructor(
+    message: string,
+    code: TurnHistoryErrorCode = "active_turn_conflict",
+  ) {
+    super({
+      code,
+      domainCategory: categoryForTurnHistoryCode(code),
+      message,
+    });
   }
 }
 
 export type ActiveTurnDisposition = "attachable" | "suspended" | "unrecoverable";
 
-/** Provider-agnostic plain text extractor backed by canonical `analyzeTurn` + envelope stripping. */
+/** Provider-agnostic plain text extractor backed by canonical `analyzeTurn`. */
 export function extractPlainTurnText(
   turn: Pick<ResolvedTurn, "inputItems" | "outputItems">,
   provider: BackendProvider,
 ): { assistantText: string; userText: string } {
   const anatomy = analyzeTurn(turn, provider);
   return {
-    userText: parseComposedUserEnvelope(anatomy.userInput.text).cleanUserText,
+    userText: anatomy.userInput.text,
     assistantText: anatomy.finalAnswers
       .map((answer) => answer.text)
       .filter((text) => text !== "")
@@ -96,9 +71,12 @@ export function extractPlainTurnText(
   };
 }
 
-export function hiddenCoalescedAttempts(turns: readonly ResolvedTurn[]): Set<string> {
+export function hiddenTransportAttempts(
+  turns: readonly ResolvedTurn[],
+): Set<string> {
   return new Set(
     turns.flatMap((turn) =>
+      turn.lineage.fork?.kind === "transport_fallback" ||
       turn.lineage.fork?.kind === "coalesce"
         ? [turn.lineage.fork.sourceTurnId]
         : [],
@@ -117,23 +95,20 @@ export function resolveTurns(
   for (const record of records) {
     if (record.kind !== "turn.committed") continue;
     seenIds.add(record.turnId);
-    const derivedUsage =
-      record.stepUsages && record.stepUsages.length > 0
-        ? summarizeTurnUsage(record.stepUsages.map((s) => s.usage))
-        : undefined;
     turns.push({
       turnId: record.turnId,
       startedAt: record.startedAt,
       at: record.at,
       parentTurnId: record.lineage.parentTurnId,
       lineage: record.lineage,
-      frame: record.frame,
       configuration: record.configuration,
       inputItems: record.inputItems,
       status: record.status,
       outputItems: record.outputItems,
-      ...(derivedUsage === undefined ? {} : { usage: derivedUsage }),
-      ...(record.responseId === undefined ? {} : { responseId: record.responseId }),
+      ...(record.usage === undefined ? {} : { usage: record.usage }),
+      ...(record.responseId === undefined
+        ? {}
+        : { responseId: record.responseId }),
       ...(record.response === undefined ? {} : { response: record.response }),
       ...(record.error === undefined ? {} : { error: record.error }),
       ...(record.aborted ? { aborted: true as const } : {}),
@@ -141,36 +116,45 @@ export function resolveTurns(
   }
 
   if (inflight !== undefined && !seenIds.has(inflight.turnId)) {
-    const inflightUsage =
-      inflight.stepUsages.length > 0
-        ? summarizeTurnUsage(inflight.stepUsages.map((s) => s.usage))
-        : undefined;
-    const phaseItems =
-      inflight.draftPhase.kind === "awaiting_model"
-        ? [...(inflight.draftPhase.reducedItems ?? [])]
-        : [
-            ...inflight.draftPhase.stepItems,
-            ...inflight.draftPhase.toolResults.map((entry) => entry.item),
-          ];
-    const inflightResponseId = inflight.draftPhase.responseId ?? undefined;
+    const inflightUsage = inflight.interactionUsages
+      ? summarizeTurnUsage(inflight.interactionUsages)
+      : undefined;
     turns.push({
       turnId: inflight.turnId,
       startedAt: inflight.startedAt,
       at: inflight.updatedAt,
       parentTurnId: inflight.lineage.parentTurnId,
       lineage: inflight.lineage,
-      frame: frameCoordinatesFromPersistedPlan(inflight.framePlan),
       configuration: inflight.configuration,
       inputItems: inflight.inputItems,
-      status: "in_progress",
-      outputItems: [...inflight.prefix, ...phaseItems],
+      status:
+        inflight.status === "queued" || inflight.status === "in_progress"
+          ? inflight.status
+          : "in_progress",
+      outputItems: [
+        ...inflight.prefix,
+        ...inflight.reducedItems,
+        ...inflight.toolResults.map((entry) => entry.item),
+      ],
       ...(inflightUsage === undefined ? {} : { usage: inflightUsage }),
-      ...(inflightResponseId === undefined ? {} : { responseId: inflightResponseId }),
-      ...(inflight.diagnostic === undefined ? {} : { error: inflight.diagnostic }),
+      ...(inflight.responseId === undefined
+        ? {}
+        : { responseId: inflight.responseId }),
+      ...(inflight.diagnostic === undefined
+        ? {}
+        : { error: inflight.diagnostic }),
     });
   }
 
   return turns;
+}
+
+export function latestCompletedTurnIdFromTurns(
+  turns: readonly ResolvedTurn[],
+): string | null {
+  return (
+    turns.findLast((turn) => turn.status === "completed")?.turnId ?? null
+  );
 }
 
 export function turnPathFromTurns(
@@ -184,7 +168,10 @@ export function turnPathFromTurns(
 
   while (turnId !== null) {
     if (visited.has(turnId)) {
-      throw new TurnHistoryError(`Cycle detected in turn lineage at '${turnId}'`, "turn_lineage_cycle");
+      throw new TurnHistoryError(
+        `Cycle detected in turn lineage at '${turnId}'`,
+        "turn_lineage_cycle",
+      );
     }
     const turn = byId.get(turnId);
     if (!turn) {
@@ -204,40 +191,33 @@ export function turnPathFromTurns(
 
 export function sliceTurnPathFromContextStart(
   pathTurns: readonly ResolvedTurn[],
-  contextStartTurnId: string | null,
+  contextStartTurnId?: string | null,
 ): ResolvedTurn[] {
   if (!contextStartTurnId) return [...pathTurns];
-  const startIdx = pathTurns.findIndex((turn) => turn.turnId === contextStartTurnId);
+  const startIdx = pathTurns.findIndex(
+    (turn) => turn.turnId === contextStartTurnId,
+  );
   return startIdx >= 0 ? pathTurns.slice(startIdx) : [];
 }
 
-/** Classifies a persisted uncommitted `inflight.json` checkpoint strictly from single-source `draftPhase`. */
-export function classifyInflightTurn(
+/**
+ * Classifies a persisted active/inflight turn that is not currently owned in-process:
+ * - `suspended`: awaiting an external `ResolveCall` (`pendingDeferredCall` persisted in `inflight.json`).
+ * - `attachable`: background task has a persisted provider ID and can be resumed/cancelled.
+ * - `unrecoverable`: foreground turn or background turn/continuation without a provider ID.
+ */
+export function classifyActiveTurn(
+  metadata: SessionMetadata,
+  turns: readonly ResolvedTurn[],
   inflight?: InflightTurnSnapshot,
 ): ActiveTurnDisposition | undefined {
-  if (inflight === undefined) return undefined;
-  if (inflight.pendingDeferredCall !== undefined) return "suspended";
-  if (!inflight.configuration.background) return "unrecoverable";
-  return inflight.draftPhase.responseId !== null ? "attachable" : "unrecoverable";
-}
-
-/**
- * Validates `toTurnId` against `turns.jsonl` records and extracts its exact `RewindTarget`,
- * rejecting unknown, `cancelled`, `failed`, or `incomplete` turns (and any non-completed lineage).
- */
-export function resolveRewindTargetFromJournal(
-  records: readonly JournalRecord[],
-  toTurnId: string,
-): RewindTarget | null {
-  if (!toTurnId) return null;
-  const turns = resolveTurns(records);
-  const target = turns.find((t) => t.turnId === toTurnId);
-  if (!target || target.status !== "completed") return null;
-  const path = turnPathFromTurns(turns, toTurnId);
-  if (path.some((t) => t.status !== "completed")) return null;
-  return {
-    turnId: target.turnId,
-    turnCount: path.length,
-    frame: { ...target.frame },
-  };
+  if (inflight?.pendingDeferredCall !== undefined) {
+    return "suspended";
+  }
+  if (metadata.activeTurnId === undefined) return undefined;
+  const active = turns.find((turn) => turn.turnId === metadata.activeTurnId);
+  if (!active || !active.configuration.background) {
+    return "unrecoverable";
+  }
+  return metadata.responseId !== undefined ? "attachable" : "unrecoverable";
 }

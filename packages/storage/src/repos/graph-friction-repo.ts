@@ -1,9 +1,4 @@
-import {
-  assertEntityRef,
-  omitUndefined,
-  type EntityRef,
-  type JsonObject,
-} from "@mas-chat/protocol";
+import { omitUndefined, type EntityRef, type JsonObject } from "@mas-chat/protocol";
 import type { SqliteKernelDb } from "../sqlite-kernel-db.js";
 import {
   SessionStateError,
@@ -39,10 +34,8 @@ export class GraphFrictionRepo {
          VALUES (?, ?, ?, ?)`,
       );
       for (const edge of edges) {
-        const fromRef = assertEntityRef(edge.fromRef);
-        const toRef = assertEntityRef(edge.toRef);
-        if (fromRef !== toRef) {
-          stmt.run(fromRef, edge.relation, toRef, nowIso);
+        if (edge.fromRef !== edge.toRef) {
+          stmt.run(edge.fromRef, edge.relation, edge.toRef, nowIso);
         }
       }
     });

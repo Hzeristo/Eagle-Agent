@@ -9,7 +9,10 @@ import {
   type DataDirectoryFormatState,
 } from "./state-types.js";
 
-/** Pure CQS format inspector: never creates directories or writes `format.json`. */
+/**
+ * Pure CQS format inspector: never creates directories or writes `format.json`.
+ * Rejects unmarked non-empty directories or non-v5 directories to protect unrelated user data.
+ */
 export async function inspectDataDirectoryVersion(
   rootDirectory: string,
 ): Promise<DataDirectoryFormatState> {
@@ -69,7 +72,10 @@ export async function ensureV5DataDirectoryFormat(
   try {
     const handle = await open(marker, "wx", 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify({ schemaVersion: SCHEMA_VERSION_V5 })}\n`, "utf8");
+      await handle.writeFile(
+        `${JSON.stringify({ schemaVersion: SCHEMA_VERSION_V5 })}\n`,
+        "utf8",
+      );
       await handle.sync();
     } finally {
       await handle.close();
@@ -109,10 +115,6 @@ const V5_SCHEMA_DDL = `
     folded_through_turn_id TEXT,
     frozen_instructions TEXT,
     seen_board_rev INTEGER NOT NULL DEFAULT 0,
-    rollover_armed INTEGER NOT NULL DEFAULT 0,
-    authorized_refs_json TEXT,
-    next_step_epoch INTEGER NOT NULL DEFAULT 1,
-    next_watch_epoch INTEGER NOT NULL DEFAULT 1,
     mount_policy_json TEXT NOT NULL,
     turn_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
@@ -130,7 +132,6 @@ const V5_SCHEMA_DDL = `
     call_id TEXT NOT NULL,
     gate_json TEXT NOT NULL,
     deadline_at TEXT,
-    watch_epoch INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_thread_watches_watcher
@@ -200,7 +201,6 @@ const V5_SCHEMA_DDL = `
     day_utc TEXT NOT NULL,
     thread_id TEXT NOT NULL,
     turn_id TEXT,
-    step_epoch INTEGER,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     input_tokens INTEGER NOT NULL,
@@ -214,9 +214,6 @@ const V5_SCHEMA_DDL = `
   );
   CREATE INDEX IF NOT EXISTS idx_usage_day_thread
     ON usage_ledger(day_utc, thread_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_ledger_step_idempotent
-    ON usage_ledger(thread_id, turn_id, step_epoch)
-    WHERE turn_id IS NOT NULL AND step_epoch IS NOT NULL;
 
   CREATE TABLE IF NOT EXISTS kv_meta (
     key TEXT PRIMARY KEY,
@@ -272,6 +269,14 @@ export class SqliteKernelDb {
     }
     const db = new DatabaseSync(this.dbPath);
     db.exec(V5_SCHEMA_DDL);
+    const cols = db.prepare("PRAGMA table_info(threads)").all() as Array<{
+      name?: unknown;
+    }>;
+    if (!cols.some((c) => c.name === "title_source")) {
+      db.exec(
+        "ALTER TABLE threads ADD COLUMN title_source TEXT CHECK (title_source IN ('user', 'auto') OR title_source IS NULL)",
+      );
+    }
     this.#db = db;
     this.#isReadOnly = false;
     return db;
@@ -308,7 +313,9 @@ export class SqliteKernelDb {
       return out;
     } catch (error) {
       try {
-        db.exec(`ROLLBACK TO SAVEPOINT ${savepointName}; RELEASE SAVEPOINT ${savepointName}`);
+        db.exec(
+          `ROLLBACK TO SAVEPOINT ${savepointName}; RELEASE SAVEPOINT ${savepointName}`,
+        );
       } catch {
         // Ignore savepoint cleanup error if outer transaction already aborted.
       }

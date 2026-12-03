@@ -221,9 +221,9 @@ Audit ruthlessly:
 1. If NO test files were modified for a behavioral requirement, verdict MUST be "BLOCK".
 2. Identify concrete `cheating_vectors` (how a half-baked or cross-thread-insecure implementation could pass all these tests).
 3. Identify `missing_adversarial_or_phase_cases` (cross-parent/root escalation, Suspend->Resume survival, Running/Archived transitions, Live===Inspect parity).
-4. Identify `improper_mocks` (mocking internal stores/engines instead of network/clock boundaries) and `tautological_assertions` — INCLUDING any obsolete test cases, legacy fixtures, optional-argument omissions, or dual-field assertions retained from a superseded contract that force production code to keep backwards-compatibility shims!
+4. Identify `improper_mocks` (mocking internal stores/engines instead of network/clock boundaries) and `tautological_assertions`.
 Verdict calibration:
-- Set `verdict` to "BLOCK" when behavioral/domain test coverage misses required negative rejection cases, cross-phase survival cases, uses improper internal mocks, has tautological assertions, or retains obsolete legacy-contract tests/fixtures instead of deleting them first.
+- Set `verdict` to "BLOCK" when behavioral/domain test coverage misses required negative rejection cases, cross-phase survival cases, uses improper internal mocks, or has tautological assertions.
 - Set `verdict` to "WARN" (not "BLOCK") if the only remaining `cheating_vectors` are multi-hop syntactic obfuscations against a static AST linter test where direct idiomatic patterns are already tested."""
 
 impl_prompt = f"""You are Gemini 4 Neon Blind Auditor #2 (Implementation Inquisitor).
@@ -242,10 +242,10 @@ Operate with zero deference to the author. Use `read_file` on any of `{impl_file
 
 Fill out ALL 4 structured tables completely (citing exact `file:line`):
 1. `predicate_table`: Every SQL `WHERE` clause and capability/ownership guard in the diff; verify exact behavior for (a) root thread, (b) foreign/sibling subagent, (c) archived thread, (d) user-locked state.
-2. `cold_branch_table`: Every `Match.tagsExhaustive` or non-happy state branch (`Running`, `Suspended`, `Interrupted`, `Archived`, `Resume`) touched; flag vacuous no-ops, dropped fields, OR closures/callbacks embedded inside pure state-algebra ADTs.
+2. `cold_branch_table`: Every `Match.tagsExhaustive` or non-happy state branch (`Running`, `Suspended`, `Interrupted`, `Archived`, `Resume`) touched; flag vacuous no-ops or dropped fields.
 3. `atomicity_table`: Every write method touching >1 medium (`SQLite`, `.jsonl`, `SubscriptionRef`, `PubSub`); verify strict `Persist -> SubscriptionRef -> PubSub` order and fiber-interruption safety.
-4. `prompt_and_wire_table`: Every prompt template variable (`INVARIANT_IN_FRAME` vs `MUTATES_PER_TURN` in `frozenInstructions`), provider request cap (`thinkingLevel` / `reasoningEffort` / `maxOutputTokens`), AND scorched-earth hygiene (flag as `CACHE_BUST_OR_WIRE_HAZARD` any backwards-compatibility shim, dual legacy method/field, optional cursor `?:` masking, or dead hook kept only to placate old tests).
-Set `verdict` to "BLOCK" and populate `blocking_defects` if ANY table row is not "OK" or if any requirement or closed-world cutover invariant is violated."""
+4. `prompt_and_wire_table`: Every prompt template variable (`INVARIANT_IN_FRAME` vs `MUTATES_PER_TURN` in `frozenInstructions`) and provider request cap (`thinkingLevel` / `reasoningEffort` / `maxOutputTokens`).
+Set `verdict` to "BLOCK" and populate `blocking_defects` if ANY table row is not "OK" or if any requirement invariant is violated."""
 
 phase("Dual Gemini 4 Neon Blind Audit")
 

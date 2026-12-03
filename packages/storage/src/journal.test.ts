@@ -1,22 +1,15 @@
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  classifyInflightTurn,
-  emptyIdenticalCallLoopState,
-  emptyRetiredWork,
   JOURNAL_SCHEMA_VERSION,
   SuspendReason,
-  ThreadGateSpec,
-  WaitChannel,
-  type InflightTurnSnapshot,
   type RunConfigurationSnapshot,
   type SessionBinding,
-  type TurnCommittedRecord,
 } from "@mas-chat/protocol";
-import { parseInflight, parseJournal } from "./parse-journal.js";
-import { ThreadJournalFiles } from "./thread-journal.js";
+import { parseJournal } from "./parse-journal.js";
+import { RunJournalStore } from "./run-journal-store.js";
 
 const tempDirs: string[] = [];
 
@@ -35,413 +28,161 @@ async function makeTempDir(): Promise<string> {
 const OPENAI_BINDING: SessionBinding = {
   provider: "openai",
   api: "responses",
-  model: "gpt-6-astra",
+  model: "gpt-5.4",
 };
 
 const OPENAI_CONFIG: RunConfigurationSnapshot = {
   background: true,
-  model: "gpt-6-astra",
+  model: "gpt-5.4",
   store: false,
   stream: true,
   tools: [],
 };
 
-function makeInflight(overrides: Partial<InflightTurnSnapshot> = {}): InflightTurnSnapshot {
-  return {
-    schemaVersion: JOURNAL_SCHEMA_VERSION,
-    sessionId: "thread-1",
-    turnId: "turn-1",
-    stepEpoch: 1,
-    startedAt: "2026-12-01T00:00:01.000Z",
-    updatedAt: "2026-12-01T00:00:02.000Z",
-    authorizedRefs: null,
-    lineage: { parentTurnId: null },
-    framePlan: {
-      kind: "open_fresh",
-      startTurnId: "turn-1",
-      frozenInstructions: "system prompt",
-      seenBoardRev: 0,
-    },
-    draftPhase: {
-      kind: "awaiting_model",
-      responseId: null,
-      visibleTextEmitted: false,
-    },
-    configuration: OPENAI_CONFIG,
-    inputItems: [{ role: "user", content: "hello" }],
-    interactionIndex: 0,
-    lastSequenceNumber: -1,
-    prefix: [],
-    stepUsages: [],
-    retired: emptyRetiredWork(),
-    seenDocRefs: [],
-    loopState: emptyIdenticalCallLoopState(),
-    pendingSteers: [],
-    pendingFollowUps: [],
-    wchan: WaitChannel.ProviderTtft(),
-    ...overrides,
-  };
-}
-
-function makeCommitted(overrides: Partial<TurnCommittedRecord> = {}): TurnCommittedRecord {
-  return {
-    schemaVersion: JOURNAL_SCHEMA_VERSION,
-    kind: "turn.committed",
-    sessionId: "thread-1",
-    turnId: "turn-1",
-    startedAt: "2026-12-01T00:00:01.000Z",
-    at: "2026-12-01T00:00:05.000Z",
-    lineage: { parentTurnId: null },
-    frame: {
-      startTurnId: "turn-1",
-      frozenInstructions: "system prompt",
-      foldedThroughTurnId: null,
-      seenBoardRev: 0,
-    },
-    configuration: OPENAI_CONFIG,
-    inputItems: [{ role: "user", content: "hello" }],
-    status: "completed",
-    outputItems: [
-      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done" }] },
-    ],
-    responseId: "resp-1",
-    ...overrides,
-  };
-}
-
-describe("@mas-chat/storage — Stateless Schema v5 ThreadJournalFiles & strict parsers", () => {
-  it("persists flat turns.jsonl and single-source inflight.json with zero RAM state across instances", async () => {
+describe("@mas-chat/storage — Schema v5 flat RunJournalStore (threads/<threadId>/turns.jsonl)", () => {
+  it("persists flat thread journals, 5 inflight milestones, pendingDeferredCall, and cumulative slot usages", async () => {
     const root = await makeTempDir();
-    const writer = new ThreadJournalFiles(root);
-    const reader = new ThreadJournalFiles(root);
+    let tick = 0;
+    const store = new RunJournalStore({
+      rootDirectory: root,
+      now: () => new Date(Date.UTC(2026, 11, 1, 0, 0, ++tick)),
+    });
 
-    await writer.ensureCreated("thread-1", OPENAI_BINDING, "2026-12-01T00:00:00.000Z");
-    const initial = await reader.readSession("thread-1");
-    expect(initial.records).toHaveLength(1);
-    expect(initial.inflight).toBeUndefined();
+    const created = await store.ensureThreadJournal("thread-1", OPENAI_BINDING);
+    expect(created.schemaVersion).toBe(JOURNAL_SCHEMA_VERSION);
+    expect(created.status).toBe("idle");
 
-    const deferredSnap = makeInflight({
-      stepEpoch: 3,
-      draftPhase: {
-        kind: "awaiting_tools",
-        responseId: "resp-1",
-        pendingCalls: [
-          {
-            callId: "call-ask",
-            itemId: "fc-ask",
-            name: "ask_parent",
-            rawArguments: { question: "Need scope?" },
-            nativeCallItem: { id: "fc-ask" },
-          },
-        ],
-        stepItems: [{ id: "fc-ask", type: "function_call" }],
-        toolResults: [],
+    // Milestone 1: beginTurn writes inflight.json
+    const began = await store.beginTurn(
+      "thread-1",
+      "turn-1",
+      [{ role: "user", content: "hello" }],
+      OPENAI_CONFIG,
+    );
+    expect(began.activeTurnId).toBe("turn-1");
+
+    // Milestone 2: initial responseId flushes to inflight.json; subsequent delta stays dirty in RAM until flush
+    await store.checkpointTurn("thread-1", "turn-1", {
+      responseId: "resp-1",
+      status: "in_progress",
+      interactionIndex: 0,
+      sequenceNumber: 1,
+      usage: {
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        reasoningTokens: 10,
+        visibleOutputTokens: 30,
+        toolUseTokens: 0,
+        totalTokens: 140,
       },
-      stepUsages: [
-        {
-          stepEpoch: 1,
-          usage: {
-            inputTokens: 100,
-            cachedInputTokens: 20,
-            reasoningTokens: 10,
-            visibleOutputTokens: 30,
-            toolUseTokens: 0,
-            totalTokens: 140,
-          },
-        },
-      ],
+    });
+    await store.checkpointTurn("thread-1", "turn-1", {
+      status: "in_progress",
+      interactionIndex: 0,
+      sequenceNumber: 2,
+      reducedItems: [{ type: "message", role: "assistant", content: "hi" }],
+    });
+    // Reloading on disk before flush still shows sequenceNumber 1 (zero per-delta fsync!)
+    const rawBeforeFlush = JSON.parse(
+      await readFile(store.inflightPath("thread-1"), "utf8"),
+    ) as { lastSequenceNumber: number };
+    expect(rawBeforeFlush.lastSequenceNumber).toBe(1);
+
+    // Milestone 3 (Deferred): pendingDeferredCall flushes cleanly & reloads from disk
+    await store.checkpointTurn("thread-1", "turn-1", {
+      status: "in_progress",
+      interactionIndex: 0,
       pendingDeferredCall: {
         callId: "call-ask",
         reason: SuspendReason.AskingParent({ question: "Need scope?" }),
-        parkedFollowUps: [],
+      },
+      flush: true,
+    });
+    const freshReader = new RunJournalStore({ rootDirectory: root });
+    const reloaded = await freshReader.getSession("thread-1");
+    expect(reloaded.inflight?.pendingDeferredCall).toEqual({
+      callId: "call-ask",
+      reason: SuspendReason.AskingParent({ question: "Need scope?" }),
+    });
+
+    // Record tool result + Milestone 4 beginInteraction
+    await store.recordToolResult("thread-1", "turn-1", 0, "call-ask", {
+      type: "function_call_output",
+      call_id: "call-ask",
+      output: JSON.stringify({ ok: true, answer: "Yes" }),
+    });
+    await store.beginInteraction(
+      "thread-1",
+      "turn-1",
+      1,
+      [{ type: "function_call_output", call_id: "call-ask", output: "{}" }],
+      OPENAI_CONFIG,
+    );
+
+    // Seal turn to turns.jsonl & unlink inflight.json
+    const sealed = await store.recordTurnOutput("thread-1", "turn-1", {
+      responseId: "resp-2",
+      status: "completed",
+      interactionIndex: 1,
+      items: [
+        { type: "function_call_output", call_id: "call-ask", output: "{}" },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done" }] },
+      ],
+      usage: {
+        inputTokens: 200,
+        cachedInputTokens: 100,
+        reasoningTokens: 0,
+        visibleOutputTokens: 50,
+        toolUseTokens: 0,
+        totalTokens: 250,
       },
     });
-    await writer.writeInflightAtomic("thread-1", deferredSnap);
+    expect(sealed.activeTurnId).toBeUndefined();
+    expect(sealed.status).toBe("completed");
 
-    const mid = await reader.readSession("thread-1");
-    expect(mid.inflight?.stepEpoch).toBe(3);
-    expect(mid.inflight?.pendingDeferredCall?.callId).toBe("call-ask");
-    expect(mid.inflight?.stepUsages).toHaveLength(1);
+    const lastSealed = store.takeLastSealedTurn("thread-1");
+    expect(lastSealed?.usage?.totals.totalTokens).toBe(390);
+    expect(store.takeLastSealedTurn("thread-1")).toBeUndefined();
 
-    await writer.appendCommittedTurn("thread-1", makeCommitted());
-    const preUnlink = await reader.readSession("thread-1");
-    expect(preUnlink.records).toHaveLength(2);
-    expect(preUnlink.inflight).toBeUndefined();
-
-    await writer.removeInflight("thread-1");
-
-    await appendFile(writer.journalPath("thread-1"), '{"partial": true', "utf8");
-    const recovered = await reader.readSession("thread-1");
+    // Truncated trailing JSONL garbage line is ignored safely on reload
+    await appendFile(store.journalPath("thread-1"), '{"partial": true', "utf8");
+    const recovered = await freshReader.getSession("thread-1");
     expect(recovered.records).toHaveLength(2);
     expect(recovered.inflight).toBeUndefined();
   });
 
-  it("rejects legacy session.titled, retired edit/retry/transport_fallback, dangling frame coordinates, watchEpoch mismatches, and sessionId mismatch", async () => {
-    const createdLine = JSON.stringify({
-      schemaVersion: JOURNAL_SCHEMA_VERSION,
-      kind: "session.created",
-      sessionId: "t-1",
-      at: "2026-12-01T00:00:00.000Z",
-      binding: OPENAI_BINDING,
-    });
+  it("rejects legacy session.titled and turn.digest records in Schema v5 journals", () => {
+    const legacy = [
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.created",
+        sessionId: "t-1",
+        at: "2026-12-01T00:00:00.000Z",
+        binding: OPENAI_BINDING,
+      }),
+      JSON.stringify({
+        schemaVersion: JOURNAL_SCHEMA_VERSION,
+        kind: "session.titled",
+        sessionId: "t-1",
+        at: "2026-12-01T00:01:00.000Z",
+        title: "Old",
+        source: "auto",
+      }),
+    ].join("\n");
+    expect(() => parseJournal(legacy, "t-1")).toThrow(/Unknown journal record kind/);
+  });
 
-    expect(() =>
-      parseJournal(
-        [
-          createdLine,
-          JSON.stringify({
-            schemaVersion: JOURNAL_SCHEMA_VERSION,
-            kind: "session.titled",
-            sessionId: "t-1",
-            at: "2026-12-01T00:01:00.000Z",
-            title: "Old",
-            source: "auto",
-          }),
-        ].join("\n"),
-        "t-1",
-      ),
-    ).toThrow(/Unknown journal record kind/);
-
-    for (const retiredFork of ["transport_fallback", "edit", "retry"]) {
-      expect(() =>
-        parseJournal(
-          [
-            createdLine,
-            JSON.stringify(
-              makeCommitted({
-                sessionId: "t-1",
-                turnId: "turn-1",
-                lineage: {
-                  parentTurnId: null,
-                  fork: { kind: retiredFork as "coalesce", sourceTurnId: "turn-0" },
-                },
-                frame: {
-                  startTurnId: "turn-1",
-                  frozenInstructions: "sys",
-                  foldedThroughTurnId: null,
-                  seenBoardRev: 0,
-                },
-              }),
-            ),
-          ].join("\n"),
-          "t-1",
-        ),
-      ).toThrow(/references an unknown parent|Invalid persisted/);
-    }
-
-    expect(() =>
-      parseJournal(
-        [
-          createdLine,
-          JSON.stringify(
-            makeCommitted({
-              sessionId: "t-1",
-              turnId: "turn-1",
-              frame: {
-                startTurnId: "ghost-turn",
-                frozenInstructions: "sys",
-                foldedThroughTurnId: null,
-                seenBoardRev: 0,
-              },
-            }),
-          ),
-        ].join("\n"),
-        "t-1",
-      ),
-    ).toThrow(/invalid self-contained frame coordinates/);
-
-    expect(() =>
-      parseJournal(
-        [
-          createdLine,
-          JSON.stringify(
-            makeCommitted({
-              sessionId: "t-1",
-              turnId: "turn-1",
-              frame: {
-                startTurnId: "turn-1",
-                frozenInstructions: "sys",
-                foldedThroughTurnId: "ghost-fold",
-                seenBoardRev: 0,
-              },
-            }),
-          ),
-        ].join("\n"),
-        "t-1",
-      ),
-    ).toThrow(/invalid self-contained frame coordinates/);
-
-    expect(() =>
-      parseInflight(
-        JSON.stringify(
-          makeInflight({
-            sessionId: "t-1",
-            turnId: "turn-2",
-            framePlan: {
-              kind: "advance_sealed",
-              startTurnId: "ghost-start",
-              frozenInstructions: "sys",
-              foldedThroughTurnId: null,
-              seenBoardRev: 0,
-            },
-          }),
-        ),
-        "t-1",
-        "openai",
-        new Set(),
-      ),
-    ).toThrow(/unknown frame startTurnId/);
-
-    expect(() =>
-      parseInflight(
-        JSON.stringify(
-          makeInflight({
-            sessionId: "t-1",
-            turnId: "turn-2",
-            lineage: { parentTurnId: "turn-1" },
-            framePlan: {
-              kind: "advance_sealed",
-              startTurnId: "turn-1",
-              frozenInstructions: "sys",
-              foldedThroughTurnId: "ghost-fold",
-              seenBoardRev: 0,
-            },
-          }),
-        ),
-        "t-1",
-        "openai",
-        new Set(["turn-1"]),
-      ),
-    ).toThrow(/unknown foldedThroughTurnId/);
-
-    // Strict watchEpoch <-> AwaitingThreads bijection in parseInflight:
-    // 1) AwaitingThreads without watchEpoch MUST fail!
-    const awaitingToolsPhase = {
-      kind: "awaiting_tools" as const,
-      responseId: "resp-1",
-      pendingCalls: [],
-      stepItems: [],
-      toolResults: [],
-    };
-    expect(() =>
-      parseInflight(
-        JSON.stringify(
-          makeInflight({
-            sessionId: "t-1",
-            draftPhase: awaitingToolsPhase,
-            pendingDeferredCall: {
-              callId: "c-aw",
-              reason: SuspendReason.AwaitingThreads({
-                gate: ThreadGateSpec.All({ threadIds: ["sub-1"] }),
-              }),
-              parkedFollowUps: [],
-            },
-          }),
-        ),
-        "t-1",
-        "openai",
-        new Set(),
-      ),
-    ).toThrow(/watchEpoch/);
-
-    // 2) watchEpoch: 0 on AwaitingThreads MUST fail (SafePosInt >= 1)!
-    expect(() =>
-      parseInflight(
-        JSON.stringify(
-          makeInflight({
-            sessionId: "t-1",
-            draftPhase: awaitingToolsPhase,
-            pendingDeferredCall: {
-              callId: "c-aw",
-              reason: SuspendReason.AwaitingThreads({
-                gate: ThreadGateSpec.All({ threadIds: ["sub-1"] }),
-              }),
-              watchEpoch: 0,
-              parkedFollowUps: [],
-            },
-          }),
-        ),
-        "t-1",
-        "openai",
-        new Set(),
-      ),
-    ).toThrow(/Invalid persisted inflight/);
-
-    // 3) Non-AwaitingThreads (AskingParent) WITH watchEpoch MUST fail!
-    expect(() =>
-      parseInflight(
-        JSON.stringify(
-          makeInflight({
-            sessionId: "t-1",
-            draftPhase: awaitingToolsPhase,
-            pendingDeferredCall: {
-              callId: "c-ask",
-              reason: SuspendReason.AskingParent({ question: "Q?" }),
-              watchEpoch: 1,
-              parkedFollowUps: [],
-            },
-          }),
-        ),
-        "t-1",
-        "openai",
-        new Set(),
-      ),
-    ).toThrow(/watchEpoch/);
-
-    // Direct classifyInflightTurn disposition matrix across all draftPhase & pendingDeferredCall combinations:
-    expect(classifyInflightTurn(undefined)).toBeUndefined();
-    expect(
-      classifyInflightTurn(
-        makeInflight({
-          draftPhase: awaitingToolsPhase,
-          pendingDeferredCall: {
-            callId: "c-ask",
-            reason: SuspendReason.AskingParent({ question: "Q?" }),
-            parkedFollowUps: [],
-          },
-        }),
-      ),
-    ).toBe("suspended");
-    // Milestone 3 checkpoint (awaiting_tools WITHOUT pendingDeferredCall on background config) is attachable so AgentCell resumes remaining local tools!
-    expect(
-      classifyInflightTurn(
-        makeInflight({
-          draftPhase: awaitingToolsPhase,
-        }),
-      ),
-    ).toBe("attachable");
-    expect(
-      classifyInflightTurn(
-        makeInflight({
-          draftPhase: { kind: "awaiting_model", responseId: null, visibleTextEmitted: false },
-        }),
-      ),
-    ).toBe("unrecoverable");
-    expect(
-      classifyInflightTurn(
-        makeInflight({
-          configuration: { ...OPENAI_CONFIG, background: false },
-          draftPhase: { kind: "awaiting_model", responseId: "resp-fg", visibleTextEmitted: false },
-        }),
-      ),
-    ).toBe("unrecoverable");
-    expect(
-      classifyInflightTurn(
-        makeInflight({
-          draftPhase: { kind: "awaiting_model", responseId: "resp-bg", visibleTextEmitted: false },
-        }),
-      ),
-    ).toBe("attachable");
-
-    // SessionId mismatch guard on writes
+  it("supports stopTurn, failTurnIfActive, abortTurnIfActive, and ownership guards", async () => {
     const root = await makeTempDir();
-    const files = new ThreadJournalFiles(root);
-    await files.ensureCreated("t-1", OPENAI_BINDING, "2026-12-01T00:00:00.000Z");
+    const store = new RunJournalStore({ rootDirectory: root });
+    await store.ensureThreadJournal("t-2", OPENAI_BINDING);
+    await store.beginTurn("t-2", "turn-a", [{ role: "user", content: "q" }], OPENAI_CONFIG);
     await expect(
-      files.writeInflightAtomic("t-1", makeInflight({ sessionId: "other-thread" })),
-    ).rejects.toMatchObject({ code: "invalid_input" });
-    await expect(
-      files.appendCommittedTurn("t-1", makeCommitted({ sessionId: "other-thread" })),
-    ).rejects.toMatchObject({ code: "invalid_input" });
+      store.checkpointTurn("t-2", "wrong-turn", { status: "in_progress" }),
+    ).rejects.toMatchObject({ code: "turn_ownership_lost" });
+
+    const stopped = await store.stopTurn("t-2", "turn-a");
+    expect(stopped.status).toBe("cancelled");
+    expect(await store.failTurnIfActive("t-2", "turn-a", { message: "late" })).toBeUndefined();
   });
 });

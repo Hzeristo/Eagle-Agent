@@ -4,9 +4,8 @@ import {
   type TurnPart,
 } from "./anatomy.js";
 import type { SourceCitation } from "./citations.js";
-import { parseComposedUserEnvelope } from "./turn-envelope.js";
 import {
-  hiddenCoalescedAttempts,
+  hiddenTransportAttempts,
   resolveTurns,
   turnPathFromTurns,
 } from "./turns.js";
@@ -58,6 +57,8 @@ export type SanitizedTurnPart =
       readonly text: string;
     };
 
+export type SanitizedTurnPartDto = SanitizedTurnPart;
+
 export interface ProjectedTurn {
   readonly at: string;
   readonly error?: JsonObject;
@@ -71,6 +72,8 @@ export interface ProjectedTurn {
   readonly usage?: TurnUsage;
   readonly userText: string;
 }
+
+export type ProjectedTurnDto = ProjectedTurn;
 
 export function sanitizeTurnPartsForClient(
   parts: readonly TurnPart[],
@@ -147,45 +150,31 @@ export function projectSingleTurn(
     status: turn.status,
     ...(turn.error ? { error: turn.error } : {}),
     ...(localTermination ? { localTermination } : {}),
-    userText: parseComposedUserEnvelope(anatomy.userInput.text).cleanUserText,
+    userText: anatomy.userInput.text,
     parts: sanitizeTurnPartsForClient(anatomy.parts),
     ...(turn.usage ? { usage: turn.usage } : {}),
   };
-}
-
-export interface ProjectSanitizedTurnsOptions {
-  readonly includeTrailingAuditLeaf?: boolean;
 }
 
 export function projectSanitizedTurns(
   threadId: string,
   provider: BackendProvider,
   records: readonly JournalRecord[],
-  inflight: InflightTurnSnapshot | null,
-  headTurnId: string | null,
-  options?: ProjectSanitizedTurnsOptions,
+  inflight?: InflightTurnSnapshot,
+  headTurnId?: string | null,
 ): ProjectedTurn[] {
-  const turns = resolveTurns(records, inflight ?? undefined);
-  const hidden = hiddenCoalescedAttempts(turns);
-  const tipTurnId = inflight !== null ? inflight.turnId : headTurnId;
-  const activePath =
-    tipTurnId === null
-      ? []
-      : turnPathFromTurns(turns, tipTurnId).filter(
-          (t) => !hidden.has(t.turnId),
-        );
+  const turns = resolveTurns(records, inflight);
+  const hidden = hiddenTransportAttempts(turns);
+  const visibleTurns = turns.filter((t) => !hidden.has(t.turnId));
+  const resolvedHead =
+    headTurnId === undefined
+      ? (visibleTurns.at(-1)?.turnId ?? null)
+      : headTurnId;
+  if (resolvedHead === null) return [];
 
-  if (inflight === null && options?.includeTrailingAuditLeaf === true) {
-    const lastVisible = turns.findLast((t) => !hidden.has(t.turnId));
-    if (
-      lastVisible !== undefined &&
-      lastVisible.turnId !== headTurnId &&
-      lastVisible.parentTurnId === headTurnId &&
-      lastVisible.status !== "completed"
-    ) {
-      activePath.push(lastVisible);
-    }
-  }
+  const activePath = turnPathFromTurns(turns, resolvedHead).filter(
+    (t) => !hidden.has(t.turnId),
+  );
 
   return activePath.map((turn) => projectSingleTurn(threadId, provider, turn));
 }

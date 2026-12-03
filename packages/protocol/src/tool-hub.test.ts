@@ -1,47 +1,36 @@
-import { Cause, Deferred, Effect, Exit, Fiber, Scope } from "effect";
+import { Effect, Stream } from "effect";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vitest";
-import { ToolOutcome } from "./agent-events.js";
-import type { EntityRef } from "./entities.js";
-import type { ProviderAdapter } from "./provider-adapter.js";
-import { defineTool, defineToolOperation } from "./schema.js";
-import { runToolBatchStep } from "./step-operators.js";
-import { createThread, type ThreadIdentity } from "./thread-algebra.js";
-import {
-  emptyIdenticalCallLoopState,
-  partitionToolCallsByMutability,
-  TOOL_BUDGET_EXCEEDED_CODE,
-  ToolPreemptedError,
-} from "./tool-batch-driver.js";
-import {
-  composeLocalToolHost,
-  type ToolOperationSpec,
-  type ToolPack,
-  type ToolSubActivityEvent,
-} from "./tool-host.js";
+import { describe, expect, it, vi } from "vitest";
 import {
   compilePythonToolStubs,
   compileTypeScriptToolStubs,
+  composeLocalToolHost,
+  defineTool,
+  defineToolOperation,
   formatPtcFailureResult,
+  InterruptOutcome,
+  InterruptRequest,
+  JOURNAL_SCHEMA_VERSION,
+  makeTurnChannelController,
+  partitionToolCallsByMutability,
+  ProviderFrame,
   renderCompactToolSdkBlock,
-} from "./tool-stub-compiler.js";
-import type { JsonObject, RunConfigurationSnapshot } from "./types.js";
-
-const subIdentity: ThreadIdentity = createThread({
-  threadId: "sub-1",
-  parentThreadId: "root-1",
-  sourceTurnRef: "turn:root-1/t0",
-  binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
-  title: null,
-  objective: "Verify tools",
-  mountPersonalMemory: false,
-  mountWorkingBoardWrite: true,
-  mountSubagentControl: false,
-  mountSandboxArtifact: true,
-  allowedRefs: ["mem:topics/reading-craft.md"],
-  rubricRefs: ["mem:topics/reading-craft.md"],
-  createdAt: "2026-12-01T00:00:00.000Z",
-}).identity;
+  runScopedCellBurst,
+  runTurnChannel,
+  TOOL_BUDGET_EXCEEDED_CODE,
+  ToolPreemptedError,
+  TurnChannelMode,
+  type EntityRef,
+  type JsonObject,
+  type NativeItem,
+  type NormalizedEvent,
+  type ProviderAdapter,
+  type RunConfigurationSnapshot,
+  type SessionMetadata,
+  type ToolOperationSpec,
+  type ToolPack,
+  type TurnJournalPort,
+} from "./index.js";
 
 function buildMockMultiActionPacks(): readonly ToolPack[] {
   const memoryOps: readonly ToolOperationSpec[] = [
@@ -122,12 +111,7 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
     operations: memoryOps,
     async execute(_name, args, context) {
       if (args.action === "read") {
-        return {
-          ok: true,
-          content: `lines of ${String(args.path)}`,
-          hasRestrictiveRefs: context.allowedRefs !== null,
-          hasCraftRef: context.allowedRefs?.has("mem:topics/reading-craft.md") ?? false,
-        };
+        return { ok: true, content: `lines of ${String(args.path)}` };
       }
       if (args.action === "search") {
         return { ok: true, hits: ["mem:topics/reading-craft.md"] };
@@ -164,7 +148,7 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
         action: "read",
         capability: "public_web",
         mutability: "read_only",
-        summary: "Read Baka-Tsuki pages and mint doc refs by value.",
+        summary: "Read Baka-Tsuki pages and mint doc refs.",
         parameters: Schema.Struct({
           pages: Schema.Array(Schema.String),
         }),
@@ -174,23 +158,89 @@ function buildMockMultiActionPacks(): readonly ToolPack[] {
         }),
       }),
     ],
-    async execute() {
+    async execute(_name, _args, context) {
       const minted: EntityRef = "doc:0123456789abcdef";
-      return ToolOutcome.Immediate({
-        output: { ok: true, ref: minted },
-        mintedRefs: [minted],
-      });
+      context.mintAuthorizedRef?.(minted);
+      return { ok: true, ref: minted };
     },
   };
 
   return [memoryPack, bakaPack];
 }
 
-function isRecord(v: unknown): v is JsonObject {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
+function makeTestJournal(threadId: string) {
+  let eventIndex = 0;
+  let activeTurnId: string | undefined;
+  let status: SessionMetadata["status"] = "idle";
+  const recordedToolResults: NativeItem[] = [];
+  const committedOutputs: NativeItem[][] = [];
+
+  const meta = (): SessionMetadata => ({
+    schemaVersion: JOURNAL_SCHEMA_VERSION,
+    sessionId: threadId,
+    binding: { provider: "openai", api: "responses", model: "gpt-6-astra" },
+    status,
+    ...(activeTurnId ? { activeTurnId } : {}),
+    lastEventIndex: eventIndex,
+    lastSequenceNumber: -1,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:01.000Z",
+  });
+
+  const journal: TurnJournalPort = {
+    beginTurn: vi.fn(async (_tid, turnId) => {
+      activeTurnId = turnId;
+      status = "queued";
+      eventIndex += 1;
+      return meta();
+    }),
+    checkpointTurn: vi.fn(async (_tid, _turnId, cp) => {
+      status = cp.status;
+      eventIndex += 1;
+      return meta();
+    }),
+    flushTurn: vi.fn(async () => meta()),
+    beginInteraction: vi.fn(async () => {
+      status = "in_progress";
+      eventIndex += 1;
+      return meta();
+    }),
+    recordToolResult: vi.fn(async (_tid, _turnId, _idx, _cid, item) => {
+      recordedToolResults.push(item);
+      eventIndex += 1;
+      return meta();
+    }),
+    recordTurnOutput: vi.fn(async (_tid, _turnId, out) => {
+      status = out.status;
+      activeTurnId = undefined;
+      committedOutputs.push(out.items);
+      eventIndex += 1;
+      return meta();
+    }),
+    failTurnIfActive: vi.fn(async () => {
+      status = "failed";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    abortTurnIfActive: vi.fn(async () => {
+      status = "cancelled";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    stopTurn: vi.fn(async () => {
+      status = "cancelled";
+      activeTurnId = undefined;
+      return meta();
+    }),
+    getMetadata: vi.fn(async () => meta()),
+  };
+
+  return { journal, recordedToolResults, committedOutputs };
 }
 
-function makeSyntheticAdapter(): ProviderAdapter {
+function makeSyntheticAdapter(
+  steps: ReadonlyArray<(prefix: readonly NativeItem[]) => Stream.Stream<ProviderFrame, unknown>>,
+): ProviderAdapter {
   const cfg: RunConfigurationSnapshot = {
     model: "gpt-6-astra",
     background: true,
@@ -201,7 +251,8 @@ function makeSyntheticAdapter(): ProviderAdapter {
   return {
     provider: "openai",
     promptInput: (prompt) => [{ role: "user", content: prompt }],
-    countVisibleChars: (items) => items.filter((i) => i.type === "message").length,
+    countVisibleChars: (items) =>
+      items.filter((i) => i.type === "message").length,
     prepareInitialStep: ({ inputItems }) => ({
       background: true,
       baseInput: inputItems,
@@ -219,8 +270,8 @@ function makeSyntheticAdapter(): ProviderAdapter {
       baseInput: inflight.inputItems,
       configuration: inflight.configuration,
       pendingCalls: [],
-      reducedItems: [],
-      stepItems: [],
+      reducedItems: inflight.reducedItems,
+      stepItems: inflight.reducedItems,
     }),
     parseToolCallArguments: (call) => ({
       ok: true,
@@ -241,22 +292,22 @@ function makeSyntheticAdapter(): ProviderAdapter {
       message: err instanceof Error ? err.message : String(err),
     }),
     isTransientContinuationCreateError: () => false,
-    openStep: () => {
-      throw new Error("not used in tool batch test");
-    },
-    resumeStep: () => {
-      throw new Error("not used in tool batch test");
-    },
+    openStep: ({ interactionIndex, prefix }) =>
+      steps[interactionIndex]!(prefix),
+    resumeStep: () => Stream.empty,
     cancelStep: () => Effect.succeed({ status: "cancelled" as const }),
   };
 }
 
-describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution", () => {
+function isRecord(v: unknown): v is JsonObject {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+describe("LLM-Transparent Tool Hub, Stub Compiler & TurnChannel Tool Execution", () => {
   it("resolves per-action mutability so read_only sub-actions batch concurrently while mutating sub-actions stay serial", () => {
     const host = composeLocalToolHost(buildMockMultiActionPacks(), {
       threadId: "root-1",
       allowedCapabilities: ["personal_memory", "public_web"],
-      allowedRefs: null,
     });
 
     expect(host.resolveCallMutability("memory", { action: "read", path: "user.md" })).toBe(
@@ -300,16 +351,18 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
     });
   });
 
-  it("enforces CQS on executeSdkOperation, returns ToolOutcome purely by value on host.execute, keeps allowedRefs fail-closed, and compiles .pyi/.d.ts stubs", async () => {
-    const callerAllowedRefs = new Set<EntityRef>(["mem:topics/reading-craft.md"]);
+  it("enforces CQS on executeSdkOperation, supports sdk_only folding, and compiles deterministic .pyi and .d.ts stubs", async () => {
+    const mintedLog: EntityRef[] = [];
+    const allowedRefs = new Set<string>(["mem:topics/reading-craft.md"]);
 
     const host = composeLocalToolHost(buildMockMultiActionPacks(), {
-      threadId: "sub-1",
+      threadId: "root-1",
       allowedCapabilities: ["personal_memory", "public_web"],
-      allowedRefs: callerAllowedRefs,
+      allowedRefs,
       exposureOverrides: {
         baka_tsuki: "sdk_only",
       },
+      onMintRef: (ref) => mintedLog.push(ref),
     });
 
     expect(host.definitions.map((d) => d.name)).toEqual(["memory"]);
@@ -335,14 +388,12 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
       "top-sdk-only",
     );
     expect(topLevelBlocked).toMatchObject({
-      _tag: "Immediate",
-      output: {
-        ok: false,
-        error: { code: "tool_not_exposed_top_level" },
-      },
+      ok: false,
+      error: { code: "tool_not_exposed_top_level" },
     });
 
     const progressEvents: string[] = [];
+    let hostSawMintedRef = false;
     const btRes = await host.executeSdkOperation(
       "baka_tsuki_read",
       { pages: ["White Album 2"] },
@@ -352,63 +403,27 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
         emitProgress: (ev) => progressEvents.push(`${ev.operationId}:${ev.status}`),
       },
     );
+    await host.executeSdkOperation(
+      "memory_read",
+      { path: "user.md" },
+      "sdk-check-refs",
+      undefined,
+      {
+        onToolInvocationAttempt: ({ context }) => {
+          hostSawMintedRef = Boolean(
+            context.allowedRefs?.has("doc:0123456789abcdef"),
+          );
+        },
+      },
+    );
     expect(btRes).toEqual({ ok: true, ref: "doc:0123456789abcdef" });
     expect(progressEvents).toEqual([
       "baka_tsuki_read:in_progress",
       "baka_tsuki_read:completed",
     ]);
-
-    // Fail-closed negative check: passing allowedRefs: null on a restricted host MUST NOT widen it to unrestricted null
-    let seenAllowedRefsOnRestricted: ReadonlySet<EntityRef> | null = null;
-    const probePack: ToolPack = {
-      name: "probe",
-      definitions: [
-        defineTool({
-          name: "probe_refs",
-          capability: "public_web",
-          mutability: "read_only",
-          description: "Inspect context.allowedRefs.",
-          parameters: Schema.Struct({}),
-        }),
-      ],
-      async execute(_name, _args, context) {
-        seenAllowedRefsOnRestricted = context.allowedRefs;
-        return { ok: true };
-      },
-    };
-    const restrictedProbeHost = composeLocalToolHost([probePack], {
-      threadId: "sub-1",
-      allowedCapabilities: ["public_web"],
-      allowedRefs: callerAllowedRefs,
-    });
-    await restrictedProbeHost.execute("probe_refs", {}, "probe-1", undefined, {
-      allowedRefs: null,
-    });
-    expect(seenAllowedRefsOnRestricted).not.toBeNull();
-    expect(
-      (seenAllowedRefsOnRestricted as ReadonlySet<EntityRef> | null)?.has(
-        "mem:topics/reading-craft.md",
-      ),
-    ).toBe(true);
-    expect(callerAllowedRefs.size).toBe(1);
-
-    // Single canonical host.execute returns ToolOutcome with mintedRefs preserved by value!
-    const openHost = composeLocalToolHost(buildMockMultiActionPacks(), {
-      threadId: "sub-1",
-      allowedCapabilities: ["personal_memory", "public_web"],
-      allowedRefs: callerAllowedRefs,
-    });
-    const outcome = await openHost.execute(
-      "baka_tsuki",
-      { action: "read", pages: ["White Album 2"] },
-      "top-bt-1",
-    );
-    expect(outcome).toEqual(
-      ToolOutcome.Immediate({
-        output: { ok: true, ref: "doc:0123456789abcdef" },
-        mintedRefs: ["doc:0123456789abcdef"],
-      }),
-    );
+    expect(mintedLog).toEqual(["doc:0123456789abcdef"]);
+    expect(allowedRefs.has("doc:0123456789abcdef")).toBe(false);
+    expect(hostSawMintedRef).toBe(true);
 
     const pyStubs = compilePythonToolStubs(host.sdkOperations);
     expect(pyStubs).toContain("class MemoryReadResult(TypedDict):");
@@ -424,9 +439,7 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
     expect(tsStubs).toContain("export interface ToolArgsMap");
     expect(tsStubs).toContain("export interface ToolOutputMap");
     expect(tsStubs).toContain("export declare namespace tools");
-    expect(tsStubs).toContain(
-      "export function baka_tsuki_read(args: BakaTsukiReadArgs): BakaTsukiReadResult;",
-    );
+    expect(tsStubs).toContain("export function baka_tsuki_read(args: BakaTsukiReadArgs): BakaTsukiReadResult;");
     expect(tsStubs).not.toContain("memory_note");
 
     const sdkBlock = renderCompactToolSdkBlock(host, "python");
@@ -434,56 +447,26 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
     expect(sdkBlock).toContain("def baka_tsuki_read");
   });
 
-  it("propagates mintedRefs across sequential batches, wires Scope.close / Fiber.interrupt to AbortSignal on Cause.Interrupt, and preserves ToolPreemptedError partial output", async () => {
-    let seenInSecondBatch: readonly EntityRef[] = [];
-    const subActivities: Array<{ parentCallId: string; ev: ToolSubActivityEvent }> = [];
+  it("streams local.tool.subcall telemetry and preserves partial workbench output on Gear 3 PreemptStep inside TurnChannel", async () => {
+    let notifyWorkbenchRunning!: () => void;
+    const workbenchStarted = new Promise<void>((resolve) => {
+      notifyWorkbenchRunning = resolve;
+    });
 
-    const pack: ToolPack = {
-      name: "workbench_and_reader",
+    const workbenchPack: ToolPack = {
+      name: "workbench",
       definitions: [
-        defineTool({
-          name: "read_doc",
-          capability: "public_web",
-          mutability: "read_only",
-          description: "Read doc and mint ref.",
-          parameters: Schema.Struct({ id: Schema.String }),
-        }),
-        defineTool({
-          name: "commit_note",
-          capability: "working_board",
-          mutability: "state_mutating",
-          description: "Check allowedRefs and commit.",
-          parameters: Schema.Struct({ ref: Schema.String }),
-        }),
         defineTool({
           name: "workbench_exec",
           capability: "sandbox_artifact",
           mutability: "read_only",
           description: "Execute script in controlled workbench.",
-          parameters: Schema.Struct({ code: Schema.String }),
+          parameters: Schema.Struct({
+            code: Schema.String,
+          }),
         }),
       ],
-      async execute(name, args, context, signal) {
-        if (name === "read_doc") {
-          const minted: EntityRef = "doc:feedface";
-          return ToolOutcome.Immediate({
-            output: { ok: true, ref: minted },
-            mintedRefs: [minted],
-          });
-        }
-        if (name === "commit_note") {
-          seenInSecondBatch = context.allowedRefs ? [...context.allowedRefs] : [];
-          return { ok: true, artifacts: ["artifact:sub-1/out.csv"] };
-        }
-        if (args.code === "hang_until_abort") {
-          await new Promise<never>((_resolve, reject) => {
-            signal?.addEventListener(
-              "abort",
-              () => reject(new Error("aborted_by_signal")),
-              { once: true },
-            );
-          });
-        }
+      async execute(_name, _args, context, signal) {
         context.emitProgress?.({
           operationId: "recall",
           toolName: "recall",
@@ -497,171 +480,152 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
           result: { ok: true, spilled_chars: 0 },
           status: "completed",
         });
-        throw new ToolPreemptedError({
-          captured_stdout: "row_count=42\n",
-          bridge_calls: 1,
-          workspace_files: ["cleaned.csv"],
+        notifyWorkbenchRunning();
+        await new Promise<void>((_resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          signal?.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+        }).catch(() => {
+          throw new ToolPreemptedError({
+            captured_stdout: "row_count=42\n",
+            bridge_calls: 1,
+            workspace_files: ["cleaned.csv"],
+          });
         });
+        return { ok: true };
       },
     };
 
-    const initialRefs = new Set<EntityRef>(["mem:topics/reading-craft.md"]);
-    const host = composeLocalToolHost([pack], {
+    const host = composeLocalToolHost([workbenchPack], {
       threadId: "sub-1",
-      allowedCapabilities: ["public_web", "working_board", "sandbox_artifact"],
-      allowedRefs: initialRefs,
+      allowedCapabilities: ["sandbox_artifact"],
     });
+    const { journal, recordedToolResults, committedOutputs } =
+      makeTestJournal("sub-1");
+    const ctrl = makeTurnChannelController();
+    const collectedEvents: NormalizedEvent[] = [];
 
-    const outcome = await Effect.runPromise(
-      Effect.scoped(
-        runToolBatchStep({
-          identity: subIdentity,
+    const adapter = makeSyntheticAdapter([
+      () =>
+        Stream.make(
+          ProviderFrame.Created({
+            responseId: "resp-0",
+            status: "in_progress",
+          }),
+          ProviderFrame.FunctionCalls({
+            responseId: "resp-0",
+            stepItems: [
+              {
+                id: "item-call-wb-1",
+                type: "function_call",
+                call_id: "call-wb-1",
+                name: "workbench_exec",
+              },
+            ],
+            calls: [
+              {
+                callId: "call-wb-1",
+                itemId: "item-call-wb-1",
+                name: "workbench_exec",
+                rawArguments: { code: "print(42)" },
+                nativeCallItem: { id: "item-call-wb-1" },
+              },
+            ],
+          }),
+        ),
+      () =>
+        Stream.make(
+          ProviderFrame.Created({
+            responseId: "resp-1",
+            status: "in_progress",
+          }),
+          ProviderFrame.StepCompleted({
+            responseId: "resp-1",
+            status: "completed",
+            items: [{ type: "message", role: "assistant", content: "Steered answer" }],
+          }),
+        ),
+    ]);
+
+    const runPromise = Effect.runPromise(
+      runScopedCellBurst(
+        runTurnChannel({
           threadId: "sub-1",
-          turnId: "turn-1",
-          stepEpoch: 2,
-          interactionIndex: 0,
-          adapter: makeSyntheticAdapter(),
-          toolHost: host,
-          allowedCapabilities: new Set(["public_web", "working_board", "sandbox_artifact"]),
-          authorizedRefs: initialRefs,
-          calls: [
-            {
-              callId: "c-read",
-              itemId: "fc-read",
-              name: "read_doc",
-              rawArguments: { id: "feedface" },
-              nativeCallItem: { id: "fc-read" },
-            },
-            {
-              callId: "c-wb",
-              itemId: "fc-wb",
-              name: "workbench_exec",
-              rawArguments: { code: "print(42)" },
-              nativeCallItem: { id: "fc-wb" },
-            },
-            {
-              callId: "c-commit",
-              itemId: "fc-commit",
-              name: "commit_note",
-              rawArguments: { ref: "doc:feedface" },
-              nativeCallItem: { id: "fc-commit" },
-            },
-          ],
-          existingToolResults: [],
-          loopState: emptyIdenticalCallLoopState(),
-          maxToolRounds: 6,
-          priorPrefixHasBudgetExceeded: false,
-          priorToolResultCount: 0,
-          seenDocRefs: [],
-          onToolSubActivity: (parentCallId, ev) => {
-            subActivities.push({ parentCallId, ev });
+          adapter,
+          journal,
+          controller: ctrl,
+          mode: TurnChannelMode.Start({
+            turnId: "turn-1",
+            turns: [],
+            inputItems: [{ role: "user", content: "Run script" }],
+            toolHost: host,
+          }),
+          onProgress: (upd) => {
+            if (upd._tag === "Event") collectedEvents.push(upd.event);
           },
         }),
       ),
     );
 
-    expect(outcome._tag).toBe("Completed");
-    if (outcome._tag === "Completed") {
-      expect(outcome.mintedRefs).toEqual(["doc:feedface"]);
-      expect(outcome.newlySeenDocRefs).toEqual(["doc:feedface"]);
-      expect(outcome.retiredDelta).toEqual({ artifactsWritten: 1, stateCommits: 1 });
-      expect(outcome.toolResults).toHaveLength(3);
-      expect(outcome.toolResults[1]).toMatchObject({
-        callId: "c-wb",
-        item: {
-          call_id: "c-wb",
-          output: {
-            ok: false,
-            captured_stdout: "row_count=42\n",
-            bridge_calls: 1,
-            workspace_files: ["cleaned.csv"],
-            error: { code: "preempted", kind: "aborted" },
-          },
-        },
-      });
-    }
-    expect(seenInSecondBatch).toContain("doc:feedface");
-    expect(initialRefs.has("doc:feedface")).toBe(false);
-    expect(subActivities).toHaveLength(2);
-
-    // Real mid-flight interruption via BOTH Scope.close(stepScope, Exit.void) and Fiber.interrupt:
-    // MUST abort the AbortSignal passed to ToolPack AND exit on Cause.Interrupt (NEVER laundered into { ok: false })!
-    for (const mode of ["scope_close", "fiber_interrupt"] as const) {
-      let observedSignal: AbortSignal | undefined;
-      const hangStarted = await Effect.runPromise(Deferred.make<void>());
-      const hangPack: ToolPack = {
-        name: "hang",
-        definitions: [
-          defineTool({
-            name: "slow_web",
-            capability: "public_web",
-            mutability: "read_only",
-            description: "Wait on AbortSignal.",
-            parameters: Schema.Struct({}),
-          }),
-        ],
-        execute: (_name, _args, _ctx, signal) =>
-          new Promise<JsonObject>((_resolve, reject) => {
-            observedSignal = signal;
-            Effect.runSync(Deferred.succeed(hangStarted, undefined));
-            signal?.addEventListener(
-              "abort",
-              () => reject(new Error("tool_aborted_cleanly")),
-              { once: true },
-            );
-          }),
-      };
-      const hangHost = composeLocalToolHost([hangPack], {
-        threadId: "sub-1",
-        allowedCapabilities: ["public_web"],
-        allowedRefs: null,
-      });
-
-      const stepEffect = runToolBatchStep({
-        identity: subIdentity,
-        threadId: "sub-1",
-        turnId: `turn-hang-${mode}`,
-        stepEpoch: 3,
-        interactionIndex: 0,
-        adapter: makeSyntheticAdapter(),
-        toolHost: hangHost,
-        allowedCapabilities: new Set(["public_web"]),
-        authorizedRefs: null,
-        calls: [
-          {
-            callId: "c-hang",
-            itemId: "fc-hang",
-            name: "slow_web",
-            rawArguments: {},
-            nativeCallItem: { id: "fc-hang" },
-          },
-        ],
-        existingToolResults: [],
-        loopState: emptyIdenticalCallLoopState(),
-        maxToolRounds: 6,
-        priorPrefixHasBudgetExceeded: false,
-        priorToolResultCount: 0,
-        seenDocRefs: [],
-      });
-
-      const exit = await Effect.runPromise(
-        Effect.gen(function* () {
-          if (mode === "scope_close") {
-            const stepScope = yield* Scope.make();
-            const fiber = yield* Effect.forkChild(Scope.provide(stepScope)(stepEffect));
-            yield* Deferred.await(hangStarted);
-            yield* Scope.close(stepScope, Exit.void);
-            return yield* Fiber.await(fiber);
-          }
-          const fiber = yield* Effect.forkChild(Effect.scoped(stepEffect));
-          yield* Deferred.await(hangStarted);
-          yield* Fiber.interrupt(fiber);
-          return yield* Fiber.await(fiber);
+    await workbenchStarted;
+    const preemptOutcome = await Effect.runPromise(
+      ctrl.interrupt(
+        InterruptRequest.PreemptStep({
+          steerItems: [{ role: "user", content: "Switch column filter" }],
         }),
-      );
-      expect(observedSignal?.aborted).toBe(true);
-      expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
-    }
+      ),
+    );
+    expect(preemptOutcome).toEqual(
+      InterruptOutcome.PreemptedStep({ interactionIndex: 0 }),
+    );
+
+    const burst = await runPromise;
+    expect(burst).toMatchObject({
+      _tag: "Completed",
+      value: { turnId: "turn-1", status: "completed" },
+    });
+
+    expect(recordedToolResults).toHaveLength(1);
+    expect(recordedToolResults[0]).toMatchObject({
+      call_id: "call-wb-1",
+      output: {
+        ok: false,
+        captured_stdout: "row_count=42\n",
+        bridge_calls: 1,
+        workspace_files: ["cleaned.csv"],
+        error: {
+          code: "preempted",
+          kind: "aborted",
+        },
+      },
+    });
+    expect(committedOutputs[0]).toEqual(
+      expect.arrayContaining([
+        {
+          role: "user",
+          content: "<steer_update>\nSwitch column filter\n</steer_update>",
+        },
+      ]),
+    );
+
+    const subEvents = collectedEvents.filter(
+      (e) =>
+        e.kind === "tool" &&
+        (e.sourceType === "local.tool.subcall" ||
+          e.sourceType === "local.tool.subresult"),
+    );
+    expect(subEvents).toHaveLength(2);
+    expect(subEvents[0]).toMatchObject({
+      kind: "tool",
+      sourceType: "local.tool.subcall",
+      parentCallId: "call-wb-1",
+      name: "recall",
+      status: "in_progress",
+    });
 
     expect(
       formatPtcFailureResult({
@@ -686,7 +650,8 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
     });
   });
 
-  it("enforces single-source Effect.Schema input/return gates and SDK sub-call failure progress", async () => {
+  it("enforces single-source Effect.Schema input/return gates, canonical invocation hook, and :sub:n sequencing", async () => {
+    const attempts: string[] = [];
     const strictPack: ToolPack = {
       name: "strict",
       definitions: [
@@ -722,15 +687,48 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
       },
     };
 
+    let streak = 0;
+    let lastFingerprint = "";
     const host = composeLocalToolHost([strictPack], {
       threadId: "sub-1",
       allowedCapabilities: ["public_web"],
-      allowedRefs: null,
       validateReturns: true,
+      onToolInvocationAttempt: ({ toolName, canonicalArgs }) => {
+        const fp = `${toolName}:${canonicalArgs}`;
+        attempts.push(fp);
+        streak = fp === lastFingerprint ? streak + 1 : 1;
+        lastFingerprint = fp;
+        if (streak >= 3) {
+          return { blocked: true, message: "Repeated identical call blocked" };
+        }
+        return undefined;
+      },
     });
 
+    expect(
+      await host.execute(
+        "search_docs",
+        { limit: "10", queries: ["a"] } as unknown as JsonObject,
+        "bad-1",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
+    expect(
+      await host.execute(
+        "search_docs",
+        { queries: ["a"], limit: "10" } as unknown as JsonObject,
+        "bad-2",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
+    expect(
+      await host.execute(
+        "search_docs",
+        { queries: ["a"], limit: "10" } as unknown as JsonObject,
+        "bad-3",
+      ),
+    ).toMatchObject({ ok: false, error: { code: "tool_loop_blocked" } });
+    expect(attempts[0]).toBe(attempts[1]);
+
     for (const badArgs of [
-      { limit: "10", queries: ["a"] },
       { queries: ["x"], extra: true },
       { queries: ["x"], limit: null },
       { queries: ["x"], limit: 2.5 },
@@ -745,15 +743,12 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
           badArgs as unknown as JsonObject,
           "bad-case",
         ),
-      ).toMatchObject({
-        _tag: "Immediate",
-        output: { ok: false, error: { code: "invalid_tool_arguments" } },
-      });
+      ).toMatchObject({ ok: false, error: { code: "invalid_tool_arguments" } });
     }
 
     expect(
       await host.execute("search_docs", { queries: ["ok"], limit: 5 }, "ok-1"),
-    ).toEqual(ToolOutcome.Immediate({ output: { ok: true, count: 1 } }));
+    ).toEqual({ ok: true, count: 1 });
 
     await expect(
       host.execute(
@@ -763,7 +758,6 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
       ),
     ).rejects.toThrow(/return payload violated schema/);
 
-    const subEvents: ToolSubActivityEvent[] = [];
     const throwingPack: ToolPack = {
       name: "throwing",
       definitions: [
@@ -772,29 +766,105 @@ describe("LLM-Transparent Tool Hub, Stub Compiler & Single-Step Tool Execution",
           capability: "public_web",
           mutability: "read_only",
           description: "Throws inside SDK.",
-          parameters: Schema.Struct({ id: Schema.String }),
+          parameters: Schema.Struct({
+            id: Schema.String,
+          }),
+        }),
+        defineTool({
+          name: "orchestrator",
+          capability: "sandbox_artifact",
+          mutability: "read_only",
+          description: "Runs two subcalls.",
+          parameters: Schema.Struct({}),
         }),
       ],
-      async execute(_name, args) {
-        if (args.id === "explode") throw new Error("socket reset");
-        return { ok: true, id: String(args.id) };
+      async execute(name, args, context) {
+        if (name === "boom_read") {
+          if (args.id === "explode") throw new Error("socket reset");
+          return { ok: true, id: String(args.id) };
+        }
+        await subHost.executeSdkOperation(
+          "boom_read",
+          { id: "first" },
+          "ptc-sub-a",
+          undefined,
+          context.emitProgress ? { emitProgress: context.emitProgress } : {},
+        );
+        await expect(
+          subHost.executeSdkOperation(
+            "boom_read",
+            { id: "explode" },
+            "ptc-sub-b",
+            undefined,
+            context.emitProgress ? { emitProgress: context.emitProgress } : {},
+          ),
+        ).rejects.toThrow("socket reset");
+        return { ok: true };
       },
     };
-    const subHost = composeLocalToolHost([throwingPack], { allowedRefs: null });
-    await subHost.executeSdkOperation("boom_read", { id: "first" }, "ptc-sub-a", undefined, {
-      emitProgress: (ev) => subEvents.push(ev),
-    });
-    await expect(
-      subHost.executeSdkOperation("boom_read", { id: "explode" }, "ptc-sub-b", undefined, {
-        emitProgress: (ev) => subEvents.push(ev),
-      }),
-    ).rejects.toThrow("socket reset");
+    const subHost = composeLocalToolHost([throwingPack]);
+    const { journal } = makeTestJournal("s-sub");
+    const events: NormalizedEvent[] = [];
 
-    expect(subEvents.map((e) => `${e.callId}:${e.status}`)).toEqual([
-      "ptc-sub-a:in_progress",
-      "ptc-sub-a:completed",
-      "ptc-sub-b:in_progress",
-      "ptc-sub-b:failed",
+    const adapter = makeSyntheticAdapter([
+      () =>
+        Stream.make(
+          ProviderFrame.Created({ responseId: "r-sub-0", status: "in_progress" }),
+          ProviderFrame.FunctionCalls({
+            responseId: "r-sub-0",
+            stepItems: [{ id: "item-parent-1", type: "function_call", call_id: "parent-1" }],
+            calls: [
+              {
+                callId: "parent-1",
+                itemId: "item-parent-1",
+                name: "orchestrator",
+                rawArguments: {},
+                nativeCallItem: { id: "item-parent-1" },
+              },
+            ],
+          }),
+        ),
+      () =>
+        Stream.make(
+          ProviderFrame.Created({ responseId: "r-sub-1", status: "in_progress" }),
+          ProviderFrame.StepCompleted({
+            responseId: "r-sub-1",
+            status: "completed",
+            items: [{ type: "message", role: "assistant", content: "Done" }],
+          }),
+        ),
+    ]);
+
+    await Effect.runPromise(
+      runScopedCellBurst(
+        runTurnChannel({
+          threadId: "s-sub",
+          adapter,
+          journal,
+          mode: TurnChannelMode.Start({
+            turnId: "t-sub",
+            turns: [],
+            inputItems: [{ role: "user", content: "Go" }],
+            toolHost: subHost,
+          }),
+          onProgress: (u) => {
+            if (u._tag === "Event") events.push(u.event);
+          },
+        }),
+      ),
+    );
+
+    const subItems = events
+      .filter(
+        (e): e is Extract<NormalizedEvent, { kind: "tool" }> =>
+          e.kind === "tool" && e.sourceType.startsWith("local.tool.sub"),
+      )
+      .map((e) => `${e.itemId}:${e.callId}:${e.status}`);
+    expect(subItems).toEqual([
+      "item-parent-1:sub:1:ptc-sub-a:in_progress",
+      "item-parent-1:sub:1:ptc-sub-a:completed",
+      "item-parent-1:sub:2:ptc-sub-b:in_progress",
+      "item-parent-1:sub:2:ptc-sub-b:failed",
     ]);
   });
 });

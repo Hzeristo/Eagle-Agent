@@ -14,6 +14,7 @@ import {
 } from "./tool-specs.js";
 import {
   sliceTurnPathFromContextStart,
+  TurnHistoryError,
   turnPathFromTurns,
 } from "./turns.js";
 import type { BackendProvider, NativeItem, ResolvedTurn } from "./types.js";
@@ -303,14 +304,33 @@ export function measureTurnScaffolding(
 
 function resolveReplayTurnPath(
   turns: readonly ResolvedTurn[],
-  headTurnId: string | null,
-  contextStartTurnId: string | null,
+  headTurnId?: string | null,
+  contextStartTurnId?: string | null,
 ): ResolvedTurn[] {
-  if (headTurnId === null) return [];
-  return sliceTurnPathFromContextStart(
-    turnPathFromTurns(turns, headTurnId),
+  let head = headTurnId;
+  if (head === undefined) {
+    const latest = turns.at(-1);
+    head =
+      latest?.status === "completed" ||
+      latest?.status === "queued" ||
+      latest?.status === "in_progress"
+        ? latest.turnId
+        : (latest?.parentTurnId ?? null);
+  }
+  if (head === null) return [];
+  const path = sliceTurnPathFromContextStart(
+    turnPathFromTurns(turns, head),
     contextStartTurnId,
   );
+  for (const turn of path) {
+    if (turn.status === "queued" || turn.status === "in_progress") {
+      throw new TurnHistoryError(
+        `Turn ${turn.turnId} is still active and cannot be replayed`,
+        "active_turn_conflict",
+      );
+    }
+  }
+  return path;
 }
 
 /**
@@ -328,7 +348,7 @@ export function evaluateFoldWatermarkWindow(
   );
   let persistedWatermarkIdx = -1;
   for (const turn of pathTurns) {
-    const recorded = turn.frame.foldedThroughTurnId;
+    const recorded = turn.configuration.foldedThroughTurnId;
     if (typeof recorded === "string") {
       const idx = indexById.get(recorded);
       if (idx !== undefined && idx > persistedWatermarkIdx)
@@ -428,10 +448,10 @@ export function computeNextFoldWatermark(
 export function renderHistoryAtWatermark(
   turns: readonly ResolvedTurn[],
   provider: BackendProvider,
-  headTurnId: string | null,
-  contextStartTurnId: string | null,
-  foldedThroughTurnId: string | null,
+  headTurnId?: string | null,
+  foldedThroughTurnId?: string | null,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): NativeItem[] {
   const pathTurns = resolveReplayTurnPath(
     turns,
@@ -458,10 +478,10 @@ export function renderHistoryAtWatermark(
 export function buildFoldedHistoryFromTurns(
   turns: readonly ResolvedTurn[],
   provider: BackendProvider,
-  headTurnId: string | null,
-  contextStartTurnId: string | null,
+  headTurnId?: string | null,
   foldTriggerChars: number | null = DEFAULT_FOLD_TRIGGER_CHARS,
   customSpecs?: Readonly<Record<string, ProtocolToolSpec>>,
+  contextStartTurnId?: string | null,
 ): FoldedHistoryPlan {
   const pathTurns = resolveReplayTurnPath(
     turns,
