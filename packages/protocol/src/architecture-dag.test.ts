@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   isArrowFunction,
+  isAsExpression,
   isBinaryExpression,
   isCallExpression,
   isClassDeclaration,
@@ -1041,13 +1042,21 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
     // (freely allowing legacy channel/schedule modules to be deleted without breaking this gate).
     const forbiddenStatefulEffectSymbols = new Set([
       "Fiber",
+      "FiberSet",
+      "FiberHandle",
       "Queue",
       "Deferred",
       "Scope",
       "PubSub",
       "SubscriptionRef",
+      "SynchronizedRef",
       "Semaphore",
+      "PartitionedSemaphore",
       "FiberMap",
+      "ManagedRuntime",
+      "RcRef",
+      "RcMap",
+      "Pool",
     ]);
 
     const scanPureProtocolRuntimeImports = (source: string, fileName: string): string[] => {
@@ -1112,6 +1121,79 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
         "packages/protocol/src/turn-channel.ts:impure_effect_import:Scope",
       ]),
     );
+
+    // Pure Layer 0 modules must never invoke ambient wall-clock or PRNG globals (`Date.now()`, zero-arg `new Date()`, `Math.random()`, `randomUUID()`).
+    const scanAmbientImpureCalls = (source: string, fileName: string): string[] => {
+      const sf = parseSourceFile(source, fileName);
+      const hits: string[] = [];
+      const lineOf = (n: Node): number =>
+        sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1;
+
+      const isGlobalNamed = (expr: Node, target: string): boolean =>
+        (isIdentifier(expr) && expr.text === target) ||
+        (isPropertyAccessExpression(expr) &&
+          isIdentifier(expr.expression) &&
+          expr.expression.text === "globalThis" &&
+          expr.name.text === target);
+
+      const visit = (node: Node): void => {
+        if (isTypeNode(node) || isTypeAliasDeclaration(node) || isInterfaceDeclaration(node)) {
+          return;
+        }
+        if (isNewExpression(node) && isGlobalNamed(node.expression, "Date")) {
+          if (!node.arguments || node.arguments.length === 0) {
+            hits.push(`L${lineOf(node)}: forbidden ambient 'new Date()'`);
+          }
+        } else if (isCallExpression(node)) {
+          const callee = node.expression;
+          if (
+            isPropertyAccessExpression(callee) &&
+            isGlobalNamed(callee.expression, "Date") &&
+            callee.name.text === "now"
+          ) {
+            hits.push(`L${lineOf(node)}: forbidden ambient 'Date.now()'`);
+          } else if (
+            isPropertyAccessExpression(callee) &&
+            isGlobalNamed(callee.expression, "Math") &&
+            callee.name.text === "random"
+          ) {
+            hits.push(`L${lineOf(node)}: forbidden ambient 'Math.random()'`);
+          } else if (
+            (isIdentifier(callee) && callee.text === "randomUUID") ||
+            (isPropertyAccessExpression(callee) && callee.name.text === "randomUUID")
+          ) {
+            hits.push(`L${lineOf(node)}: forbidden ambient 'randomUUID()'`);
+          }
+        }
+        node.forEachChild(visit);
+      };
+      sf.forEachChild(visit);
+      return hits;
+    };
+
+    expect(
+      scanAmbientImpureCalls(
+        [
+          "const a = Date.now();",
+          "const b = new Date();",
+          "const c = Math.random();",
+          "const d = crypto.randomUUID();",
+          "const ok = new Date(1700000000000).toISOString();",
+        ].join("\n"),
+        "synthetic-gate3-impure.ts",
+      ),
+    ).toHaveLength(4);
+
+    const protocolImpureHits: string[] = [];
+    for (const file of protocolPkg!.prodFiles) {
+      for (const hit of scanAmbientImpureCalls(file.content, file.absPath)) {
+        protocolImpureHits.push(`${file.relPath}:${hit}`);
+      }
+    }
+    expect(
+      protocolImpureHits,
+      "Gate 3 violation: pure @mas-chat/protocol modules must not invoke ambient Date.now(), zero-arg new Date(), Math.random(), or randomUUID()",
+    ).toEqual([]);
   });
 
   it("Gate 4: enforces zero module-scope stateful /g or /y RegExp singletons across all production TS files", async () => {
@@ -1218,6 +1300,112 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
         ).toBe(false);
       }
     }
+
+    // Type-soundness ratchet: zero `as any` globally in production, and zero NEW files introducing `as unknown as` double assertions (use Effect.Schema / Schema.optionalKey instead).
+    const unwrapExprParens = (node: Node): Node => {
+      let cur = node;
+      while (isParenthesizedExpression(cur)) {
+        cur = cur.expression;
+      }
+      return cur;
+    };
+
+    const scanUnsafeTypeAssertions = (
+      source: string,
+      fileName: string,
+    ): { asAnyLines: number[]; hasDoubleUnknownAssertion: boolean } => {
+      const sf = parseSourceFile(source, fileName);
+      const asAnyLines: number[] = [];
+      let hasDoubleUnknownAssertion = false;
+
+      const visit = (node: Node): void => {
+        if (isTypeAliasDeclaration(node) || isInterfaceDeclaration(node)) {
+          return;
+        }
+        if (isAsExpression(node)) {
+          if (node.type.kind === SyntaxKind.AnyKeyword) {
+            const lc = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+            asAnyLines.push(lc.line + 1);
+          }
+          const inner = unwrapExprParens(node.expression);
+          if (
+            isAsExpression(inner) &&
+            inner.type.kind === SyntaxKind.UnknownKeyword
+          ) {
+            hasDoubleUnknownAssertion = true;
+          }
+        }
+        node.forEachChild(visit);
+      };
+      sf.forEachChild(visit);
+      return { asAnyLines, hasDoubleUnknownAssertion };
+    };
+
+    expect(
+      scanUnsafeTypeAssertions(
+        [
+          "const bad1 = x as any;",
+          "const bad2 = (y as unknown) as string;",
+          "const ok = z as const;",
+        ].join("\n"),
+        "synthetic-gate5-casts.ts",
+      ),
+    ).toEqual({ asAnyLines: [1], hasDoubleUnknownAssertion: true });
+
+    primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
+    const asAnyViolations: string[] = [];
+    const doubleAssertionFiles: string[] = [];
+    for (const { prodFiles } of workspaces) {
+      for (const file of prodFiles) {
+        const res = scanUnsafeTypeAssertions(file.content, file.absPath);
+        for (const line of res.asAnyLines) {
+          asAnyViolations.push(`${file.relPath}:L${line}: forbidden 'as any'`);
+        }
+        if (res.hasDoubleUnknownAssertion) {
+          doubleAssertionFiles.push(`${file.relPath}:double_assertion`);
+        }
+      }
+    }
+    expect(
+      asAnyViolations,
+      "Gate 5 violation: 'as any' type erasure is forbidden in production modules",
+    ).toEqual([]);
+
+    assertNoNewViolations(
+      "Gate 5 (forbid new 'as unknown as' double assertions in production modules; decode via Effect.Schema / Schema.optionalKey instead)",
+      doubleAssertionFiles,
+      new Set([
+        "apps/cli/src/commands/query-cmd.ts:double_assertion",
+        "apps/cli/src/commands/thread-cmd.ts:double_assertion",
+        "apps/web/src/client/app.ts:double_assertion",
+        "apps/web/src/client/citations.ts:double_assertion",
+        "apps/web/src/client/icons.ts:double_assertion",
+        "apps/web/src/client/left-rail.ts:double_assertion",
+        "apps/web/src/client/markdown.ts:double_assertion",
+        "apps/web/src/client/process.ts:double_assertion",
+        "apps/web/src/client/right-workbench.ts:double_assertion",
+        "apps/web/src/workbench-client.ts:double_assertion",
+        "apps/web/src/workbench-store.ts:double_assertion",
+        "packages/daemon-core/src/agent-cell.ts:double_assertion",
+        "packages/daemon-core/src/effect-kernel.ts:double_assertion",
+        "packages/memory/src/board-store.ts:double_assertion",
+        "packages/memory/src/board-tool-pack.ts:double_assertion",
+        "packages/memory/src/memory-tool-pack.ts:double_assertion",
+        "packages/protocol/src/agent-events.ts:double_assertion",
+        "packages/protocol/src/entities.ts:double_assertion",
+        "packages/protocol/src/schema.ts:double_assertion",
+        "packages/protocol/src/usage.ts:double_assertion",
+        "packages/runtime-gemini/src/request.ts:double_assertion",
+        "packages/runtime-gemini/src/transport.ts:double_assertion",
+        "packages/runtime-openai/src/backend.ts:double_assertion",
+        "packages/runtime-openai/src/reducer.ts:double_assertion",
+        "packages/runtime-openai/src/request.ts:double_assertion",
+        "packages/runtime-openai/src/transport.ts:double_assertion",
+        "packages/runtime-openai/src/ws-transport.ts:double_assertion",
+        "packages/storage/src/parse-journal.ts:double_assertion",
+        "packages/web-tools/src/snapshot-store.ts:double_assertion",
+      ]),
+    );
   });
 
   it("Gate 6: enforces anti-dual-stack Effect invariants (zero Effect.run* escapes outside Layer 2 SDK bridges, zero raw AbortController in server/kernel layers, and zero raw new Promise in protocol/storage/daemon-core)", async () => {
@@ -1238,11 +1426,14 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
         readonly checkEffectRun: boolean;
         readonly checkNewPromise: boolean;
       },
-    ): string[] => {
+    ): { hasManagedRuntimeMake: boolean; hits: string[] } => {
       const sf = parseSourceFile(source, fileName);
       const hits: string[] = [];
       const effectNamespaceAliases = new Set<string>(["Effect"]);
       const directEffectRunnerAliases = new Set<string>();
+      const managedRuntimeAliases = new Set<string>(["ManagedRuntime"]);
+      const directManagedRuntimeMakeAliases = new Set<string>();
+      let hasManagedRuntimeMake = false;
 
       sf.forEachChild((top) => {
         if (
@@ -1251,10 +1442,12 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
           isStringLiteralLikeNode(top.moduleSpecifier)
         ) {
           const spec = top.moduleSpecifier.text;
-          if (spec === "effect" || spec === "effect/Effect") {
+          if (spec === "effect" || spec === "effect/Effect" || spec === "effect/ManagedRuntime") {
             const bindings = top.importClause?.namedBindings;
             if (spec === "effect/Effect" && bindings && isNamespaceImport(bindings)) {
               effectNamespaceAliases.add(bindings.name.text);
+            } else if (spec === "effect/ManagedRuntime" && bindings && isNamespaceImport(bindings)) {
+              managedRuntimeAliases.add(bindings.name.text);
             } else if (bindings && isNamedImports(bindings)) {
               for (const el of bindings.elements) {
                 if (!isImportSpecifier(el)) continue;
@@ -1263,8 +1456,14 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
                 if (spec === "effect" && orig === "Effect") {
                   effectNamespaceAliases.add(local);
                 }
-                if (effectRunRunners.has(orig)) {
+                if (spec === "effect" && orig === "ManagedRuntime") {
+                  managedRuntimeAliases.add(local);
+                }
+                if (spec !== "effect/ManagedRuntime" && effectRunRunners.has(orig)) {
                   directEffectRunnerAliases.add(local);
+                }
+                if (spec === "effect/ManagedRuntime" && orig === "make") {
+                  directManagedRuntimeMakeAliases.add(local);
                 }
               }
             }
@@ -1299,6 +1498,17 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
             );
           }
         }
+        if (
+          isCallExpression(node) &&
+          ((isPropertyAccessExpression(node.expression) &&
+            isIdentifier(node.expression.expression) &&
+            managedRuntimeAliases.has(node.expression.expression.text) &&
+            node.expression.name.text === "make") ||
+            (isIdentifier(node.expression) &&
+              directManagedRuntimeMakeAliases.has(node.expression.text)))
+        ) {
+          hasManagedRuntimeMake = true;
+        }
         if (options.checkAbortController && isNewExpression(node)) {
           const expr = node.expression;
           const isAbortCtor =
@@ -1324,39 +1534,46 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
       };
 
       sf.forEachChild(visit);
-      return hits;
+      return { hasManagedRuntimeMake, hits };
     };
 
-    expect(
-      scanAntiDualStack(
-        [
-          'import { Effect, Effect as E } from "effect";',
-          'import { runPromise as rp } from "effect/Effect";',
-          "const a = Effect.runPromise(Effect.void);",
-          "const a2 = rp(Effect.void);",
-          "const b = passRef(E.runSync);",
-          "const c = new AbortController();",
-          "const d = new Promise((r) => r(1));",
-          "const ok = runtime.runPromise(Effect.void);",
-        ].join("\n"),
-        "synthetic-gate6.ts",
-        {
-          checkEffectRun: true,
-          checkAbortController: true,
-          checkNewPromise: true,
-        },
-      ),
-    ).toHaveLength(5);
+    const syntheticGate6 = scanAntiDualStack(
+      [
+        'import { Effect, Effect as E, ManagedRuntime } from "effect";',
+        'import { runPromise as rp } from "effect/Effect";',
+        "const a = Effect.runPromise(Effect.void);",
+        "const a2 = rp(Effect.void);",
+        "const b = passRef(E.runSync);",
+        "const c = new AbortController();",
+        "const d = new Promise((r) => r(1));",
+        "const rt = ManagedRuntime.make({} as never);",
+        "const ok = runtime.runPromise(Effect.void);",
+      ].join("\n"),
+      "synthetic-gate6.ts",
+      {
+        checkEffectRun: true,
+        checkAbortController: true,
+        checkNewPromise: true,
+      },
+    );
+    expect(syntheticGate6.hits).toHaveLength(5);
+    expect(syntheticGate6.hasManagedRuntimeMake).toBe(true);
 
     const workspaces = await loadWorkspaceSnapshots();
     primeWorkspaceSourceFiles(workspaces.flatMap((w) => w.prodFiles));
     const violations: string[] = [];
+    const managedRuntimeEscapes: string[] = [];
 
     const sanctionedSdkRunPackages = new Set([
       "@mas-chat/runtime-openai",
       "@mas-chat/runtime-gemini",
     ]);
     const clientUiPackages = new Set(["@mas-chat/cli", "@mas-chat/web"]);
+    const sanctionedManagedRuntimePackages = new Set([
+      "@mas-chat/daemon",
+      "@mas-chat/cli",
+      "@mas-chat/web",
+    ]);
     const strictZeroRawPromisePackages = new Set([
       "@mas-chat/protocol",
       "@mas-chat/storage",
@@ -1369,14 +1586,21 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
         !clientUiPackages.has(manifest.name);
       const checkAbortController = !clientUiPackages.has(manifest.name);
       const checkNewPromise = strictZeroRawPromisePackages.has(manifest.name);
+      const forbidManagedRuntimeMake = !sanctionedManagedRuntimePackages.has(
+        manifest.name,
+      );
 
       for (const file of prodFiles) {
-        for (const hit of scanAntiDualStack(file.content, file.absPath, {
+        const scanned = scanAntiDualStack(file.content, file.absPath, {
           checkEffectRun,
           checkAbortController,
           checkNewPromise,
-        })) {
+        });
+        for (const hit of scanned.hits) {
           violations.push(`${file.relPath}:${hit}`);
+        }
+        if (forbidManagedRuntimeMake && scanned.hasManagedRuntimeMake) {
+          managedRuntimeEscapes.push(`${file.relPath}:managed_runtime_make`);
         }
       }
     }
@@ -1385,6 +1609,18 @@ describe("Repository Structural & Runtime-Primitive Architecture Gates (`docs/ar
       violations,
       "Anti-dual-stack Gate 6 violation: use ManagedRuntime at Layer 5, Scope/Deferred/Queue/Semaphore for concurrency, and never spawn raw AbortController or Effect.run* in Layers 0, 1, 3, 4, or apps/daemon",
     ).toEqual([]);
+
+    assertNoNewViolations(
+      "Gate 6 (forbid new ManagedRuntime.make(...) escapes outside Layer 5 apps/{daemon,cli,web})",
+      managedRuntimeEscapes,
+      new Set([
+        "packages/daemon-core/src/effect-kernel.ts:managed_runtime_make",
+        "packages/loopback/src/discovery.ts:managed_runtime_make",
+        "packages/loopback/src/proxy.ts:managed_runtime_make",
+        "packages/storage/src/file-lock.ts:managed_runtime_make",
+        "packages/storage/src/run-journal-store.ts:managed_runtime_make",
+      ]),
+    );
   });
 
   it("Gate 7: enforces exhaustive pattern matching (Match.tagsExhaustive / $match) over Data.TaggedEnum _tag discriminants without ad-hoc if/else or switch(_tag) chains", async () => {

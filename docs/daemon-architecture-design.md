@@ -133,6 +133,12 @@
 - **封轮单事务派生**：`turns.jsonl` 追加成功后，由 `@mas-chat/storage` 单事务落盘全量 `Thread` 快照并派生更新 `usage_ledger`、`turns_fts` 与 `entity_edges`，配合 `Effect.withSpan` 与 `Metric.*` 采集遥测；`friction_events` 仅记录真实人类纠偏（`coalesce / preempt_step / rewind / board_user_override / disposition_rejected`）。
 - **挂钟休眠安全**：全服务端重试、探活、WS 回收、锁续期与 Cron 统一走 `Effect` `Schedule` + `Clock`（AST Gate 8）；`daemon.lock` 坚持 `PID` 存活优先于 `mtime` 防休眠脑裂，`SleepWakeMonitor` 检测到唤醒跳变时先续租锁再触发在途后台流 `attach_or_cancel` 恢复。
 
+### 3.4 四类受控薄宿主叶子边界（防教条化抽象事故）
+1. **`node:sqlite` (`DatabaseSync`) 事务体内严禁异步挂起**：`SqliteKernelDb.runInTransaction`（`BEGIN IMMEDIATE ... COMMIT` 与嵌套 `SAVEPOINT`）回调 `() => T` 必须 100% 同步跑完（内部列编解码使用 `Schema.decodeUnknownSync` / `Schema.encodeSync`），仅在 `StateStore` 最外层方法边界包为原子 `Effect`；禁止在事务中途 `yield*` 异步操作，防止多 Fiber 交错重入同一连接击穿 `#txDepth`。
+2. **Layer 2 厂商 SDK 与 `WebSocket` 单跳微边界**：仅允许 `runtime-*/src/*transport.ts` 直接调用官方 SDK 与 `WebSocket`，通过 `Effect.tryPromise({ try: (signal) => sdkCall(..., { signal }), catch })`（直接复用 Fiber 中断 `AbortSignal`）、`Stream.fromAsyncIterable` / `Stream.callback` 与 `RcRef.make({ acquire, idleTimeToLive })` 一跳桥接为 `Effect` / `Stream`；严禁向外泄漏 `AbortSignal` / `AsyncIterable`，严禁在传输层内部调 `Effect.run*` 切断外层 `TestClock` / `Context` / `Scope`。
+3. **OS 系统调用、SSRF 钉死、局部 HTML 归一化与背压叶子原语**：`open("wx", 0o600) + sync + rename`（失败必自动清理 `.tmp`）、`lstat + realpath`、`process.kill(pid, 0)`、`undici` 回调式 `LookupFunction`、Node `http` `pause`/`drain` 背压及局部 `cheerio` 实例归一化，统一收拢在 `Effect.acquireUseRelease` / `Effect.callback` 叶子内，对外仅交付不可变值与具名 `Data.TaggedError`。
+4. **`apps/web` 引用记忆化 DOM 补丁壳与原生协议无损透传**：`apps/web/src/client/*` 无虚拟 DOM 框架，仅作为按引用相等短路（`prevSlice === nextSlice`）的薄 DOM/TipTap/KaTeX 补丁器挂载在纯函数 `WorkbenchStore`（`TaggedEnum` + `Match.tagsExhaustive` + `Optic` 恒等短路，零 `Date.now()`）之上；`NativeItem` 未知厂商字段（`encrypted_content`、`ThoughtStep.signature`）须经 `Optic`（`Prism`/`Optional`）局部读写（禁封闭 `Schema.Struct` 剥离未知键），流式 token 帧维持 `lazySnapshot` O(1) 惰性物化。
+
 ---
 
 ## 4. 全双工 Runtime、四级工具门禁与 Slices 7–10 扩展契约
