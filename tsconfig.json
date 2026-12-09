@@ -1,38 +1,31 @@
 {
   "files": [],
   "references": [
-    { "path": "./packages/web-tools" },
-    { "path": "./packages/memory" },
+    { "path": "./packages/protocol" },
+    { "path": "./packages/protocol/tsconfig.test.json" },
+    { "path": "./packages/config" },
+    { "path": "./packages/config/tsconfig.test.json" },
     { "path": "./packages/loopback" },
-    {
-      "path": "./packages/protocol"
-    },
-    {
-      "path": "./packages/storage"
-    },
-    {
-      "path": "./packages/runtime-openai"
-    },
-    {
-      "path": "./packages/config"
-    },
-    {
-      "path": "./apps/cli"
-    },
-    {
-      "path": "./apps/daemon"
-    },
-    {
-      "path": "./apps/web"
-    },
-    {
-      "path": "./packages/runtime-gemini"
-    },
-    {
-      "path": "./packages/backends"
-    },
-    {
-      "path": "./packages/daemon-core"
-    }
+    { "path": "./packages/loopback/tsconfig.test.json" },
+    { "path": "./packages/memory" },
+    { "path": "./packages/memory/tsconfig.test.json" },
+    { "path": "./packages/storage" },
+    { "path": "./packages/storage/tsconfig.test.json" },
+    { "path": "./packages/web-tools" },
+    { "path": "./packages/web-tools/tsconfig.test.json" },
+    { "path": "./packages/runtime-openai" },
+    { "path": "./packages/runtime-openai/tsconfig.test.json" },
+    { "path": "./packages/runtime-gemini" },
+    { "path": "./packages/runtime-gemini/tsconfig.test.json" },
+    { "path": "./packages/backends" },
+    { "path": "./packages/backends/tsconfig.test.json" },
+    { "path": "./packages/daemon-core" },
+    { "path": "./packages/daemon-core/tsconfig.test.json" },
+    { "path": "./apps/cli" },
+    { "path": "./apps/cli/tsconfig.test.json" },
+    { "path": "./apps/daemon" },
+    { "path": "./apps/daemon/tsconfig.test.json" },
+    { "path": "./apps/web" },
+    { "path": "./apps/web/tsconfig.test.json" }
   ]
 }
