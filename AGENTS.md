@@ -1,47 +1,21 @@
 # Repository guidance
 
-## Environment & read routing
+## Environment & verification
 
-- **Targets & toolchain**: macOS/Linux (`bash`/`zsh`, never require PowerShell) and Windows (`pwsh`); Node.js 24, TypeScript 7 (`tsc`), pnpm, and `"effect"` (`effect@4`) as the sole functional microkernel stdlib across Layers 0–5.
-- **Verification**: `pnpm run typecheck`, `pnpm test` (`pnpm exec vitest run <path>` for inner loops). Live API tests skip without credentials. Never commit secrets, cookies, or runtime journals.
-- **Narrow-window context**: Code is the sole API dictionary (`packages/protocol/src/*.ts`, upstream `src/index.ts`, AST Gates 1–8 in `packages/protocol/src/architecture-dag.test.ts`—never write prose type catalogs). Read only target modules, direct upstream `src/index.ts`, and the single relevant spec (never sweep unrelated packages or `docs/reference/`):
-  - Rings, `Thread`/`AgentCell`, events, tools & host boundaries -> `docs/daemon-architecture-design.md`
-  - Layer DAG & state/sequence diagrams -> `docs/architecture-diagrams.md`
-  - 4-layer Markdown memory, `BOARD.md` & `Dream` -> `docs/agent-memory-design.md`
-  - `180k` cold-turn folding & prefix cache -> `docs/context-folding-design.md`
-  - Slice ledger (5.9–10) & Field Liveness Matrix -> `docs/implementation-plan.md`
-  - Literal capability & regression checklist -> `docs/capability-checklist.md`
-  - ADR rationale -> `docs/technical-route.md`
+- **Targets & toolchain**: macOS/Linux (`bash`/`zsh`, do not require PowerShell) and Windows (`pwsh`); Node.js >= 24, TypeScript 7 (`tsc`), `pnpm`, and `effect`.
+- **Verification**:
+  - `pnpm run typecheck`
+  - `pnpm test` (use `pnpm exec vitest run <path>` for targeted inner loops; live API tests skip automatically without credentials)
+- **Hygiene**: Never commit API keys, secrets, cookies, `.env`, or runtime data directories (`.chat-runtime-v2/`).
 
-## Collaboration, replacement & deletability
+## Collaboration
 
-- **Stop-and-ask on architectural forks (human arbitrates; agent executes)**: Stop and ask before coding (stating conflict, options, blast radius, and recommendation) whenever `>= 2` designs affect **(1)** feature/semantic survival, **(2)** layer/module ownership or cross-package contracts, **(3)** durability/schema (`state.sqlite`/`.jsonl`/`inflight.json`, break vs. migration), **(4)** failure/cancellation/conflict policy, **(5)** abstraction thickness, **(6)** caller compatibility vs. clean break, **(7)** local edit vs. root-cause blast radius, or **(8)** spec vs. SDK/OS reality. Never smuggle in silent shims/fallbacks/`catch` workarounds or start unaligned multi-file rewrites; once aligned, execute internal decomposition/naming/wiring directly without noise.
-- **In-place single representation & Deletion Ledger**: At most **one** representation of any domain concept, state machine, or persistence path may exist at a time—never stage parallel `NewXxx`/`OldXxx` across layers or merge abstractions with zero production callers. Before adding structure, state a **Deletion Ledger** and physically delete superseded files, states, config knobs, docs, and white-box tests *first* (zero 1:1 parity translation of obsolete special cases; zero dead exports/defaults kept for old tests).
-- **Pure structural AST gates & cadence**: `architecture-dag.test.ts` (Gates 1–8) may reference *only* package DAG ranks, `tsconfig` flags, and JS/Node/Web/Effect stdlib primitives—never domain names, file tombstones, or count floors. Advance in small reviewed steps (`align scope & Deletion Ledger -> in-place cut -> typecheck + targeted vitest -> stop for diff review`); keep `AGENTS.md` constitutional and put evolving schemas in `docs/`.
+- **Align before coding on design forks**: When multiple reasonable designs exist or a change affects module boundaries, cross-package interfaces, persistence formats (`state.sqlite` / `.jsonl`), cancellation/error semantics, or user-visible behavior, stop and align with the user (stating trade-offs and blast radius) before writing multi-file changes. Do not paper over mismatches with silent fallbacks or swallowed errors.
 
-## Product & security redlines
+## Product & security baselines
 
-- **Identity**: Local-first desktop **resident personal agent** on native OpenAI Responses and Gemini Interactions—**not** a SWE coding agent. `Thread` always means a persistent agent trajectory (`threads/<threadId>/turns.jsonl` on a resident `AgentCell`; `Idle`/`Suspended`/`Archived` hold `0` Fibers, `0` Queues, `0` Sockets), **never** OS `worker_threads`.
-- **Permanent bans**: Never auto-inspect host cwd/Git/`AGENTS.md`; never expose raw host shells (`bash`/`zsh`/`pwsh`), arbitrary host FS, code-patch, browser-control, computer-use, or root-to-root `peer` DM tools; never inject `SOUL.md` persona masks or third-party agent frameworks; never persist absolute host paths; never leak API keys/passwords/secrets in prompts, journals, `error.cause` diagnostics, or cloud requests.
-- **Governed rings (`<MAS_CHAT_DATA_DIR>`)**: Single-body `prompts/*.md` (zero `# Following`); all tools governed via `Effect.Schema` SSOT `ToolPack`s (4-level `mutability`, `.d.ts`/`.pyi` stubs, `Inline & Spill`): Ring 0 (SSRF-pinned web, Markdown memory/`BOARD.md`, subagents/`recall`), Ring 1 (zero-net jailed `workspaces/` -> `artifacts/` + read-only `PtcHostBridge`), Ring 2 (explicit ADR, `execFile` `{ shell: false }`, sensitive-path denylist, non-PTC `ApprovalTicket`).
-
-## Architecture & `effect@4` FP invariants
-
-- **Layer DAG, narrow surfaces & ocap Facets (Gates 1–3, 5)**: `L0 (protocol [sole dep: "effect", browser-safe & default-pure], config)` -> `L1 (loopback, web-tools, memory, storage, sandbox-compute)` -> `L2 (runtime-openai, runtime-gemini: sole SDK owners, zero storage)` -> `L3 (backends: pure registry)` -> `L4 (daemon-core: sole @mas-chat/storage consumer)` -> `L5 (apps/{daemon,cli,web}: thin adapters; loopback Host+Origin+0600 Bearer)`. `src/index.ts` exports only downstream-consumed symbols (zero `export *` / pass-through re-exports); enforce `#private` custody, `private constructor` boot factories, narrow Facets (`UserWorkbenchFacet`, `OwnedChildFacet`), and explicit `T | null` (no ambiguous internal `?:` or dead params/config).
-- **Native streams, prefix cache, sync durability & CQS**: Permanently bind `Thread` to `provider+api+model`, preserving native items/signatures/phases/cursors verbatim (OpenAI `store:false` + `prompt_cache_key`, Gemini background `store:true`, zero `previous_*_id`; server-confirmed cancel). Byte-freeze frame prefix instructions within a frame (tail deltas + monotonic `180k` cold folding keeping `user`/`<steer_update>`/`final_answer` verbatim). Commit `.jsonl`/`inflight.json`/SQLite synchronously *before* `SubscriptionRef`/`WorkspaceEvent` publish; keep `GET`/read/inspect paths 100% side-effect-free and regexes free of module-scope `/g`/`/y` singletons (Gate 4).
-- **Deep `effect@4` FP complexity assignment (Gates 3, 5–8)**:
-
-| Concern | Mandatory `effect@4` / FP primitive | Forbidden imperative / anti-FP pattern |
-| --- | --- | --- |
-| Domain states & transitions | `Data.TaggedEnum` + `Match.tagsExhaustive` + `Option`/`Result`; single-pass pure `(State, Input) -> Result<readonly [NextState, readonly EffectIntent[]], Rejection>` | `Fiber` liveness as state, boolean soup, `Map`-diffed parallel arrays, `kind:`/`type:`/`{ ok }` Gate-7 bypasses, or sync `throw` in pure code |
-| Identity & batch invariants | `Brand.nominal` / `Schema.brand` (`ThreadId`, `TurnId`, `CallId`, `StepEpoch`, `WatchEpoch`, `BoardRevision`, `EntityRef`) & `Array.NonEmptyReadonlyArray` | Unbranded `string`/`number` coordinates, empty tool/gate batches, or unverified `SuspendReason × Capabilities` |
-| Nested updates & opaque views | `Optic` (`Lens`, `Prism`, `Optional`, `Traversal`) with `Object.is`/`Equal.equals` short-circuit; `Prism`/`Optional` over `NativeItem` | `>= 3`-level nested spreads, in-place field/array mutation, or closed `Schema.Struct` stripping unknown vendor keys |
-| Aggregation, ordering & sets | `Combiner` / `Struct.makeReducer` + `Stream.runFoldEffect`, `HashSet`/`HashMap`, `Equal`/`Equivalence`/`Order` | Mutable `let` accumulator loops, `{ grew: boolean }` tuples, cloned JS `Set`s, or ad-hoc comparators |
-| Multi-target programs | `HKT.TypeLambda` / shared algebra (`Live === Inspect` `PromptRecipe`, `anatomy`/`folding`, `SchemaAST` stubs, `Static`/`Live` workflows) | Duplicating parallel live vs. inspect/static/stub walkers |
-| Computation, errors & streams | 4-channel `Effect<A, E, R>` & `Stream<A, E, R>` across internal ports/Facets/ToolPacks/transports with explicit `Data.TaggedError` `E` | `E = unknown` erasure (`tryPromiseEffect`), `Cause.Die` laundering (`catch`/blanket `Effect.ignore`), dropped cold `Effect`s, or `Effect -> Promise<AsyncIterable> -> Stream` ping-pong |
-| Dependencies, time & secrets | `Context.Service` (`R` incl. `Cap*`), `Layer`, `Config`, `Clock`/`TestClock` + `Schedule`, `Random`, `Redacted.Redacted<string>` | Wide options/callback bags, plaintext `apiKey`, raw `setTimeout`/`setInterval`, or ambient `new Date()`/`Date.now()`/`Math.random()`/`randomUUID()`/`process.env` in pure/kernel code |
-| Concurrency, pools & resources | `Scope` (`acquireRelease`/`acquireUseRelease`, `cancelStep` on `Exit.isInterrupted`), `FiberMap`/`FiberHandle`, `Semaphore`/`PartitionedSemaphore`, `RcRef`/`RcMap`, `SynchronizedRef`; single `ManagedRuntime` in `apps/daemon` | Detached `Set<Fiber>`, `#opQueue` promise chains, manual ref-counted lock maps, raw `AbortController`/kernel `new Promise`, or per-call `ManagedRuntime.make` escapes |
-| Persistence & boundary codecs | Pure domain facts + bidirectional `Schema` / `SchemaTransformation` (`Schema.optionalKey`) + `Arbitrary.make(schema)` laws | Serializing `Fiber`/`Effect`/closures, `#active` shadow caches, `Schema` predicate + `as unknown as`/`as any` casts, hand-written `typeof` parsers, or multi-kLoC example walls |
-| Async result validity | Monotonic `(TurnId, StepEpoch)` / `WatchEpoch` (`NoOp` on stale epoch, idempotent `(thread_id, turn_id, step_epoch)` billing) & 0-write pre-suspend `ToolOutcome.Deferred` | Mutating host state via callbacks, writing watches/tickets before `Suspended` commit, or assuming `Fiber.interrupt` rolls back external side effects |
-
-- **Four sanctioned thin leaf boundaries** (`docs/daemon-architecture-design.md` §3.4): **(1)** `@mas-chat/storage` `DatabaseSync` transactions run as sync non-yielding `() => T` blocks (sync `Schema` inside, atomic `Effect` at `StateStore` edge); **(2)** Layer 2 `*transport.ts` wraps SDKs/`WebSocket` in one hop (`Effect.tryPromise({ try: (signal) => ..., catch })`, `Stream`, `RcRef`; zero leaked `AbortSignal`/`AsyncIterable` or internal `Effect.run*`); **(3)** OS atomic FS/PID-lock/SSRF/backpressure syscalls & local `cheerio` walks stay inside `acquireUseRelease`/`Effect.callback` leaves; **(4)** `apps/web/src/client/*` acts solely as `prevSlice === nextSlice` DOM patchers over pure `WorkbenchStore` projections while keeping `lazySnapshot` token-delta hot paths.
+- **Product boundary**: Local-first desktop personal agent built on native OpenAI Responses and Gemini Interactions APIs—not a repository-mutating SWE coding agent (`docs/product-boundary.md`). `Thread` refers to a persistent agent conversation trajectory (`threads/<threadId>/turns.jsonl`), not OS `worker_threads`.
+- **Security baselines**:
+  - Never expose raw host shells (`bash`/`zsh`/`pwsh`), unrestricted host filesystem writes, or code-patching/computer-use tools to the model.
+  - Never persist machine-specific absolute host paths in portable state (`turns.jsonl` / `state.sqlite`).
+  - Never leak API keys, passwords, tokens, or cookies into prompts, logs, error diagnostics, or outbound requests.

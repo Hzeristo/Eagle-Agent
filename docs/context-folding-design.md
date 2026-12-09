@@ -1,7 +1,7 @@
 # 可逆上下文折叠（Context Folding）与前缀缓存经济学规范
 
 状态：Architecture Locked（Schema v5.0）  
-关联文档：[daemon-architecture-design.md](./daemon-architecture-design.md)、[agent-memory-design.md](./agent-memory-design.md)、[technical-route.md](./technical-route.md)
+关联文档：[product-boundary.md](./product-boundary.md)、[agent-memory-design.md](./agent-memory-design.md)
 
 ---
 

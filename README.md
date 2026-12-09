@@ -78,7 +78,7 @@
 
 ## 架构与目录
 
-系统由独占持有 `state.sqlite` 内核库的本地单写者守护进程（`apps/daemon`）与不直连 SQLite 的薄客户端（`apps/web`、`apps/cli`）组成，双端客户端仅经 `127.0.0.1` HTTP 控制面与唯一 `GET /api/events` SSE 通道同时连接同一守护进程工作（详规见 [daemon-architecture-design.md](docs/daemon-architecture-design.md)）：
+系统由独占持有 `state.sqlite` 内核库的本地单写者守护进程（`apps/daemon`）与不直连 SQLite 的薄客户端（`apps/web`、`apps/cli`）组成，双端客户端仅经 `127.0.0.1` HTTP 控制面与唯一 `GET /api/events` SSE 通道同时连接同一守护进程工作：
 
 ```text
 apps/
@@ -100,14 +100,13 @@ prompts/
   personal-agent.md    常驻根执行串系统提示词
   subagent.md          隔离 Subagent 执行提示词（Slice 5.7 替代历史 worker-executor.md）
   topics/              内置方法论文档种子（如 reading-craft.md）
-docs/                  总体架构、闭合事件契约、v5.0 演进、记忆设计、上下文折叠、全景图与决策记录（ADR）
+docs/                  产品边界基线、四层记忆设计、上下文折叠与研究参考
 ```
 
 **运行与构建细节**：
 - 运行环境基于 **Node.js 24**、**TypeScript 7（`tsc`）** 与 **`effect`（`Effect 4`）**，支持 macOS、Linux 与 Windows；
 - 命令裁决、水平触发状态汇合、`BOARD.md` 三路合并、折叠水位计算、参数校验与重复调用熔断均在守护进程内通过单写者 `state.sqlite`（`WAL`）与内存直接处理；
-- 流式增量在内存中归约，仅在 5 个恢复里程碑写入 `inflight.json`，单轮结束后向 `turns.jsonl` 追加一行记录、同事务派生账单/全文索引/引用边并清理临时文件；
-- 包分层依赖方向（`Layer 0 → Layer 5`）、厂商 SDK 隔离、薄客户端内核隔离与函数式反胶水约束由 [`packages/protocol/src/architecture-dag.test.ts`](packages/protocol/src/architecture-dag.test.ts) 在测试期通过 AST 扫描锁死。
+- 流式增量在内存中归约，仅在 5 个恢复里程碑写入 `inflight.json`，单轮结束后向 `turns.jsonl` 追加一行记录、同事务派生账单/全文索引/引用边并清理临时文件。
 
 ---
 
@@ -185,12 +184,9 @@ pnpm test
 
 ## 文档
 
-- [系统总体架构规范（同心三环 / 闭合事件微内核 / 安全门禁）](docs/daemon-architecture-design.md)
-- [架构边界与状态数据流全景图](docs/architecture-diagrams.md)
+- [产品边界与能力需求基线](docs/product-boundary.md)
 - [四层个人记忆、`BOARD.md` 与 `Dream` 巩固规范](docs/agent-memory-design.md) · [开源路线与记忆消融参考（冷归档）](docs/reference/agent-memory-reference.md)
 - [`180k` 跨轮上下文折叠规范](docs/context-folding-design.md)
-- [Agent 能力与架构全景 Checklist（防遗忘北极星总表）](docs/capability-checklist.md)
-- [垂直切片台账与端口活性矩阵](docs/implementation-plan.md) · [技术路线决策记录（ADR）](docs/technical-route.md)
 
 ---
 
@@ -201,7 +197,7 @@ pnpm test
 - [x] 抗 SSRF 本地网页与 Baka-Tsuki 快照阅读器（`@mas-chat/web-tools`）及 `EntityRef` 引用记录
 - [x] 纯文本四层个人记忆、`friction_events` 纠偏记录与 `BOARD.md` 小节级三路合并
 - [x] `127.0.0.1` 单写者守护进程（`state.sqlite` WAL）、薄 CLI 与 TypeScript 三栏桌面控制台
-- [x] TypeScript 7 原生并行编译链、`Effect.Schema` 单一真源契约与纯结构化 AST 架构门禁（Gates 1–8）
+- [x] TypeScript 7 原生并行编译链与 `Effect.Schema` 单一真源契约
 - [x] **Slices 5.7–5.8**：闭合事件代数（`5 命令 × SubscriptionRef × 4 事件`）、统一 `Thread` 执行串、`Schedule/TestClock`、零回调可观测性 `Layer`、外围对象能力句柄（`ocap Facets`）与属性测试（PBT）
 - [ ] **Slice 6**：运行时微内核原位替换重铸（耦合 `Thread` 纯数据状态与 `ToolCallBatch` 代数、真 4 通道 `Effect` 生命周期、统一快照落盘、常驻 `AgentCell`、`AuxModelPool` 与声明式 `PromptRecipe`）
 - [ ] **Slice 7**：`@mas-chat/sandbox-compute` 禁外网本地计算沙盒（Node.js Permission Model / 隔离 Python）、只读宿主 SDK 桥与无状态单步 `llm_map`

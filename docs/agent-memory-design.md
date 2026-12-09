@@ -1,7 +1,7 @@
 # Personal Agent 四层记忆、`BOARD.md` 边界与 `Dream` 巩固规范
 
 状态：Architecture Locked（Schema v5.0）  
-关联文档：[daemon-architecture-design.md](./daemon-architecture-design.md)（总体架构与线程权限边界）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）  
+关联文档：[product-boundary.md](./product-boundary.md)（产品边界与权限基线）、[context-folding-design.md](./context-folding-design.md)（`180k` 冷热折叠）  
 立项实证参考（冷归档，常规编码无需读取）：[reference/agent-memory-reference.md](./reference/agent-memory-reference.md)
 
 ---
