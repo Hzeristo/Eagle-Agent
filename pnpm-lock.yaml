@@ -47,9 +47,6 @@ importers:
       '@mas-chat/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@mas-chat/storage':
-        specifier: workspace:*
-        version: link:../../packages/storage
       effect:
         specifier: ^4.1.7
         version: 4.1.7
