@@ -1,7 +1,7 @@
 # 核心领域模型与执行语义设计
 
 状态：演进设计稿（**§1 已拍板定稿**；§§2–4 待逐项敲定后落盘，未敲定前不得作为编码依据）  
-上游需求基线：[product-boundary.md](./product-boundary.md) · 实测性能基线：[sqlite-timescale-benchmark.md](./sqlite-timescale-benchmark.md)
+上游需求基线：[product-boundary.md](./product-boundary.md) · 实测性能基线：[macOS APFS](./sqlite-timescale-benchmark-macos.md) / [Windows NTFS](./sqlite-timescale-benchmark-windows.md)
 
 > **文档定位**：本文件不是宏观愿景宣言，也不承载抽象编码教条；仅记录经逐项推演拍板的**具体领域对象边界、指针关系、生命周期起止点与操作语义决策**，作为后续确定模块接口与数据结构的设计真源。
 
@@ -102,18 +102,18 @@ flowchart TD
 
 ## 物理速度基线：快慢引擎的六个数量级时间尺度差（SQLite WAL 实测约束）
 
-在展开 §2–§4 的控制流、结果交付与持久化设计之前，必须先将系统建立在客观物理耗时尺度之上（完整压测数据与复测脚本见 [sqlite-timescale-benchmark.md](./sqlite-timescale-benchmark.md)）：
+在展开 §2–§4 的控制流、结果交付与持久化设计之前，必须先将系统建立在客观物理耗时尺度之上（完整双平台压测数据与复测脚本见 [sqlite-timescale-benchmark-macos.md](./sqlite-timescale-benchmark-macos.md) 与 [sqlite-timescale-benchmark-windows.md](./sqlite-timescale-benchmark-windows.md)）：
 
-### A. 实测时间尺度对照（`94.2 MiB` / 3,000 轮存量库，`node:sqlite` `DatabaseSync` WAL）
+### A. 实测时间尺度对照（`~95 MiB` / 3,000 轮存量库，`node:sqlite` `DatabaseSync` WAL，macOS APFS & Windows 11 NTFS 双平台复核）
 
 - **外部慢引擎（异步 I/O 域）**：单次大模型流式推理或沙盒计算耗时 **`1,000 ~ 60,000 ms`**；流式 token 到达间隔约 **`15 ~ 40 ms`**。
 - **本地快引擎（同步 SQLite 事务域）**：
-  - 点查 + 条件更新事务（`BEGIN IMMEDIATE` → `SELECT` → `UPDATE` → `COMMIT`）：**`p50 ≈ 0.010 ms`（`10 µs`）**，`p99 ≈ 0.022 ms`；
-  - 单步 `24~32 KB` 状态快照写入（含连续写入自动穿越 WAL Checkpoint）：**`p50 ≈ 0.048 ms`（`48 µs`）**，`p95 ≈ 0.062 ms`，触碰 WAL Checkpoint 时的 `p99 ≈ 2.11 ms`；
-  - 完整结轮多表事务（`32 KB` 记录 + `10 KB` 中英 `FTS5 trigram` 索引 + `10` 条引用边）：**`p50 ≈ 0.19 ms`**；
-  - 递归 CTE 一次拉取 30 轮完整 DAG 祖先链并完成 `~720 KB` `JSON.parse`：**`p50 ≈ 2.65 ms`**；
-  - 每秒数百次读写事务压力下，对 Node.js 事件循环 60Hz 定时器的附加抖动为 **`0 ms`**（与空载基线 `p99 ≈ 1.4 ms` 重合）。
-  - 对照项：基于临时文件 `write + fh.sync + rename` 的 `inflight.json` 原子写每次耗时 **`4.0 ~ 32.8 ms`**，比 SQLite WAL 慢 **80～300 倍**。
+  - 点查 + 条件更新事务（`BEGIN IMMEDIATE` → `SELECT` → `UPDATE` → `COMMIT`）：**`p50 ≈ 0.010 ~ 0.014 ms`（`10 ~ 14 µs`）**，`p99 ≈ 0.022 ~ 0.033 ms`；
+  - 单步 `24~32 KB` 状态快照写入（含连续写入自动穿越 WAL Checkpoint）：**`p50 ≈ 0.029 ~ 0.048 ms`（`29 ~ 48 µs`）**，`p95 ≈ 0.048 ~ 0.062 ms`，触碰 WAL Checkpoint 时的 `p99 ≈ 0.073 ~ 2.11 ms`；
+  - 完整结轮多表事务（`32 KB` 记录 + `10 KB` 中英 `FTS5 trigram` 索引 + `10` 条引用边）：**`p50 ≈ 0.19 ~ 0.37 ms`**；
+  - 递归 CTE 一次拉取 30 轮完整 DAG 祖先链并完成 `~720 KB` `JSON.parse`：**`p50 ≈ 1.38 ~ 2.65 ms`**；
+  - 每秒数百次读写事务压力下，对 Node.js 事件循环 60Hz 定时器的附加抖动为 **`0 ms`**（Windows IOCP 回环流推送唤醒稳定在 **`p50 ≈ 0.021 ms`**）。
+  - 对照项：基于临时文件 `write + fh.sync + rename` 的 `inflight.json` 原子写每次耗时 **`0.80 ~ 32.8 ms`**（且在 Windows NTFS 上即便换用顶级 PCIe 5.0 独立 NVMe 且不调 `fsync`，仅新建 `.tmp` + `rename` 目录项与过滤驱动开销仍达 **`0.61 ~ 0.83 ms`**），比 SQLite WAL 慢 **29～300 倍**。
 
 ### B. 由时间尺度差直接成立的四项结构减法
 

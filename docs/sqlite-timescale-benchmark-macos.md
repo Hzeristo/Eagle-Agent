@@ -1,7 +1,7 @@
-# `node:sqlite`（`DatabaseSync` + WAL）时间尺度与事件循环抖动实测记录
+# `node:sqlite`（`DatabaseSync` + WAL）时间尺度与事件循环抖动实测记录（macOS · Apple Silicon MBA）
 
 测试日期：2026-12-09  
-关联设计文档：[core-design.md](./core-design.md)
+关联设计文档：[core-design.md](./core-design.md) · 跨平台对照报告：[sqlite-timescale-benchmark-windows.md](./sqlite-timescale-benchmark-windows.md)
 
 ## 1. 测试目的
 
