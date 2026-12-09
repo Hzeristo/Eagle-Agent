@@ -11,6 +11,7 @@
 ## Collaboration
 
 - **Align before coding on design forks**: When multiple reasonable designs exist or a change affects module boundaries, cross-package interfaces, persistence formats (`state.sqlite` / `.jsonl`), cancellation/error semantics, or user-visible behavior, stop and align with the user (stating trade-offs and blast radius) before writing multi-file changes. Do not paper over mismatches with silent fallbacks or swallowed errors.
+- **Git vs. GitHub bot boundary**: Keep coding, `git commit`, and pushing branches on the standard `git` identity (the maintainer's primary account). For agent-driven GitHub interactions—creating or commenting on RFCs/issues, managing labels, and opening or updating pull requests (from short-lived branches off `main`)—use `gh-bot` instead of the maintainer's personal `gh` login so agent discussions and PRs stay distinct from human decisions. If `gh-bot` is unavailable or fails authentication, stop and report to the user rather than silently falling back to `gh`; do not merge PRs or push directly to `main` unless explicitly requested.
 
 ## Product & security baselines
 
