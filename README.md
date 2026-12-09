@@ -193,7 +193,7 @@ pnpm test
 ## Roadmap
 
 - [x] OpenAI Responses 与 Gemini Interactions 原生流式运行时、后台游标续传与长连接池（WebSocket / Keep-Alive）
-- [x] 8 状态单轮状态机、运行中途介入（Gear 1–4）与 `180k` 保留原话冷热折叠
+- [x] 单轮状态流转、运行中途介入（`Steer` / `Preempt` / `Abort`）与 `180k` 保留原话冷热折叠
 - [x] 抗 SSRF 本地网页与 Baka-Tsuki 快照阅读器（`@mas-chat/web-tools`）及 `EntityRef` 引用记录
 - [x] 纯文本四层个人记忆、`friction_events` 纠偏记录与 `BOARD.md` 小节级三路合并
 - [x] `127.0.0.1` 单写者守护进程（`state.sqlite` WAL）、薄 CLI 与 TypeScript 三栏桌面控制台

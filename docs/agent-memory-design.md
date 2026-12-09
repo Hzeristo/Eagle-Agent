@@ -72,7 +72,7 @@
 ## 4. 系统 `Thread` 形态 `Dream` 巩固流程（Slice 8 闭环规范）
 
 触发 `dream` 时不设独立执行物种或额外锁文件，由内核组装自上次巩固水位以来的两路增量简报，派生一条标准**系统巩固 `Thread`** 在 `AgentCell` 上执行：
-1. **输入简报**：① 经 `analyzeTurn` 提取新增轮次的 **用户原话 + `SteerTurnPart` + 终态回答 + 机械工具路标**（按需 `recall` 精读）及 `inbox/*.md`、`board/archive/`；② `state.sqlite` 中未消费的人类纠偏 `friction_events`（`coalesce / preempt_step / rewind / board_user_override / disposition_rejected`）。
+1. **输入简报**：① 经 `analyzeTurn` 提取新增轮次的 **用户原话 + `SteerTurnPart` + 终态回答 + 机械工具路标**（按需 `recall` 精读）及 `inbox/*.md`、`board/archive/`；② `state.sqlite` 中未消费的人类纠偏 `friction_events`（`preempt_step / rewind / board_user_override / disposition_rejected`）。
 2. **前置快照与原子回滚**：启动前备份全量记忆文本至 `.dream/snapshots/<timestamp>/`；若巩固线程失败或取消，一键还原快照。
 3. **级联失效裁决与门禁写回**：执行冲突消解、**隐式级联失效审计**（前提变更时同步清理受牵连的下游旧判断）、相对时间转绝对日期（`YYYY-MM-DD`）与克制边界沉淀，经 `DaemonKernel` 受管方法通过 `MEMORY.md` 中性门禁与 `topics/*.md` frontmatter 校验后写盘并清理已吸收便签，轨迹与消耗自动记入标准 `threads/` 与 `usage_ledger`。
 4. **演进红线**：严禁引入启发式自打分自动批量生成程序性 Skill 的机制；方法论沉淀严格走人类可审阅的精炼 `kind: "rubric"` 专题页。
