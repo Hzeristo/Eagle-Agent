@@ -1,0 +1,31 @@
+docs/sqlite-timescale-benchmark-macos.md
+  s_030ced501b0d2b::t_4ef641a6bb421d 1,8,28-29,33-42,49-50,61-76,79-80,89-100,103,110,112,114-121,123
+  s_030ced501b0d2b::t_35c0aa1c5e5402 104,111,113,122
+  s_030ced501b0d2b::t_e0f966656659aa 30-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "88f9f7ecedc762904113cf3d8366f0fe0c2f0551",
+  "prompts": {},
+  "sessions": {
+    "s_030ced501b0d2b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25a3c-fc04-74c3-8e3c-b4f92f2abf92",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "hzeristo <haydenshui@gmail.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0f88fa567fc4aa": 1,
+    "t_1824bf98020251": 3,
+    "t_35c0aa1c5e5402": 3,
+    "t_3645c299d958e3": 1,
+    "t_4ef641a6bb421d": 4,
+    "t_d0378f1f4a4df8": 2,
+    "t_e0f966656659aa": 4,
+    "t_e5fe22a31a16f9": 2
+  }
+}
