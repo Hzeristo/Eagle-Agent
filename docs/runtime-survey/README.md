@@ -1,16 +1,16 @@
 # 2026 御三家 Agent SDK 与开源 Personal Agent 底层实现大调查
 
 > **调查目的**：对当今行业最具代表性的 **御三家官方 Agent SDK / 第一方生产运行时** 与 **主流开源 Personal / Stateful Agent** 进行**一手源码级（非二手博客摘要）法医解剖**，并严格审计这些外部样本对 [`../core-design.md`](../core-design.md) 究竟提供了哪些真实增量约束、在哪些地方仅仅重复验证了既有卫生基线、又在哪些核心架构分叉上因自身假设局限而彻底失效。  
-> **调查日期**：2026-12-10  
+> **调查日期**：2026-12-10 ～ 2026-12-11  
 > **关联上游设计真源**：[`../product-boundary.md`](../product-boundary.md) · [`../core-design.md`](../core-design.md) · [`../sqlite-timescale-benchmark-macos.md`](../sqlite-timescale-benchmark-macos.md) · [`../sqlite-timescale-benchmark-windows.md`](../sqlite-timescale-benchmark-windows.md) · [`../agent-memory-design.md`](../agent-memory-design.md) · [`../context-folding-design.md`](../context-folding-design.md)
 
 ---
 
 ## 分卷目录
 
-本调查保留全部一手源码取证细节（精确文件路径、行号、LOC 统计、SQL/PRAGMA 语句、并发竞态链条与 Vibe-Coding 现场），共分为总纲与七卷专论/证据卷：
+本调查保留全部一手源码取证细节（精确文件路径、行号、LOC 统计、SQL/PRAGMA 语句、并发竞态链条与 Vibe-Coding 现场），共分为总纲与九卷专论/证据卷：
 
-- **总纲（本文）**：16 套样本全景对标与**参考价值三级清场分级**、核心范式识别（及对“伪事件溯源”误读的边界收紧）、SQLite 快慢引擎工程体检、十三大 Vibe-Coding 指纹背后的结构死结，以及**对调查 Takeaway 本身的脱水有效性审计（已兑现公理 vs. 增量硬约束 vs. 开源无人区）**。
+- **总纲（本文）**：18 套样本全景对标与**参考价值三级清场分级**、核心范式识别（及对“伪事件溯源”误读的边界收紧）、SQLite 快慢引擎工程体检、十三大 Vibe-Coding 指纹背后的结构死结，以及**对调查 Takeaway 本身的脱水有效性审计（已兑现公理 vs. 增量硬约束 vs. 开源无人区）**。
 - **[第一卷：OpenAI 双轨解剖](./01-openai-agents-and-codex.md)** —— 官方 `openai-agents`（JS/Python）的 8,028 行 `RunState` 解释器栈快照泥潭 vs. `codex-rs` 的 SQ/EQ Actor 生产内核与 `.jsonl` + 7 库双写得失。
 - **[第二卷：Anthropic Claude Agent SDK 与 Google ADK 深度解剖](./02-anthropic-and-google-sdks.md)** —— 套壳 SWE 编码 CLI 子进程的 1MB Stdio NDJSON 管道隧道 vs. 25 万行“伪事件溯源可变大字典”OOP 生成器巨兽。
 - **[第三卷：`pi-mono`（含新一代 `pi-durable`）与 `OpenClaw` 深度解剖](./03-pi-stack-and-openclaw.md)** —— 从极简可变状态袋到 297.5 万行生产 TS 宇宙级网关泥球的演化全史，以及 `pi-durable` 异步存储抽象税的深刻镜鉴。
@@ -18,6 +18,8 @@
 - **[第五卷：Letta（V1 归档破产与 V2 重写）、Goose 与三大“伪极简” Claw](./05-letta-goose-and-claw-minis.md)** —— ORM 状态中心路线的官方墓志铭、Goose 每步 `O(N)` 全表反序列化与被迫砍掉后台 Subagent、以及 NanoClaw / ZeroClaw（158.3 万行 Rust！）/ Nanobot 的祛魅现形记。
 - **[第六卷：同门加赛解剖 —— `nano-muse/nanoMuse`（`arXiv:2610.08699`）全栈法医尸检](./06-nanomuse.md)** —— 四套异构栈 + `rebrand.py` 正则换皮缝合怪、每分钟自毁前缀缓存、点 `Stop` 误删已执行工具结果诱发二次副作用、8 条零审批路径击穿 `Sentinel` 1-bit 内存污点门，以及云端单锁 SQLite Relay 默认永久录制并回传用户自有 BYOK 流量的全栈解剖。
 - **[第七卷（专项证据卷）：`nanoMuse` 数据外传机制源码证据链与受影响条件判定报告（人工复核签发版）](./07-nanomuse-exposure-evidence-and-audit-guide.md)** —— 面向安全通报的零信任人工复核卷：含 60 秒官方仓库一键行号自验脚本、受影响/不受影响四维精确边界矩阵、逐字未删改源码与官方声明矛盾对照表、本机无损取证脚本及云端删除/备份滞留止损 SOP。
+- **[第八卷：Claude Code 本体（51.3 万行 TS 内核 + `v2.1.88 → v2.1.341` 253 版演进）深度解剖](./08-claude-code-internals-and-evolution.md)** —— 极致 KV Prefix Cache 保卫战（动静硬边界、单向棘轮锁存、6 级冷热双模压缩、压缩与子代理 Fork 共享前缀、`ToolSearch` 历史派生按需挂载、200 行文件记忆治理 + 退让式后台整理）与零 SQLite 纯 `.jsonl` 11 连环生产事故、全并行 Hook 洗白参数 Bug、177 个热刷新 `tengu_*` 开关泥球的共生全景。
+- **[第九卷：2026 双雄终极对决（`codex-rs` 28 新拆 Crate vs Claude Code & ASRT `v0.0.83`）—— Auto 权限、三平台原生沙盒与真 PTC（`Code Mode`）](./09-auto-permissions-sandbox-and-code-mode-ptc.md)** —— 正面拆解两家 95% 免弹窗背后的技术路线（`codex-rs` 免审入盒直跑 + Starlark 规则格 + `Guardian` 只读评审子代理 vs Claude Code 3.5 万行 Shell 解析器泥潭 + 服务端分类器对 BYOK 网关的封杀 + 个人办公 `security-monitor` 五大污点定律）、三平台原生 OS 沙盒（淘汰 Landlock 转 `bwrap+seccomp`、macOS Seatbelt 内核旁路封堵、Windows 受限令牌/WFP vs `MXC BaseContainer`、零密钥入盒哨兵代理与零孤儿进程树清剿），以及两家真 PTC（`code-mode-*` V8 Isolate vs `REPLTool / Code Mode / AppifactRepl`）的系统级碰撞与 `chatter` §3 破局方案。
 
 ---
 
@@ -31,7 +33,8 @@
 | :--- | :--- | :--- | ---: | :--- | :--- | :--- |
 | **御三家** | **`@openai/agents`** (`openai-agents-js`) | TS | `148,274` | `runState.ts` (**`8,028`**)<br>`run.ts` (`3,900`) | **State-Centric（解释器栈快照型）**：35+ 下划线可变字段；HITL 靠把整棵 `RunState` `JSON.stringify`（27 代 `$schemaVersion`） | `store: false` 漏自动请求 `encrypted_content`；官方 Handoff Filter 误删 `reasoning`；`previous_response_id` 与 `inputFilter` 硬冲突直接抛错 |
 | **御三家** | **`openai-agents`** (`openai-agents-python`) | Python | `137,372` | `run_state.py` (**`5,944`**)<br>`turn_resolution.py` (`4,174`) | 同上；`AgentRunner._run_impl` 单函数 **1,918 行**（8 层缩进）；`_current_turn` 把 LLM 步当用户轮 | `nest_handoff_history` 压扁前文并丢弃 `reasoning`；跨模型原地 `del item["provider_data"]` |
-| **御三家（内）** | **`openai/codex`** (`codex-rs`) | Rust | `372,956` | `protocol.rs` (`7,080`)<br>`session/mod.rs` (`6,777`) | **SQ `Op` / EQ `Event` Actor**：正交 `Session → ActiveTurn → StepContext` + 步级 `preempt` 令牌（仍保留单会话线性 Rollout 假设） | **一等保真**：默认持有 `reasoning.encrypted_content` + `phase`；`previous_response_id` 降格为单 WS 连接瞬态缓存 |
+| **御三家（内）** | **`openai/codex`** (`codex-rs` 全仓含 28 沙盒/策略/PTC Crate) | Rust | `588,494`<br>(`core` 等 `373k` + 沙盒/PTC `215.5k`) | `exec-server` (`60,248`)<br>`network-proxy` (`28,355`)<br>`windows-sandbox-rs` (`24,308`) | **SQ `Op` / EQ `Event` Actor + 原生 OS 沙盒 + `code-mode` V8 PTC**：正交 `Session → ActiveTurn → StepContext` + 免审入盒直跑 + `Guardian` 只读评审（仍保留单会话线性 Rollout 假设） | **一等保真**：默认持有 `reasoning.encrypted_content` + `phase`；`previous_response_id` 降格为单 WS 连接瞬态缓存；Lark CFG Freeform `exec` |
+| **御三家（内）** | **`Claude Code` 本体** (`2.1.88 → 2.1.341` + `ASRT@0.0.83`) | TS / Rust / C | **`513,216`** (CLI)<br>+ **`67,018`** (ASRT) | `cli/print.ts` (`5,594`)<br>`sessionStorage.ts` (`5,105`)<br>`hooks.ts` (`5,022`) | **双脑分裂 + 1,420 行 `queryLoop` 生成器**：极致 Prefix Cache 工程（6 级压缩、`ToolSearch`、Fork 共享前缀），但**零 SQLite 纯 `.jsonl` 酿 11 场事故** + `bootstrap/state.ts` 209 全局读写器 + 3.5 万行 Shell AST 补丁泥潭 | Anthropic 一方缓存断点与 `cache_edits` 极致压榨；但服务端安全分类器强绑私有协议致 BYOK/网关失灵，持久化 `Code Mode` VM 与权限/压缩发生四大碰撞 |
 | **御三家** | **`Claude Agent SDK`** (Python & TS npm) | Py / TS | `14,330` (Py)<br>`1.48 MB` 混淆 bundle | `types.py` (`3,230`)<br>`sessions.py` (`2,283`) | **CLI 子进程管道套壳**：拉起百兆 `claude` 二进制，在单一 Stdio NDJSON（1MB 行上限）多路复用流与回调 | 绑死 Claude CLI 私有 `.jsonl`；V2 Session API 已彻底删除；SWE `Bash`/`@/path` 基因写死内核 |
 | **御三家** | **`Google ADK`** (`adk-python` / `adk-js`) | Py / TS | `250,111` (Py)<br>`138,269` (TS) | `bigquery...plugin.py` (`11,592`)<br>`llm_agent.ts` (`3,444`) | **伪事件溯源可变大字典**：`Event` 继承 `LlmResponse`，`ctx.state` 未落库先污染内存，`:` 前缀跳过全部 Schema | 锁死旧 `generateContent`；`transfer_to_agent` 丢光 `thought_signature`；强套 `Interactions` API 在多 Agent 切换时**丢失中间全部历史** |
 | **开源底座** | **`pi-mono` 经典栈** (`ai`/`agent`/`coding-agent`) | TS | `113,499` | `interactive-mode.ts` (`7,471`)<br>`agent-session.ts` (`4,617`) | **State-Centric（内存可变数组 + `.jsonl`）**：公有 `set messages`，`leafId` 仅存内存，有损 LLM `compact()` | 强压三元块：`textSignature` 同时重载走私 OpenAI `phase` JSON 与 Gemini 签名；丢弃全部托管搜索来源；塞 `"skip_thought_signature_validator"` |
@@ -51,8 +54,9 @@
 
 这 16 套代码库的工程水位跨越了几个数量级。在 [`../core-design.md`](../core-design.md) 已确立 §1（五概念边界）与物理速度基线之后，必须对样本做严格清场——**绝大部分样本只能充当“卫生底线错题集”，不能拿来指导深水区架构决策**：
 
-1. **第一梯队（真正同量级、配在内核推演时放在桌面的 4 个核心参照物：2 正 + 2 高阶陷阱）**：
-   - **`codex-rs`**（[第一卷 §3–§4](./01-openai-agents-and-codex.md)）：唯一把**运行期实时控制面**打磨到生产级精度的样本（`expected_turn_id` CAS 准入、`turn_cancellation` vs. 步级 `preempt` 双中断作用域、本地持有原生 `encrypted_content` + `phase` 并降级 `previous_response_id` 为单连接瞬态缓存）。**自身上限**：在线同时维护 `.jsonl` 与 SQLite 双介质导致跨 `await` RMW 撕裂；HITL 审批依赖纯内存 `oneshot` 通道（进程重启即丢失）；会话回滚仍是线性的 `ThreadRolledBack { num_turns }`。
+1. **第一梯队（真正同量级、配在内核推演时放在桌面的 5 个核心参照物：3 正反共生标杆 + 2 高阶陷阱）**：
+   - **`codex-rs`（含 28 个沙盒 / `execpolicy` / `Guardian` / `code-mode` Crate）**（[第一卷 §3–§4](./01-openai-agents-and-codex.md)、[第九卷](./09-auto-permissions-sandbox-and-code-mode-ptc.md)）：唯一把**运行期实时控制面与三平台原生 OS 沙盒/进程树清剿**打磨到生产级精度的样本（`expected_turn_id` CAS 准入、双中断作用域 + `IO_DRAIN_TIMEOUT_MS=2000` 零孤儿回收、免审入盒直跑 + `Guardian` 只读评审、Lark CFG Freeform `code-mode`）。**自身上限**：`.jsonl` 与 SQLite 双写跨 `await` 撕裂；`code-mode` V8 无本地文件/科学计算 I/O（靠裸宿主 Shell 垫底）且跨轮活体 `cell_id` 不兼容分叉 DAG。
+   - **`Claude Code` 本体（`2.1.88 → 2.1.341`）与开源 `ASRT@0.0.83`**（[第八卷](./08-claude-code-internals-and-evolution.md)、[第九卷](./09-auto-permissions-sandbox-and-code-mode-ptc.md)）：在 **Prefix Cache 保卫战**（动静硬边界、请求头单向锁存、缓存冷热感知清理、`ToolSearch` 从历史 `tool_reference` 纯函数派生延迟挂载）、**文件型记忆治理**（双硬限 + 主代理热写后后台抽取自动退让）、**个人办公 `security-monitor` 五大出站污点定律** 与 **ASRT 抗重绑定直拨 / 零密钥入盒哨兵代理** 上极具参考价值；同时用血淋淋的 253 版演进史反证了**零 SQLite 纯 `.jsonl` 的 11 连环事故、裸 Shell 3.5 万行 AST 黑名单不可收敛、服务端分类器对 BYOK 网关的封杀，以及跨轮有状态 `Code Mode` VM 与权限/压缩的四重碰撞**。
    - **`@earendil-works/pi-durable`**（[第三卷 §2](./03-pi-stack-and-openclaw.md)）：唯一在 **TypeScript + `node:sqlite` 持久化任务协调**上走通的现代样本（单 SQLite 事务统合条目 + `Task` + `inbox`、无状态句柄、父子 `Task` 所有权树与崩溃后确定性失败结算）。**自身上限**：为迁就浏览器与远端 SQLite 给同步 `DatabaseSync` 套上异步 `Promise` 队列，白付 ~3,000 行 `CachedStorage` 影子缓存税；单条 `Conversation` 仍为纯线性日志，分叉需新建会话全表拷贝 `Document`。
    - **`OpenAI Agents SDK`（`RunState`）与 `Google ADK`（`EventActions.state_delta`）**（[第一卷 §1–§2](./01-openai-agents-and-codex.md)、[第二卷 §2](./02-anthropic-and-google-sdks.md)）：它们不是草台班子 Vibe Coding，而是**正规工程团队在解 HITL 挂起与“事件驱动状态”时最容易掉进去的两类高阶架构陷阱**——前者把挂起做成解释器局部栈全量序列化（锁死 27 代 Schema 与审批参数指纹），后者嘴上喊 Event-Driven 却在异步落库前原地污染 `ctx.state` 内存字典（直接撞上 TOCTOU 状态倒退与伪造 `FunctionCall` 历史污染）。
 2. **第二梯队（仅提供单一结构性孤证的 3 个次级样本，提取定理后即可归档）**：
@@ -203,9 +207,9 @@ flowchart TB
 
 ---
 
-### 5.2 第二类：真正具有增量杀伤力的三条实证硬约束
+### 5.2 第二类：真正具有增量杀伤力的五条实证硬约束
 
-在剥离上述既定前提后，外部顶级样本（主要是 `codex-rs`、`pi-durable`、`OpenAI RunState` 与 `Google ADK` 的正反对比）真正为 `chatter` v6 演进贡献了 **3 条直接戳中要害的硬约束**：
+在剥离上述既定前提后，外部顶级样本（`codex-rs`、Claude Code 本体 + `ASRT`、`pi-durable`、`OpenAI RunState` 与 `Google ADK` 的正反对比）真正为 `chatter` v6 演进贡献了 **5 条直接戳中要害的硬约束**：
 
 1. **运行期干预的显式状态锚点 CAS 准入 + `Attempt / Step` 双层物理中断作用域**（源自 `codex-rs` §3.1–§3.2，对比 `pi-agent-core` §1.2 与 `nanoMuse` §4.#12）：
    - 所有针对在途运行态的控制命令（`Steer`、`Preempt`、`Abort`、`ResolveGate`）绝不能对“某条 `Thread` 的当前活跃轮”做盲投，必须携带目标 `attemptId`（及步级/门级校验锚点）在同步 SQLite 事务首行做 CAS 校验，从协议根源消灭轮次切换瞬间的跨轮误投递；
@@ -217,6 +221,12 @@ flowchart TB
    - **禁令一**：严禁把语言运行时/解释器的局部执行栈快照（`RunState`）序列化为跨版本数据库列，否则既锁死代码重构，又封死人工修改待审批参数后放行的空间；
    - **禁令二**：严禁像 `Google ADK` 那样往模型可见的对话认知历史里捏造假 `FunctionCall` / 假 `User` 消息来偷渡系统审批或后台通知控制流；
    - **禁令三**：严禁在同步 SQLite 事务 `COMMIT` 之前提前变异任何对外可见的内存状态，且帧内动态外部变化（如白板更新）严禁原地篡改已冻结的顶层指令前缀。
+4. **BYOK 本地优先 Agent 的 `Auto` 权限铁律：零裸 Shell AST 黑名单 + 零厂商云端分类器 + OS 沙盒兜底直跑 + 确定性污点位升级**（源自[第九卷 §1–§2](./09-auto-permissions-sandbox-and-code-mode-ptc.md)）：
+   - Claude Code 耗费 `35,768` 行 Shell 解析器仍在 `find -rm`、`test <`、`mv` 上连环失守，且其服务端安全分类器直接导致第三方网关/BYOK 会话失灵（本地回退分类器亦在 `2.1.339` 进入退场），证明 **Auto 权限的底座必须是确定性 OS/目录视图硬沙盒（沙盒内计算与常规受管读写 100% 零弹窗直跑）+ 代码级输入溯源与双色污点状态机（吸收 `security-monitor` 五大威胁定律：工具动词高于自述参数、新奇收件人高亮、受管记忆/指令染毒强制展示 Diff 升级 `Approval Gate`）**；
+   - Linux 沙盒必须放弃纯累加无法抠除敏感路径的 Landlock，采用 `bwrap --unshare-all --as-pid-1` + `seccomp`（封死嵌套 mount ns `umount2`、`io_uring`、`AF_VSOCK` 与 `x32` ABI）；跨平台进程树回收严守 Unix `setsid/killpg(SIGKILL)` + Windows `STARTUPINFOEXW` `ProcThreadAttributeList` 原子 `JobObject` + `2,000ms` 管道排空硬超时；宿主机所有受管文件写口强制 `O_NOFOLLOW` + `nlink === 1` 防硬链接别名覆写。
+5. **真 PTC 与顶层受管工具的黄金切割线：单 `Step` 无状态原生脚本计算舱 vs 声明式顶层治理原语**（源自[第八卷 §2.3](./08-claude-code-internals-and-evolution.md)、[第九卷 §3](./09-auto-permissions-sandbox-and-code-mode-ptc.md)）：
+   - 严禁复刻 Claude Code `Code Mode` 与 `codex-rs` 的“跨轮内存态 VM 变量 / 跨轮脱离后台活体 Cell”，亦严禁允许命令式脚本在循环内部动态调用跨会话控制（`subagent`）、共享记忆/白板提交或高权限外部连接器写动作（从根源免疫事前审查失明、事中挂起截断脚本与 `Edit/Retry` 分叉状态串扰）；
+   - PTC 严格收敛为**单 `Step` 内启动即完即毁、零外网、直接挂载 `workspaces/<threadId>/`（读写）与受管快照只读目录视图的原生脚本计算舱（配窄口只读宿主查询与限额无状态 `llm_map`）**；顶层常驻工具保持极简核心集，长尾扩展/MCP 连接器采用纯历史 `tool_reference` 派生的延迟挂载（`ToolSearch` 模式）焊死前缀缓存。
 
 ---
 
