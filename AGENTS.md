@@ -15,8 +15,8 @@
 
 ## Product & security baselines
 
-- **Product boundary**: Local-first desktop personal agent built on native OpenAI Responses and Gemini Interactions APIs—not a repository-mutating SWE coding agent (`docs/product-boundary.md`). `Thread` refers to a persistent agent conversation trajectory (`threads/<threadId>/turns.jsonl`), not OS `worker_threads`.
+- **Product boundary**: Local-first desktop personal agent built on native OpenAI Responses and Gemini Interactions APIs—not a repository-mutating SWE coding agent (`docs/product-boundary.md`). `Thread` refers to a persistent agent conversation trajectory (`Turn / Attempt / Step` DAG stored in `state.sqlite`), not OS `worker_threads`.
 - **Security baselines**:
   - Never expose raw host shells (`bash`/`zsh`/`pwsh`), unrestricted host filesystem writes, or code-patching/computer-use tools to the model.
-  - Never persist machine-specific absolute host paths in portable state (`turns.jsonl` / `state.sqlite`).
+  - Never persist machine-specific absolute host paths in portable state (`state.sqlite`, exported `.jsonl`, or workspace markdown).
   - Never leak API keys, passwords, tokens, or cookies into prompts, logs, error diagnostics, or outbound requests.

@@ -108,7 +108,7 @@ state._currentStep =
        });
      }
      ```
-   - 人类在审批界面看到 Agent 拟定的参数差了一点想微调后直接放行？**做不到**——改一个字符就会触发指纹与所有权校验失败拒绝恢复，唯一出路是 `reject(item, { message: "..." })` 花钱让大模型重跑一轮。这与 Personal Agent 的 `Outbox` 改稿直发需求完全背道而驰。
+   - 人类在审批界面看到 Agent 拟定的参数差了一点想微调后直接放行？**做不到**——改一个字符就会触发指纹与所有权校验失败拒绝恢复，唯一出路是 `reject(item, { message: "..." })` 让大模型继续跑下一步。
 3. **半途崩溃直接判死刑（`_terminal_unrecoverable`）**：
    若本地工具刚执行完尚未走完后续护栏与持久化就发生进程崩溃，重新加载前序 `RunState` 时往往直接命中 `runner/runLoop.ts:160-163`（`'An accepted model response has unfinished local tool work and cannot be resumed safely; start a new run instead'`）或 Python `run_state.py:995` `_terminal_unrecoverable = True`，整轮作废。
 
@@ -239,7 +239,7 @@ flowchart LR
 
 ## 5. 对 `chatter` 架构设计的直接启示
 
-1. **坚决抵制 `RunState` 执行栈序列化路线**：挂起门（`Gate` / `Approval` / `Outbox`）在持久层只应保存**领域级意图与最小恢复锚点**，运行期协程、`AbortController` 与流归约缓冲在 `Attempt` 终结或进程退出时即完即毁，绝不把解释器局部栈帧暴露为跨版本持久化 Schema。
+1. **坚决抵制 `RunState` 执行栈序列化路线**：挂起门（`Gate` / `Approval`）在持久层只应保存**领域级意图与有界期限锚点**，运行期协程、`AbortController` 与流归约缓冲在 `Attempt` 终结或进程退出时即完即毁，绝不把解释器局部栈帧暴露为跨版本持久化 Schema。
 2. **吸纳 `codex-rs` 的步级 `preempt` 与带 `expected_attempt_id` 的 `Steer` CAS 准入**：将“取消整轮（`Abort`）”与“掐断当前步保前序成果继续（`Preempt`）”分成两套独立的作用域中断句柄；所有运行中干预动作显式寻址目标 `attemptId`，从协议根源消灭跨回合误投递。
 3. **坚持客户端持有完整原生密文（`encrypted_content` / `thought_signature`），将远端 `previous_response_id` 严格降格为可选瞬态传输优化**：绝不让服务端会话 ID 绑架本地分支裁剪、冷折叠与跨分叉回退。
 4. **用单写者同步 `DatabaseSync` 短事务消除 `codex-rs` 的异步池内耗与跨 `await` RMW 裂缝**：高频日志与流式 delta 严禁进核心状态库；状态跃迁的“读取校验 + 推进写回”必须在同一个几十微秒、零 `await` 的同步 `BEGIN IMMEDIATE` 闭包内一步完成，从物理上消灭 35 个 `sqlx` 线程争锁与 `COALESCE` 创可贴。
